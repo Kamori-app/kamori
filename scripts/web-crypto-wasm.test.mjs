@@ -279,14 +279,14 @@ for (const explicitTarget of [undefined, 'explicit-cache']) {
   test(`generator binds fresh Cargo output with configured target-dir (${explicitTarget ?? 'default'})`, t => {
     const f = generator(t, root => ({ CARGO_HOME: join(realpathSync(root), 'cargo-home'), ...(explicitTarget ? { CARGO_TARGET_DIR: explicitTarget } : {}) }));
     const canonical = join(f.root, explicitTarget ?? 'target');
-    for (const profile of ['release', 'wasm-engine']) {
+    for (const profile of ['wasm-crypto', 'wasm-engine']) {
       f.put(`target/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`, 'stale default artifact');
       f.put(`configured-cache/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`, 'stale configured artifact');
     }
     const result = f.run();
     assert.equal(result.status, 0, result.stdout + result.stderr);
     check(f.root);
-    assert.equal(f.read(`${artifactDirectory}/crypto_core_lib_bg.wasm`), 'release:fresh source bytes');
+    assert.equal(f.read(`${artifactDirectory}/crypto_core_lib_bg.wasm`), 'wasm-crypto:fresh source bytes');
     assert.equal(f.read(`${engine.directory}/kamori_engine_bg.wasm`), 'wasm-engine:fresh source bytes');
     // The crypto module is built and bound first; each bindgen run consumes the build just before it.
     const calls = f.invocations();
@@ -294,7 +294,7 @@ for (const explicitTarget of [undefined, 'explicit-cache']) {
     const [cryptoCargo, cryptoBindgen, engineCargo, engineBindgen] = calls;
     assert.equal(cryptoBindgen.input, cryptoCargo.output);
     assert.equal(engineBindgen.input, engineCargo.output);
-    assert.equal(realpathSync(cryptoCargo.output), realpathSync(join(canonical, 'wasm32-unknown-unknown/release/crypto_core_lib.wasm')));
+    assert.equal(realpathSync(cryptoCargo.output), realpathSync(join(canonical, `wasm32-unknown-unknown/${artifacts.crypto.profile}/crypto_core_lib.wasm`)));
     assert.equal(realpathSync(engineCargo.output), realpathSync(join(canonical, 'wasm32-unknown-unknown/wasm-engine/crypto_core_lib.wasm')));
     assert.deepEqual(engineCargo.args.slice(0, -2), recipe(f.root, engine).cargoArgs.slice(0, -2));
     assert.deepEqual(cryptoBindgen.args.slice(0, 3), ['--target', 'web', '--remove-name-section']);
@@ -318,7 +318,7 @@ for (const explicitTarget of [undefined, 'explicit-cache']) {
       assert.deepEqual(JSON.parse(written).recipe.cflags, ['-ffile-prefix-map=<repository-root>=/kamori',
         '-ffile-prefix-map=<cargo-home>=/cargo', '-ffile-prefix-map=<rust-sysroot>=/rustc']);
     }
-    for (const profile of ['release', 'wasm-engine']) {
+    for (const profile of ['wasm-crypto', 'wasm-engine']) {
       assert.equal(f.read(`configured-cache/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`), 'stale configured artifact');
       if (explicitTarget) assert.equal(f.read(`target/wasm32-unknown-unknown/${profile}/crypto_core_lib.wasm`), 'stale default artifact');
     }
