@@ -22,6 +22,22 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # The exact pins of kamori-crypto decide bytes and accepted passwords
+      # (see its Cargo.toml): they come in their own pull request, checked
+      # against the vectors and reviewed on their own.
+      rust-crypto-pins:
+        patterns:
+          - "chacha20poly1305"
+          - "hkdf"
+          - "sha2"
+          - "bip39"
+          - "ed25519-dalek"
+          - "precis-*"
+          - "unicode-normalization"
+          - "hpke"
+          - "ml-dsa"
+          - "ml-kem"
+          - "x-wing"
       rust:
         patterns: ["*"]
 
