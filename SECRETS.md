@@ -7,8 +7,12 @@ refresh tokens, and security-space keys never belong in Pulumi or GitHub.
 
 ## Security boundary
 
-- `Pulumi.production.yaml` contains ciphertext under `secure:` keys and may be
-  committed.
+- `Pulumi.production.yaml` holds only plain configuration for now: its secret
+  values were removed, and before the next deployment the stack is created
+  anew with a new `PULUMI_CONFIG_PASSPHRASE` (section 1; Pulumi writes a new
+  `encryptionsalt` itself) and every secret is set again with
+  `pulumi config set --secret` (the sections below). The ciphertext this adds
+  under `secure:` keys may be committed.
 - Pulumi state is stored in the private, manually managed
   `kamori-production-pulumi-state` B2 bucket. The bucket is a bootstrap
   prerequisite and is intentionally not managed by the stack whose state it
@@ -98,8 +102,12 @@ the password manager for each administrative session instead. The two checksum
 settings keep AWS SDK v2 from adding optional checksum headers rejected by B2;
 required checksums remain enabled.
 
-Authenticate to the configured B2 backend, register the existing logical
-production stack there, and verify the selected backend:
+Authenticate to the configured B2 backend, register the production stack
+there, and verify the selected backend. The stack is being created anew: if a
+`production` record already exists in the B2 bucket, remove it first, either
+with `pulumi stack rm --force production` under the old passphrase or by
+deleting its record in the bucket (it holds no resources); otherwise
+`stack init` fails, and the old salt would not match the new passphrase.
 
 ```bash
 cd infra
@@ -114,7 +122,7 @@ The previous local `file://~` state contains zero resources and does not need an
 export/import migration. Keep it untouched until the first B2-backed preview
 has succeeded.
 
-Use the existing high-entropy production passphrase when prompted. Keep it in
+Use a new high-entropy production passphrase when prompted. Keep it in
 the offline password-manager or recovery record. Losing both the passphrase
 and the recovery copy makes the encrypted stack configuration unrecoverable.
 
@@ -325,25 +333,8 @@ Hetzner does not expose S3 credential creation through its S3 API. The access
 and secret keys below are therefore the only manual Object Storage bootstrap
 inputs.
 
-### Current operator checklist
-
-While the provisioning change is being reviewed, create and retain the two
-Backblaze pairs described above. Do not paste them into chat, GitHub, a server,
-or a command argument. After the change is merged, from `infra` run:
-
-```bash
-pulumi stack select production
-pulumi config set --secret kamori:postgresBackupKeyId
-pulumi config set --secret kamori:postgresBackupApplicationKey
-pulumi config set --secret kamori:b2ReplicationKeyId
-pulumi config set --secret kamori:b2ReplicationApplicationKey
-pulumi config
-git diff -- Pulumi.production.yaml
-```
-
-Each `config set --secret` command opens a hidden prompt. The diff must contain
-only `secure:` ciphertext for these four values. Do not change
-`hostProvisioningPhase` until the `retire` update has completed successfully.
+Do not change `hostProvisioningPhase` until the `retire` update has completed
+successfully.
 
 After the subsequent `replace` update, transfer the generated deployment
 outputs directly into the protected GitHub Environment:
@@ -752,7 +743,8 @@ pulumi stack export --show-secrets=false
 git diff -- Pulumi.production.yaml
 ```
 
-The stack file must show `secure:` ciphertext, never the pasted value.
+The stack file must show `secure:` ciphertext, never the pasted value: the
+diff adds only `encryptionsalt` and `secure:` entries, no plain value.
 
 ## 4. Configure GitHub Actions
 
