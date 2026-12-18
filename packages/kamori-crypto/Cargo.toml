@@ -20,14 +20,14 @@ rand_core = { version = "0.6.4", features = ["getrandom"] }
 zeroize = { version = "1.9", features = ["derive"] }
 bip39 = { version = "=3.0.0", default-features = false, features = ["alloc", "unicode-normalization"] }
 ed25519-dalek = { version = "=3.0.0", features = ["zeroize"] }
-precis-profiles = "=0.1.13"
+precis-profiles = "=0.2.0"
 # Not used directly: their Unicode tables decide which passwords are accepted
 # (precis) and the NFC form of the OPAQUE input, so a silent update would change
 # client-visible behaviour that the vectors only sample. Cargo.lock fixes their
 # build-time table generators (precis-tools, ucd-parse).
-precis-core = "=0.1.11"
+precis-core = "=0.2.0"
 unicode-normalization = "=0.1.26"
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "hkdfsha2", "chacha"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "hkdfsha2", "chacha"] }
 uuid = { version = "1.24", features = ["v4", "v5", "serde", "rng-getrandom"] }
 # The v2 vector runner reads vector files in every build, so these are not dev-only.
 serde_json = { workspace = true }
