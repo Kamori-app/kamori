@@ -3,14 +3,15 @@
   "recipe": {
     "rust": "1.100.0",
     "wasmBindgen": "0.2.130",
-    "profile": "release",
+    "profile": "wasm-crypto",
     "target": "wasm32-unknown-unknown",
     "cargoArgs": [
       "build",
       "-p",
       "crypto-core-lib",
       "--locked",
-      "--release",
+      "--profile",
+      "wasm-crypto",
       "--target",
       "wasm32-unknown-unknown",
       "--features",
@@ -49,7 +50,7 @@
   },
   "inputs": {
     "Cargo.lock": "b6f435d5275bf0e7a4b038808d396b54487b5778a7dceebe89fbd3c1f3383e30",
-    "Cargo.toml": "458ddbe2d1aa4e0e5536b9ffd32441905fe454686ef8e4828943f3e87b462f7d",
+    "Cargo.toml": "b6b4aaa19d72a037586a191086c120ef3f4e92e7bf9c2781702149ffb2c838b8",
     "apps/cloud-server/Cargo.toml": "b4a1c6cd237bd009ba6cd0307dde7fefcbfaaec9865d4d548a29391a0f656d03",
     "apps/kamori-desktop/src-tauri/Cargo.toml": "f10c7fde03fe9aa1555ec2742736d25b2e43157937cd053ec982e0c6d1638611",
     "packages/crypto-core-lib/Cargo.toml": "74ddc447eba69804345c68040828d1f375c0c2014af555f6dfd8426414eb693a",
@@ -154,12 +155,12 @@
     "packages/kamori-pim/Cargo.toml": "fb7e74c8ef065063768e591cd9f5a03717c3888284f71916cfc0703a45025ec1",
     "packages/kamori-pim/src/lib.rs": "370195026c27a75a5518d1e61ee1494b57da9e2a1e4ae693b9eb432b4ab50752",
     "rust-toolchain.toml": "8a644f7e5adb8a031bfebcefda247da5751d103a21677b4942f87b2172dda1d2",
-    "scripts/web-crypto-wasm.mjs": "04c987c1c06654c421a9d46c76958978fa2487d701db5e882eae83ec5b80c077"
+    "scripts/web-crypto-wasm.mjs": "cb16ab28476a2b4d84393686497abba0b6009f39fe657d98358df01daa467413"
   },
   "outputs": {
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "f09ad90382bb0e1f01acf6fd20c88d22fe53a99eb45093837f80e63bd4daafc8",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js": "f667b4032e0e6b31ea92a5543545c5392621a1a675a45d468fac37f5c191909c",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "5657cb9d5ea4a5d4f411e488776b50252510c128b13ee49873918e51e730c0a8",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "5eda3ef1eca1d34002b193d038636f59046ac47678d7d03c177016422274a505",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm.d.ts": "48ac4bad56f10fe7adc01fd5ebfed107343cad32ce68ede113f7e60a0314bb04"
   }
 }
