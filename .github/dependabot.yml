@@ -38,6 +38,14 @@ updates:
           - "ml-dsa"
           - "ml-kem"
           - "x-wing"
+      # Exact pins of crypto-core-lib: a new flutter_rust_bridge needs the
+      # bindings regenerated with the matching codegen, and the SQLite WASM
+      # crates move with the engine module's VFS.
+      rust-binding-pins:
+        patterns:
+          - "flutter_rust_bridge"
+          - "sqlite-wasm-rs"
+          - "sqlite-wasm-vfs"
       rust:
         patterns: ["*"]
 
