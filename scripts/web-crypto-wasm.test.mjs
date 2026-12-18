@@ -294,7 +294,7 @@ for (const explicitTarget of [undefined, 'explicit-cache']) {
     const [cryptoCargo, cryptoBindgen, engineCargo, engineBindgen] = calls;
     assert.equal(cryptoBindgen.input, cryptoCargo.output);
     assert.equal(engineBindgen.input, engineCargo.output);
-    assert.equal(realpathSync(cryptoCargo.output), realpathSync(join(canonical, 'wasm32-unknown-unknown/release/crypto_core_lib.wasm')));
+    assert.equal(realpathSync(cryptoCargo.output), realpathSync(join(canonical, `wasm32-unknown-unknown/${artifacts.crypto.profile}/crypto_core_lib.wasm`)));
     assert.equal(realpathSync(engineCargo.output), realpathSync(join(canonical, 'wasm32-unknown-unknown/wasm-engine/crypto_core_lib.wasm')));
     assert.deepEqual(engineCargo.args.slice(0, -2), recipe(f.root, engine).cargoArgs.slice(0, -2));
     assert.deepEqual(cryptoBindgen.args.slice(0, 3), ['--target', 'web', '--remove-name-section']);
