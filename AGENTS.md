@@ -85,7 +85,7 @@ Web frontend (targeted):
 - `bun run --filter web-frontend build`
 
 Web WASM modules (generated, committed with their `manifest.json`):
-- `apps/web-frontend/src/lib/wasm/crypto-core-lib/`: crypto module of the sign-in and portal pages (`--features wasm`, profile `release`).
+- `apps/web-frontend/src/lib/wasm/crypto-core-lib/`: crypto module of the sign-in and portal pages (`--features wasm`, profile `wasm-crypto`).
 - `apps/web-frontend/src/lib/wasm/kamori-engine/`: sync engine module (`kamori_engine`), loaded only by the engine worker `apps/web-frontend/src/lib/engine/worker.ts` (`--features web-runner`, profile `wasm-engine`). The service worker does not precache it.
 - Neither module ships the WASM `name` section (`wasm-bindgen --remove-name-section`): a browser stack trace shows `wasm-function[N]` instead of Rust names. To read one, build the same commit locally without that flag; the functions keep their numbers.
 - `bun run wasm:check`: verify both manifests against the sources, without a compiler. It also fails if a generated file holds a home path (`/Users/`, `/home/`); the build maps the repository, Cargo home and Rust sysroot to `/kamori`, `/cargo` and `/rustc` (`--remap-path-prefix`, `-ffile-prefix-map`).

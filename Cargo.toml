@@ -31,3 +31,19 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# The crypto module of the sign-in and portal pages, built with `wasm`: small,
+# except for the password hash, which runs on every sign-in. Argon2 and its
+# BLAKE2 keep full optimization; at "s" they would be about 10 % slower.
+[profile.wasm-crypto]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.wasm-crypto.package.argon2]
+opt-level = 3
+
+[profile.wasm-crypto.package.blake2]
+opt-level = 3

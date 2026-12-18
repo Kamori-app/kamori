@@ -17,7 +17,7 @@ const outputsOf = name => [`${name}.d.ts`, `${name}.js`, `${name}_bg.wasm`, `${n
 export const artifacts = {
   // The crypto module of the sign-in and portal pages.
   crypto: { label: 'Web crypto WASM', directory: 'apps/web-frontend/src/lib/wasm/crypto-core-lib', name: 'crypto_core_lib', outputs: outputsOf('crypto_core_lib'),
-    profile: 'release', buildArgs: ['build', '-p', 'crypto-core-lib', '--locked', '--release', '--target', 'wasm32-unknown-unknown', '--features', 'wasm', '--no-default-features'],
+    profile: 'wasm-crypto', buildArgs: ['build', '-p', 'crypto-core-lib', '--locked', '--profile', 'wasm-crypto', '--target', 'wasm32-unknown-unknown', '--features', 'wasm', '--no-default-features'],
     bindgenArgs: bindgenBase },
   // The sync engine, loaded only by the engine worker of the app.
   engine: { label: 'Web engine WASM', directory: 'apps/web-frontend/src/lib/wasm/kamori-engine', name: 'kamori_engine', outputs: outputsOf('kamori_engine'),
