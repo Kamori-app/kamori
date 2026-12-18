@@ -7,8 +7,11 @@ refresh tokens, and security-space keys never belong in Pulumi or GitHub.
 
 ## Security boundary
 
-- `Pulumi.production.yaml` contains ciphertext under `secure:` keys and may be
-  committed.
+- `Pulumi.production.yaml` holds only plain configuration for now: its secret
+  values were removed, and before the next deployment they are created anew
+  with `pulumi config set --secret` (the sections below), together with a new
+  `PULUMI_CONFIG_PASSPHRASE` and `encryptionsalt`. The ciphertext they add
+  under `secure:` keys may be committed.
 - Pulumi state is stored in the private, manually managed
   `kamori-production-pulumi-state` B2 bucket. The bucket is a bootstrap
   prerequisite and is intentionally not managed by the stack whose state it
