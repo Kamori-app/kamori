@@ -184,7 +184,7 @@ jobs:
           tar --zstd -cf kamori-flatpak-repository.tar.zst flatpak-repo
       - name: Attach Flatpak artifacts
         if: matrix.platform == 'linux'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
@@ -217,7 +217,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-targets: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: 3.47.0
           channel: stable
@@ -257,7 +257,7 @@ jobs:
             --key-pass="pass:$KAMORI_ANDROID_KEY_PASSWORD" \
             --overwrite
       - name: Attach Android artifacts
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
@@ -288,7 +288,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-targets: false
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           flutter-version: 3.47.0
           channel: stable
@@ -341,7 +341,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
           test -n "$(find build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
       - name: Attach signed iOS IPA
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
