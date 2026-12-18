@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  echo "bootstrap-primary must run as root" >&2
+  exit 1
+fi
+
+source /usr/local/lib/kamori/postgres-lib
+load_postgres_env
+resize_postgres_volume_filesystem
+install_postgres_packages
+prepare_primary_data_directory
+require_tls_material
+write_pgbackrest_config
+write_postgres_config "$POSTGRES_PRIMARY_IP" on
+systemctl enable --now postgresql.service
+
+runuser -u postgres -- psql --set=ON_ERROR_STOP=1 \
+  --set=app_password="$POSTGRES_APP_PASSWORD" \
+  --set=jobs_password="$POSTGRES_JOBS_PASSWORD" <<'SQL'
+SELECT 'CREATE ROLE kamori_app LOGIN PASSWORD ' || quote_literal(:'app_password')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kamori_app') \gexec
+ALTER ROLE kamori_app PASSWORD :'app_password';
+SELECT 'CREATE ROLE kamori_jobs LOGIN PASSWORD ' || quote_literal(:'jobs_password')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'kamori_jobs') \gexec
+ALTER ROLE kamori_jobs PASSWORD :'jobs_password';
+SELECT 'CREATE DATABASE kamori OWNER kamori_app'
+WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'kamori') \gexec
+SQL
+
+backup_config_marker=/var/lib/kamori/pgbackrest-configuration.sha256
+backup_config_fingerprint=$(sha256sum /etc/pgbackrest/pgbackrest.conf | awk '{print $1}')
+installed_backup_config_fingerprint=""
+if [[ -r "$backup_config_marker" ]]; then
+  installed_backup_config_fingerprint=$(tr -d '\r\n' <"$backup_config_marker")
+fi
+if [[ "$installed_backup_config_fingerprint" != "$backup_config_fingerprint" ]]; then
+  # A new host or changed repository credentials must prove that the stanza,
+  # encryption key, bucket, and WAL archive path work before configuration is
+  # accepted. Routine identical host updates leave this to the backup job and
+  # its heartbeat instead of blocking every infrastructure update.
+  runuser -u postgres -- pgbackrest --stanza=kamori stanza-create
+  runuser -u postgres -- pgbackrest --stanza=kamori check
+  install -d -o root -g root -m 0700 /var/lib/kamori
+  temporary_marker=$(mktemp /var/lib/kamori/pgbackrest-configuration.sha256.XXXXXX)
+  printf '%s\n' "$backup_config_fingerprint" >"$temporary_marker"
+  chmod 0600 "$temporary_marker"
+  mv "$temporary_marker" "$backup_config_marker"
+fi
+install -m 0644 /usr/local/lib/kamori/kamori-pgbackrest-backup.service /etc/systemd/system/
+install -m 0644 /usr/local/lib/kamori/kamori-pgbackrest-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now kamori-pgbackrest-backup.timer

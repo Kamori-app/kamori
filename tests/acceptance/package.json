@@ -1,0 +1,22 @@
+{
+  "name": "acceptance-tests",
+  "private": true,
+  "version": "0.1.0",
+  "license": "CC-BY-SA-4.0",
+  "type": "module",
+  "scripts": {
+    "smoke": "playwright test --grep @smoke",
+    "full": "playwright test",
+    "engine": "playwright test -c web-engine.config.ts",
+    "web": "playwright test specs/web-sync.spec.ts specs/browser-durability.spec.ts",
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@types/node": "24.19.5",
+    "typescript": "~6.0.3"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "^3.1.3"
+  }
+}

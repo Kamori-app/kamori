@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 4 ]]; then
+  echo "usage: deploy-cloud-server CLOUD_IMAGE WEB_IMAGE ADMIN_IMAGE EDGE_IMAGE" >&2
+  exit 2
+fi
+
+cloud_image=$1
+web_image=$2
+admin_image=$3
+edge_image=$4
+expected_repositories=(kamori-cloud kamori-web kamori-admin kamori-edge)
+images=("$cloud_image" "$web_image" "$admin_image" "$edge_image")
+for index in "${!images[@]}"; do
+  image=${images[$index]}
+  repository=${expected_repositories[$index]}
+  if [[ ! "$image" =~ ^ghcr\.io/kamori-app/${repository}@sha256:[a-f0-9]{64}$ ]]; then
+    echo "deployment requires an immutable digest from ghcr.io/kamori-app/${repository}" >&2
+    exit 2
+  fi
+done
+
+exec 9>/run/lock/kamori-cloud-deploy.lock
+flock -n 9 || { echo "another deployment is active" >&2; exit 1; }
+
+release_file=/etc/kamori/release.env
+env_file=/etc/kamori/cloud.env
+previous_release=
+if [[ -r "$release_file" ]]; then
+  previous_release=$(mktemp /etc/kamori/release.env.previous.XXXXXX)
+  cp "$release_file" "$previous_release"
+fi
+temporary_release=$(mktemp /etc/kamori/release.env.XXXXXX)
+cleanup() {
+  if [[ -n "${temporary_release:-}" ]]; then
+    rm -f "$temporary_release"
+  fi
+  if [[ -n "${previous_release:-}" ]]; then
+    rm -f "$previous_release"
+  fi
+}
+trap cleanup EXIT
+
+{
+  printf 'CLOUD_IMAGE=%s\n' "$cloud_image"
+  printf 'WEB_IMAGE=%s\n' "$web_image"
+  printf 'ADMIN_IMAGE=%s\n' "$admin_image"
+  printf 'EDGE_IMAGE=%s\n' "$edge_image"
+} > "$temporary_release"
+chmod 0600 "$temporary_release"
+
+test -r "$env_file"
+pull_image() {
+  local image=$1
+  for attempt in $(seq 1 5); do
+    if /usr/bin/docker pull "$image"; then
+      return 0
+    fi
+    if [[ "$attempt" == 5 ]]; then
+      echo "could not pull immutable image after 5 attempts: $image" >&2
+      return 1
+    fi
+    sleep $((attempt * 3))
+  done
+}
+for image in "$cloud_image" "$web_image" "$admin_image" "$edge_image"; do
+  pull_image "$image"
+done
+
+if [[ "${RUN_MIGRATIONS:-0}" == "1" ]]; then
+  /usr/bin/docker compose \
+    --project-directory /opt/kamori/release \
+    --file /opt/kamori/release/compose.yaml \
+    --env-file "$temporary_release" \
+    run --rm --no-deps migration migrate
+fi
+
+mv "$temporary_release" "$release_file"
+temporary_release=
+if systemctl restart kamori-cloud.service; then
+  if [[ -n "$previous_release" ]]; then
+    rm -f "$previous_release"
+    previous_release=
+  fi
+  echo "activated immutable release; availability is evaluated by external monitoring"
+  exit 0
+fi
+
+echo "service process failed to start; restoring the previous release file" >&2
+if [[ -n "$previous_release" ]]; then
+  mv "$previous_release" "$release_file"
+  previous_release=
+  systemctl restart kamori-cloud.service
+else
+  systemctl stop kamori-cloud.service || true
+fi
+exit 1

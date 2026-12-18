@@ -1,0 +1,85 @@
+# The image that builds both web WASM modules (bun run wasm:build). Its bytes
+# on linux/amd64 are the canonical ones: the CI wasm job builds this image,
+# rebuilds the modules and compares them with the committed files.
+#
+# What is pinned, and how:
+# - the base image by its index digest, which fixes every layer by content:
+#   rustc, cargo, rust-lld and the host standard library of Rust 1.100.0, and
+#   the gcc and libc that build Cargo's build scripts and wasm-bindgen;
+# - by SHA-256 of the release archive, checked below before use: the wasm32
+#   standard library (rust-std, linked into both modules), LLVM, Bun and the
+#   wasm-bindgen-cli source crate (the crates.io index checksum);
+# - the crates of the modules and of wasm-bindgen-cli by the checksums in their
+#   Cargo.lock (--locked).
+# Not pinned: the apt packages ca-certificates, curl, unzip and xz-utils. They
+# only download and unpack archives whose SHA-256 is checked afterwards, so
+# they do not reach the modules' bytes.
+#
+# scripts/web-crypto-wasm.mjs records this file's SHA-256 in both manifests;
+# changing it needs a rebuild.
+
+# rust:1.100.0-slim-bookworm, multi-platform index.
+FROM docker.io/library/rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl unzip xz-utils; \
+    rm -rf /var/lib/apt/lists/*
+
+# rust-toolchain.toml names the Android and iOS targets and rust-src; pinning
+# the toolchain here keeps rustup from fetching them on every run.
+ENV RUSTUP_TOOLCHAIN=1.100.0
+
+# The wasm32 standard library from the 1.100.0 release, installed into the
+# toolchain's sysroot; it must come from the same commit as the image's rustc.
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSLo rust-std.tar.xz https://static.rust-lang.org/dist/rust-std-1.100.0-wasm32-unknown-unknown.tar.xz; \
+    echo '19b7954d650fc0d22767eceb76b8e03d07ce0d6a9f4234f33c32a17ee8d6d7b9  rust-std.tar.xz' | sha256sum -c -; \
+    tar -xJf rust-std.tar.xz; \
+    rustc -vV | grep -qx "commit-hash: $(cat rust-std-1.100.0-wasm32-unknown-unknown/git-commit-hash)"; \
+    cp -a rust-std-1.100.0-wasm32-unknown-unknown/rust-std-wasm32-unknown-unknown/lib/rustlib/wasm32-unknown-unknown "$(rustc --print sysroot)/lib/rustlib/"; \
+    rm -rf /tmp/rust-std.tar.xz /tmp/rust-std-1.100.0-wasm32-unknown-unknown
+
+# LLVM clang for SQLCipher's C sources (engineClang in web-crypto-wasm.mjs).
+# Only clang-23 (the file, not the clang link), llvm-ar and clang's resource
+# headers are kept; the 2 GB archive is gone before the layer is written.
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSLo llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/LLVM-23.1.6-Linux-X64.tar.xz; \
+    echo 'bd4d1c434ff69ef06d19e7934c04708da677e5f2eb51f5bcf052ab91818f0094  llvm.tar.xz' | sha256sum -c -; \
+    tar -xJf llvm.tar.xz LLVM-23.1.6-Linux-X64/bin/clang-23 LLVM-23.1.6-Linux-X64/bin/llvm-ar LLVM-23.1.6-Linux-X64/lib/clang/23; \
+    mkdir -p /opt/llvm/bin /opt/llvm/lib/clang; \
+    mv LLVM-23.1.6-Linux-X64/bin/clang-23 LLVM-23.1.6-Linux-X64/bin/llvm-ar /opt/llvm/bin/; \
+    mv LLVM-23.1.6-Linux-X64/lib/clang/23 /opt/llvm/lib/clang/23; \
+    rm -rf /tmp/llvm.tar.xz /tmp/LLVM-23.1.6-Linux-X64; \
+    /opt/llvm/bin/clang-23 --version | grep -Eq '^clang version 23\.1\.6( |$)'
+
+# Bun runs scripts/web-crypto-wasm.mjs.
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSLo bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip; \
+    echo '94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  bun.zip' | sha256sum -c -; \
+    unzip -q bun.zip; \
+    install -m 0755 bun-linux-x64/bun /usr/local/bin/bun; \
+    rm -rf /tmp/bun.zip /tmp/bun-linux-x64; \
+    bun --version | grep -qx '1\.4\.5'
+
+# wasm-bindgen at the Cargo.lock version, built from the checked source crate
+# with its own Cargo.lock; its Cargo home is dropped so the /cargo volume of the
+# build starts empty.
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSLo wasm-bindgen-cli.crate https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-0.2.130.crate; \
+    echo 'c37f6904387d19a319525c74af274c73912f3871c35555aa49f3ea64ebb2fc7a  wasm-bindgen-cli.crate' | sha256sum -c -; \
+    tar -xzf wasm-bindgen-cli.crate; \
+    CARGO_HOME=/tmp/cargo-install cargo install --path wasm-bindgen-cli-0.2.130 --locked --root /usr/local; \
+    rm -rf /tmp/cargo-install /tmp/wasm-bindgen-cli.crate /tmp/wasm-bindgen-cli-0.2.130; \
+    wasm-bindgen --version | grep -qx 'wasm-bindgen 0\.2\.130'
+
+# web-crypto-wasm.mjs records linux/amd64 only when it runs in this image on x64.
+ENV CARGO_HOME=/cargo \
+    CC_wasm32_unknown_unknown=/opt/llvm/bin/clang-23 \
+    AR_wasm32_unknown_unknown=/opt/llvm/bin/llvm-ar \
+    KAMORI_WASM_BUILDER=linux/amd64
+WORKDIR /kamori

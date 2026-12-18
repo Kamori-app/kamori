@@ -1,0 +1,201 @@
+name: Hosted infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: Pulumi operation or restricted host recovery action
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - up
+          - repair-egress
+
+concurrency:
+  group: hosted-infrastructure-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pulumi:
+    name: Pulumi ${{ inputs.command }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.command != 'repair-egress'
+        with:
+          go-version-file: infra/go.mod
+          cache-dependency-path: infra/go.sum
+      - uses: pulumi/actions@0ce33695f880624d4f27bd6db25e680c7df4d551 # v7.2.0
+        if: inputs.command != 'repair-egress'
+        with:
+          command: ${{ inputs.command }}
+          # Keep this pin and backend URL aligned with infra/Pulumi.yaml and
+          # SECRETS.md. This exact contract has completed production updates
+          # against the Backblaze B2 state bucket.
+          pulumi-version: 3.259.0
+          stack-name: production
+          work-dir: infra
+          cloud-url: s3://kamori-production-pulumi-state?endpoint=s3.eu-central-003.backblazeb2.com&region=eu-central-003&awssdk=v2&s3ForcePathStyle=true
+          comment-on-pr: false
+          refresh: true
+          upsert: false
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_PULUMI_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_PULUMI_APPLICATION_KEY }}
+          AWS_REGION: eu-central-003
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+      - name: Install Pulumi CLI for restricted host recovery
+        if: inputs.command == 'repair-egress'
+        uses: pulumi/actions@0ce33695f880624d4f27bd6db25e680c7df4d551 # v7.2.0
+        with:
+          pulumi-version: 3.259.0
+      - name: Configure hosts or repair egress
+        if: inputs.command == 'up' || inputs.command == 'repair-egress'
+        working-directory: infra
+        env:
+          HOST_ACTION: ${{ inputs.command }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_PULUMI_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_PULUMI_APPLICATION_KEY }}
+          AWS_REGION: eu-central-003
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          PULUMI_CONFIG_PASSPHRASE: ${{ secrets.PULUMI_CONFIG_PASSPHRASE }}
+          PULUMI_BACKEND_URL: s3://kamori-production-pulumi-state?endpoint=s3.eu-central-003.backblazeb2.com&region=eu-central-003&awssdk=v2&s3ForcePathStyle=true
+        run: |
+          set -euo pipefail
+          pulumi login "$PULUMI_BACKEND_URL"
+          pulumi stack select production
+
+          host_phase=$(pulumi config get kamori:hostProvisioningPhase)
+          if [[ "$host_phase" == "retire" ]]; then
+            if [[ "$HOST_ACTION" == "repair-egress" ]]; then
+              echo "egress repair is unavailable while the configuration identity is retired" >&2
+              exit 1
+            fi
+            echo "retire phase updates protection and state only; host configuration starts after replacement"
+            exit 0
+          fi
+
+          ssh_dir="$RUNNER_TEMP/kamori-infrastructure-ssh"
+          install -d -m 0700 "$ssh_dir"
+          trap 'rm -rf "$ssh_dir"' EXIT
+          pulumi stack output configSshPrivateKey --show-secrets >"$ssh_dir/config-key"
+          pulumi stack output sshRawKnownHosts >"$ssh_dir/known_hosts"
+          chmod 0600 "$ssh_dir/config-key" "$ssh_dir/known_hosts"
+          ops_host=$(pulumi stack output opsPublicIPv4)
+
+          cat >"$ssh_dir/config" <<EOF
+          Host kamori-beta-*
+            User deploy
+            Port 2022
+            IdentityFile $ssh_dir/config-key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $ssh_dir/known_hosts
+            HostKeyAlgorithms ssh-ed25519
+            ConnectionAttempts 1
+            ConnectTimeout 10
+            ServerAliveInterval 15
+            ServerAliveCountMax 4
+
+          Host kamori-beta-ops
+            HostName $ops_host
+            HostKeyAlias kamori-beta-ops
+
+          Host kamori-beta-app-1
+            HostName 10.42.0.11
+            HostKeyAlias kamori-beta-app-1
+            ProxyJump kamori-beta-ops
+
+          Host kamori-beta-app-2
+            HostName 10.42.0.12
+            HostKeyAlias kamori-beta-app-2
+            ProxyJump kamori-beta-ops
+
+          Host kamori-beta-db-primary
+            HostName 10.42.0.21
+            HostKeyAlias kamori-beta-db-primary
+            ProxyJump kamori-beta-ops
+          EOF
+          chmod 0600 "$ssh_dir/config"
+
+          run_host_command() {
+            host=$1
+            command=$2
+            input_path=${3:-}
+            ssh_error="$ssh_dir/ssh-error"
+            for attempt in $(seq 1 60); do
+              : >"$ssh_error"
+              set +e
+              if [[ -n "$input_path" ]]; then
+                ssh -F "$ssh_dir/config" "$host" "$command" <"$input_path" \
+                  2>"$ssh_error"
+              else
+                ssh -F "$ssh_dir/config" "$host" "$command" \
+                  2>"$ssh_error"
+              fi
+              status=$?
+              set -e
+              cat "$ssh_error" >&2
+              if [[ "$status" == 0 ]]; then
+                return 0
+              fi
+              if [[ "$status" != 255 ]]; then
+                echo "$command failed on $host with remote status $status; not retrying a deterministic host error" >&2
+                return "$status"
+              fi
+              if grep -Eqi \
+                'Permission denied|Too many authentication failures|Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|No ED25519 host key is known|Offending .* key|Load key .*: (bad permissions|error in libcrypto|invalid format)|Bad owner or permissions on' \
+                "$ssh_error"; then
+                echo "SSH authentication or host trust failed for $host; not retrying a permanent configuration error" >&2
+                return 255
+              fi
+              if [[ "$attempt" == 60 ]]; then
+                echo "SSH transport for $host did not recover after $attempt attempts" >&2
+                return 1
+              fi
+              sleep 10
+            done
+          }
+
+          apply_configuration() {
+            output_name=$1
+            host=$2
+            role=$3
+            payload="$ssh_dir/${role}-configuration.b64"
+            pulumi stack output "$output_name" --show-secrets >"$payload"
+            chmod 0600 "$payload"
+            # Host configuration includes the installer itself. The first pass
+            # may atomically replace that executable while its old inode is
+            # still running. Reapply the exact same, already-materialized
+            # payload so the newly installed reconciliation logic runs before
+            # this deployment can be reported as successful.
+            run_host_command "$host" "apply $role" "$payload"
+            run_host_command "$host" "apply $role" "$payload"
+          }
+
+          if [[ "$HOST_ACTION" == "repair-egress" ]]; then
+            # Restore the public NAT gateway first, then the private hosts that
+            # depend on it. These forced commands do not run Pulumi updates,
+            # database bootstrap, container pulls, or availability probes.
+            run_host_command kamori-beta-ops "repair-egress ops"
+            run_host_command kamori-beta-db-primary "repair-egress db-primary"
+            run_host_command kamori-beta-app-1 "repair-egress app"
+            run_host_command kamori-beta-app-2 "repair-egress app"
+          else
+            # Ops establishes NAT for the private-only hosts. Database setup
+            # must complete before app containers are subsequently deployed.
+            apply_configuration opsHostConfiguration kamori-beta-ops ops
+            apply_configuration databaseHostConfiguration kamori-beta-db-primary db-primary
+            apply_configuration appOneHostConfiguration kamori-beta-app-1 app
+            apply_configuration appTwoHostConfiguration kamori-beta-app-2 app
+          fi

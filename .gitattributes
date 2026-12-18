@@ -1,0 +1,3 @@
+# The FRB surface digest (frb_api/surface.rs, frb_surface.dart) hashes the exact
+# bytes of the generated Dart bindings, so they keep LF on every checkout.
+apps/kamori-mobile/lib/src/rust/gen/** text eol=lf

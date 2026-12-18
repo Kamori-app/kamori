@@ -1,0 +1,360 @@
+name: Build client release artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to package
+        required: true
+        type: string
+      include_ios:
+        description: Build the signed iOS IPA (requires configured Apple credentials)
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: client-release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+jobs:
+  release:
+    name: Create draft release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Verify artifact versions match the tag
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            echo "::error::Release tag must be a semantic version beginning with v (for example, v0.1.0)."
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          test "$(jq -r .version package.json)" = "$version"
+          test "$(jq -r .version apps/kamori-desktop/src-tauri/tauri.conf.json)" = "$version"
+          test "$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/kamori-desktop/src-tauri/Cargo.toml | head -1)" = "$version"
+          test "$(sed -n 's/^version: \([^+]*\).*/\1/p' apps/kamori-mobile/pubspec.yaml | head -1)" = "$version"
+      - name: Create or reuse draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::Release $RELEASE_TAG is already published and cannot receive rebuilt artifacts."
+              exit 1
+            fi
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft \
+              --title "Kamori $RELEASE_TAG" --generate-notes
+          fi
+
+  desktop:
+    name: Desktop ${{ matrix.platform }}
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-24.04
+            tauri_args: ""
+          - platform: macos
+            os: macos-15
+            tauri_args: ""
+          - platform: windows
+            os: windows-2025
+            tauri_args: --config src-tauri/tauri.release.conf.json
+    runs-on: ${{ matrix.os }}
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Restore Bun package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - name: Install Linux desktop dependencies
+        if: matrix.platform == 'linux'
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          flatpak flatpak-builder zstd
+      - name: Install JavaScript dependencies
+        run: bun install --frozen-lockfile
+      - name: Require macOS signing and notarization credentials
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          test -n "$APPLE_CERTIFICATE"
+          test -n "$APPLE_CERTIFICATE_PASSWORD"
+          test -n "$APPLE_SIGNING_IDENTITY"
+          test -n "$APPLE_ID"
+          test -n "$APPLE_PASSWORD"
+          test -n "$APPLE_TEAM_ID"
+      - name: Import Windows signing certificate
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        run: |
+          if (!$env:WINDOWS_CERTIFICATE -or !$env:WINDOWS_CERTIFICATE_PASSWORD -or !$env:WINDOWS_CERTIFICATE_THUMBPRINT) {
+            throw 'Windows signing secrets are required.'
+          }
+          $certificatePath = Join-Path $env:RUNNER_TEMP 'kamori-release.pfx'
+          [IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          Import-PfxCertificate -FilePath $certificatePath -CertStoreLocation Cert:\CurrentUser\My -Password $password | Out-Null
+          $releaseConfig = @{
+            bundle = @{
+              windows = @{
+                certificateThumbprint = $env:WINDOWS_CERTIFICATE_THUMBPRINT
+                digestAlgorithm = 'sha256'
+                timestampUrl = 'http://timestamp.digicert.com'
+              }
+            }
+          } | ConvertTo-Json -Depth 4
+          Set-Content -Path apps/kamori-desktop/src-tauri/tauri.release.conf.json -Value $releaseConfig
+      - name: Build and attach native bundles
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: apps/kamori-desktop
+          tagName: ${{ env.RELEASE_TAG }}
+          releaseDraft: true
+          args: ${{ matrix.tauri_args }}
+      - name: Build Flatpak and repository bundle
+        if: matrix.platform == 'linux'
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+          FLATPAK_GPG_KEY_ID: ${{ secrets.FLATPAK_GPG_KEY_ID }}
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          test -n "$FLATPAK_GPG_PRIVATE_KEY"
+          test -n "$FLATPAK_GPG_KEY_ID"
+          flatpak install --user --noninteractive flathub org.gnome.Platform//50 org.gnome.Sdk//50
+          install -Dm755 target/release/kamori-desktop packaging/flatpak/dist/kamori
+          install -Dm644 apps/kamori-desktop/src-tauri/icons/icon.png packaging/flatpak/dist/icon.png
+          printf '%s' "$FLATPAK_GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
+          sign_args=("--gpg-sign=$FLATPAK_GPG_KEY_ID")
+          flatpak-builder --user --force-clean --repo=flatpak-repo "${sign_args[@]}" flatpak-build packaging/flatpak/app.kamori.desktop.yml
+          flatpak-builder --run flatpak-build packaging/flatpak/app.kamori.desktop.yml sh -c '! ldd /app/bin/kamori | grep -q "not found"'
+          flatpak build-bundle "${sign_args[@]}" flatpak-repo Kamori.flatpak app.kamori.desktop
+          find target/release/bundle -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) -exec gpg --batch --yes --armor --detach-sign --local-user "$FLATPAK_GPG_KEY_ID" {} \;
+          tar --zstd -cf kamori-flatpak-repository.tar.zst flatpak-repo
+      - name: Attach Flatpak artifacts
+        if: matrix.platform == 'linux'
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          draft: true
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            Kamori.flatpak
+            kamori-flatpak-repository.tar.zst
+            target/release/bundle/**/*.asc
+
+  android:
+    name: Android signed artifacts
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: release
+    defaults:
+      run:
+        working-directory: apps/kamori-mobile
+    env:
+      KAMORI_ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/apps/kamori-mobile/android/release-keystore.jks
+      KAMORI_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KAMORI_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      KAMORI_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: armv7-linux-androideabi,aarch64-linux-android,i686-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.0
+          channel: stable
+          cache: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          cache-provider: basic
+      - name: Install signing identity
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/release-keystore.jks
+          chmod 0600 android/release-keystore.jks
+      - name: Resolve locked dependencies
+        run: flutter pub get
+      - name: Build Play bundle and universal APK
+        run: |
+          test -n "$KAMORI_ANDROID_KEYSTORE_PASSWORD"
+          test -n "$KAMORI_ANDROID_KEY_ALIAS"
+          test -n "$KAMORI_ANDROID_KEY_PASSWORD"
+          flutter build appbundle --release --dart-define=KAMORI_USE_MOCK_RUST=false
+          flutter build apk --release --dart-define=KAMORI_USE_MOCK_RUST=false
+          unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -q 'lib/arm64-v8a/libcrypto_core_lib.so'
+          unzip -p build/app/outputs/flutter-apk/app-release.apk lib/arm64-v8a/libcrypto_core_lib.so > "$RUNNER_TEMP/libcrypto_core_lib.so"
+          readelf --dyn-syms "$RUNNER_TEMP/libcrypto_core_lib.so" | grep -q frb_pde_ffi_dispatcher_primary
+      - name: Build Accrescent APK set
+        run: |
+          curl --fail --location --output bundletool.jar https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  bundletool.jar' | sha256sum --check --strict
+          java -jar bundletool.jar build-apks \
+            --bundle=build/app/outputs/bundle/release/app-release.aab \
+            --output=build/app/outputs/bundle/release/kamori.apks \
+            --ks="$KAMORI_ANDROID_KEYSTORE_PATH" \
+            --ks-pass="pass:$KAMORI_ANDROID_KEYSTORE_PASSWORD" \
+            --ks-key-alias="$KAMORI_ANDROID_KEY_ALIAS" \
+            --key-pass="pass:$KAMORI_ANDROID_KEY_PASSWORD" \
+            --overwrite
+      - name: Attach Android artifacts
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          draft: true
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            apps/kamori-mobile/build/app/outputs/bundle/release/app-release.aab
+            apps/kamori-mobile/build/app/outputs/bundle/release/kamori.apks
+            apps/kamori-mobile/build/app/outputs/flutter-apk/app-release.apk
+
+  ios:
+    name: iOS signed IPA
+    needs: release
+    if: >-
+      (github.event_name == 'push' && vars.KAMORI_RELEASE_IOS_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.include_ios)
+    runs-on: macos-26
+    environment: release
+    defaults:
+      run:
+        working-directory: apps/kamori-mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.0
+          channel: stable
+          cache: true
+      - name: Resolve locked dependencies
+        run: flutter pub get
+      - name: Install iOS distribution identity
+        id: ios-signing
+        env:
+          IOS_CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          test -n "$IOS_CERTIFICATE"
+          test -n "$IOS_CERTIFICATE_PASSWORD"
+          test -n "$IOS_PROVISIONING_PROFILE"
+          test -n "$IOS_KEYCHAIN_PASSWORD"
+          test -n "$APPLE_TEAM_ID"
+          certificate="$RUNNER_TEMP/kamori-ios-distribution.p12"
+          profile="$RUNNER_TEMP/kamori-ios.mobileprovision"
+          profile_plist="$RUNNER_TEMP/kamori-ios-profile.plist"
+          keychain="$RUNNER_TEMP/kamori-ios-signing.keychain-db"
+          printf '%s' "$IOS_CERTIFICATE" | base64 --decode > "$certificate"
+          printf '%s' "$IOS_PROVISIONING_PROFILE" | base64 --decode > "$profile"
+          chmod 0600 "$certificate" "$profile"
+          security create-keychain -p "$IOS_KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$IOS_KEYCHAIN_PASSWORD" "$keychain"
+          security import "$certificate" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$IOS_KEYCHAIN_PASSWORD" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security default-keychain -d user -s "$keychain"
+          security cms -D -i "$profile" > "$profile_plist"
+          profile_uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$profile_plist")
+          profile_name=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$profile_plist")
+          profile_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$profile_dir"
+          installed_profile="$profile_dir/$profile_uuid.mobileprovision"
+          cp "$profile" "$installed_profile"
+          /usr/libexec/PlistBuddy -c "Set :teamID $APPLE_TEAM_ID" ios/ExportOptions.plist
+          /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:app.kamori.mobile string '$profile_name'" ios/ExportOptions.plist
+          echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
+          echo "profile=$installed_profile" >> "$GITHUB_OUTPUT"
+      - name: Build signed native release
+        run: |
+          flutter build ipa --release --export-options-plist=ios/ExportOptions.plist --dart-define=KAMORI_USE_MOCK_RUST=false
+          nm -gU build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app/Runner | grep -q _frb_pde_ffi_dispatcher_primary
+          codesign --verify --deep --strict --verbose=2 build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
+          test -n "$(find build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
+      - name: Attach signed iOS IPA
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          draft: true
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: apps/kamori-mobile/build/ios/ipa/*.ipa
+      - name: Remove iOS signing material
+        if: always()
+        env:
+          IOS_KEYCHAIN_PASSWORD: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+          SIGNING_KEYCHAIN: ${{ steps.ios-signing.outputs.keychain }}
+          INSTALLED_PROFILE: ${{ steps.ios-signing.outputs.profile }}
+        run: |
+          if [ -n "$INSTALLED_PROFILE" ]; then rm -f "$INSTALLED_PROFILE"; fi
+          if [ -n "$SIGNING_KEYCHAIN" ]; then
+            security default-keychain -d user -s login.keychain-db
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi

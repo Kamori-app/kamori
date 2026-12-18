@@ -1,0 +1,32 @@
+{
+  "name": "admin-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "svelte-kit sync && vite build",
+    "check": "svelte-kit sync && svelte-check --tsgo --tsconfig ./tsconfig.json",
+    "lint": "bun run check",
+    "test:unit": "bun test src/lib",
+    "test": "bun run check && bun run test:unit && bun run test:ui",
+    "test:ui": "cd ../../tests/acceptance && env -u NO_COLOR KAMORI_UI_GATE=admin node node_modules/@playwright/test/cli.js test --config ui-gates.config.ts admin-ui.spec.ts"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "^3.1.3",
+    "@sveltejs/kit": "^3.5.2",
+    "svelte": "^5.60.2"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-node": "^6.0.7",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@typescript/native": "npm:typescript@7",
+    "svelte-check": "^4.8.0",
+    "typescript": "~6.0.3",
+    "vite": "^8.4.2"
+  },
+  "imports": {
+    "#lib/*": "./src/lib/*"
+  }
+}

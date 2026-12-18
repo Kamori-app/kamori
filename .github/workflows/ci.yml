@@ -1,0 +1,746 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  changes:
+    name: Detect affected areas
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+      mobile: ${{ steps.filter.outputs.mobile }}
+      android: ${{ steps.filter.outputs.android }}
+      ios: ${{ steps.filter.outputs.ios }}
+      server: ${{ steps.filter.outputs.server }}
+      infrastructure: ${{ steps.filter.outputs.infrastructure }}
+      wasm: ${{ steps.filter.outputs.wasm }}
+      web_engine: ${{ steps.filter.outputs.web_engine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+
+          files=()
+          detector_args=(--output "$GITHUB_OUTPUT")
+
+          if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            detector_args+=(--all)
+          elif [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] ||
+            ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null ||
+            ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+            echo "A complete comparison is unavailable; running the full matrix."
+            detector_args+=(--all)
+          else
+            mapfile -d '' files < <(
+              git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA"
+            )
+            printf 'Changed path: %s\n' "${files[@]}"
+          fi
+
+          bash scripts/ci/detect-affected.test.sh
+          bash scripts/ci/detect-affected.sh "${detector_args[@]}" -- "${files[@]}"
+
+  rust:
+    name: Rust workspace
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: kamori
+          POSTGRES_PASSWORD: kamori-ci
+          POSTGRES_DB: kamori_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kamori -d kamori_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      valkey:
+        image: valkey/valkey:9-alpine@sha256:ee91f7a174ac4d6a6b0685b3a60e321f0a9dbbb691f9b0e285be2ba1d1be8328
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://kamori:kamori-ci@localhost:5432/kamori_ci
+      KAMORI_TEST_VALKEY_URL: valkey://localhost:6379/0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install desktop system dependencies
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # The Azure-local Ubuntu mirror has repeatedly stalled while serving
+          # WebKit packages. New runner images resolve their mirror through an
+          # apt mirror-list file, so replace both forms with Ubuntu's GeoDNS
+          # endpoint instead of only rewriting a direct Azure URL.
+          sudo sed -i \
+            -e 's|mirror+file:/etc/apt/apt-mirrors.txt|http://archive.ubuntu.com/ubuntu|g' \
+            -e 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
+            /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30 \
+            update
+          sudo apt-get \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30 \
+            install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            clang \
+            llvm
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - name: Add the browser target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Compile every target
+        run: cargo check --workspace --all-targets
+      - name: Strict lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Strict lint of the browser sync engine
+        # SQLCipher is C: it needs a clang that can target wasm32 and llvm-ar.
+        env:
+          CC_wasm32_unknown_unknown: clang
+          AR_wasm32_unknown_unknown: llvm-ar
+        run: |
+          cargo clippy -p crypto-core-lib --no-default-features --features web-runner --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy -p kamori-engine --target wasm32-unknown-unknown -- -D warnings
+      - name: Engine without DAV
+        # The workspace unifies the desktop's `dav` into kamori-engine; the phone and
+        # the browser build it without, so lint and test that build on its own.
+        run: |
+          cargo clippy -p kamori-engine --all-targets -- -D warnings
+          cargo test -p kamori-engine
+      - name: Strict lint of the browser crates
+        run: cargo clippy -p kamori-crypto -p kamori-pim --target wasm32-unknown-unknown -- -D warnings
+      - name: Server depends only on kamori-crypto
+        run: |
+          tree=$(cargo tree -p cloud-server -e normal,build --prefix none)
+          leaked=$(printf '%s\n' "$tree" | grep -E '^(kamori-(pim|engine)|crypto-core-lib|chrono-tz|rusqlite) ' || true)
+          if [ -n "$leaked" ]; then
+            echo "::error::The server tree holds the PIM, engine or core crates:"
+            echo "$leaked"
+            exit 1
+          fi
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Flutter bridge feature tests
+        run: cargo test -p crypto-core-lib --features frb
+      - name: Stage 4 vectors with fixed randomness
+        # The bindings run only the deterministic cases; the core runs them all.
+        run: cargo test -p kamori-crypto --features vectors
+      - name: The vector files are what the generator writes
+        run: |
+          set -euo pipefail
+          cargo run -p kamori-crypto --example gen_vectors --features vectors
+          changed=$(git status --porcelain -- packages/kamori-crypto/vectors)
+          if [[ -n "$changed" ]]; then
+            printf '%s\n' "$changed"
+            echo "::error::The committed vectors differ from the generator. Run cargo run -p kamori-crypto --example gen_vectors --features vectors and commit the result."
+            exit 1
+          fi
+
+  frontend:
+    name: Web and desktop frontends
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Restore Bun package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Turbo task cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-frontend-${{ github.sha }}
+          restore-keys: turbo-${{ runner.os }}-frontend-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Test browser crypto artifact freshness guard
+        run: node --test scripts/web-crypto-wasm.test.mjs
+      - name: Type-check the acceptance suites
+        run: bun run --cwd tests/acceptance check
+      - name: Install browsers for frontend UI gates and the web engine stand
+        # Use the acceptance workspace's pinned Playwright and Linux dependencies.
+        run: bun run --cwd tests/acceptance playwright install --with-deps chromium firefox webkit
+      - name: Test frontends
+        run: >-
+          bunx turbo run test
+          --filter=web-frontend
+          --filter=admin-frontend
+          --filter=kamori-desktop
+      - name: Test the web engine in Chromium, Firefox and WebKit
+        # Runs the committed engine module, so this job needs no clang.
+        env:
+          KAMORI_WEB_ENGINE_OUTPUT_DIR: ${{ runner.temp }}/kamori-web-engine
+        run: bun run --cwd tests/acceptance engine
+      - name: Upload the web engine stand's traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-engine-traces-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kamori-web-engine
+          retention-days: 7
+      - name: Build frontends
+        run: >-
+          bunx turbo run build
+          --filter=web-frontend
+          --filter=admin-frontend
+          --filter=kamori-desktop
+
+      - name: Test built frontend server contracts
+        run: node --test scripts/frontend-server.test.mjs
+
+  mobile-checks:
+    name: Mobile static checks
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/kamori-mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.0
+          channel: stable
+          cache: true
+      - name: Resolve locked dependencies
+        run: flutter pub get
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - name: Install the FRB generator
+        # The generator parses the core through `cargo expand`. Without it, it
+        # runs an unpinned `cargo install cargo-expand`, so pin it first.
+        working-directory: .
+        run: |
+          cargo install cargo-expand --version 1.0.121 --locked
+          cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked
+      - name: Generate the FRB bindings
+        # Needs the packages resolved above: the generator runs `dart fix` and
+        # `dart format` in the Dart output. It formats the Rust output with
+        # `rustfmt --edition 2018`; the committed file is in the workspace's
+        # 2024 style, so format it as `cargo fmt` does before comparing.
+        working-directory: .
+        run: |
+          flutter_rust_bridge_codegen generate
+          cargo fmt -p crypto-core-lib
+      - name: Compare with the committed bindings
+        working-directory: .
+        run: |
+          set -euo pipefail
+          changed=$(git status --porcelain -- packages/crypto-core-lib/src apps/kamori-mobile/lib/src/rust/gen)
+          if [[ -n "$changed" ]]; then
+            printf '%s\n' "$changed"
+            git diff --stat -- packages/crypto-core-lib/src apps/kamori-mobile/lib/src/rust/gen
+            echo "::error::The committed FRB bindings differ from flutter_rust_bridge_codegen 2.13.0. Run flutter_rust_bridge_codegen generate and cargo fmt -p crypto-core-lib from the repository root, and commit the result."
+            exit 1
+          fi
+      - name: Write the crypto vector fixtures
+        # integration_test/crypto_vectors_test.dart imports the generated file.
+        working-directory: .
+        run: node scripts/gen-vector-fixtures.mjs
+      - name: Static analysis
+        run: flutter analyze
+      - name: Tests
+        run: flutter test
+
+  android:
+    name: Android native package
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/kamori-mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: armv7-linux-androideabi,aarch64-linux-android,i686-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.0
+          channel: stable
+          cache: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          cache-provider: basic
+      - name: Resolve locked dependencies
+        run: flutter pub get
+      - name: Build release APK with Rust core
+        run: flutter build apk --release --dart-define=KAMORI_USE_MOCK_RUST=false
+      - name: Verify native Rust libraries are packaged
+        run: unzip -l build/app/outputs/flutter-apk/app-release.apk | grep -q 'lib/arm64-v8a/libcrypto_core_lib.so'
+
+  ios:
+    name: iOS native package
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: apps/kamori-mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.0
+          channel: stable
+          cache: true
+      - name: Resolve locked dependencies
+        run: flutter pub get
+      - name: Build unsigned iOS release with Rust core
+        run: flutter build ios --release --no-codesign
+
+  android-vectors:
+    name: Crypto vectors on an Android emulator
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: apps/kamori-mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.0
+          channel: stable
+          cache: true
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+        with:
+          cache-provider: basic
+      - name: Enable KVM for the emulator
+        working-directory: .
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Resolve locked dependencies
+        run: flutter pub get
+      - name: Write the crypto vector fixtures
+        working-directory: .
+        run: node scripts/gen-vector-fixtures.mjs
+      - name: Run the vectors through FRB
+        # --profile builds the Rust library in its release profile (cargokit
+        # maps profile to release), as the app ships it.
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          working-directory: apps/kamori-mobile
+          script: flutter drive --driver=test_driver/integration_test.dart --target=integration_test/crypto_vectors_test.dart --profile --dart-define=KAMORI_USE_MOCK_RUST=false
+
+  ios-vectors:
+    name: Crypto vectors on an iOS simulator
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: apps/kamori-mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.0
+          channel: stable
+          cache: true
+      - name: Resolve locked dependencies
+        run: flutter pub get
+      - name: Write the crypto vector fixtures
+        working-directory: .
+        run: node scripts/gen-vector-fixtures.mjs
+      - name: Boot an iPhone simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+      - name: Build the test app for the simulator
+        # Builds first, so that an Xcode or cargokit failure shows its own log.
+        env:
+          KAMORI_RUST_CONFIGURATION: release
+        run: flutter build ios --simulator --debug --target=integration_test/crypto_vectors_test.dart --dart-define=KAMORI_USE_MOCK_RUST=false
+      - name: Run the vectors through FRB
+        timeout-minutes: 15
+        # The simulator runs only Flutter's debug mode; KAMORI_RUST_CONFIGURATION
+        # makes cargokit build the Rust library in its release profile anyway
+        # (rust_builder/cargokit/build_pod.sh).
+        env:
+          KAMORI_RUST_CONFIGURATION: release
+        run: flutter test integration_test/crypto_vectors_test.dart -d "${{ steps.simulator.outputs.udid }}" --dart-define=KAMORI_USE_MOCK_RUST=false --verbose
+      - name: Show the simulator's log of the test app
+        if: failure() || cancelled()
+        run: |
+          udid="${{ steps.simulator.outputs.udid }}"
+          xcrun simctl spawn "$udid" log show --last 30m --style compact --predicate 'process == "Runner"' | tail -n 300 || true
+          ls -la ~/Library/Logs/DiagnosticReports 2>/dev/null | tail -n 20 || true
+          for f in ~/Library/Logs/DiagnosticReports/Runner*; do [ -f "$f" ] && head -n 120 "$f"; done || true
+      - name: The simulator ran a release Rust library
+        run: |
+          set -euo pipefail
+          built=$(find build "$HOME/Library/Developer/Xcode/DerivedData" -name 'libcrypto_core_lib.a' -path '*apple-ios-sim*' 2>/dev/null || true)
+          printf '%s\n' "$built"
+          if [[ -z "$built" ]]; then
+            echo "::error::No libcrypto_core_lib.a for the simulator was found under build/ or DerivedData."
+            exit 1
+          fi
+          if ! grep -q '/release/' <<< "$built" || grep -q '/debug/' <<< "$built"; then
+            echo "::error::cargokit did not build the Rust library in its release profile for the simulator."
+            exit 1
+          fi
+
+  server-image:
+    name: Production containers and acceptance
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Restore Bun package cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install acceptance dependencies
+        run: bun install --frozen-lockfile
+      - name: Type-check the acceptance suites
+        # Before the image builds, so a type error fails fast. Changes to the
+        # acceptance specs, support code and configs set server but not
+        # frontend, so this job is where they are always checked.
+        run: bun run --cwd tests/acceptance check
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build production images
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/cloud-server/Dockerfile
+          push: false
+          load: true
+          tags: kamori/cloud-server:acceptance
+          cache-from: type=gha,scope=cloud-server
+          cache-to: type=gha,mode=max,scope=cloud-server
+      - name: Build web image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/web-frontend/Dockerfile
+          push: false
+          tags: kamori/web:ci
+          cache-from: type=gha,scope=web-frontend
+          cache-to: type=gha,mode=max,scope=web-frontend
+      - name: Build acceptance web image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/web-frontend/Dockerfile
+          push: false
+          load: true
+          tags: kamori/web:acceptance
+          build-args: |
+            VITE_KAMORI_API_BASE_URL=http://127.0.0.1:18080
+          cache-from: type=gha,scope=web-frontend
+      - name: Build operator console image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/admin-frontend/Dockerfile
+          push: false
+          tags: kamori/admin:ci
+          cache-from: type=gha,scope=admin-frontend
+          cache-to: type=gha,mode=max,scope=admin-frontend
+      - name: Build acceptance operator console image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/admin-frontend/Dockerfile
+          push: false
+          load: true
+          tags: kamori/admin:acceptance
+          build-args: |
+            VITE_KAMORI_API_BASE_URL=http://127.0.0.1:18080
+          cache-from: type=gha,scope=admin-frontend
+      - name: Build edge image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/edge/Dockerfile
+          push: false
+          tags: kamori/edge:ci
+          cache-from: type=gha,scope=edge
+          cache-to: type=gha,mode=max,scope=edge
+      - name: Install Chromium and WebKit
+        # Run the workspace-pinned binary. A root-level `bunx playwright`
+        # resolves the latest release and can install a browser revision that
+        # differs from the version used by the acceptance test workspace.
+        # WebKit runs web-sync.spec.ts (the `webkit` project).
+        run: bun run --cwd tests/acceptance playwright install --with-deps chromium webkit
+      - name: Pull pinned acceptance service images
+        run: docker compose --project-directory tests/acceptance -f tests/acceptance/compose.yaml pull postgres valkey minio minio-init
+      - name: Run pull request acceptance smoke
+        id: acceptance_smoke
+        if: github.event_name == 'pull_request'
+        env:
+          KAMORI_ACCEPTANCE_SKIP_BUILD: "true"
+          KAMORI_CONTAINER_ENGINE: docker
+        run: bun run acceptance:smoke
+      - name: Run the web sync suites
+        # web-sync.spec.ts (Chromium and WebKit) and browser-durability.spec.ts
+        # (Chromium): a pull request that changes the web app, the core or
+        # these suites runs them in full. The suite starts the stack again from
+        # a fresh database. This job runs only when server is true, which every
+        # change under packages/* sets.
+        id: acceptance_web
+        if: github.event_name == 'pull_request' && needs.changes.outputs.web_engine == 'true'
+        env:
+          KAMORI_ACCEPTANCE_SKIP_BUILD: "true"
+          KAMORI_CONTAINER_ENGINE: docker
+        run: bash scripts/acceptance.sh web
+      - name: Run full acceptance suite
+        id: acceptance_full
+        if: github.event_name != 'pull_request'
+        env:
+          KAMORI_ACCEPTANCE_SKIP_BUILD: "true"
+          KAMORI_CONTAINER_ENGINE: docker
+        run: bun run acceptance:full
+      - name: Capture acceptance container logs
+        if: >-
+          failure() &&
+          (steps.acceptance_smoke.outcome == 'failure' ||
+          steps.acceptance_web.outcome == 'failure' ||
+          steps.acceptance_full.outcome == 'failure')
+        env:
+          KAMORI_CONTAINER_ENGINE: docker
+        run: |
+          mkdir -p tests/acceptance/artifacts
+          bash scripts/acceptance.sh logs > tests/acceptance/artifacts/container-logs.txt 2>&1
+      - name: Upload acceptance failure artifacts
+        if: >-
+          failure() &&
+          (steps.acceptance_smoke.outcome == 'failure' ||
+          steps.acceptance_web.outcome == 'failure' ||
+          steps.acceptance_full.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: acceptance-failure-${{ github.run_id }}
+          path: tests/acceptance/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Stop acceptance stack
+        if: >-
+          always() &&
+          (steps.acceptance_smoke.outcome != 'skipped' ||
+          steps.acceptance_full.outcome != 'skipped')
+        env:
+          KAMORI_CONTAINER_ENGINE: docker
+        run: bun run acceptance:down
+
+  infrastructure:
+    name: Pulumi Go stack
+    needs: changes
+    if: needs.changes.outputs.infrastructure == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: infra/go.mod
+          cache-dependency-path: infra/go.sum
+      - name: Verify modules
+        run: go mod verify
+      - name: Validate deployment scripts
+        run: |
+          find ../deploy -type f -perm -u=x -exec bash -n {} +
+          if ../deploy/cloud-server/deploy-cloud-server bad bad bad bad; then
+            echo "deployment script accepted mutable image references" >&2
+            exit 1
+          fi
+      - name: Format check
+        run: test -z "$(gofmt -l .)"
+      - name: Static analysis
+        run: go vet ./...
+      - name: Tests
+        run: go test ./...
+
+  wasm:
+    name: WASM modules from the pinned image
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the builder image
+        # The weekly scheduled run builds without cache, so drift in the
+        # unpinned apt packages or the downloads shows up within a week.
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: scripts/wasm-builder
+          file: scripts/wasm-builder/Containerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: kamori-wasm-builder:ci
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: ${{ github.event_name != 'schedule' && 'type=gha,scope=wasm-builder' || '' }}
+          cache-to: type=gha,mode=max,scope=wasm-builder
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Build both modules in the image
+        env:
+          KAMORI_CONTAINER_ENGINE: docker
+          KAMORI_WASM_BUILDER_IMAGE: kamori-wasm-builder:ci
+        run: bun run wasm:build
+      - name: Compare with the committed modules
+        id: compare
+        run: |
+          set -euo pipefail
+          changed=$(git status --porcelain -- apps/web-frontend/src/lib/wasm)
+          if [[ -n "$changed" ]]; then
+            printf '%s\n' "$changed"
+            echo "::error::The committed WASM modules differ from the image build. Commit the files of the artifact wasm-modules-${{ github.event.pull_request.head.sha || github.sha }} to this pull request."
+            exit 1
+          fi
+      - name: Upload the image's modules
+        # On pull_request, github.sha is the merge commit: name the head commit.
+        if: failure() && steps.compare.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm-modules-${{ github.event.pull_request.head.sha || github.sha }}
+          path: apps/web-frontend/src/lib/wasm
+          if-no-files-found: error
+          retention-days: 14
+
+  required:
+    name: CI required
+    if: always()
+    needs:
+      - changes
+      - rust
+      - frontend
+      - mobile-checks
+      - android
+      - android-vectors
+      - ios
+      - ios-vectors
+      - server-image
+      - infrastructure
+      - wasm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful affected checks
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -e '
+            .changes.result == "success" and
+            ([to_entries[] | select(.key != "changes") | .value.result]
+              | all(. == "success" or . == "skipped"))
+          ' <<< "$RESULTS" >/dev/null

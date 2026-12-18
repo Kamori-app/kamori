@@ -1,0 +1,81 @@
+{
+	auto_https off
+	admin off
+	servers {
+		# Hetzner is the only public HTTP peer. Strict right-to-left parsing
+		# preserves its client address without trusting values prepended by a
+		# caller. The API repeats the same trust walk after the Docker hop.
+		trusted_proxies static 10.42.0.5/32
+		trusted_proxies_strict
+		client_ip_headers X-Forwarded-For
+		# The cloud server reads a large body for at most 11 minutes
+		# (KAMORI_MAX_BODY_TIMEOUT_SECONDS=660), so Caddy allows 12. The
+		# server's own idle and total deadlines cut slow bodies earlier;
+		# only Caddy bounds the request headers. A write timeout is not set:
+		# blob downloads are paced by the server.
+		timeouts {
+			read_header 10s
+			read_body 12m
+			idle 2m
+		}
+	}
+}
+
+:8080 {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	@api host api.kamori.app
+	handle @api {
+		# /metrics is only for Prometheus on the ops host (@prometheus
+		# below); on the public API host it does not exist.
+		respond /metrics 404
+		reverse_proxy cloud:8080
+	}
+
+	@admin host admin.kamori.app
+	handle @admin {
+		header {
+			X-Frame-Options "DENY"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
+		}
+		reverse_proxy admin:3000
+	}
+
+	@web host kamori.app app.kamori.app
+	handle @web {
+		header {
+			X-Frame-Options "DENY"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "strict-origin-when-cross-origin"
+			Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
+		}
+		reverse_proxy web:3000
+	}
+
+	# Hetzner health checks do not guarantee an application Host header.
+	handle /health/ready {
+		reverse_proxy cloud:8080
+	}
+
+	# Prometheus on the ops host (10.42.0.31, valkeyPrivateIP in infra)
+	# scrapes this listener directly over the private network and
+	# authenticates with its bearer token. The gate is the TCP peer, not a
+	# header: public requests reach the same listener from the load balancer
+	# (10.42.0.5), so /metrics with any other Host or peer gets the 404 below.
+	@prometheus {
+		path /metrics
+		remote_ip 10.42.0.31/32
+	}
+	handle @prometheus {
+		reverse_proxy cloud:8080
+	}
+
+	respond 404
+}

@@ -1,0 +1,18 @@
+// The Node side of the acceptance suites: configs, specs and their support.
+// `fixtures/*.ts` are browser bundles that import Svelte components; Bun builds
+// them without a type check, and tsc cannot read `.svelte` files.
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["esnext", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowJs": true,
+    "isolatedModules": true,
+    "types": ["node"]
+  },
+  "include": ["*.ts", "specs/**/*.ts", "support/**/*.ts"]
+}

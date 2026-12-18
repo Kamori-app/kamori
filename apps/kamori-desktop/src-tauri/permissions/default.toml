@@ -1,0 +1,31 @@
+[default]
+description = "Least-privilege app command set for the main desktop bridge window."
+permissions = ["allow-main-window-commands"]
+
+[[permission]]
+identifier = "allow-main-window-commands"
+description = "Allows only the app IPC commands used by the desktop bridge UI."
+commands.allow = [
+  "configure_backend",
+  "open_license",
+  "apply_window_preferences",
+  "password_login",
+  "restore_session",
+  "browser_login_start",
+  "browser_login_poll",
+  "start_local_server",
+  "stop_local_server",
+  "local_server_status",
+  "dav_connection_info",
+  "rotate_dav_credentials",
+  "sync_now",
+  "space_states",
+  "held_edits",
+  "retry_space",
+  "discard_edit",
+  "create_collection",
+  "list_collections",
+  "dashboard_snapshot",
+  "logout",
+  "reset_local_cache"
+]

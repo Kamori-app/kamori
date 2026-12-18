@@ -1,0 +1,19 @@
+cargo:
+  debug:
+    toolchain: "1.100.0"
+    extra_flags:
+      - --no-default-features
+      - --features
+      - frb
+  profile:
+    toolchain: "1.100.0"
+    extra_flags:
+      - --no-default-features
+      - --features
+      - frb
+  release:
+    toolchain: "1.100.0"
+    extra_flags:
+      - --no-default-features
+      - --features
+      - frb

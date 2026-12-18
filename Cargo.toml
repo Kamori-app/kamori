@@ -1,0 +1,33 @@
+[workspace]
+members = [
+  "packages/crypto-core-lib",
+  "packages/kamori-crypto",
+  "packages/kamori-engine",
+  "packages/kamori-pim",
+  "apps/cloud-server",
+  "apps/kamori-desktop/src-tauri",
+]
+exclude = [
+  "apps/kamori-desktop",
+  "apps/kamori-mobile",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+
+# The sync engine module for the browser: small over fast, built with `web-runner`.
+[profile.wasm-engine]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

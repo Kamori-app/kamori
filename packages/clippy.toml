@@ -1,0 +1,11 @@
+disallowed-methods = [
+  { path = "rusqlite::Connection::open", reason = "use kamori_engine::sqlite::open_connection; SQLCipher must finish initialising first" },
+  { path = "rusqlite::Connection::open_with_flags", reason = "use kamori_engine::sqlite::open_connection; SQLCipher must finish initialising first" },
+  { path = "std::time::SystemTime::now", reason = "use kamori_engine::rt::now_unix_ms; the system clock panics in the browser" },
+  { path = "std::time::Instant::now", reason = "the monotonic clock panics in the browser; only tests may use it" },
+  { path = "tokio::task::spawn_blocking", reason = "use kamori_engine::rt::spawn_blocking; the browser has no tokio runtime" },
+  # The browser build has no `tokio/time`, so these two exist only natively.
+  { path = "tokio::time::sleep", reason = "use kamori_engine::rt::sleep; the browser has no tokio timer", allow-invalid = true },
+  { path = "tokio::time::timeout", reason = "the browser has no tokio timer; only tests and the local DAV bridge may use it", allow-invalid = true },
+  { path = "tokio::spawn", reason = "the browser has no tokio runtime; only tests and the local DAV bridge may spawn tasks" },
+]

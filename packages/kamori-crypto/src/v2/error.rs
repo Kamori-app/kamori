@@ -1,0 +1,234 @@
+//! The error codes of the v2 layer. Each negative vector names one of them by
+//! its snake_case string; "any error" never counts.
+
+use std::fmt;
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorCode {
+    /// The runner got bytes that are not a well-formed vector file.
+    VectorFileMalformed,
+    /// A vector file named after an account code file this build leaves out; its
+    /// cases are not read. The web engine module carries only the files whose code
+    /// it ships (document 1, «Кто запускает»).
+    VectorFileNotInModule,
+    /// A suite or algorithm number that this build does not know.
+    UnsupportedSuite,
+    /// A signature container of a wrong length or an unknown number.
+    SignatureMalformed,
+    /// A signature algorithm below the purpose's minimum.
+    SignatureAlgorithmTooWeak,
+    /// A signature that does not verify; the error does not say which half.
+    SignatureInvalid,
+    /// A public key of a wrong length or number, or a half that does not decode.
+    PublicKeyInvalid,
+    /// The input ends before a field does.
+    EncodingTruncated,
+    /// Bytes remain after the last field.
+    EncodingTrailingBytes,
+    /// A form the rules refuse: an unsorted or repeated list, the nil UUID, a counter of 0, an optional byte other than 0x00 or 0x01, or a re-encoding that differs.
+    EncodingNonCanonical,
+    /// An enumeration value or version this build does not know.
+    EncodingUnknownEnum,
+    /// A length or count over the field's limit, or a signed body over 256 KiB.
+    EncodingLengthExceeded,
+    /// An extension block that does not parse: tag 0, tags out of order or repeated, a length past the block, or a value of a known tag that is not well-formed.
+    TlvMalformed,
+    /// An unknown tag from 0x8000 up.
+    TlvUnknownCritical,
+    /// A signed service_scope other than the build's.
+    ServiceScopeMismatch,
+    /// A transport field differs from the signed one it repeats.
+    OuterFieldMismatch,
+    /// A certificate of a known device_id with another signing key.
+    DeviceKeyChanged,
+    /// A renewal whose generation is not above the previous one.
+    GenerationNotIncreasing,
+    /// A structure that names another account identity or generation than the one it is checked against.
+    IdentityMismatch,
+    /// A key package of the wrong length, version or form.
+    KeyPackageMalformed,
+    /// A key package that does not open for this context and key.
+    KeyPackageOpenFailed,
+    /// A key package whose hash is not in the signed set.
+    KeyPackageNotInSet,
+    /// A package hash list whose hash is not the signed one.
+    PackageSetHashMismatch,
+    /// An epoch key that does not match its signed commitment.
+    EpochKeyCommitmentMismatch,
+    /// A pre-shared key that is not 32 bytes, or an empty psk_id.
+    PskInvalid,
+    /// An HPKE encapsulated key that is not 1 120 bytes or does not decode.
+    HpkeMalformed,
+    /// An HPKE ciphertext that does not open for this key, info, mode and psk.
+    HpkeOpenFailed,
+    /// A wrapped master key of the wrong length or version.
+    MasterKeyWrapMalformed,
+    /// A wrapped master key that does not open for this export key and context.
+    MasterKeyWrapOpenFailed,
+    /// An account identity whose keys are not those of the master key.
+    IdentityKeyMismatch,
+    /// An OPAQUE export key shorter than 32 bytes.
+    ExportKeyTooShort,
+    /// Pasted text without an invite link of 43 base64url characters after `#invite-v2=` (document 1, «Ссылка и QR»).
+    InviteLinkMalformed,
+    /// An invite code that is not 24 words of the list.
+    InviteCodeMalformed,
+    /// An invite code whose checksum fits neither kind: a typo.
+    InviteCodeChecksum,
+    /// An invite code whose checksum is a recovery kit's.
+    InviteCodeIsRecoveryKit,
+    /// A recovery kit that is not 24 words of the list.
+    RecoveryKitMalformed,
+    /// A recovery kit whose checksum fits neither kind: a typo.
+    RecoveryKitChecksum,
+    /// A recovery kit whose checksum is an invite code's.
+    RecoveryKitIsInviteCode,
+    /// A password the OpaqueString profile forbids.
+    PasswordInvalid,
+    /// A new password shorter than 15 characters.
+    PasswordTooShort,
+    /// A password longer than 1 024 bytes.
+    PasswordTooLong,
+    /// A new password that contains the user name.
+    PasswordContainsUsername,
+    /// A new password that contains the name of the service.
+    PasswordContainsServiceName,
+    /// A new password on the list of common passwords.
+    PasswordTooCommon,
+}
+
+impl ErrorCode {
+    pub const ALL: &[ErrorCode] = &[
+        ErrorCode::VectorFileMalformed,
+        ErrorCode::VectorFileNotInModule,
+        ErrorCode::UnsupportedSuite,
+        ErrorCode::SignatureMalformed,
+        ErrorCode::SignatureAlgorithmTooWeak,
+        ErrorCode::SignatureInvalid,
+        ErrorCode::PublicKeyInvalid,
+        ErrorCode::EncodingTruncated,
+        ErrorCode::EncodingTrailingBytes,
+        ErrorCode::EncodingNonCanonical,
+        ErrorCode::EncodingUnknownEnum,
+        ErrorCode::EncodingLengthExceeded,
+        ErrorCode::TlvMalformed,
+        ErrorCode::TlvUnknownCritical,
+        ErrorCode::ServiceScopeMismatch,
+        ErrorCode::OuterFieldMismatch,
+        ErrorCode::DeviceKeyChanged,
+        ErrorCode::GenerationNotIncreasing,
+        ErrorCode::IdentityMismatch,
+        ErrorCode::KeyPackageMalformed,
+        ErrorCode::KeyPackageOpenFailed,
+        ErrorCode::KeyPackageNotInSet,
+        ErrorCode::PackageSetHashMismatch,
+        ErrorCode::EpochKeyCommitmentMismatch,
+        ErrorCode::PskInvalid,
+        ErrorCode::HpkeMalformed,
+        ErrorCode::HpkeOpenFailed,
+        ErrorCode::MasterKeyWrapMalformed,
+        ErrorCode::MasterKeyWrapOpenFailed,
+        ErrorCode::IdentityKeyMismatch,
+        ErrorCode::ExportKeyTooShort,
+        ErrorCode::InviteLinkMalformed,
+        ErrorCode::InviteCodeMalformed,
+        ErrorCode::InviteCodeChecksum,
+        ErrorCode::InviteCodeIsRecoveryKit,
+        ErrorCode::RecoveryKitMalformed,
+        ErrorCode::RecoveryKitChecksum,
+        ErrorCode::RecoveryKitIsInviteCode,
+        ErrorCode::PasswordInvalid,
+        ErrorCode::PasswordTooShort,
+        ErrorCode::PasswordTooLong,
+        ErrorCode::PasswordContainsUsername,
+        ErrorCode::PasswordContainsServiceName,
+        ErrorCode::PasswordTooCommon,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::VectorFileMalformed => "vector_file_malformed",
+            ErrorCode::VectorFileNotInModule => "vector_file_not_in_module",
+            ErrorCode::UnsupportedSuite => "unsupported_suite",
+            ErrorCode::SignatureMalformed => "signature_malformed",
+            ErrorCode::SignatureAlgorithmTooWeak => "signature_algorithm_too_weak",
+            ErrorCode::SignatureInvalid => "signature_invalid",
+            ErrorCode::PublicKeyInvalid => "public_key_invalid",
+            ErrorCode::EncodingTruncated => "encoding_truncated",
+            ErrorCode::EncodingTrailingBytes => "encoding_trailing_bytes",
+            ErrorCode::EncodingNonCanonical => "encoding_non_canonical",
+            ErrorCode::EncodingUnknownEnum => "encoding_unknown_enum",
+            ErrorCode::EncodingLengthExceeded => "encoding_length_exceeded",
+            ErrorCode::TlvMalformed => "tlv_malformed",
+            ErrorCode::TlvUnknownCritical => "tlv_unknown_critical",
+            ErrorCode::ServiceScopeMismatch => "service_scope_mismatch",
+            ErrorCode::OuterFieldMismatch => "outer_field_mismatch",
+            ErrorCode::DeviceKeyChanged => "device_key_changed",
+            ErrorCode::GenerationNotIncreasing => "generation_not_increasing",
+            ErrorCode::IdentityMismatch => "identity_mismatch",
+            ErrorCode::KeyPackageMalformed => "key_package_malformed",
+            ErrorCode::KeyPackageOpenFailed => "key_package_open_failed",
+            ErrorCode::KeyPackageNotInSet => "key_package_not_in_set",
+            ErrorCode::PackageSetHashMismatch => "package_set_hash_mismatch",
+            ErrorCode::EpochKeyCommitmentMismatch => "epoch_key_commitment_mismatch",
+            ErrorCode::PskInvalid => "psk_invalid",
+            ErrorCode::HpkeMalformed => "hpke_malformed",
+            ErrorCode::HpkeOpenFailed => "hpke_open_failed",
+            ErrorCode::MasterKeyWrapMalformed => "master_key_wrap_malformed",
+            ErrorCode::MasterKeyWrapOpenFailed => "master_key_wrap_open_failed",
+            ErrorCode::IdentityKeyMismatch => "identity_key_mismatch",
+            ErrorCode::ExportKeyTooShort => "export_key_too_short",
+            ErrorCode::InviteLinkMalformed => "invite_link_malformed",
+            ErrorCode::InviteCodeMalformed => "invite_code_malformed",
+            ErrorCode::InviteCodeChecksum => "invite_code_checksum",
+            ErrorCode::InviteCodeIsRecoveryKit => "invite_code_is_recovery_kit",
+            ErrorCode::RecoveryKitMalformed => "recovery_kit_malformed",
+            ErrorCode::RecoveryKitChecksum => "recovery_kit_checksum",
+            ErrorCode::RecoveryKitIsInviteCode => "recovery_kit_is_invite_code",
+            ErrorCode::PasswordInvalid => "password_invalid",
+            ErrorCode::PasswordTooShort => "password_too_short",
+            ErrorCode::PasswordTooLong => "password_too_long",
+            ErrorCode::PasswordContainsUsername => "password_contains_username",
+            ErrorCode::PasswordContainsServiceName => "password_contains_service_name",
+            ErrorCode::PasswordTooCommon => "password_too_common",
+        }
+    }
+
+    /// The code that `as_str` spells `name`.
+    pub fn from_name(name: &str) -> Option<ErrorCode> {
+        ErrorCode::ALL
+            .iter()
+            .copied()
+            .find(|code| code.as_str() == name)
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for ErrorCode {}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorCode;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn codes_are_unique_snake_case_and_round_trip() {
+        let names: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
+        assert_eq!(names.len(), ErrorCode::ALL.len());
+        for code in ErrorCode::ALL {
+            let name = code.as_str();
+            assert!(
+                name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{name}"
+            );
+            assert_eq!(ErrorCode::from_name(name), Some(*code));
+        }
+        assert_eq!(ErrorCode::from_name("any_error"), None);
+    }
+}

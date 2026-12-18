@@ -1,0 +1,10 @@
+# Every request of the desktop app goes through `DesktopState::http()`, the one client
+# of `kamori_engine::cloud_http_client()` with its timeouts.
+# `Client::default` and `ClientBuilder::default` come from `impl Default`, which a path
+# here cannot name (clippy: "does not refer to a reachable function").
+disallowed-methods = [
+  { path = "reqwest::Client::new", reason = "use DesktopState::http(): the shared client has timeouts" },
+  { path = "reqwest::Client::builder", reason = "use DesktopState::http(): the shared client has timeouts" },
+  { path = "reqwest::ClientBuilder::new", reason = "use DesktopState::http(): the shared client has timeouts" },
+  { path = "reqwest::get", reason = "use DesktopState::http(): the shared client has timeouts" },
+]

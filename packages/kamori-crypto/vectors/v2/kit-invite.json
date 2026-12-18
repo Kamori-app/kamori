@@ -1,0 +1,160 @@
+{
+  "cases": [
+    {
+      "class": "deterministic",
+      "description": "the kit's 24 words, as the stage 3 recovery kit",
+      "expect": {
+        "ok": {
+          "words": "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware"
+        }
+      },
+      "id": "kit-encode-001",
+      "input": {
+        "fn": "encode_kit",
+        "master_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "the kit's 24 words, as the stage 3 recovery kit",
+      "expect": {
+        "ok": {
+          "words": "often ahead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch expose"
+        }
+      },
+      "id": "kit-encode-002",
+      "input": {
+        "fn": "encode_kit",
+        "master_key": "99a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b72"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "a kit read as a kit",
+      "expect": {
+        "ok": {
+          "master_key": "99a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b72"
+        }
+      },
+      "id": "kit-as-kit-001",
+      "input": {
+        "fn": "decode_kit",
+        "words": "often ahead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch expose"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "the 24 lines as the recovery kit file writes them: 1. word ... 24. word",
+      "expect": {
+        "ok": {
+          "master_key": "99a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b72"
+        }
+      },
+      "id": "kit-as-kit-002",
+      "input": {
+        "fn": "decode_kit",
+        "words": "1. often\n2. ahead\n3. two\n4. hidden\n5. slow\n6. tornado\n7. electric\n8. brief\n9. tragic\n10. hurry\n11. disagree\n12. advice\n13. much\n14. argue\n15. joy\n16. pitch\n17. creek\n18. spirit\n19. faith\n20. pact\n21. grape\n22. rate\n23. punch\n24. expose"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "an invite code read as an invite code",
+      "expect": {
+        "ok": {
+          "secret": "99a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b72"
+        }
+      },
+      "id": "invite-as-invite-001",
+      "input": {
+        "fn": "decode_invite",
+        "words": "often ahead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch dune"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "a kit entered as an invite code: nothing is sent",
+      "expect": {
+        "error": "invite_code_is_recovery_kit"
+      },
+      "id": "kit-as-invite-001",
+      "input": {
+        "fn": "decode_invite",
+        "words": "often ahead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch expose"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "an invite code entered as a kit",
+      "expect": {
+        "error": "recovery_kit_is_invite_code"
+      },
+      "id": "invite-as-kit-001",
+      "input": {
+        "fn": "decode_kit",
+        "words": "often ahead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch dune"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "one word changed: the checksum fits neither kind",
+      "expect": {
+        "error": "recovery_kit_checksum"
+      },
+      "id": "kit-neg-001",
+      "input": {
+        "fn": "decode_kit",
+        "words": "often ahead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch express"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "23 words",
+      "expect": {
+        "error": "recovery_kit_malformed"
+      },
+      "id": "kit-neg-002",
+      "input": {
+        "fn": "decode_kit",
+        "words": "often ahead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "the kit file's heading line before the 24 lines: prose is refused",
+      "expect": {
+        "error": "recovery_kit_malformed"
+      },
+      "id": "kit-neg-003",
+      "input": {
+        "fn": "decode_kit",
+        "words": "Recovery words / Слова восстановления:\n1. often\n2. ahead\n3. two\n4. hidden\n5. slow\n6. tornado\n7. electric\n8. brief\n9. tragic\n10. hurry\n11. disagree\n12. advice\n13. much\n14. argue\n15. joy\n16. pitch\n17. creek\n18. spirit\n19. faith\n20. pact\n21. grape\n22. rate\n23. punch\n24. expose"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "one word with a Cyrillic a inside: the run of ASCII letters breaks",
+      "expect": {
+        "error": "recovery_kit_malformed"
+      },
+      "id": "kit-neg-004",
+      "input": {
+        "fn": "decode_kit",
+        "words": "often ahead two hidden slow tornаdo electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch expose"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "a Cyrillic a starting the word ahead leaves head, a list word: a checksum error",
+      "expect": {
+        "error": "recovery_kit_checksum"
+      },
+      "id": "kit-neg-005",
+      "input": {
+        "fn": "decode_kit",
+        "words": "often аhead two hidden slow tornado electric brief tragic hurry disagree advice much argue joy pitch creek spirit faith pact grape rate punch expose"
+      }
+    }
+  ],
+  "file": "kit-invite",
+  "format": 1
+}

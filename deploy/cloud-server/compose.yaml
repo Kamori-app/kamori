@@ -1,0 +1,125 @@
+x-cloud-runtime: &cloud-runtime
+  image: ${CLOUD_IMAGE:?CLOUD_IMAGE is required}
+  env_file:
+    - /etc/kamori/cloud.env
+  volumes:
+    - /etc/kamori/postgres-ca.crt:/run/secrets/postgres-ca.crt:ro
+    - /etc/kamori/postgres-client.crt:/run/secrets/postgres-client.crt:ro
+    - /etc/kamori/postgres-client.key:/run/secrets/postgres-client.key:ro
+    - /etc/kamori/secrets/opaque-server-setup:/run/secrets/opaque-server-setup:ro
+    - /etc/kamori/secrets/refresh-rotation-key:/run/secrets/refresh-rotation-key:ro
+  read_only: true
+  tmpfs:
+    - /tmp:noexec,nosuid,size=64m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: &bounded-logging
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  edge:
+    image: ${EDGE_IMAGE:?EDGE_IMAGE is required}
+    ports:
+      - "8080:8080"
+    read_only: true
+    tmpfs:
+      - /config:noexec,nosuid,size=8m
+      - /data:noexec,nosuid,size=8m
+    restart: unless-stopped
+    # Outlasts the cloud server's drain (20 s by default).
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *bounded-logging
+    networks:
+      kamori_internal:
+        ipv4_address: 172.30.0.2
+    depends_on:
+      cloud:
+        condition: service_healthy
+      web:
+        condition: service_started
+      admin:
+        condition: service_started
+
+  cloud:
+    <<: *cloud-runtime
+    restart: unless-stopped
+    # SIGTERM starts a drain of up to KAMORI_SHUTDOWN_GRACE_SECONDS (20 s by default).
+    stop_grace_period: 30s
+    # Provisional (C54): twice the worst peak RSS of a rotation at its limits
+    # (task 8a: 194.1 MiB) is 388 MiB; 1 GiB until a real server is measured.
+    mem_limit: 1g
+    networks:
+      kamori_internal:
+        ipv4_address: 172.30.0.3
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/cloud-server", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  migration:
+    <<: *cloud-runtime
+    profiles:
+      - migration
+    restart: "no"
+    networks:
+      - kamori_internal
+
+  web:
+    image: ${WEB_IMAGE:?WEB_IMAGE is required}
+    environment:
+      ORIGIN: https://app.kamori.app
+      PROTOCOL_HEADER: x-forwarded-proto
+      HOST_HEADER: x-forwarded-host
+      XFF_DEPTH: "2"
+      BODY_SIZE_LIMIT: 1M
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *bounded-logging
+    networks:
+      kamori_internal:
+        ipv4_address: 172.30.0.4
+
+  admin:
+    image: ${ADMIN_IMAGE:?ADMIN_IMAGE is required}
+    environment:
+      ORIGIN: https://admin.kamori.app
+      PROTOCOL_HEADER: x-forwarded-proto
+      HOST_HEADER: x-forwarded-host
+      XFF_DEPTH: "2"
+      BODY_SIZE_LIMIT: 1M
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *bounded-logging
+    networks:
+      kamori_internal:
+        ipv4_address: 172.30.0.5
+
+networks:
+  kamori_internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

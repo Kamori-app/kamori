@@ -1,0 +1,112 @@
+[package]
+name = "crypto-core-lib"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+# The sync runner without DAV, for a dedicated browser Worker (wasm32-unknown-unknown).
+web-runner = [
+  "wasm",
+  "dep:kamori-engine",
+  "dep:sqlite-wasm-rs",
+  "dep:sqlite-wasm-vfs",
+  "dep:js-sys",
+  "dep:web-sys",
+  "time/wasm-bindgen"
+]
+wasm = [
+  "wasm-bindgen",
+  "wasm-bindgen-futures",
+  "getrandom/wasm_js",
+  "serde-wasm-bindgen",
+  "dep:opaque-ke",
+  "dep:qrcode",
+  "dep:getrandom02"
+]
+frb = [
+  "kamori-crypto/vectors-account",
+  "flutter_rust_bridge",
+  "dep:kamori-engine",
+  "dep:opaque-ke",
+  "dep:reqwest",
+  "dep:tokio"
+]
+flutter_rust_bridge = ["dep:flutter_rust_bridge"]
+
+[dependencies]
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_bytes = "0.11"
+rmp-serde = "1.3"
+tracing = { workspace = true }
+bytes = "1"
+kamori-crypto = { path = "../kamori-crypto" }
+kamori-pim = { path = "../kamori-pim" }
+kamori-engine = { path = "../kamori-engine", optional = true }
+
+# Crypto
+sha2 = "0.11"
+sha2_opaque = { package = "sha2", version = "0.10.9" }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+getrandom02 = { package = "getrandom", version = "0.2.17", features = ["js"], optional = true }
+zeroize = { version = "1.9", features = ["derive"] }
+once_cell = "1.21"
+ed25519-dalek = "3.0.0"
+
+# WASM bindings
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+
+# Flutter Rust Bridge (v2)
+flutter_rust_bridge = { version = "=2.13.0", optional = true }
+
+# HTTP client of the phone's own requests
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"], optional = true }
+opaque-ke = { version = "4.0.1", features = ["argon2", "std"], optional = true }
+uuid = { version = "1.24", features = ["v4", "v5", "serde", "rng-getrandom"] }
+tokio = { version = "1.53", features = ["macros", "rt", "sync"], optional = true }
+url = "2.5"
+time = { version = "0.3", features = ["formatting", "macros"] }
+qrcode = { version = "0.15", optional = true }
+hex = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# SQLite with SQLCipher for the browser; rusqlite picks it on wasm32. Its host
+# functions (clock, sleep, entropy) come from JavaScript through wasm-bindgen.
+sqlite-wasm-rs = { version = "=0.6.3", default-features = false, features = ["wasm-bindgen"], optional = true }
+# The OPFS storage of the browser cache (`opfs-sahpool`).
+sqlite-wasm-vfs = { version = "=0.3.0", features = ["sahpool"], optional = true }
+js-sys = { version = "0.3", optional = true }
+web-sys = { version = "0.3", features = [
+  "DomException",
+  "FileSystemDirectoryHandle",
+  "FileSystemFileHandle",
+  "FileSystemGetDirectoryOptions",
+  "FileSystemGetFileOptions",
+  "FileSystemReadWriteOptions",
+  "FileSystemSyncAccessHandle",
+  "StorageManager",
+  "WorkerGlobalScope",
+  "WorkerNavigator",
+], optional = true }
+
+[dev-dependencies]
+kamori-engine = { path = "../kamori-engine", features = ["test-support"] }
+# Keep at 0.43 or newer: the SQLCipher bundled with 0.41 still contains SQLite
+# 3.53.4, which is affected by CVE-2026-119375.
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "io-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
