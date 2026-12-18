@@ -48,7 +48,7 @@
     }
   },
   "inputs": {
-    "Cargo.lock": "612b63603082b8c42649539e42c0cd322e42c9f5a78f9adac354dde4d314f1f2",
+    "Cargo.lock": "b6f435d5275bf0e7a4b038808d396b54487b5778a7dceebe89fbd3c1f3383e30",
     "Cargo.toml": "458ddbe2d1aa4e0e5536b9ffd32441905fe454686ef8e4828943f3e87b462f7d",
     "apps/cloud-server/Cargo.toml": "b4a1c6cd237bd009ba6cd0307dde7fefcbfaaec9865d4d548a29391a0f656d03",
     "apps/kamori-desktop/src-tauri/Cargo.toml": "f10c7fde03fe9aa1555ec2742736d25b2e43157937cd053ec982e0c6d1638611",
@@ -159,7 +159,7 @@
   "outputs": {
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.d.ts": "f09ad90382bb0e1f01acf6fd20c88d22fe53a99eb45093837f80e63bd4daafc8",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib.js": "f667b4032e0e6b31ea92a5543545c5392621a1a675a45d468fac37f5c191909c",
-    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "58852079d2ec48acd147246c4a6e7af218e0ba8ae42b88bda07650c437205b74",
+    "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm": "5657cb9d5ea4a5d4f411e488776b50252510c128b13ee49873918e51e730c0a8",
     "apps/web-frontend/src/lib/wasm/crypto-core-lib/crypto_core_lib_bg.wasm.d.ts": "48ac4bad56f10fe7adc01fd5ebfed107343cad32ce68ede113f7e60a0314bb04"
   }
 }

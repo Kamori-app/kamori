@@ -52,7 +52,7 @@
     }
   },
   "inputs": {
-    "Cargo.lock": "612b63603082b8c42649539e42c0cd322e42c9f5a78f9adac354dde4d314f1f2",
+    "Cargo.lock": "b6f435d5275bf0e7a4b038808d396b54487b5778a7dceebe89fbd3c1f3383e30",
     "Cargo.toml": "458ddbe2d1aa4e0e5536b9ffd32441905fe454686ef8e4828943f3e87b462f7d",
     "apps/cloud-server/Cargo.toml": "b4a1c6cd237bd009ba6cd0307dde7fefcbfaaec9865d4d548a29391a0f656d03",
     "apps/kamori-desktop/src-tauri/Cargo.toml": "f10c7fde03fe9aa1555ec2742736d25b2e43157937cd053ec982e0c6d1638611",
@@ -162,8 +162,8 @@
   },
   "outputs": {
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "da0e50f412ec9ddce98dc4eb5fcf9b78cc6ebf6476b62d5417723546006e1aa5",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "423d95d11adab6ac842b3118a41308063484239eb9b738198a2c1498c198d504",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "aaaf4b491afb29590f940e21b88e1a0805f0d478b5e4b4e7a7c2bab77dc16dce",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "7028b36df9b848bdaea11b33a973e02f28e11da8b3fdc72718a98bf32c3318aa",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "a327ea7e9904ab1c5b967ee10d70337dd2f68124ae82bd6aba5feaf66ebb12d1",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "657a39ed8b1a929a354748bbb1d53a368babfc56ee7c1f5007fc522642870a07"
   }
 }
