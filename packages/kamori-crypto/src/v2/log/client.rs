@@ -1501,7 +1501,15 @@ impl SpaceView {
         // that cuts it, or a close with a smaller hash, takes it away for
         // whoever reads the whole set; here that is an error, not a silent
         // change.
+        // Judged once every pinned head is back: while the files are read
+        // again, what is missing may still take away what cuts the close.
+        let pins_back = self.pins.as_ref().is_some_and(|p| {
+            p.chain_heads
+                .iter()
+                .all(|h| ix.by_hash.get(&h.entry_hash).is_some())
+        });
         if let Some(close) = self.pins.as_ref().and_then(|p| p.generation_close)
+            && pins_back
             && ix.by_hash.get(&close).is_some_and(|i| {
                 !matches!(pass.out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
             })
@@ -1913,6 +1921,27 @@ impl SpaceView {
         }
     }
 
+    /// The genesis of this generation the device already trusts: one it
+    /// held as a candidate in this session, or one under the earlier
+    /// session's pinned heads. Trust in `seq 1` comes from outside the log
+    /// (2a «Проверка `seq 1`»); a device without either takes the first valid
+    /// one by chain order until an invitation names it (2b).
+    fn trusted_genesis(&self, ix: &Index) -> Option<[u8; 32]> {
+        let pinned = self.ancestors(ix, self.pins.iter());
+        let geneses = || {
+            self.items
+                .iter()
+                .filter(|item| manifest_section(&item.entry).is_some_and(|m| m.manifest_seq == 1))
+                .map(|item| item.entry_ref.entry_hash)
+        };
+        // The pins first: what came before the pinned history in this
+        // session does not outweigh it.
+        geneses()
+            .filter(|h| pinned.get(h).is_some())
+            .min()
+            .or_else(|| geneses().filter(|h| self.candidates.get(h).is_some()).min())
+    }
+
     /// The own store's manifests, level by level and without iterations (2a
     /// «Развилка составов»). A manifest is a candidate of its level when the
     /// manifest before it is a candidate of the level below, it is valid in
@@ -1948,6 +1977,7 @@ impl SpaceView {
             candidates: Vec::new(),
         };
         let mut index = Keys::default();
+        let trusted = self.trusted_genesis(ix);
         for (_, _, _, i) in pool {
             let run = Run {
                 items: &self.items,
@@ -1965,7 +1995,7 @@ impl SpaceView {
                 prefer: &none,
                 close: CloseRule::Unsealed,
             };
-            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts);
+            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts, trusted.as_ref());
             if verdict == Verdict::Candidate {
                 index.insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
                 levels.candidates.push(i);
@@ -1983,9 +2013,21 @@ impl SpaceView {
         ix: &Index,
         i: usize,
         verdicts: &[Option<Verdict>],
+        trusted: Option<&[u8; 32]>,
     ) -> Verdict {
         let entry = &self.items[i].entry;
         let hash = &self.items[i].entry_ref.entry_hash;
+        // Another entry at its place: a fork of its author's chain. Whichever
+        // came first, the manifest does not act; the fork itself is judged
+        // with the others, after the walk (2a «Развилка»).
+        let r = &self.items[i].entry_ref;
+        let place = place_key(&r.chain, r.position);
+        if ix.forks.iter().any(|&j| {
+            let o = &self.items[j].entry_ref;
+            j == i || place_key(&o.chain, o.position) == place
+        }) {
+            return Verdict::Refused(ErrorCode::LogFork);
+        }
         let Section::Manifest(next) = &entry.section else {
             return Verdict::Waits;
         };
@@ -2020,13 +2062,19 @@ impl SpaceView {
         }
         let genesis = manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
         let is_genesis = entry.manifest_hash == genesis;
+        // The genesis this device trusts (2a «Проверка `seq 1`»): no other
+        // starts the generation.
+        if is_genesis && trusted.is_some_and(|t| t != hash) {
+            return Verdict::Discarded;
+        }
         let prev = run.manifest(&entry.manifest_hash);
         // One manifest starts the generation; any other names a candidate.
         if (is_genesis && !run.manifests.is_empty()) || (!is_genesis && prev.is_none()) {
             return Verdict::Waits;
         }
-        let Some(bound) = self.bound_points(ix, entry, &before) else {
-            return Verdict::Waits;
+        let bound = match self.bound_points(ix, entry, &before) {
+            Ok(bound) => bound,
+            Err(verdict) => return verdict,
         };
         if before
             .iter()
@@ -2174,26 +2222,39 @@ impl SpaceView {
     }
 
     /// The checkpoints the signer of a manifest knew (invariant 5 in the own
-    /// store): the one its entry names with those under it, and those it
-    /// signed before. `None` while one of them is not here.
-    fn bound_points(&self, ix: &Index, entry: &LogEntry, before: &[usize]) -> Option<Vec<usize>> {
+    /// store): those its entry and the entries before it in its chain name,
+    /// with those under them, and those it signed before. Waits while one of
+    /// them is not here; a reference to what is no checkpoint is invalid.
+    fn bound_points(
+        &self,
+        ix: &Index,
+        entry: &LogEntry,
+        before: &[usize],
+    ) -> Result<Vec<usize>, Verdict> {
         let mut list: Vec<usize> = Vec::new();
-        let mut at = entry.checkpoint_ref;
-        while let Some(hash) = at {
-            let j = ix.by_hash.get(&hash)?;
-            let section = point_section(&self.items[j].entry)?;
-            if list.contains(&j) {
-                break;
+        let named = before
+            .iter()
+            .map(|&j| &self.items[j].entry)
+            .chain(Some(entry))
+            .filter_map(|e| e.checkpoint_ref);
+        for start in named {
+            let mut at = Some(start);
+            while let Some(hash) = at {
+                let j = ix.by_hash.get(&hash).ok_or(Verdict::Waits)?;
+                let section = point_section(&self.items[j].entry).ok_or(Verdict::Discarded)?;
+                if list.contains(&j) {
+                    break;
+                }
+                list.push(j);
+                at = (section.checkpoint_seq > 1).then_some(section.prev_checkpoint_hash);
             }
-            list.push(j);
-            at = (section.checkpoint_seq > 1).then_some(section.prev_checkpoint_hash);
         }
         for &j in before {
             if point_section(&self.items[j].entry).is_some() && !list.contains(&j) {
                 list.push(j);
             }
         }
-        Some(list)
+        Ok(list)
     }
 
     /// Invariant 3 in the own store: every closure of `dropped` is covered

@@ -1928,3 +1928,226 @@ fn a_closure_is_dropped_only_over_a_checkpoint_valid_in_the_branch() {
         assert_eq!(ends[0], ends[1], "{case}");
     }
 }
+
+#[test]
+fn a_second_genesis_does_not_replace_the_trusted_one() {
+    for tid in [0x05u128, 0x50] {
+        let mut w = ow();
+        let t = Signer::new(9, ACC, Uuid::from_u128(tid), &["pim"]);
+        w.certs.0.push(t.certificate.clone());
+        let g = w.g.clone();
+        let slot = DeviceSlot {
+            device_id: t.device_id(),
+            chain_segment: 2,
+            device_certificate_hash: t.certificate_hash,
+        };
+        let m2 = w.log.append(
+            &w.a,
+            1,
+            nm(&g, |m| {
+                m.members[0].devices.push(slot);
+                m.members[0].devices.sort_by_key(|x| x.device_id);
+            }),
+        );
+        let tc = ch(&t, 2);
+        let t1 = w
+            .log
+            .append(&t, 2, opd(m2.entry_ref.entry_hash, 0x7001, vec![]));
+        let m3 = w.log.append(&w.a, 1, revoking(&m2, tc, t1.entry_ref));
+        let a1 = w
+            .log
+            .append(&w.a, 1, opd(m3.entry_ref.entry_hash, 0x7002, vec![]));
+        let b1 = w
+            .log
+            .append(&w.b, 1, opd(m3.entry_ref.entry_hash, 0x7003, vec![]));
+        // The revoked device: a genesis of its own, in its segment 1.
+        let section = ManifestSection {
+            manifest_seq: 1,
+            prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+            key_epoch: 1,
+            module_id: "pim".into(),
+            members: vec![member(ACC, Role::Owner, &t)],
+            closed_chains: vec![],
+        };
+        let g2 = w.log.append(
+            &t,
+            1,
+            Draft::control(
+                entry::KIND_MANIFEST,
+                section.prev_manifest_hash,
+                Section::Manifest(section),
+            ),
+        );
+        let x1 = w
+            .log
+            .append(&t, 1, opd(g2.entry_ref.entry_hash, 0x7009, vec![]));
+        let honest = [&g, &m2, &t1, &m3, &a1, &b1];
+        let mut v = ov(Some(w.a.device_id()), None);
+        for e in honest {
+            gv(&mut v, &w, e);
+        }
+        let pins = v.pins();
+        gv(&mut v, &w, &g2);
+        gv(&mut v, &w, &x1);
+        let mut again = ov(Some(w.a.device_id()), Some(pins.clone()));
+        for e in [&x1, &g2].into_iter().chain(honest) {
+            gv(&mut again, &w, e);
+        }
+        for v in [&v, &again] {
+            assert!(
+                sound(v),
+                "tid {tid:#x}: {:?} g={:?} m2={:?} m3={:?} g2={:?}",
+                v.health(),
+                v.outcome(&g.entry_ref),
+                v.outcome(&m2.entry_ref),
+                v.outcome(&m3.entry_ref),
+                v.outcome(&g2.entry_ref)
+            );
+            assert!(
+                applied(v, &a1) && applied(v, &b1),
+                "tid {tid:#x}: a1={:?} b1={:?} x1={:?}",
+                v.outcome(&a1.entry_ref),
+                v.outcome(&b1.entry_ref),
+                v.outcome(&x1.entry_ref)
+            );
+            assert!(!applied(v, &g2) && !applied(v, &x1), "tid {tid:#x}");
+            assert_eq!(v.pins().manifest, pins.manifest);
+        }
+    }
+}
+
+#[test]
+fn a_manifest_at_a_forked_place_is_judged_the_same_in_any_order() {
+    for selfclose in [false, true] {
+        let w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+        let mut l = w.log.clone();
+        let m2 = l.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+        let a2 = l.append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7002, vec![]));
+        let mut l1 = l.clone();
+        let b1 = l1.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+        let mut l2 = l.clone();
+        let bid = w.b.device_id();
+        let m2f = if selfclose {
+            l2.append(
+                &w.b,
+                1,
+                nm(&g, |m| {
+                    m.members[0].devices.retain(|x| x.device_id != bid);
+                    m.closed_chains.push(Closed {
+                        chain: bc,
+                        position: 0,
+                        entry_hash: gen0(&bc).entry_hash,
+                        fork: None,
+                    });
+                }),
+            )
+        } else {
+            l2.append(&w.b, 1, revoking(&g, ac, g.entry_ref))
+        };
+        let sets: Vec<Vec<&Signed>> = if selfclose {
+            vec![vec![&g, &b1, &m2f], vec![&g, &m2f, &b1]]
+        } else {
+            vec![
+                vec![&g, &m2, &a2, &b1, &m2f],
+                vec![&g, &m2, &a2, &m2f, &b1],
+                vec![&g, &b1, &m2f, &m2, &a2],
+                vec![&g, &m2f, &b1, &m2, &a2],
+            ]
+        };
+        let mut seen = Vec::new();
+        for order in sets {
+            let mut v = ov(None, None);
+            for e in &order {
+                gv(&mut v, &w, e);
+            }
+            assert!(!applied(&v, &m2f));
+            let pins = sound(&v).then(|| v.pins());
+            seen.push((v.health(), v.outcome(&a2.entry_ref), pins));
+        }
+        assert!(
+            seen.windows(2).all(|p| p[0] == p[1]),
+            "selfclose {selfclose}: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn invariant_5_binds_by_a_checkpoint_an_earlier_entry_of_the_signer_named() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+    let b2 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+    let s = pt(&w.log, &all3(&w), 1, None, &[&b1, &b2]);
+    let cpa = w.log.append(&w.a, 1, cpd(mh, s, None));
+    let close = w.log.append(&w.a, 1, closed(mh, &cpa));
+    let mut d = opd(mh, 0x7003, vec![]);
+    d.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let c1 = w.log.append(&w.c, 1, d);
+    // c saw the checkpoint, then cuts b below its frontier without naming it.
+    let m2 = w.log.append(&w.c, 1, revoking(&g, bc, b1.entry_ref));
+    let mut v = ov(None, None);
+    for e in [&g, &b1, &b2, &cpa, &close] {
+        gv(&mut v, &w, e);
+    }
+    let pins = v.pins();
+    for e in [&c1, &m2] {
+        gv(&mut v, &w, e);
+    }
+    assert!(!applied(&v, &m2));
+    assert!(applied(&v, &cpa) && applied(&v, &close));
+    let mut again = ov(None, Some(pins));
+    for e in [&m2, &c1, &close, &cpa, &b2, &b1, &g] {
+        gv(&mut again, &w, e);
+    }
+    assert!(sound(&again), "{:?}", again.health());
+}
+
+#[test]
+fn a_pinned_close_is_judged_only_once_the_pinned_heads_are_back() {
+    let w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let (victim, revoker) = (&w.b, &w.c);
+    let vc = ch(victim, 1);
+    let mut l = w.log.clone();
+    // The honest checkpoint and close, before anything of b or c.
+    let sh = pt(&l, &chains, 1, None, &[]);
+    let cph = l.append(&w.a, 1, cpd(mh, sh, None));
+    let close_h = l.append(&w.a, 1, closed(mh, &cph));
+    let hh = cph.entry_ref.entry_hash;
+    // c revokes b; b, revoked, checkpoints over its own entry and closes.
+    let m2 = l.append(revoker, 1, revoking(&g, vc, gen0(&vc)));
+    let v1 = l.append(victim, 1, opd(mh, 0x7001, vec![]));
+    let mut s = pt(&l, &chains, 1, None, &[&v1]);
+    for f in s.frontier.iter_mut() {
+        if f.chain == ch(revoker, 1) {
+            *f = gen0(&f.chain);
+        }
+        if f.chain == ch(&w.a, 1) {
+            *f = g.entry_ref;
+        }
+    }
+    let cpv = grind(&mut l, victim, 1, &cpd(mh, s, None), |e| {
+        e.entry_ref.entry_hash < hh
+    });
+    let close_v = l.append(victim, 1, closed(mh, &cpv));
+    let all = [&g, &cph, &close_h, &m2, &v1, &cpv, &close_v];
+    let mut v = ov(None, None);
+    for e in all {
+        gv(&mut v, &w, e);
+    }
+    assert!(sound(&v), "{:?}", v.health());
+    let pins = v.pins();
+    assert_eq!(pins.generation_close, Some(close_h.entry_ref.entry_hash));
+    let mut again = ov(None, Some(pins));
+    for e in [&g, &v1, &cpv, &close_v, &cph, &close_h, &m2] {
+        gv(&mut again, &w, e);
+        assert!(sound(&again), "{:?}", again.health());
+    }
+}
