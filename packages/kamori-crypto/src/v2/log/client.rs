@@ -9,7 +9,7 @@
 
 use uuid::Uuid;
 
-use super::checkpoint::REPLACES_PREFIX_NONE;
+use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
 use super::manifest::{self, Closed, ManifestSection};
@@ -101,6 +101,8 @@ struct Run<'a> {
     /// The entries the pins confirm, by hash: the pinned heads (the earlier
     /// session's and the last good state of this one) and their ancestors.
     confirmed: &'a Keys,
+    /// The checkpoints accepted so far, in order.
+    points: &'a [Point],
 }
 
 impl Run<'_> {
@@ -117,6 +119,29 @@ impl Run<'_> {
         } else {
             rights::check_entry_rights(entry, self, self)
         }
+    }
+}
+
+/// The manifests of a run up to one of them, for a checkpoint that names it.
+struct UpTo<'r, 'a> {
+    run: &'r Run<'a>,
+    manifests: &'r [usize],
+}
+
+impl ManifestHistory for UpTo<'_, '_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.manifests
+            .iter()
+            .find(|&&i| self.run.items[i].entry_ref.entry_hash == *manifest_hash)
+            .and_then(|&i| manifest_section(&self.run.items[i].entry))
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.manifests
+            .iter()
+            .filter_map(|&i| manifest_section(&self.run.items[i].entry))
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.chain == *chain)
+            .collect()
     }
 }
 
@@ -405,9 +430,27 @@ impl SpaceView {
         for (i, head) in chain_heads.iter().enumerate() {
             order.insert(chain_key(&head.chain), i);
         }
+        // The last accepted checkpoint and the generation close.
+        let mut checkpoint: Option<(u64, [u8; 32])> = None;
+        let mut generation_close: Option<[u8; 32]> = None;
+        for (i, item) in self.items.iter().enumerate() {
+            if !self.admitted[i] {
+                continue;
+            }
+            match &item.entry.section {
+                Section::Checkpoint(c)
+                    if checkpoint.is_none_or(|(seq, _)| seq < c.checkpoint_seq) =>
+                {
+                    checkpoint = Some((c.checkpoint_seq, item.entry_ref.entry_hash));
+                }
+                Section::GenerationClose => generation_close = Some(item.entry_ref.entry_hash),
+                _ => {}
+            }
+        }
+        let earlier: Vec<&Pins> = self.pins.iter().chain(last_good.clone()).collect();
         Pins {
             log_generation: self.log_generation,
-            generation_close: None,
+            generation_close: generation_close.or(earlier.iter().find_map(|p| p.generation_close)),
             chain_heads: order.values().into_iter().map(|i| chain_heads[i]).collect(),
             manifest: self
                 .manifests
@@ -420,8 +463,22 @@ impl SpaceView {
                 .chain(self.pins.as_ref().and_then(|p| p.manifest))
                 .chain(last_good.filter_map(|p| p.manifest))
                 .max_by_key(|(seq, _)| *seq),
-            checkpoint: None,
+            checkpoint: checkpoint
+                .into_iter()
+                .chain(earlier.iter().filter_map(|p| p.checkpoint))
+                .max_by_key(|(seq, _)| *seq),
         }
+    }
+
+    /// The applied checkpoints: their seq and the hash of their state.
+    pub fn checkpoint_states(&self) -> Vec<(u64, [u8; 32])> {
+        self.items
+            .iter()
+            .zip(&self.outcomes)
+            .filter(|(_, o)| **o == EntryOutcome::Applied)
+            .filter_map(|(item, _)| point_section(&item.entry))
+            .map(|c| (c.checkpoint_seq, c.state_sha256))
+            .collect()
     }
 
     pub fn take_changes(&mut self) -> Changes {
@@ -686,6 +743,9 @@ impl SpaceView {
         let mut manifests: Vec<usize> = Vec::new();
         let mut manifest_index = Keys::default();
         let mut ops = Keys::default();
+        let mut points: Vec<Point> = Vec::new();
+        let mut last_point = vec![0u64; chains.len()];
+        let mut close: Option<usize> = None;
         let mut moved = true;
         while moved {
             moved = false;
@@ -720,8 +780,9 @@ impl SpaceView {
                                 closing,
                                 allowed,
                                 confirmed: &confirmed,
+                                points: &points,
                             };
-                            self.decide(&run, i, last_seq[c], &ops)
+                            self.decide(&run, i, (last_seq[c], last_point[c]), &ops)
                         }
                     };
                     match decision {
@@ -729,10 +790,6 @@ impl SpaceView {
                         Decision::Stop => {
                             stop_at[c] = Some(next[c]);
                             break;
-                        }
-                        Decision::Hold { seq } => {
-                            out[i] = EntryOutcome::Waiting;
-                            last_seq[c] = seq;
                         }
                         Decision::Discard => {
                             out[i] = EntryOutcome::Discarded;
@@ -748,10 +805,18 @@ impl SpaceView {
                             refused[c] = Some(code);
                             integrity.get_or_insert(code);
                         }
-                        Decision::Apply { seq, manifest } => {
+                        Decision::Apply { seq, kind } => {
                             out[i] = EntryOutcome::Applied;
                             last_seq[c] = seq;
                             let entry = &self.items[i].entry;
+                            if let Some(named) = &entry.checkpoint_ref
+                                && let Some(p) = points
+                                    .iter()
+                                    .find(|p| self.items[p.i].entry_ref.entry_hash == *named)
+                                && let Some(section) = point_section(&self.items[p.i].entry)
+                            {
+                                last_point[c] = section.checkpoint_seq;
+                            }
                             ops.insert(
                                 op_key(&OpRef {
                                     device_id: entry.chain.device_id,
@@ -759,15 +824,45 @@ impl SpaceView {
                                 }),
                                 i,
                             );
-                            if manifest {
-                                manifest_index
-                                    .insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
-                                manifests.push(i);
+                            match kind {
+                                Applied::Entry => {}
+                                Applied::Manifest => {
+                                    manifest_index
+                                        .insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
+                                    manifests.push(i);
+                                }
+                                Applied::Point(set) => points.push(Point { i, set }),
+                                Applied::Close => close = Some(i),
                             }
                         }
                     }
                     next[c] += 1;
                     moved = true;
+                }
+            }
+        }
+
+        // Nothing past the frontier of the generation's last checkpoint
+        // counts in this generation (2a «generation-close»).
+        if let Some(at) = close {
+            let named = self.items[at].entry.checkpoint_ref;
+            if let Some(p) = points
+                .iter()
+                .find(|p| Some(self.items[p.i].entry_ref.entry_hash) == named)
+            {
+                let mut kept = Keys::default();
+                for r in &p.set {
+                    kept.insert(r.entry_hash.to_vec(), 0);
+                }
+                for (i, item) in self.items.iter().enumerate() {
+                    if i == at || i == p.i || kept.get(&item.entry_ref.entry_hash).is_some() {
+                        continue;
+                    }
+                    if matches!(out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
+                        && matches!(item.status, Status::Verified)
+                    {
+                        out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+                    }
                 }
             }
         }
@@ -783,6 +878,7 @@ impl SpaceView {
                 closing,
                 allowed,
                 confirmed: &confirmed,
+                points: &points,
             };
             for (i, outcome) in out.iter_mut().enumerate() {
                 let entry = &self.items[i].entry;
@@ -999,6 +1095,30 @@ impl SpaceView {
                 }
             }
         }
+        // The pinned manifest and checkpoint: the same entry at their seq,
+        // and none lower once the head is read.
+        if let Some(pins) = &self.pins {
+            let applied = |seq_of: &dyn Fn(&LogEntry) -> Option<u64>| -> Vec<(u64, [u8; 32])> {
+                self.items
+                    .iter()
+                    .zip(&pass.out)
+                    .filter(|(_, o)| **o == EntryOutcome::Applied)
+                    .filter_map(|(item, _)| {
+                        seq_of(&item.entry).map(|s| (s, item.entry_ref.entry_hash))
+                    })
+                    .collect()
+            };
+            let manifests = applied(&|e| manifest_section(e).map(|m| m.manifest_seq));
+            let points = applied(&|e| point_section(e).map(|c| c.checkpoint_seq));
+            for (pinned, list) in [(pins.manifest, &manifests), (pins.checkpoint, &points)] {
+                let Some((seq, hash)) = pinned else { continue };
+                if list.iter().any(|(s, h)| *s == seq && *h != hash) {
+                    integrity.get_or_insert(ErrorCode::LogFork);
+                } else if self.reached_head && !list.iter().any(|(s, _)| *s >= seq) {
+                    integrity.get_or_insert(ErrorCode::LogReferenceRegressed);
+                }
+            }
+        }
         let waiting = pass
             .out
             .iter()
@@ -1022,8 +1142,8 @@ impl SpaceView {
 
     /// Whether the entry `i`, whose chain is applied up to the position before
     /// it, can be applied now.
-    fn decide(&self, run: &Run<'_>, i: usize, last_seq: u64, ops: &Keys) -> Decision {
-        match self.decide_rules(run, i, last_seq, ops) {
+    fn decide(&self, run: &Run<'_>, i: usize, last: (u64, u64), ops: &Keys) -> Decision {
+        match self.decide_rules(run, i, last, ops) {
             // A stopped space applies only what it applied when it stopped;
             // what it held, it holds still.
             Decision::Apply { .. }
@@ -1037,7 +1157,8 @@ impl SpaceView {
         }
     }
 
-    fn decide_rules(&self, run: &Run<'_>, i: usize, last_seq: u64, ops: &Keys) -> Decision {
+    fn decide_rules(&self, run: &Run<'_>, i: usize, last: (u64, u64), ops: &Keys) -> Decision {
+        let (last_seq, last_point) = last;
         let entry = &self.items[i].entry;
         // The manifest it names, known and not below the chain's last.
         let named = run.manifest(&entry.manifest_hash);
@@ -1052,6 +1173,21 @@ impl SpaceView {
         };
         if seq < last_seq {
             return Decision::Reject(ErrorCode::LogReferenceRegressed);
+        }
+        // The checkpoint it names, accepted and not below the chain's last.
+        if let Some(named) = &entry.checkpoint_ref {
+            let found = run
+                .points
+                .iter()
+                .find(|p| self.items[p.i].entry_ref.entry_hash == *named)
+                .and_then(|p| point_section(&self.items[p.i].entry));
+            match found {
+                None => return Decision::Wait,
+                Some(c) if c.checkpoint_seq < last_point => {
+                    return Decision::Reject(ErrorCode::LogReferenceRegressed);
+                }
+                Some(_) => {}
+            }
         }
         let op = op_key(&OpRef {
             device_id: entry.chain.device_id,
@@ -1072,21 +1208,83 @@ impl SpaceView {
             other => other,
         };
         match checked {
-            // A checkpoint is not applied before the client checks it (task
-            // 9); until then it waits, and the chain goes on past it, so a
-            // later manifest still takes effect.
-            Ok(()) if matches!(entry.section, Section::Checkpoint(_)) => Decision::Hold { seq },
-            // Nothing goes past a generation close.
-            Ok(()) if matches!(entry.section, Section::GenerationClose) => Decision::Wait,
-            Ok(()) => Decision::Apply {
-                seq,
-                manifest: false,
+            Ok(()) => match &entry.section {
+                Section::Checkpoint(section) => self.decide_point(run, entry, section, seq),
+                // Right after the checkpoint it names, the last accepted.
+                Section::GenerationClose => {
+                    let last = run
+                        .points
+                        .last()
+                        .map(|p| self.items[p.i].entry_ref.entry_hash);
+                    if last.is_some()
+                        && entry.checkpoint_ref == last
+                        && Some(entry.prev_entry_hash) == last
+                    {
+                        Decision::Apply {
+                            seq,
+                            kind: Applied::Close,
+                        }
+                    } else {
+                        self.served(ErrorCode::CheckpointMismatch)
+                    }
+                }
+                _ => Decision::Apply {
+                    seq,
+                    kind: Applied::Entry,
+                },
             },
             Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
             Err(ErrorCode::LogControlKindUnknown) => Decision::Stop,
             // Another entry at a closure's place: a fork.
             Err(ErrorCode::LogFork) => Decision::Integrity(ErrorCode::LogFork),
             Err(code) => Decision::Reject(code),
+        }
+    }
+
+    /// A checkpoint after the last accepted one, checked as the server does
+    /// (2a «Контрольная точка»): with the manifests up to the one it names.
+    fn decide_point(
+        &self,
+        run: &Run<'_>,
+        entry: &LogEntry,
+        section: &CheckpointSection,
+        seq: u64,
+    ) -> Decision {
+        let prev = run.points.last().and_then(|p| {
+            point_section(&self.items[p.i].entry).map(|c| rights::PrevCheckpoint {
+                entry_hash: self.items[p.i].entry_ref.entry_hash,
+                section: c,
+                set: &p.set,
+            })
+        });
+        let upto = run
+            .manifests
+            .iter()
+            .position(|&m| self.items[m].entry_ref.entry_hash == entry.manifest_hash)
+            .map_or(0, |k| k + 1);
+        let view = UpTo {
+            run,
+            manifests: &run.manifests[..upto],
+        };
+        match rights::check_checkpoint(entry, section, prev, &view, run) {
+            Ok(set) => Decision::Apply {
+                seq,
+                kind: Applied::Point(set),
+            },
+            Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
+            Err(code @ (ErrorCode::LogAuthorNotPermitted | ErrorCode::LogKindNotAccepted)) => {
+                Decision::Reject(code)
+            }
+            Err(code) => self.served(code),
+        }
+    }
+
+    /// An entry the server never takes, served anyway: in the cloud an
+    /// integrity error; in the own store, with no server, only refused.
+    fn served(&self, code: ErrorCode) -> Decision {
+        match self.profile {
+            Profile::Cloud => Decision::Integrity(code),
+            Profile::OwnStore => Decision::Reject(code),
         }
     }
 
@@ -1101,6 +1299,12 @@ impl SpaceView {
     ) -> Decision {
         let history = self.history_positions(run);
         let seen = self.signer_seen(run, entry);
+        let frontiers: Vec<&[EntryRef]> = run
+            .points
+            .iter()
+            .filter_map(|p| point_section(&self.items[p.i].entry))
+            .map(|c| c.frontier.as_slice())
+            .collect();
         let proofs = Proofs {
             run,
             evidence: &self.evidence,
@@ -1111,7 +1315,7 @@ impl SpaceView {
             log_generation: self.log_generation,
             certificates: &self.certificates,
             entries: &proofs,
-            accepted_frontiers: &[],
+            accepted_frontiers: &frontiers,
             history_positions: &history,
             signer_seen: &seen,
             server_heads: None,
@@ -1148,7 +1352,7 @@ impl SpaceView {
             // журнала»): a manifest names the one before it.
             Ok(_) => Decision::Apply {
                 seq,
-                manifest: true,
+                kind: Applied::Manifest,
             },
             Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
             // The server had to refuse it: in the cloud an invalid manifest it
@@ -1289,6 +1493,16 @@ impl SpaceView {
                 }
             }
         }
+        // The checkpoints: their places and their frontiers.
+        for p in run.points {
+            let item = &self.items[p.i];
+            note(item.entry_ref.chain, item.entry_ref.position);
+            if let Some(c) = point_section(&item.entry) {
+                for head in &c.frontier {
+                    note(head.chain, head.position);
+                }
+            }
+        }
         list
     }
 
@@ -1409,14 +1623,29 @@ enum Decision {
     Reject(ErrorCode),
     Integrity(ErrorCode),
     Discard,
-    /// Not applied yet, but no stop for the chain.
-    Hold {
-        seq: u64,
-    },
-    Apply {
-        seq: u64,
-        manifest: bool,
-    },
+    Apply { seq: u64, kind: Applied },
+}
+
+/// What an applied entry adds to the run.
+enum Applied {
+    Entry,
+    Manifest,
+    /// A checkpoint, with its set.
+    Point(Vec<EntryRef>),
+    Close,
+}
+
+/// An accepted checkpoint: its entry and its set.
+struct Point {
+    i: usize,
+    set: Vec<EntryRef>,
+}
+
+fn point_section(entry: &LogEntry) -> Option<&CheckpointSection> {
+    match &entry.section {
+        Section::Checkpoint(c) => Some(c),
+        _ => None,
+    }
 }
 
 /// Entries of the graph of a stream (2a «Граф потока»).

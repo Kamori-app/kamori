@@ -76,10 +76,11 @@ fn client_permutations() {
             let got = &got["final"];
             let what = format!("{name}, order {k}: {order:?}");
             assert_eq!(got["health"], want["health"], "{what}");
-            assert_eq!(got["states"], want["states"], "{what}");
-            // A stop keeps what it had from that place on: the outcomes and
-            // the pins of the last sound state depend on the order then.
+            // A stop keeps what it had from that place on: the outcomes, the
+            // pins of the last sound state and the checkpoints applied before
+            // a fork depend on the order then.
             if !sensitive {
+                assert_eq!(got["states"], want["states"], "{what}");
                 assert_eq!(got["pins"], want["pins"], "{what}");
                 assert_eq!(got["outcomes"], want["outcomes"], "{what}");
             }
@@ -187,7 +188,8 @@ fn client_accepts_what_server_accepts() {
         let Some(name) = id.strip_suffix("/server") else {
             continue;
         };
-        if input["profile"] != "cloud" {
+        // Pins of an earlier session are what the client saw, not the server.
+        if input["profile"] != "cloud" || !input.get("pins").is_none_or(Value::is_null) {
             continue;
         }
         let answers = run_server_steps(&input).expect("a scenario");
@@ -208,8 +210,11 @@ fn client_accepts_what_server_accepts() {
         let fork_closed = (0..kept.len()).any(|k| closes_a_fork(&accepted, k));
         for (hash, outcome) in got["final"]["outcomes"].as_object().expect("outcomes") {
             let cut = outcome == "rejected:log_after_cut" || outcome == "returned_to_queue";
+            // The server does not read the graph of a stream: an entry the
+            // graph cannot place is the client's to hold.
+            let unplaced = outcome == "blocked_causal_history" || outcome == "waiting";
             assert!(
-                outcome == "applied" || (fork_closed && cut),
+                outcome == "applied" || unplaced || (fork_closed && cut),
                 "{name}: {hash} {outcome}"
             );
         }

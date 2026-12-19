@@ -305,6 +305,10 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
         outcomes.insert(hex::encode(r.entry_hash), outcome_name(outcome).into());
     }
     let changes = view.take_changes();
+    let mut states = Map::new();
+    for (seq, hash) in view.checkpoint_states() {
+        states.insert(seq.to_string(), Value::String(hex::encode(hash)));
+    }
     let refs = |list: &[EntryRef]| list.iter().map(entry_ref_value).collect::<Vec<_>>();
     Ok(json!({
         "after_step": after,
@@ -320,7 +324,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
                     .map(|id| Value::String(id.to_string()))
                     .collect::<Vec<_>>(),
             },
-            "states": Map::new(),
+            "states": states,
             "pins": pins_json(&view.pins()),
         },
     }))

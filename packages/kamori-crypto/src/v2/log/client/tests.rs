@@ -212,20 +212,10 @@ fn pins_never_fall_below_the_earlier_ones() {
 }
 
 #[test]
-fn a_manifest_after_an_unchecked_checkpoint_still_applies() {
+fn a_manifest_after_a_checkpoint_applies() {
     let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;
-    let section = crate::v2::log::checkpoint::CheckpointSection {
-        checkpoint_seq: 1,
-        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
-        frontier: vec![w.log.head(&ChainId {
-            device_id: w.o.device_id(),
-            chain_segment: 1,
-        })],
-        replaces_prefix: REPLACES_PREFIX_NONE,
-        state_len: 30,
-        state_sha256: [0x5A; 32],
-    };
+    let section = first_point(&w);
     let point = w.log.append(
         &w.o,
         1,
@@ -426,20 +416,10 @@ fn nothing_applies_after_a_generation_close_in_its_chain() {
 }
 
 #[test]
-fn a_held_checkpoint_does_not_roll_back_what_follows_when_the_space_stops() {
+fn a_checkpoint_does_not_roll_back_what_follows_when_the_space_stops() {
     let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;
-    let section = crate::v2::log::checkpoint::CheckpointSection {
-        checkpoint_seq: 1,
-        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
-        frontier: vec![w.log.head(&ChainId {
-            device_id: w.o.device_id(),
-            chain_segment: 1,
-        })],
-        replaces_prefix: REPLACES_PREFIX_NONE,
-        state_len: 30,
-        state_sha256: [0x5A; 32],
-    };
+    let section = first_point(&w);
     let point = w.log.append(
         &w.o,
         1,
@@ -905,4 +885,30 @@ fn only_ancestors_of_a_pinned_head_pass_an_unknown_anchor() {
         give(&mut v, &w, s);
     }
     assert_ne!(v.outcome(&forged.entry_ref), Some(EntryOutcome::Applied));
+}
+
+/// The first checkpoint over the genesis heads, with nothing but the
+/// genesis manifest in its set.
+fn first_point(w: &World) -> crate::v2::log::checkpoint::CheckpointSection {
+    let state = crate::v2::log::state::compute_state(&[])
+        .encode()
+        .expect("a state");
+    let mut frontier: Vec<EntryRef> = [&w.o, &w.p, &w.m, &w.r]
+        .iter()
+        .map(|s| {
+            w.log.head(&ChainId {
+                device_id: s.device_id(),
+                chain_segment: 1,
+            })
+        })
+        .collect();
+    frontier.sort_by_key(|r| r.chain.device_id);
+    crate::v2::log::checkpoint::CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier,
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: crate::v2::kdf::sha256(&state),
+    }
 }

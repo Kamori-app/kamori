@@ -10,6 +10,7 @@ use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, OpRef, Section};
 use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
 };
+use kamori_crypto::v2::log::state;
 use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -143,6 +144,11 @@ struct Scenario {
     /// The pins at the end, when not those of the applied entries (an
     /// integrity error keeps the last sound ones).
     pins_from: Option<Vec<Signed>>,
+    /// Input fields beyond the world's: generation, anchor, the last manifest
+    /// of the generation before, pins, state limit, certificates.
+    input: Map<String, Value>,
+    /// `final.states`: the state hash of each checkpoint the client applies.
+    states: Map<String, Value>,
 }
 
 impl Scenario {
@@ -164,6 +170,16 @@ impl Scenario {
             own_device: None,
             changes: None,
             pins_from: None,
+            input: Map::new(),
+            states: Map::new(),
+        }
+    }
+
+    /// The entry `s` sent with the entries next to it of the same `batch`.
+    fn entry_in(&mut self, s: &Signed, client: &str, server: &str, batch: u64) {
+        self.entry(s, client, server);
+        if let Some(last) = self.steps.last_mut() {
+            last["batch"] = json!(batch);
         }
     }
 
@@ -209,6 +225,8 @@ impl Scenario {
         let mut outcomes = Map::new();
         let mut heads: Vec<EntryRef> = Vec::new();
         let mut manifest: Option<(u64, [u8; 32])> = None;
+        let mut point: Option<(u64, [u8; 32])> = None;
+        let mut close: Option<[u8; 32]> = None;
         for (s, outcome) in self.entries.iter().zip(&self.outcomes) {
             outcomes.insert(hex::encode(s.entry_ref.entry_hash), outcome.as_str().into());
         }
@@ -234,10 +252,18 @@ impl Scenario {
             {
                 manifest = Some((m.manifest_seq, r.entry_hash));
             }
+            if let Section::Checkpoint(c) = &s.entry.section
+                && point.is_none_or(|(seq, _)| seq < c.checkpoint_seq)
+            {
+                point = Some((c.checkpoint_seq, r.entry_hash));
+            }
+            if matches!(s.entry.section, Section::GenerationClose) {
+                close = Some(r.entry_hash);
+            }
         }
         heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
         let mut ciphertexts = vec![];
-        for stream in [STREAM, STREAM + 1] {
+        for stream in STREAM..STREAM + 6 {
             ciphertexts.push(json!({
                 "sha256": hex::encode(kdf::sha256(id(stream).as_bytes())),
                 "len": 64,
@@ -256,15 +282,19 @@ impl Scenario {
         if let Some(device) = self.own_device {
             input["own_device"] = Value::String(device.to_string());
         }
+        for (k, v) in &self.input {
+            input[k.as_str()] = v.clone();
+        }
+        let generation = input["log_generation"].clone();
         let changes = self.changes.clone().unwrap_or_else(
             || json!({ "rolled_back": [], "blocked": [], "reordered_streams": [] }),
         );
         let pins = json!({
-            "log_generation": 1,
-            "generation_close": null,
+            "log_generation": generation,
+            "generation_close": close.map(|h| hex_of(&h)),
             "chain_heads": heads.iter().map(|r| hex_of(&r.encode())).collect::<Vec<_>>(),
             "manifest": manifest.map(|(seq, h)| json!({"seq": seq, "hash": hex::encode(h)})),
-            "checkpoint": null,
+            "checkpoint": point.map(|(seq, h)| json!({"seq": seq, "hash": hex::encode(h)})),
         });
         vec![
             case(
@@ -278,7 +308,7 @@ impl Scenario {
                         "outcomes": outcomes,
                         "health": health,
                         "changes": changes,
-                        "states": {},
+                        "states": self.states,
                         "pins": pins,
                     },
                 }}),
@@ -622,7 +652,7 @@ fn checkpoint_replaces_prefix_1() -> Vec<Value> {
         Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
     );
     let mut s = Scenario::new(
-        "server_kinds_checkpoint_replaces_prefix_1",
+        "checkpoint_replaces_prefix_1",
         "a checkpoint that replaces a prefix is not accepted before 4Б",
         &w,
     );
@@ -710,6 +740,7 @@ pub fn log_scenario_cases() -> Vec<Value> {
     }
     cases.extend(checkpoint_replaces_prefix_1());
     cases.extend(closure_scenario_cases());
+    cases.extend(point_scenario_cases());
     cases
 }
 
@@ -1271,5 +1302,617 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(retroactive_closure_rolls_back());
     cases.extend(late_placement_reorders_stream());
     cases.extend(withheld_closure_reference());
+    cases
+}
+
+// Checkpoints, generation close and pins (2a «Контрольная точка»,
+// «generation-close», «Закрепления клиента»).
+
+/// The heads of `chains` now, in chain order.
+fn heads_of(w: &World, chains: &[ChainId]) -> Vec<EntryRef> {
+    let mut heads: Vec<EntryRef> = chains.iter().map(|c| w.log.head(c)).collect();
+    heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+    heads
+}
+
+/// The open chains of the world's genesis.
+fn genesis_chains(w: &World) -> Vec<ChainId> {
+    vec![
+        chain(&w.o, 1),
+        chain(&w.p, 1),
+        chain(&w.m, 1),
+        chain(&w.r, 1),
+    ]
+}
+
+/// The state of a set: its admissible ordinary entries.
+fn state_of(set: &[&Signed]) -> Vec<u8> {
+    let mut list: Vec<(EntryRef, &entry::LogEntry)> = set
+        .iter()
+        .filter(|s| s.entry.content_kind < 0x80)
+        .map(|s| (s.entry_ref, &s.entry))
+        .collect();
+    list.sort_by_key(|(r, _)| (r.chain.device_id, r.chain.chain_segment, r.position));
+    state::compute_state(&list).encode().expect("a state")
+}
+
+/// A checkpoint by `o` after `prev` (its hash), naming `manifest_hash`, over
+/// `frontier`, whose set holds `set`.
+fn point_by_o(
+    w: &mut World,
+    seq: u64,
+    prev: Option<[u8; 32]>,
+    manifest_hash: [u8; 32],
+    frontier: Vec<EntryRef>,
+    set: &[&Signed],
+) -> Signed {
+    let state = state_of(set);
+    let section = CheckpointSection {
+        checkpoint_seq: seq,
+        prev_checkpoint_hash: prev.unwrap_or(checkpoint::checkpoint_genesis(&id(SPACE), 1)),
+        frontier,
+        replaces_prefix: checkpoint::REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: kdf::sha256(&state),
+    };
+    let mut d = Draft::control(
+        entry::KIND_CHECKPOINT,
+        manifest_hash,
+        Section::Checkpoint(section),
+    );
+    d.checkpoint_ref = prev;
+    w.log.append(&w.o, 1, d)
+}
+
+/// Two roots of the stream: the second, with the lower hash, goes first.
+fn reordered_stream() -> Value {
+    json!({
+        "rolled_back": [],
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    })
+}
+
+fn state_hash(s: &Signed) -> Value {
+    let Section::Checkpoint(c) = &s.entry.section else {
+        unreachable!("a checkpoint")
+    };
+    hex_of(&c.state_sha256)
+}
+
+fn in_stream(manifest_hash: [u8; 32], stream: u128, op: u128, parents: Vec<OpRef>) -> Draft {
+    let mut d = Draft::ordinary(manifest_hash, id(stream), parents);
+    d.op_id = Some(id(op));
+    d
+}
+
+fn op_ref(signer: &Signer, op: u128) -> OpRef {
+    OpRef {
+        device_id: signer.device_id(),
+        op_id: id(op),
+    }
+}
+
+fn checkpoint_state_full() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    // Stream 0x50: two roots, a branch on one, a snapshot on the branch, and
+    // an entry whose parent never came.
+    let a = w.log.append(&w.m, 1, in_stream(g, STREAM, 0xA1, vec![]));
+    let b = w.log.append(&w.m, 1, in_stream(g, STREAM, 0xA2, vec![]));
+    let c = w.log.append(
+        &w.p,
+        1,
+        in_stream(g, STREAM, 0xA3, vec![op_ref(&w.m, 0xA1)]),
+    );
+    let mut snap = in_stream(g, STREAM, 0xA4, vec![op_ref(&w.p, 0xA3)]);
+    snap.content_kind = entry::KIND_SNAPSHOT;
+    let snap = w.log.append(&w.o, 1, snap);
+    let unplaced = w.log.append(
+        &w.m,
+        1,
+        in_stream(g, STREAM, 0xA5, vec![op_ref(&w.m, 0xFF)]),
+    );
+    // Stream 0x51: a cycle.
+    let e = w.log.append(
+        &w.m,
+        1,
+        in_stream(g, STREAM + 1, 0xB1, vec![op_ref(&w.p, 0xB2)]),
+    );
+    let f = w.log.append(
+        &w.p,
+        1,
+        in_stream(g, STREAM + 1, 0xB2, vec![op_ref(&w.m, 0xB1)]),
+    );
+    // Stream 0x52: a parent of another stream.
+    let cross = w.log.append(
+        &w.p,
+        1,
+        in_stream(g, STREAM + 2, 0xC1, vec![op_ref(&w.m, 0xA1)]),
+    );
+    // Stream 0x53: a CRDT update, out of the graph; 0x54: an unknown kind.
+    let mut crdt = in_stream(g, STREAM + 3, 0xD1, vec![]);
+    crdt.content_kind = 0x02;
+    let crdt = w.log.append(&w.m, 1, crdt);
+    let mut unknown = in_stream(g, STREAM + 4, 0xE1, vec![]);
+    unknown.content_kind = 0x04;
+    let unknown = w.log.append(&w.p, 1, unknown);
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let set = [
+        &genesis, &a, &b, &c, &snap, &unplaced, &e, &f, &cross, &crdt, &unknown,
+    ];
+    let point = point_by_o(&mut w, 1, None, g, frontier, &set);
+    let mut s = Scenario::new(
+        "checkpoint_state_branches_unplaced_cycle_cross_stream_version_vector_unknown_kind_snapshot",
+        "a checkpoint whose state has branches, an entry whose parent never came, a cycle, a parent of another stream, a stream out of the graph, an unknown kind and a snapshot; the server takes neither 0x02 nor 0x04, and so not the checkpoint",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    for x in [&a, &b, &c, &snap] {
+        s.entry(x, APPLIED, ACCEPTED);
+    }
+    s.entry(&unplaced, WAITING, ACCEPTED);
+    s.entry(&e, WAITING, ACCEPTED);
+    s.entry(&f, "blocked_causal_history", ACCEPTED);
+    s.settle(&e, "blocked_causal_history");
+    s.entry(&cross, "blocked_causal_history", ACCEPTED);
+    s.entry(&crdt, APPLIED, "log_kind_not_accepted");
+    s.entry(&unknown, APPLIED, "log_kind_not_accepted");
+    s.entry(&point, APPLIED, "log_reference_unknown");
+    s.states.insert("1".into(), state_hash(&point));
+    // Only `e` moved into blocked: `f` and `cross` were blocked from the start.
+    s.changes = Some(json!({
+        "rolled_back": [],
+        "blocked": refs(&[&e]),
+        "reordered_streams": [],
+    }));
+    s.cases("ok")
+}
+
+fn checkpoint_after_closure_removed() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let draft = after(&w, &genesis, |next| {
+        next.members[1].devices.clear();
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &m1.entry_ref)];
+    });
+    let second = w.log.append(&w.o, 1, draft);
+    let mh2 = second.entry_ref.entry_hash;
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let p1 = point_by_o(&mut w, 1, None, mh2, frontier, &[&genesis, &m1, &second]);
+    let mut draft = after(&w, &second, |next| next.closed_chains.clear());
+    draft.checkpoint_ref = Some(p1.entry_ref.entry_hash);
+    let third = w.log.append(&w.o, 1, draft);
+    let open = vec![chain(&w.o, 1), chain(&w.p, 1), chain(&w.r, 1)];
+    let frontier = heads_of(&w, &open);
+    let p2 = point_by_o(
+        &mut w,
+        2,
+        Some(p1.entry_ref.entry_hash),
+        third.entry_ref.entry_hash,
+        frontier,
+        &[&genesis, &m1, &second, &p1, &third],
+    );
+    let mut s = Scenario::new(
+        "checkpoint_after_closure_removed",
+        "a checkpoint covers a closed segment up to its closure; a manifest removes the covered closure, and the next checkpoint leaves the segment out of its frontier",
+        &w,
+    );
+    for x in [&genesis, &m1, &second, &p1, &third, &p2] {
+        s.entry(x, APPLIED, ACCEPTED);
+    }
+    s.states.insert("1".into(), state_hash(&p1));
+    s.states.insert("2".into(), state_hash(&p2));
+    s.cases("ok")
+}
+
+fn fork_below_checkpoint_frontier() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let mut backup = w.log.clone();
+    let a = w.log.append(&w.m, 1, op_draft(g, 0x840));
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let p1 = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &m1, &a]);
+    let b = backup.append(&w.m, 1, op_draft(g, 0x841));
+    let mut draft = after(&w, &genesis, |next| {
+        next.members[1].devices = vec![slot(&w.m, 2)];
+        next.closed_chains = vec![fork_closure(
+            chain(&w.m, 1),
+            1,
+            m1.entry_ref.entry_hash,
+            2,
+            &a,
+            &b,
+        )];
+    });
+    draft.checkpoint_ref = Some(p1.entry_ref.entry_hash);
+    let second = w.log.append(&w.o, 1, draft);
+    let mut s = Scenario::new(
+        "fork_below_checkpoint_frontier",
+        "a fork at a position a checkpoint's frontier covers cannot be closed: the closure is below the history, and only a new generation ends the fork",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry(&a, APPLIED, ACCEPTED);
+    s.entry(&p1, APPLIED, ACCEPTED);
+    s.entry(&b, WAITING, "log_chain_mismatch");
+    s.evidence(&b);
+    s.entry(&second, "rejected:cut_below_history", "cut_below_history");
+    s.states.insert("1".into(), state_hash(&p1));
+    s.changes = Some(reordered_stream());
+    s.pins_from = Some(vec![genesis, m1, a, p1]);
+    s.cases("integrity_error:cut_below_history")
+}
+
+/// A checkpoint by `o` over the genesis heads, with `edit` applied to its
+/// section before it is signed.
+fn edited_point(
+    w: &mut World,
+    genesis: &Signed,
+    set: &[&Signed],
+    edit: impl FnOnce(&mut CheckpointSection),
+) -> Signed {
+    let state = state_of(set);
+    let mut section = CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: checkpoint::checkpoint_genesis(&id(SPACE), 1),
+        frontier: heads_of(w, &genesis_chains(w)),
+        replaces_prefix: checkpoint::REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: kdf::sha256(&state),
+    };
+    edit(&mut section);
+    let d = Draft::control(
+        entry::KIND_CHECKPOINT,
+        genesis.entry_ref.entry_hash,
+        Section::Checkpoint(section),
+    );
+    w.log.append(&w.o, 1, d)
+}
+
+fn mismatching_checkpoint_cloud() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let point = edited_point(&mut w, &genesis, &[&genesis, &m1], |c| {
+        c.state_sha256 = [0x5A; 32];
+    });
+    let mut s = Scenario::new(
+        "mismatching_checkpoint_cloud",
+        "a checkpoint whose state is not the one its set gives: the server refuses it, and one served anyway is an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry(
+        &point,
+        "rejected:checkpoint_mismatch",
+        "checkpoint_mismatch",
+    );
+    s.pins_from = Some(vec![genesis, m1]);
+    s.cases("integrity_error:checkpoint_mismatch")
+}
+
+fn checkpoint_not_owner() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let state = state_of(&[&genesis]);
+    let section = CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: checkpoint::checkpoint_genesis(&id(SPACE), 1),
+        frontier: heads_of(&w, &genesis_chains(&w)),
+        replaces_prefix: checkpoint::REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: kdf::sha256(&state),
+    };
+    let point = w.log.append(
+        &w.m,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, g, Section::Checkpoint(section)),
+    );
+    let mut s = Scenario::new(
+        "checkpoint_not_owner",
+        "an editor's checkpoint: only an owner's device makes one",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(
+        &point,
+        "rejected:log_author_not_permitted",
+        "log_author_not_permitted",
+    );
+    s.cases("ok")
+}
+
+fn checkpoint_regressed() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let below = heads_of(&w, &genesis_chains(&w));
+    let m2 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let p1 = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &m1, &m2]);
+    // The second frontier names `m` lower than the first; the own chain moves on.
+    let mut frontier = below;
+    for head in frontier.iter_mut() {
+        if head.chain == chain(&w.o, 1) {
+            *head = w.log.head(&chain(&w.o, 1));
+        }
+    }
+    let p2 = point_by_o(
+        &mut w,
+        2,
+        Some(p1.entry_ref.entry_hash),
+        g,
+        frontier,
+        &[&genesis, &m1, &m2, &p1],
+    );
+    let mut s = Scenario::new(
+        "checkpoint_regressed",
+        "a checkpoint whose frontier names a chain lower than the checkpoint before",
+        &w,
+    );
+    s.order_sensitive = true;
+    for x in [&genesis, &m1, &m2, &p1] {
+        s.entry(x, APPLIED, ACCEPTED);
+    }
+    s.entry(&p2, "rejected:checkpoint_regressed", "checkpoint_regressed");
+    s.states.insert("1".into(), state_hash(&p1));
+    s.changes = Some(reordered_stream());
+    s.pins_from = Some(vec![genesis, m1, m2, p1]);
+    s.cases("integrity_error:checkpoint_regressed")
+}
+
+fn checkpoint_not_closed() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let p1 = w
+        .log
+        .append(&w.p, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let below = heads_of(&w, &genesis_chains(&w));
+    let p2 = w
+        .log
+        .append(&w.p, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let mut d = Draft::ordinary(g, id(STREAM), vec![]);
+    d.seen_heads = vec![p2.entry_ref];
+    let m1 = w.log.append(&w.m, 1, d);
+    // `m`'s head is in the frontier, `p`'s is not: `m1` names what the set lacks.
+    let mut frontier = below;
+    for head in frontier.iter_mut() {
+        if head.chain == chain(&w.m, 1) {
+            *head = m1.entry_ref;
+        }
+    }
+    let point = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &p1, &m1]);
+    let mut s = Scenario::new(
+        "checkpoint_not_closed",
+        "a checkpoint whose set holds an entry naming one outside the set: not causally closed",
+        &w,
+    );
+    s.order_sensitive = true;
+    for x in [&genesis, &p1, &p2, &m1] {
+        s.entry(x, APPLIED, ACCEPTED);
+    }
+    s.entry(
+        &point,
+        "rejected:checkpoint_not_closed",
+        "checkpoint_not_closed",
+    );
+    s.pins_from = Some(vec![genesis, p1, p2, m1]);
+    s.cases("integrity_error:checkpoint_not_closed")
+}
+
+fn space_state_full() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let first = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let second = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM + 1), vec![]));
+    // Room for the state with the first stream, not for a second one.
+    let limit = state_of(&[&genesis, &first]).len() as u64;
+    let mut s = Scenario::new(
+        "space_state_full",
+        "the server refuses an entry after which the state of the next checkpoint would pass the limit; the client has no limit to keep",
+        &w,
+    );
+    s.input.insert("state_limit".into(), json!(limit));
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&first, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, "space_state_full");
+    s.cases("ok")
+}
+
+/// The last checkpoint and the generation close of generation 1, with `m`'s
+/// entry after it; the world and its genesis.
+fn closed_generation() -> (World, Signed, Signed, Signed, Signed, Signed) {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let point = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &m1]);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let mut d = Draft::ordinary(g, id(STREAM), vec![]);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let late = w.log.append(&w.m, 1, d);
+    (w, genesis, m1, point, close, late)
+}
+
+fn generation_close() -> Vec<Value> {
+    let (w, genesis, m1, point, close, late) = closed_generation();
+    let mut s = Scenario::new(
+        "generation_close",
+        "the last checkpoint and the generation close, sent together: nothing past the checkpoint's frontier counts in this generation",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry_in(&point, APPLIED, ACCEPTED, 1);
+    s.entry_in(&close, APPLIED, ACCEPTED, 1);
+    s.entry(&late, AFTER_CUT, "log_after_cut");
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+fn next_generation_genesis() -> Vec<Value> {
+    let (w1, genesis1, ..) = closed_generation();
+    let (_, _, _, _, close, _) = closed_generation();
+    let anchor = close.entry_ref.entry_hash;
+    let mut w = World::new();
+    w.log = LogBuilder::new(id(SPACE), 2);
+    let mut section = w.genesis_section.clone();
+    section.prev_manifest_hash = manifest::manifest_genesis(&id(SPACE), 2, &anchor);
+    let d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    let genesis = w.log.append(&w.o, 1, d);
+    let op = w.log.append(
+        &w.m,
+        1,
+        Draft::ordinary(genesis.entry_ref.entry_hash, id(STREAM), vec![]),
+    );
+    let mut s = Scenario::new(
+        "next_generation_genesis",
+        "the manifest of seq 1 of the next generation names the close of the one before as its anchor and is signed by an owner of its last manifest",
+        &w,
+    );
+    s.input.insert("log_generation".into(), json!(2));
+    s.input.insert("anchor".into(), hex_of(&anchor));
+    s.input
+        .insert("previous_generation_last".into(), hex_of(&genesis1.body));
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&op, APPLIED, ACCEPTED);
+    let _ = w1;
+    s.cases("ok")
+}
+
+fn pins_value(generation: u32, heads: &[EntryRef], manifest: &Signed) -> Value {
+    let mut heads = heads.to_vec();
+    heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+    json!({
+        "log_generation": generation,
+        "generation_close": null,
+        "chain_heads": heads.iter().map(|r| hex_of(&r.encode())).collect::<Vec<_>>(),
+        "manifest": { "seq": 1, "hash": hex::encode(manifest.entry_ref.entry_hash) },
+        "checkpoint": null,
+    })
+}
+
+fn pin_rollback_below_pin() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let m2 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let mut s = Scenario::new(
+        "pin_rollback_below_pin",
+        "the earlier session pinned a chain higher than the server now shows up to its head: an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.input.insert(
+        "pins".into(),
+        pins_value(1, &[genesis.entry_ref, m2.entry_ref], &genesis),
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.reached_server_head();
+    s.pins_from = Some(vec![genesis, m2]);
+    s.cases("integrity_error:log_reference_regressed")
+}
+
+fn pin_different_content() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let pinned = w.log.sign(&w.m, 1, op_draft(g, 0x850));
+    let shown = w.log.append(&w.m, 1, op_draft(g, 0x851));
+    let mut s = Scenario::new(
+        "pin_different_content",
+        "another entry at a pinned place: an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.input.insert(
+        "pins".into(),
+        pins_value(1, &[genesis.entry_ref, pinned.entry_ref], &genesis),
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&shown, WAITING, ACCEPTED);
+    s.pins_from = Some(vec![genesis, pinned]);
+    s.cases("integrity_error:log_fork")
+}
+
+fn unknown_certificate_waits_then_withheld() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    // `m`'s device with a certificate nobody gave.
+    let renewed = Signer::new(0x49, [0xB2; 32], id(0x20), &["pim"]);
+    let op = w
+        .log
+        .append(&renewed, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let mut s = Scenario::new(
+        "unknown_certificate_waits_then_withheld",
+        "an entry signed under a certificate the client was not given waits, and past the server's head the space is withheld",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&op, WAITING, "log_reference_unknown");
+    s.reached_server_head();
+    s.cases("withheld")
+}
+
+fn point_scenario_cases() -> Vec<Value> {
+    let mut cases = Vec::new();
+    cases.extend(checkpoint_state_full());
+    cases.extend(checkpoint_after_closure_removed());
+    cases.extend(fork_below_checkpoint_frontier());
+    cases.extend(mismatching_checkpoint_cloud());
+    cases.extend(checkpoint_not_owner());
+    cases.extend(checkpoint_regressed());
+    cases.extend(checkpoint_not_closed());
+    cases.extend(space_state_full());
+    cases.extend(generation_close());
+    cases.extend(next_generation_genesis());
+    cases.extend(pin_rollback_below_pin());
+    cases.extend(pin_different_content());
+    cases.extend(unknown_certificate_waits_then_withheld());
     cases
 }
