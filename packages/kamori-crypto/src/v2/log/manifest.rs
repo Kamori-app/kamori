@@ -351,7 +351,11 @@ fn read_closed(r: &mut Reader<'_>) -> Result<Closed, ErrorCode> {
 /// `anchor` is 32 zero bytes in generation 1.
 pub fn manifest_genesis(space_id: &Uuid, log_generation: u32, anchor: &[u8; 32]) -> [u8; 32] {
     let mut w = Writer::new();
-    w.uuid(space_id).counter(log_generation).fixed(anchor);
+    // Written without the writer's checks, as `chain_genesis` is: a hash
+    // input, not an encoding, never panics.
+    w.fixed(space_id.as_bytes())
+        .u32(log_generation)
+        .fixed(anchor);
     kdf::h(labels::HASH_MANIFEST_GENESIS, &w.finish())
 }
 

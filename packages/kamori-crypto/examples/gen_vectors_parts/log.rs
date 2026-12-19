@@ -398,6 +398,83 @@ pub fn log_entry_cases() -> Vec<Value> {
     swapped["expect"] = json!({ "error": "signature_invalid" });
     cases.push(swapped);
 
+    // Positions 0 and replaces_prefix 0x01: a plain closure, a fork at the
+    // first entry of a chain (its closure at position 0, the chain's genesis),
+    // and a checkpoint whose frontier holds a chain with no entry yet.
+    let plain_chain = ChainId {
+        device_id: id(0x30),
+        chain_segment: 1,
+    };
+    let forked_chain = ChainId {
+        device_id: id(0x31),
+        chain_segment: 1,
+    };
+    let mut third = genesis.clone();
+    third.manifest_seq = 3;
+    third.prev_manifest_hash = second.entry_ref.entry_hash;
+    third.closed_chains = vec![
+        Closed {
+            chain: plain_chain,
+            position: 4,
+            entry_hash: [0x4C; 32],
+            fork: None,
+        },
+        Closed {
+            chain: forked_chain,
+            position: 0,
+            entry_hash: entry::chain_genesis(&id(SPACE), 1, &forked_chain),
+            fork: Some(ForkProof {
+                fork_position: 1,
+                hash_a: [0x1A; 32],
+                hash_b: [0x1B; 32],
+            }),
+        },
+    ];
+    let closures = log.append(
+        &owner,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            second.entry_ref.entry_hash,
+            Section::Manifest(third),
+        ),
+    );
+    cases.push(verify_case(
+        "log-entry-013",
+        "a manifest with a plain closure and a fork at position 1: that closure stands at position 0 with the chain's genesis",
+        &closures,
+        &owner,
+    ));
+    let empty_chain = ChainId {
+        device_id: id(0x32),
+        chain_segment: 1,
+    };
+    let mut frontier = vec![log.head(&first.entry.chain), log.head(&empty_chain)];
+    frontier.sort_by_key(|head| head.chain);
+    assert_eq!(frontier.iter().filter(|h| h.position == 0).count(), 1);
+    let replacing = log.append(
+        &owner,
+        1,
+        Draft::control(
+            entry::KIND_CHECKPOINT,
+            closures.entry_ref.entry_hash,
+            Section::Checkpoint(CheckpointSection {
+                checkpoint_seq: 2,
+                prev_checkpoint_hash: point.entry_ref.entry_hash,
+                frontier,
+                replaces_prefix: checkpoint::REPLACES_PREFIX_SET,
+                state_len: state_bytes.len() as u64,
+                state_sha256: kdf::sha256(&state_bytes),
+            }),
+        ),
+    );
+    cases.push(verify_case(
+        "log-entry-014",
+        "a checkpoint with replaces_prefix 0x01 whose frontier names a chain at position 0: the bytes parse; who may send it is a transition rule",
+        &replacing,
+        &owner,
+    ));
+
     cases.extend(negative_entry_cases(&first, &typical, &second, &point));
     cases.extend(hash_cases());
     cases.extend(state_cases(&state_bytes));
@@ -525,8 +602,6 @@ fn negative_entry_cases(
     let Section::Manifest(section) = &manifest_entry.entry.section else {
         unreachable!()
     };
-    let mut no_sources = section.clone();
-    no_sources.members[0].sources.clear();
     // Zero sources in bytes: the count 0 leaves the source as stray bytes.
     push(
         "a member with no sources",
@@ -534,13 +609,40 @@ fn negative_entry_cases(
         EncodingNonCanonical,
     );
     push(
+        "a source of unknown kind 0x03",
+        patch(&body, sources_at + 4, &[0x03]),
+        EncodingUnknownEnum,
+    );
+    push(
+        "a source of unknown role 0x04",
+        patch(&body, sources_at + 4 + 1, &[0x04]),
+        EncodingUnknownEnum,
+    );
+    let members_count_at = at + 8 + 32 + 4 + 2 + 3;
+    push(
+        "members out of order",
+        patch(&body, members_count_at + 4, &[0xC3; 32]),
+        EncodingNonCanonical,
+    );
+    let member_device = id(0x20);
+    let device_at = body
+        .windows(16)
+        .position(|w| w == member_device.as_bytes())
+        .expect("the member's device");
+    push(
+        "one device under two members",
+        patch(&body, device_at, id(0x10).as_bytes()),
+        EncodingNonCanonical,
+    );
+    push(
         "a member with three sources",
         patch(&body, sources_at, &3u32.to_be_bytes()),
         EncodingLengthExceeded,
     );
-    // The editor's category source without its category id: the parser reads
-    // the next bytes as the id and the encoding shifts; the code is the one
-    // this build gives and is pinned here.
+    // The editor's category source without its category id, the editor last
+    // and without devices: the parser reads the device count and the closure
+    // count as the id and runs out of bytes. A parser that took the field as
+    // absent would accept these bytes.
     let editor = &section.members[1];
     let mut cut = LogEntry {
         section: Section::Manifest(ManifestSection {
@@ -552,15 +654,13 @@ fn negative_entry_cases(
     .encode()
     .expect("a body");
     let editor_bytes = member_bytes_without_category(editor);
-    let members_count_at = at + 8 + 32 + 4 + 2 + 3;
     cut = patch(&cut, members_count_at, &2u32.to_be_bytes());
     let ext_at = cut.len() - 4 - 4;
     cut.splice(ext_at..ext_at, editor_bytes);
-    let code = LogEntry::parse(&cut).expect_err("a source 0x02 without its category");
     push(
-        "a category source (0x02) without category_space_id: a shifted parse",
+        "a category source (0x02) without category_space_id: the id is read from what follows, the body ends first",
         cut,
-        code,
+        EncodingTruncated,
     );
     let mut many = section.clone();
     many.members[0].devices = (0..32u128)
@@ -576,6 +676,11 @@ fn negative_entry_cases(
     };
     let body = entry.encode().expect("32 devices");
     let devices_at = sources_at + 4 + 2;
+    push(
+        "devices out of order",
+        swap(&body, devices_at + 4, 56),
+        EncodingNonCanonical,
+    );
     push(
         "33 devices of one member",
         patch(&body, devices_at, &33u32.to_be_bytes()),
@@ -600,6 +705,11 @@ fn negative_entry_cases(
     let body = entry.encode().expect("512 closures");
     let closed_at = body.len() - 4 - 512 * 65 - 4;
     push(
+        "closures out of order",
+        swap(&body, closed_at + 4, 65),
+        EncodingNonCanonical,
+    );
+    push(
         "513 closures",
         patch(&body, closed_at, &513u32.to_be_bytes()),
         EncodingLengthExceeded,
@@ -611,6 +721,16 @@ fn negative_entry_cases(
     push(
         "a fork proof with hash_a > hash_b",
         reversed,
+        EncodingNonCanonical,
+    );
+    push(
+        "a fork proof with hash_a = hash_b",
+        patch(&body, hash_a_at + 32, &[0x0A; 32]),
+        EncodingNonCanonical,
+    );
+    push(
+        "a fork proof at fork_position 0",
+        patch(&body, hash_a_at - 8, &[0; 8]),
         EncodingNonCanonical,
     );
 
@@ -626,6 +746,11 @@ fn negative_entry_cases(
         "a frontier out of order",
         swap(&body, at + 8 + 32 + 4, 64),
         EncodingNonCanonical,
+    );
+    push(
+        "2 561 frontier heads",
+        patch(&body, at + 8 + 32, &2561u32.to_be_bytes()),
+        EncodingLengthExceeded,
     );
     push(
         "replaces_prefix 0x02",
@@ -821,6 +946,19 @@ fn state_cases(state_bytes: &[u8]) -> Vec<Value> {
             patch(&mixed_bytes, 20, &[0x03]),
             ErrorCode::EncodingUnknownEnum,
         ),
+        // The version-vector stream's heads start after its id, mode and count.
+        bad(
+            6,
+            "version-vector heads out of order",
+            swap(&mixed_bytes, 26 + 21, 64),
+            ErrorCode::EncodingNonCanonical,
+        ),
+        bad(
+            7,
+            "a version-vector head at position 0",
+            patch(&mixed_bytes, 26 + 21 + 24, &[0; 8]),
+            ErrorCode::EncodingNonCanonical,
+        ),
     ]
 }
 
@@ -849,6 +987,11 @@ fn plaintext_cases() -> Vec<Value> {
         )
     };
     let bad = |n: u32, description: &str, schema: &str| {
+        assert_eq!(
+            entry::OperationPlaintext::parse(&bytes(schema)).err(),
+            Some(ErrorCode::EncodingNonCanonical),
+            "{description}"
+        );
         case(
             format!("log-entry-{}", 400 + n),
             "deterministic",
