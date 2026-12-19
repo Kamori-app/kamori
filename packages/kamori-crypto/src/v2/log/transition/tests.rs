@@ -629,6 +629,13 @@ fn fork_pair(
     let ha = entry::entry_hash(&a.encode().unwrap());
     let hb = entry::entry_hash(&b.encode().unwrap());
     let mut entries = Entries::default();
+    // The entry the pair follows, under the hash they name.
+    if position > 1 {
+        let mut anchor = make(0x600);
+        anchor.position = position - 1;
+        anchor.prev_entry_hash = [0x21; 32];
+        entries.by_hash.insert(prev_hash, anchor);
+    }
     entries.by_hash.insert(ha, a);
     entries.by_hash.insert(hb, b);
     let (lo, hi) = if ha < hb { (ha, hb) } else { (hb, ha) };
@@ -1205,4 +1212,23 @@ fn past_the_limit_a_member_closes_its_fork_but_an_owner_reopens_the_device() {
     assert_eq!(check(&w, &c, &pp, &entry_by(&w.o, &pp, &n)), Ok(()));
     let n = closing(false);
     assert_eq!(check(&w, &c, &pp, &entry_by(&w.m2, &pp, &n)), Ok(()));
+}
+
+#[test]
+fn fork_closure_anchor_is_a_known_entry_of_the_chain() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let (a, b, entries) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![fork_closure(r, 2, [0x22; 32], 3, a, b)];
+    let mut c = Ctx::new();
+    c.entries = entries;
+    c.entries.by_hash.remove(&[0x22; 32]);
+    // The entry at position 2 with that hash is not known: the check waits.
+    assert_eq!(
+        check(&w, &c, &p, &entry_by(&w.o, &p, &n)),
+        Err(LogReferenceUnknown)
+    );
 }

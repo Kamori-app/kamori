@@ -482,6 +482,16 @@ fn check_fork_closure(
             return Err(ErrorCode::ForkProofInvalid);
         }
     }
+    // The anchor is an entry of the chain at the closure's position: an
+    // unknown one could never be covered, and would hold every check below
+    // the closure for ever.
+    if closed.position > 0 {
+        match ctx.entries.by_hash(&closed.entry_hash) {
+            Some(anchor) if anchor.chain == closed.chain && anchor.position == closed.position => {}
+            Some(_) => return Err(ErrorCode::ForkProofInvalid),
+            None => return Err(ErrorCode::LogReferenceUnknown),
+        }
+    }
     Ok(())
 }
 

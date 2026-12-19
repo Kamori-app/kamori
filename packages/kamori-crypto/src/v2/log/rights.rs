@@ -176,6 +176,41 @@ pub fn checkpoint_set(
     Ok(places.values().iter().map(|&i| set[i]).collect())
 }
 
+/// A frontier that covers a closure at `c` covers the self-closing manifest
+/// entry right after it too (2a «Закрытие»): it joins the set, so that the
+/// entries naming that manifest are causally closed.
+fn add_self_closing(
+    set: &mut Vec<EntryRef>,
+    frontier: &[EntryRef],
+    manifests: &dyn ManifestHistory,
+    entries: &dyn EntryLookup,
+) -> Result<(), ErrorCode> {
+    for head in frontier {
+        for closed in manifests.closures(&head.chain) {
+            if closed.position != head.position || closed.entry_hash != head.entry_hash {
+                continue;
+            }
+            let Some(next) = entries.at(&head.chain, head.position + 1) else {
+                continue;
+            };
+            if !self_closing(next, closed) {
+                continue;
+            }
+            let r = next.entry_ref(entry::entry_hash(&next.encode()?));
+            let key = place_key(&r.chain, r.position);
+            if set.contains(&r) {
+                continue;
+            }
+            let at = set
+                .iter()
+                .position(|s| place_key(&s.chain, s.position) > key)
+                .unwrap_or(set.len());
+            set.insert(at, r);
+        }
+    }
+    Ok(())
+}
+
 /// The checkpoint `section`, carried by `entry`, after `prev` (2a
 /// «Контрольная точка», «Что проверяет сервер» 10). The manifest is the one
 /// `entry` names; `manifests` holds the manifests up to the checkpoint. The
@@ -225,7 +260,8 @@ pub fn check_checkpoint(
         return Err(ErrorCode::CheckpointStateTooLarge);
     }
     check_frontier(entry, section, prev.map(|p| p.section), manifest, entries)?;
-    let set = checkpoint_set(prev.map_or(&[][..], |p| p.set), &section.frontier, entries)?;
+    let mut set = checkpoint_set(prev.map_or(&[][..], |p| p.set), &section.frontier, entries)?;
+    add_self_closing(&mut set, &section.frontier, manifests, entries)?;
     let named: Vec<&LogEntry> = set
         .iter()
         .map(|r| entries.by_hash(&r.entry_hash))

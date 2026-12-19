@@ -197,10 +197,22 @@ impl World {
         signed
     }
 
+    /// The heads of every chain, a closed one at its closure.
     fn frontier(&self) -> Vec<EntryRef> {
+        let current = self.space.current().map(|(_, m)| m.clone());
         [&self.o, &self.o2, &self.m, &self.r]
             .iter()
-            .map(|s| self.log.head(&chain(s)))
+            .map(|s| {
+                let c = chain(s);
+                match current.as_ref().and_then(|m| m.closure(&c)) {
+                    Some(closed) => EntryRef {
+                        chain: c,
+                        position: closed.position,
+                        entry_hash: closed.entry_hash,
+                    },
+                    None => self.log.head(&c),
+                }
+            })
             .collect()
     }
 
@@ -352,7 +364,7 @@ fn check_2_other_space() {
     let mut entry = w.op(Who::M).entry;
     entry.space_id = Uuid::from_u128(2);
     let signed = resign(&w.m, &entry);
-    assert_eq!(w.send(&signed), Err(LogChainMismatch));
+    assert_eq!(w.send(&signed), Err(OuterFieldMismatch));
 }
 
 // 3. The current manifest.
@@ -868,4 +880,180 @@ fn state_size_follows_a_fork_closure_below_the_head() {
     );
     // The entry past the closure is not in the next checkpoint's state.
     assert_eq!(w.space.state.total(), 8 + 16 + 1 + 4 + 96 + 1);
+}
+
+/// A fork closure of `m`'s segment 1 at `position` after `anchor`, with
+/// `pair` the two entries at the next position; `m` leaves the space.
+fn fork_closing(w: &mut World, position: u64, anchor: [u8; 32], pair: [&Signed; 2]) -> Signed {
+    let (x, y) = (pair[0].entry_ref.entry_hash, pair[1].entry_ref.entry_hash);
+    let (hash_a, hash_b) = if x < y { (x, y) } else { (y, x) };
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position,
+        entry_hash: anchor,
+        fork: Some(ForkProof {
+            fork_position: position + 1,
+            hash_a,
+            hash_b,
+        }),
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    w.sign(Who::O, draft)
+}
+
+/// An entry of `m` at the position after `after`, which the server never saw.
+fn unseen(w: &World, after: Option<&EntryRef>, op: u128, stream: Uuid) -> Signed {
+    let mut log = w.log.clone();
+    if let Some(after) = after {
+        log.advance(after);
+    }
+    let mut draft = Draft::ordinary(w.mh, stream, vec![]);
+    draft.op_id = Some(Uuid::from_u128(op));
+    log.sign(&w.m, 1, draft)
+}
+
+#[test]
+fn fork_closure_anchor_is_in_the_servers_log() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    // An entry at position 2 the server never took, and a fork after it.
+    let anchor = unseen(&w, Some(&first.entry_ref), 0x710, OTHER);
+    let a = unseen(&w, Some(&anchor.entry_ref), 0x711, STREAM);
+    let b = unseen(&w, Some(&anchor.entry_ref), 0x712, OTHER);
+    let closing = fork_closing(&mut w, 2, anchor.entry_ref.entry_hash, [&a, &b]);
+    assert_eq!(
+        w.send_with(&[&closing], &[&anchor, &a, &b], &|_| Some(64)),
+        vec![Err(ForkProofInvalid)]
+    );
+}
+
+#[test]
+fn a_fork_closure_that_would_overfill_the_state_is_refused() {
+    // Two roots and a merge of both by `m`, then another root: two branches.
+    let mut w = world_with(8 + 16 + 1 + 4 + 96 * 2 + 1);
+    let op = |w: &mut World, who: Who, id: u128, parents: Vec<OpRef>| {
+        let mut draft = Draft::ordinary(w.mh, STREAM, parents);
+        draft.op_id = Some(Uuid::from_u128(id));
+        let signed = w.sign(who, draft);
+        assert_eq!(w.send(&signed), Ok(signed.entry_ref));
+        signed
+    };
+    let ref_of = |w: &World, id: u128| OpRef {
+        device_id: w.o.device_id(),
+        op_id: Uuid::from_u128(id),
+    };
+    op(&mut w, Who::O, 0x720, vec![]);
+    op(&mut w, Who::O, 0x721, vec![]);
+    let parents = {
+        let mut p = vec![ref_of(&w, 0x720), ref_of(&w, 0x721)];
+        p.sort_by_key(|r| (r.device_id, r.op_id));
+        p
+    };
+    let merge = op(&mut w, Who::M, 0x722, parents);
+    op(&mut w, Who::O, 0x723, vec![]);
+    // Without the merge, three branches.
+    let rival = {
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x724));
+        LogBuilder::new(SPACE, 1).sign(&w.m, 1, draft)
+    };
+    let genesis = entry::chain_genesis(&SPACE, 1, &chain(&w.m));
+    let closing = fork_closing(&mut w, 0, genesis, [&merge, &rival]);
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Err(SpaceStateFull)]
+    );
+}
+
+#[test]
+fn a_manifest_names_the_current_checkpoint() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next.clone()));
+    let without = w.sign(Who::O, draft);
+    assert_eq!(w.send(&without), Err(ManifestStale));
+    let mut draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let named = w.sign(Who::O, draft);
+    assert_eq!(w.send(&named), Ok(named.entry_ref));
+}
+
+#[test]
+fn a_fork_closure_is_not_below_a_manifest_entry() {
+    let mut w = world();
+    // `o2` signs manifest 2 at position 1 of its chain.
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let second = w.sign(Who::O2, draft);
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    w.mh = second.entry_ref.entry_hash;
+    let rival = {
+        let mut log = LogBuilder::new(SPACE, 1);
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x730));
+        log.sign(&w.o2, 1, draft)
+    };
+    let (x, y) = (second.entry_ref.entry_hash, rival.entry_ref.entry_hash);
+    let (hash_a, hash_b) = if x < y { (x, y) } else { (y, x) };
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 3;
+    next.prev_manifest_hash = w.mh;
+    next.members[0]
+        .devices
+        .retain(|d| d.device_id != w.o2.device_id());
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.o2),
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, &chain(&w.o2)),
+        fork: Some(ForkProof {
+            fork_position: 1,
+            hash_a,
+            hash_b,
+        }),
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::O, draft);
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Err(CutBelowHistory)]
+    );
+}
+
+#[test]
+fn a_self_closing_entry_is_covered_with_its_segment() {
+    let mut w = world();
+    let last = w.write(Who::M);
+    // The editor closes its own device's segment.
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: last.entry_ref.position,
+        entry_hash: last.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::M, draft);
+    assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+    w.mh = closing.entry_ref.entry_hash;
+    w.write(Who::O);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    assert_eq!(
+        w.send_batch(&[&point, &close]),
+        vec![Ok(point.entry_ref), Ok(close.entry_ref)]
+    );
 }

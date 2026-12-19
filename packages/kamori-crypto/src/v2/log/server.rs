@@ -46,6 +46,7 @@ struct Mark {
     entries: usize,
     chains: Vec<ChainState>,
     checkpoints: usize,
+    history: Vec<(ChainId, u64)>,
 }
 
 /// One space of one generation on the server.
@@ -67,6 +68,14 @@ pub struct ServerSpace {
     checkpoint_index: Keys,
     state: StateSize,
     closed: bool,
+    /// Every closure an accepted manifest wrote, by chain, each once.
+    closure_index: Keys,
+    closure_lists: Vec<Vec<Closed>>,
+    /// The highest position of each chain in the linear history of
+    /// manifests and checkpoints: the entries themselves, their closures and
+    /// frontiers (invariant 5, second condition).
+    history_index: Keys,
+    history: Vec<(ChainId, u64)>,
 }
 
 impl EntryLookup for ServerSpace {
@@ -87,11 +96,27 @@ impl ManifestHistory for ServerSpace {
             .map(|i| &self.manifests[i].1)
     }
     fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
-        self.manifests
-            .iter()
-            .flat_map(|(_, m)| &m.closed_chains)
-            .filter(|c| c.chain == *chain)
-            .collect()
+        self.closure_index
+            .get(&chain_key(chain))
+            .map(|i| self.closure_lists[i].iter().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// The accepted closures and those a manifest under check adds.
+struct WithClosures<'a> {
+    space: &'a ServerSpace,
+    added: &'a [&'a Closed],
+}
+
+impl ManifestHistory for WithClosures<'_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.space.manifest(manifest_hash)
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        let mut all = self.space.closures(chain);
+        all.extend(self.added.iter().copied().filter(|c| c.chain == *chain));
+        all
     }
 }
 
@@ -146,6 +171,10 @@ impl ServerSpace {
             checkpoint_index: Keys::default(),
             state: StateSize::default(),
             closed: false,
+            closure_index: Keys::default(),
+            closure_lists: Vec::new(),
+            history_index: Keys::default(),
+            history: Vec::new(),
         }
     }
 
@@ -265,8 +294,10 @@ impl ServerSpace {
         }
         let entry_ref = entry.entry_ref(hash);
         // 2. This space, an open generation, the current key epoch.
+        // The request's route names the space: an entry of another one does
+        // not fit it, and rereading a head would not help.
         if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
-            return Err(ErrorCode::LogChainMismatch);
+            return Err(ErrorCode::OuterFieldMismatch);
         }
         if self.closed {
             return Err(ErrorCode::LogAfterCut);
@@ -362,6 +393,7 @@ impl ServerSpace {
         entry::server_accepts_kind(entry.content_kind)?;
         // 9 and 10.
         let mut set = None;
+        let mut rebuilt = None;
         match &entry.section {
             Section::Ordinary(section) => match ciphertexts(&section.ciphertext_sha256) {
                 None => return Err(ErrorCode::LogReferenceUnknown),
@@ -371,7 +403,13 @@ impl ServerSpace {
                 Some(_) => {}
             },
             Section::Manifest(next) => {
-                self.check_manifest(&entry, next, evidence, certificates)?;
+                // In the cloud a manifest names the current checkpoint.
+                if self.current().is_some()
+                    && entry.checkpoint_ref != self.checkpoints.last().map(|c| c.entry_hash)
+                {
+                    return Err(ErrorCode::ManifestStale);
+                }
+                rebuilt = self.check_manifest(&entry, next, evidence, certificates)?;
             }
             Section::Checkpoint(section) => {
                 if section.state_len > self.state_limit {
@@ -403,41 +441,88 @@ impl ServerSpace {
             self.state.add_within(entry_ref, &entry, self.state_limit)?;
         }
         self.commit(entry_ref, entry, op, checkpoint_seq, before, set);
+        if let Some(state) = rebuilt {
+            self.state = state;
+        }
         Ok(entry_ref)
     }
 
     /// Check 10 for a manifest: `seq 1`, or the transition from the current
     /// one. A fork closure proves with entries the server has or the request
-    /// carries as evidence; without them it is `fork_proof_invalid`.
+    /// carries as evidence; without them it is `fork_proof_invalid`. A new
+    /// fork closure below the head takes entries out of the next
+    /// checkpoint's state: the size counted again comes back, and a manifest
+    /// after which it would pass the limit is refused (`space_state_full`).
     fn check_manifest(
         &self,
         entry: &LogEntry,
         next: &ManifestSection,
         evidence: &[(&[u8], &[u8])],
         certificates: &dyn CertificateLookup,
-    ) -> Result<(), ErrorCode> {
+    ) -> Result<Option<StateSize>, ErrorCode> {
+        let current = self.current().map(|(_, m)| m);
+        let added: Vec<&Closed> = next
+            .closed_chains
+            .iter()
+            .filter(|c| current.is_none_or(|m| m.closure(&c.chain) != Some(*c)))
+            .collect();
+        // Only the evidence a new fork closure names, each verified once.
+        let named = |hash: &[u8; 32]| {
+            added.iter().any(|c| {
+                c.fork
+                    .as_ref()
+                    .is_some_and(|p| p.hash_a == *hash || p.hash_b == *hash)
+            })
+        };
         let mut proofs = Vec::new();
         for (body, signature) in evidence {
+            let hash = entry::entry_hash(body);
+            if !named(&hash) || self.by_hash.get(&hash).is_some() {
+                continue;
+            }
             let parsed = LogEntry::parse(body).map_err(|_| ErrorCode::ForkProofInvalid)?;
             let certificate = certificates
                 .certificate(&parsed.device_certificate_hash)
                 .ok_or(ErrorCode::ForkProofInvalid)?;
             let e = entry::verify_entry(&certificate.sig_public_key, body, signature)
                 .map_err(|_| ErrorCode::ForkProofInvalid)?;
-            proofs.push((e.entry_ref(entry::entry_hash(body)), e));
+            proofs.push((e.entry_ref(hash), e));
+        }
+        for closed in &added {
+            let Some(proof) = &closed.fork else { continue };
+            // The anchor is in this log, not only in the evidence.
+            if closed.position > 0
+                && !self
+                    .by_hash(&closed.entry_hash)
+                    .is_some_and(|a| a.chain == closed.chain && a.position == closed.position)
+            {
+                return Err(ErrorCode::ForkProofInvalid);
+            }
+            for hash in [&proof.hash_a, &proof.hash_b] {
+                if self.by_hash(hash).is_none()
+                    && !proofs.iter().any(|(r, _)| r.entry_hash == *hash)
+                {
+                    return Err(ErrorCode::ForkProofInvalid);
+                }
+            }
         }
         let lookup = WithEvidence {
             space: self,
             evidence: &proofs,
         };
         let heads: Vec<EntryRef> = self.chains.iter().map(|c| c.head).collect();
-        let history = self.history_positions();
-        let seen = self.seen_by(&entry.chain);
-        let frontier = self
+        // What the signer saw binds only a new plain closure.
+        let seen = if added.iter().any(|c| c.fork.is_none()) {
+            self.seen_by(&entry.chain)
+        } else {
+            Vec::new()
+        };
+        let frontiers: Vec<&[EntryRef]> = self
             .checkpoints
             .last()
-            .map(|c| c.section.frontier.as_slice());
-        let frontiers: Vec<&[EntryRef]> = frontier.into_iter().collect();
+            .map(|c| c.section.frontier.as_slice())
+            .into_iter()
+            .collect();
         let ctx = TransitionContext {
             profile: Profile::Cloud,
             space_id: self.space_id,
@@ -445,57 +530,52 @@ impl ServerSpace {
             certificates,
             entries: &lookup,
             accepted_frontiers: &frontiers,
-            history_positions: &history,
+            history_positions: &self.history,
             signer_seen: &seen,
             server_heads: Some(&heads),
         };
-        let Some((_, current)) = self.current() else {
-            return transition::check_genesis_manifest(
+        let Some(current) = current else {
+            transition::check_genesis_manifest(
                 entry,
                 next,
                 &self.anchor,
                 self.previous_generation_last.as_ref(),
                 &ctx,
-            );
+            )?;
+            return Ok(None);
         };
-        for closed in &next.closed_chains {
-            let Some(proof) = &closed.fork else { continue };
-            if current.closure(&closed.chain) == Some(closed) {
-                continue;
-            }
-            for hash in [&proof.hash_a, &proof.hash_b] {
-                if lookup.by_hash(hash).is_none() {
-                    return Err(ErrorCode::ForkProofInvalid);
-                }
+        transition::check_transition(current, entry, next, &ctx)?;
+        if !added.iter().any(|c| c.fork.is_some()) {
+            return Ok(None);
+        }
+        let with = WithClosures {
+            space: self,
+            added: &added,
+        };
+        let mut state = StateSize::default();
+        for (entry_ref, e) in &self.entries {
+            if matches!(e.section, Section::Ordinary(_))
+                && rights::check_entry_rights(e, &with, self).is_ok()
+            {
+                state.add(*entry_ref, e);
             }
         }
-        transition::check_transition(current, entry, next, &ctx)
+        if state.total() > self.state_limit {
+            return Err(ErrorCode::SpaceStateFull);
+        }
+        Ok(Some(state))
     }
 
-    /// The highest position of each chain that an accepted manifest closes
-    /// at or an accepted checkpoint's frontier names (invariant 5).
-    fn history_positions(&self) -> Vec<(ChainId, u64)> {
-        let mut index = Keys::default();
-        let mut positions: Vec<(ChainId, u64)> = Vec::new();
-        let named = self
-            .manifests
-            .iter()
-            .flat_map(|(_, m)| m.closed_chains.iter().map(|c| (c.chain, c.position)))
-            .chain(
-                self.checkpoints
-                    .iter()
-                    .flat_map(|c| c.section.frontier.iter().map(|h| (h.chain, h.position))),
-            );
-        for (chain, position) in named {
-            match index.get(&chain_key(&chain)) {
-                Some(i) => positions[i].1 = positions[i].1.max(position),
-                None => {
-                    index.insert(chain_key(&chain), positions.len());
-                    positions.push((chain, position));
-                }
+    /// The highest position of `chain` in the history is at least `position`.
+    fn note_history(&mut self, chain: ChainId, position: u64) {
+        match self.history_index.get(&chain_key(&chain)) {
+            Some(i) => self.history[i].1 = self.history[i].1.max(position),
+            None => {
+                self.history_index
+                    .insert(chain_key(&chain), self.history.len());
+                self.history.push((chain, position));
             }
         }
-        positions
     }
 
     /// The highest position of each chain that the entries of `signer` name
@@ -531,8 +611,17 @@ impl ServerSpace {
             .checkpoint_index
             .get(point)
             .ok_or(ErrorCode::CheckpointMismatch)?;
+        let current = self.current().map(|(_, m)| m);
         for named in &self.checkpoints[i].section.frontier {
             if named.chain == *own {
+                continue;
+            }
+            // A closed chain: at its closure; what stands past it does not
+            // count.
+            if let Some(closed) = current.and_then(|m| m.closure(&named.chain)) {
+                if named.position != closed.position || named.entry_hash != closed.entry_hash {
+                    return Err(ErrorCode::CheckpointMismatch);
+                }
                 continue;
             }
             let at_head = match self.head(&named.chain) {
@@ -574,20 +663,28 @@ impl ServerSpace {
         }
         match &entry.section {
             Section::Manifest(m) => {
-                let new_fork = m.closed_chains.iter().any(|closed| {
-                    closed.fork.is_some()
-                        && self
-                            .current()
-                            .is_none_or(|(_, prev)| prev.closure(&closed.chain) != Some(closed))
-                });
                 self.manifest_index
                     .insert(entry_ref.entry_hash.to_vec(), self.manifests.len());
                 self.manifests.push((entry_ref.entry_hash, m.clone()));
-                if new_fork {
-                    self.rebuild_state();
+                for closed in &m.closed_chains {
+                    let key = chain_key(&closed.chain);
+                    match self.closure_index.get(&key) {
+                        Some(i) if self.closure_lists[i].contains(closed) => {}
+                        Some(i) => self.closure_lists[i].push(*closed),
+                        None => {
+                            self.closure_index.insert(key, self.closure_lists.len());
+                            self.closure_lists.push(vec![*closed]);
+                        }
+                    }
+                    self.note_history(closed.chain, closed.position);
                 }
+                self.note_history(entry_ref.chain, entry_ref.position);
             }
             Section::Checkpoint(c) => {
+                for head in &c.frontier {
+                    self.note_history(head.chain, head.position);
+                }
+                self.note_history(entry_ref.chain, entry_ref.position);
                 self.checkpoint_index
                     .insert(entry_ref.entry_hash.to_vec(), self.checkpoints.len());
                 self.checkpoints.push(Accepted {
@@ -602,28 +699,12 @@ impl ServerSpace {
         self.entries.push((entry_ref, entry));
     }
 
-    /// The state size again from the admissible ordinary entries: a fork
-    /// closure below the head takes entries out of the next checkpoint's
-    /// state, and taking one out can make the state longer (its parents
-    /// become branches), so the size is counted again, not lowered. Fork
-    /// closures are few: one per forked segment.
-    fn rebuild_state(&mut self) {
-        let mut state = StateSize::default();
-        for (entry_ref, entry) in &self.entries {
-            if matches!(entry.section, Section::Ordinary(_))
-                && rights::check_entry_rights(entry, self, self).is_ok()
-            {
-                state.add(*entry_ref, entry);
-            }
-        }
-        self.state = state;
-    }
-
     fn mark(&self) -> Mark {
         Mark {
             entries: self.entries.len(),
             chains: self.chains.clone(),
             checkpoints: self.checkpoints.len(),
+            history: self.history.clone(),
         }
     }
 
@@ -651,6 +732,11 @@ impl ServerSpace {
             }
         }
         self.chains = mark.chains;
+        self.history_index = Keys::default();
+        for (i, (chain, _)) in mark.history.iter().enumerate() {
+            self.history_index.insert(chain_key(chain), i);
+        }
+        self.history = mark.history;
         while self.checkpoints.len() > mark.checkpoints {
             if let Some(c) = self.checkpoints.pop() {
                 self.checkpoint_index.remove(&c.entry_hash);
