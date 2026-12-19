@@ -460,13 +460,46 @@ jobs:
           KAMORI_RUST_CONFIGURATION: release
         run: flutter build ios --simulator --debug --target=integration_test/crypto_vectors_test.dart --dart-define=KAMORI_USE_MOCK_RUST=false
       - name: Run the vectors through FRB
-        timeout-minutes: 15
+        timeout-minutes: 30
         # The simulator runs only Flutter's debug mode; KAMORI_RUST_CONFIGURATION
         # makes cargokit build the Rust library in its release profile anyway
         # (rust_builder/cargokit/build_pod.sh).
+        #
+        # On a slow runner `simctl launch` can return after the app has already
+        # printed its VM service address, and `flutter test` then waits for it
+        # forever ("Waiting for VM Service port"). A run, its incremental
+        # rebuild included, takes 2-4 minutes, so each attempt gets 9 and a hung
+        # one is retried, at most three times. A test that fails is not retried:
+        # only an attempt that timed out is. Each attempt runs in its own process
+        # group, and a hung one is stopped whole, its log stream included.
         env:
           KAMORI_RUST_CONFIGURATION: release
-        run: flutter test integration_test/crypto_vectors_test.dart -d "${{ steps.simulator.outputs.udid }}" --dart-define=KAMORI_USE_MOCK_RUST=false --verbose
+          UDID: ${{ steps.simulator.outputs.udid }}
+        # Without -e: a timed-out attempt must reach the retry.
+        shell: bash --noprofile --norc {0}
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            echo "::group::Attempt $attempt"
+            perl -e '
+              my $seconds = shift;
+              my $pid = fork // die "fork: $!";
+              if (!$pid) { setpgrp(0, 0); exec @ARGV or die "exec: $!" }
+              $SIG{ALRM} = sub { kill "TERM", -$pid; sleep 5; kill "KILL", -$pid; exit 142 };
+              alarm $seconds;
+              waitpid($pid, 0);
+              exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);
+            ' 540 flutter test integration_test/crypto_vectors_test.dart -d "$UDID" --dart-define=KAMORI_USE_MOCK_RUST=false --verbose
+            status=$?
+            echo "::endgroup::"
+            if [[ $status -ne 142 ]]; then
+              exit $status
+            fi
+            echo "::warning::Attempt $attempt timed out waiting for the app; retrying."
+            xcrun simctl terminate "$UDID" app.kamori.mobile || true
+          done
+          echo "::error::Every attempt timed out."
+          exit 1
       - name: Show the simulator's log of the test app
         if: failure() || cancelled()
         run: |
