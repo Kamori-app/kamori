@@ -273,6 +273,9 @@ impl SpaceView {
                 Status::Invalid(ErrorCode::LogAuthorNotPermitted)
             }
             Some(c) => match entry::verify_entry(&c.sig_public_key, body, signature) {
+                Ok(_) if entry.ext != Tlv::default() => {
+                    Status::Invalid(ErrorCode::EncodingNonCanonical)
+                }
                 Ok(_) => Status::Verified,
                 Err(code) => Status::Invalid(code),
             },
@@ -545,8 +548,14 @@ impl SpaceView {
     fn settle(&self, ix: &Index, allowed: Option<&Keys>) -> Pass {
         let mut closing: Vec<usize> = Vec::new();
         let mut pass = self.walk(ix, &closing, allowed);
-        // A few rounds at most; the check after the walk takes what is left.
-        for _ in 0..4 {
+        // Each round changes the set of manifests, so there are at most as
+        // many rounds as manifests; the check after the walk takes the rest.
+        let rounds = self
+            .items
+            .iter()
+            .filter(|i| i.entry.content_kind == entry::KIND_MANIFEST)
+            .count();
+        for _ in 0..rounds {
             if pass.manifests == closing {
                 break;
             }
@@ -692,10 +701,18 @@ impl SpaceView {
         // A fork is gone when a closure below it cuts both entries; the one
         // that did not hold the place is cut as well. Otherwise: a fork.
         for &i in &ix.forks {
-            if self
-                .cut_of(&manifests, closing, &self.items[i].entry_ref)
-                .is_some()
-            {
+            let r = &self.items[i].entry_ref;
+            // Both are cut, the one at the place too: a self-closing manifest
+            // past the closure is admitted, and with another entry there it
+            // is a fork.
+            let holder = ix.places.get(&place_key(&r.chain, r.position));
+            let holder_cut = holder.is_some_and(|h| {
+                matches!(
+                    out[h],
+                    EntryOutcome::Rejected(_) | EntryOutcome::ReturnedToQueue
+                )
+            });
+            if holder_cut && self.cut_of(&manifests, closing, r).is_some() {
                 out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
             } else {
                 integrity.get_or_insert(ErrorCode::LogFork);

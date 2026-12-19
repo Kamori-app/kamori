@@ -559,3 +559,35 @@ fn signatures_pushed_out_leave_the_entry_waiting() {
     give(&mut v, &w, &op);
     assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
 }
+
+#[test]
+fn two_self_closing_manifests_at_one_place_are_a_fork() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let Section::Manifest(mut next) = w.genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![crate::v2::log::manifest::Closed {
+        chain: first.entry_ref.chain,
+        position: 1,
+        entry_hash: first.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let mut a = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next.clone()));
+    a.op_id = Some(Uuid::from_u128(0xA00));
+    let mut b = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next));
+    b.op_id = Some(Uuid::from_u128(0xB00));
+    let a = w.log.sign(&w.m, 1, a);
+    let b = w.log.sign(&w.m, 1, b);
+    for order in [[&a, &b], [&b, &a]] {
+        let mut v = view();
+        for s in [&w.genesis.clone(), &first, order[0], order[1]] {
+            give(&mut v, &w, s);
+        }
+        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+    }
+}

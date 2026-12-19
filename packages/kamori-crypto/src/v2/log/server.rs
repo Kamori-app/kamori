@@ -486,6 +486,10 @@ impl ServerSpace {
                 .ok_or(ErrorCode::ForkProofInvalid)?;
             let e = entry::verify_entry(&certificate.sig_public_key, body, signature)
                 .map_err(|_| ErrorCode::ForkProofInvalid)?;
+            // The same check as for the log's own entries: an empty `ext`.
+            if e.ext != Tlv::default() {
+                return Err(ErrorCode::ForkProofInvalid);
+            }
             proofs.push((e.entry_ref(hash), e));
         }
         for closed in &added {
