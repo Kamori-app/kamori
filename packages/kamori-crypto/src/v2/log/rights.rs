@@ -320,7 +320,7 @@ fn check_causal_closure(
         manifests
             .closures(&e.chain)
             .iter()
-            .any(|c| c.position < e.position)
+            .any(|c| c.position < e.position && !self_closing(e, c))
     };
     let refers = |hash: &[u8; 32]| match in_set.get(hash) {
         Some(_) => Ok(()),
@@ -341,12 +341,16 @@ fn check_causal_closure(
             match in_set.get(&head.entry_hash) {
                 Some(i) if set[i] == *head => {}
                 Some(_) => return Err(ErrorCode::LogReferenceUnknown),
-                // Past a closure by its place, whether it came or not.
-                None if manifests
-                    .closures(&head.chain)
-                    .iter()
-                    .any(|c| c.position < head.position) => {}
-                None => refers(&head.entry_hash)?,
+                // Past a closure: by the entry when it came (a self-closing
+                // manifest is not past its own closure), else by its place.
+                None => match entries.by_hash(&head.entry_hash) {
+                    Some(_) => refers(&head.entry_hash)?,
+                    None if manifests
+                        .closures(&head.chain)
+                        .iter()
+                        .any(|c| c.position < head.position) => {}
+                    None => refers(&head.entry_hash)?,
+                },
             }
         }
     }

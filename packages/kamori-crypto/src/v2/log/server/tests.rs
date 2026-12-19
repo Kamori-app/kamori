@@ -1057,3 +1057,51 @@ fn a_self_closing_entry_is_covered_with_its_segment() {
         vec![Ok(point.entry_ref), Ok(close.entry_ref)]
     );
 }
+
+#[test]
+fn a_frontier_below_a_self_closure_leaves_the_closing_manifest_out_of_the_set() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    let last = w.write(Who::M);
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: last.entry_ref.position,
+        entry_hash: last.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::M, draft);
+    assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+    w.mh = closing.entry_ref.entry_hash;
+    w.write(Who::O);
+    let mut frontier = w.frontier();
+    for f in frontier.iter_mut() {
+        if f.chain == chain(&w.m) {
+            *f = first.entry_ref;
+        }
+    }
+    let set = rights::checkpoint_set(&[], &frontier, &w.space).unwrap();
+    let admitted: Vec<(EntryRef, &LogEntry)> = set
+        .iter()
+        .map(|r| (*r, w.space.by_hash(&r.entry_hash).unwrap()))
+        .filter(|(_, e)| {
+            e.content_kind < 0x80 && rights::check_entry_rights(e, &w.space, &w.space).is_ok()
+        })
+        .collect();
+    let state = compute_state(&admitted).encode().unwrap();
+    let section = CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier,
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: kdf::sha256(&state),
+    };
+    let draft = Draft::control(entry::KIND_CHECKPOINT, w.mh, Section::Checkpoint(section));
+    let point = w.sign(Who::O, draft);
+    assert_eq!(w.send(&point), Err(CheckpointNotClosed));
+}
