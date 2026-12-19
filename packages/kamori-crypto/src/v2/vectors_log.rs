@@ -183,6 +183,23 @@ impl EntryLookup for Known {
     }
 }
 
+impl rights::ManifestHistory for Known {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.entries
+            .iter()
+            .find(|(r, _)| r.entry_hash == *manifest_hash)
+            .and_then(|(_, e)| manifest_of(e).ok())
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.entries
+            .iter()
+            .filter_map(|(_, e)| manifest_of(e).ok())
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.chain == *chain)
+            .collect()
+    }
+}
+
 impl CertificateLookup for Known {
     fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
         self.certificates
@@ -300,26 +317,34 @@ fn state_case(input: &Input<'_>) -> Result<Vec<(&'static str, Value)>, ErrorCode
     ])
 }
 
-/// `check_checkpoint` of the checkpoint entry `entry` under the manifest
-/// entry `manifest`, after the checkpoint entry `prev` when present. Each
-/// set is the one `checkpoint_set` gives over the listed entries.
+/// `check_checkpoint` of the checkpoint entry `entry`, after the checkpoint
+/// entry `prev` when present (whose set is the one `checkpoint_set` gives
+/// over its frontier). The manifests are the manifest entries listed.
 fn checkpoint_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
-    let (_, m) = entry_input(input, "manifest")?;
     let (_, e) = entry_input(input, "entry")?;
     let known = known(input)?;
     let prev = match input.0.get("prev") {
         None => None,
-        Some(_) => Some(entry_input(input, "prev")?.1),
+        Some(_) => Some(entry_input(input, "prev")?),
     };
-    let prev = prev.as_ref().map(checkpoint_of).transpose()?;
-    let prev_set = prev.map_or_else(Vec::new, |p| {
-        rights::checkpoint_set(&[], &p.frontier, &known)
-    });
-    let section = checkpoint_of(&e)?;
-    let set = rights::checkpoint_set(&prev_set, &section.frontier, &known);
+    let prev_set = match &prev {
+        None => Vec::new(),
+        Some((_, p)) => match rights::checkpoint_set(&[], &checkpoint_of(p)?.frontier, &known) {
+            Ok(set) => set,
+            Err(code) => return Ok(Err(code)),
+        },
+    };
+    let prev = match &prev {
+        None => None,
+        Some((r, p)) => Some(rights::PrevCheckpoint {
+            entry_hash: r.entry_hash,
+            section: checkpoint_of(p)?,
+            set: &prev_set,
+        }),
+    };
     Ok(
-        rights::check_checkpoint(&e, section, prev, manifest_of(&m)?, &set, &known)
-            .map(|()| vec![("set_len", Value::from(set.len() as u64))]),
+        rights::check_checkpoint(&e, checkpoint_of(&e)?, prev, &known, &known)
+            .map(|set| vec![("set_len", Value::from(set.len() as u64))]),
     )
 }
 

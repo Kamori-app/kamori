@@ -36,10 +36,11 @@ impl ManifestHistory for Store {
     fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
         self.manifests.get(manifest_hash)
     }
-    fn closures(&self) -> Vec<&Closed> {
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
         self.manifests
             .values()
             .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.chain == *chain)
             .collect()
     }
 }
@@ -150,6 +151,7 @@ impl World {
 
     fn append(&mut self, who: Who, draft: Draft) -> Signed {
         let signer = match who {
+            Who::O => &self.o,
             Who::M => &self.m,
             Who::R => &self.r,
         };
@@ -165,6 +167,7 @@ impl World {
 
 #[derive(Clone, Copy)]
 enum Who {
+    O,
     M,
     R,
 }
@@ -306,6 +309,20 @@ fn rights_rule_3_other_hash_at_the_closure_is_a_fork() {
 }
 
 #[test]
+fn rights_rule_3_below_a_closure_waits_for_its_anchor() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    // The closure names position 3, which nobody has delivered.
+    close_m_at(&mut w, 3, [0x99; 32]);
+    assert_eq!(w.rights(&first.entry), Err(LogReferenceUnknown));
+    // Delivered, the prefix applies.
+    w.write(Who::M);
+    let third = w.write(Who::M);
+    close_m_at(&mut w, 3, third.entry_ref.entry_hash);
+    assert_eq!(w.rights(&first.entry), Ok(()));
+}
+
+#[test]
 fn after_cut_is_log_after_cut() {
     let mut w = world();
     let first = w.write(Who::M);
@@ -341,6 +358,30 @@ fn self_closing_manifest_allowed() {
     assert_eq!(w.rights(&after.entry), Err(LogAfterCut));
 }
 
+#[test]
+fn self_closing_manifest_names_the_entry_before_it() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    // The closure names another hash at position 1 than the entry the
+    // manifest follows: a fork, not a self-closure.
+    let mut own = w.store.manifests[&w.mh()].clone();
+    own.manifest_seq = 2;
+    own.prev_manifest_hash = w.mh();
+    own.members[1].devices.clear();
+    own.closed_chains = vec![Closed {
+        chain: first.entry.chain,
+        position: 1,
+        entry_hash: [0x77; 32],
+        fork: None,
+    }];
+    let closing = w.append(
+        Who::M,
+        Draft::control(entry::KIND_MANIFEST, w.mh(), Section::Manifest(own.clone())),
+    );
+    w.store.manifests.insert(closing.entry_ref.entry_hash, own);
+    assert_eq!(w.rights(&closing.entry), Err(LogAfterCut));
+}
+
 // The checkpoint.
 
 struct Point {
@@ -349,48 +390,49 @@ struct Point {
     set: Vec<EntryRef>,
 }
 
-/// `m` writes two entries; `o` signs the checkpoint of seq 1 at position 2.
-fn point(w: &mut World) -> Point {
-    w.write(Who::M);
-    w.write(Who::M);
-    let frontier = vec![
-        w.log.head(&w.manifest.entry.chain),
-        w.log.head(&ChainId {
-            device_id: w.o2.device_id(),
-            chain_segment: 1,
-        }),
-        w.log.head(&ChainId {
-            device_id: w.m.device_id(),
-            chain_segment: 1,
-        }),
-        w.log.head(&ChainId {
-            device_id: w.r.device_id(),
-            chain_segment: 1,
-        }),
-    ];
-    let set = checkpoint_set(&[], &frontier, &w.store);
+fn frontier_of(w: &World) -> Vec<EntryRef> {
+    [&w.o, &w.o2, &w.m, &w.r]
+        .iter()
+        .map(|s| {
+            w.log.head(&ChainId {
+                device_id: s.device_id(),
+                chain_segment: 1,
+            })
+        })
+        .collect()
+}
+
+/// The state bytes over the admissible ordinary entries of `set`.
+fn state_over(w: &World, set: &[EntryRef]) -> Vec<u8> {
     let resolved: Vec<(EntryRef, &LogEntry)> = set
         .iter()
-        .map(|r| (*r, w.store.at(&r.chain, r.position).unwrap()))
+        .map(|r| (*r, w.store.by_hash(&r.entry_hash).unwrap()))
+        .filter(|(_, e)| e.content_kind < 0x80 && w.rights(e).is_ok())
         .collect();
-    let state = compute_state(&resolved).encode().unwrap();
+    compute_state(&resolved).encode().unwrap()
+}
+
+/// The checkpoint of `seq` after `prev` over the current heads, signed by
+/// `o` at its next position (the chain does not advance).
+fn sign_point(w: &mut World, seq: u64, prev: Option<([u8; 32], &[EntryRef])>) -> Point {
+    let frontier = frontier_of(w);
+    let set = checkpoint_set(prev.map_or(&[][..], |p| p.1), &frontier, &w.store).unwrap();
+    let state = state_over(w, &set);
     let section = CheckpointSection {
-        checkpoint_seq: 1,
-        prev_checkpoint_hash: checkpoint::checkpoint_genesis(&SPACE, 1),
+        checkpoint_seq: seq,
+        prev_checkpoint_hash: prev.map_or(checkpoint::checkpoint_genesis(&SPACE, 1), |p| p.0),
         frontier,
         replaces_prefix: REPLACES_PREFIX_NONE,
         state_len: state.len() as u64,
         state_sha256: kdf::sha256(&state),
     };
-    let signed = w.log.sign(
-        &w.o,
-        1,
-        Draft::control(
-            entry::KIND_CHECKPOINT,
-            w.mh(),
-            Section::Checkpoint(section.clone()),
-        ),
+    let mut draft = Draft::control(
+        entry::KIND_CHECKPOINT,
+        w.mh(),
+        Section::Checkpoint(section.clone()),
     );
+    draft.checkpoint_ref = prev.map(|p| p.0);
+    let signed = w.log.sign(&w.o, 1, draft);
     Point {
         entry: signed.entry,
         section,
@@ -398,20 +440,24 @@ fn point(w: &mut World) -> Point {
     }
 }
 
-fn check(
+/// `m` writes two entries; `o` signs the checkpoint of seq 1 at position 2.
+fn point(w: &mut World) -> Point {
+    w.write(Who::M);
+    w.write(Who::M);
+    sign_point(w, 1, None)
+}
+
+fn check_with(
     w: &World,
-    p: &Point,
+    entry: &LogEntry,
     section: &CheckpointSection,
-    prev: Option<&CheckpointSection>,
+    prev: Option<PrevCheckpoint<'_>>,
 ) -> Result<(), ErrorCode> {
-    check_checkpoint(
-        &p.entry,
-        section,
-        prev,
-        &w.store.manifests[&w.mh()],
-        &p.set,
-        &w.store,
-    )
+    check_checkpoint(entry, section, prev, &w.store, &w.store).map(|_| ())
+}
+
+fn check(w: &World, p: &Point, section: &CheckpointSection) -> Result<(), ErrorCode> {
+    check_with(w, &p.entry, section, None)
 }
 
 #[test]
@@ -422,14 +468,52 @@ fn checkpoint_set_takes_every_entry_up_to_the_frontier() {
     assert_eq!(p.set.len(), 3);
     // A chain left out of a later frontier keeps the earlier positions.
     let later = checkpoint_set(&p.set, &p.section.frontier[..1], &w.store);
-    assert_eq!(later, p.set);
+    assert_eq!(later, Ok(p.set.clone()));
+    // What `check_checkpoint` accepts is the set it gives.
+    assert_eq!(
+        check_checkpoint(&p.entry, &p.section, None, &w.store, &w.store),
+        Ok(p.set)
+    );
+}
+
+#[test]
+fn checkpoint_set_refuses_gaps_and_forks() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    let second = w.write(Who::M);
+    let third = w.write(Who::M);
+    // An ancestor nobody delivered: wait, never a shorter set.
+    w.store.entries.remove(&second.entry_ref.entry_hash);
+    assert_eq!(
+        checkpoint_set(&[], &[third.entry_ref], &w.store),
+        Err(LogReferenceUnknown)
+    );
+    w.store.keep(&second);
+    // The set before holds another entry at position 2: a fork.
+    let other = EntryRef {
+        entry_hash: [0x42; 32],
+        ..second.entry_ref
+    };
+    assert_eq!(
+        checkpoint_set(&[first.entry_ref, other], &[third.entry_ref], &w.store),
+        Err(LogFork)
+    );
+    // A known hash that stands elsewhere is not this chain.
+    let misplaced = EntryRef {
+        position: 3,
+        ..second.entry_ref
+    };
+    assert_eq!(
+        checkpoint_set(&[], &[misplaced], &w.store),
+        Err(LogChainMismatch)
+    );
 }
 
 #[test]
 fn checkpoint_accepted() {
     let mut w = world();
     let p = point(&mut w);
-    assert_eq!(check(&w, &p, &p.section, None), Ok(()));
+    assert_eq!(check(&w, &p, &p.section), Ok(()));
 }
 
 #[test]
@@ -440,7 +524,25 @@ fn checkpoint_signed_by_an_owner_only() {
     p.entry.chain = m.chain;
     p.entry.position = 3;
     p.entry.device_certificate_hash = m.device_certificate_hash;
-    assert_eq!(check(&w, &p, &p.section, None), Err(LogAuthorNotPermitted));
+    assert_eq!(check(&w, &p, &p.section), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn checkpoint_names_a_known_manifest_of_its_epoch() {
+    let mut w = world();
+    let p = point(&mut w);
+    let mut e = p.entry.clone();
+    e.manifest_hash = [0x55; 32];
+    assert_eq!(
+        check_with(&w, &e, &p.section, None),
+        Err(LogReferenceUnknown)
+    );
+    let mut e = p.entry.clone();
+    e.key_epoch = 2;
+    assert_eq!(
+        check_with(&w, &e, &p.section, None),
+        Err(LogAuthorNotPermitted)
+    );
 }
 
 #[test]
@@ -451,7 +553,7 @@ fn replaces_prefix_is_refused_until_4b() {
         replaces_prefix: REPLACES_PREFIX_SET,
         ..p.section.clone()
     };
-    assert_eq!(check(&w, &p, &s, None), Err(LogKindNotAccepted));
+    assert_eq!(check(&w, &p, &s), Err(LogKindNotAccepted));
 }
 
 #[test]
@@ -460,7 +562,7 @@ fn frontier_complete() {
     let p = point(&mut w);
     let mut s = p.section.clone();
     s.frontier.remove(3);
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointMismatch));
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
     let mut s = p.section.clone();
     s.frontier.push(EntryRef {
         chain: ChainId {
@@ -470,32 +572,60 @@ fn frontier_complete() {
         position: 0,
         entry_hash: [0; 32],
     });
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointMismatch));
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
+}
+
+/// Makes the manifest of the checkpoint close `m`'s chain at `position`.
+/// The device stays, so that `m`'s entries, which name this manifest, keep
+/// their rights: only the frontier rules are under test.
+fn close_in_place(w: &mut World, position: u64, entry_hash: [u8; 32]) {
+    let mh = w.mh();
+    let manifest = w.store.manifests.get_mut(&mh).unwrap();
+    manifest.closed_chains = vec![Closed {
+        chain: ChainId {
+            device_id: w.m.device_id(),
+            chain_segment: 1,
+        },
+        position,
+        entry_hash,
+        fork: None,
+    }];
 }
 
 #[test]
 fn frontier_of_a_closed_chain_stops_at_its_closure() {
     let mut w = world();
-    let p = point(&mut w);
-    let r = p.section.frontier[3];
-    let mut closed = w.store.manifests[&w.mh()].clone();
-    closed.members[2].devices.clear();
-    closed.closed_chains = vec![Closed {
-        chain: r.chain,
-        position: 0,
-        entry_hash: r.entry_hash,
-        fork: None,
-    }];
-    assert_eq!(
-        check_checkpoint(&p.entry, &p.section, None, &closed, &p.set, &w.store),
-        Ok(())
-    );
+    let first = w.write(Who::M);
+    let second = w.write(Who::M);
+    let third = w.write(Who::M);
+    let p = sign_point(&mut w, 1, None);
+    close_in_place(&mut w, 3, third.entry_ref.entry_hash);
+    assert_eq!(check(&w, &p, &p.section), Ok(()));
+    // Past the closure.
+    close_in_place(&mut w, 2, second.entry_ref.entry_hash);
+    assert_eq!(check(&w, &p, &p.section), Err(CheckpointMismatch));
+    // At the closure with another hash.
+    close_in_place(&mut w, 3, [0x42; 32]);
+    assert_eq!(check(&w, &p, &p.section), Err(LogFork));
+    // Below the closure on another branch: the entry at the closure does not
+    // descend from the head.
+    let mut log = LogBuilder::new(SPACE, 1);
+    let mut other = Draft::ordinary(w.mh(), STREAM, vec![]);
+    other.op_id = Some(Uuid::from_u128(0x7777));
+    let fork_one = log.append(&w.m, 1, other);
+    let fork_two = log.append(&w.m, 1, Draft::ordinary(w.mh(), STREAM, vec![]));
+    let fork_three = log.append(&w.m, 1, Draft::ordinary(w.mh(), STREAM, vec![]));
+    for s in [&fork_one, &fork_two, &fork_three] {
+        w.store.keep(s);
+    }
+    assert_ne!(fork_one.entry_ref, first.entry_ref);
     let mut s = p.section.clone();
-    s.frontier[3].position = 1;
-    assert_eq!(
-        check_checkpoint(&p.entry, &s, None, &closed, &p.set, &w.store),
-        Err(CheckpointMismatch)
-    );
+    s.frontier[2] = second.entry_ref;
+    close_in_place(&mut w, 3, fork_three.entry_ref.entry_hash);
+    assert_eq!(check(&w, &p, &s), Err(LogFork));
+    // The closure's entry not delivered: wait.
+    close_in_place(&mut w, 3, [0x43; 32]);
+    assert_eq!(check(&w, &p, &s), Err(LogReferenceUnknown));
 }
 
 #[test]
@@ -504,7 +634,7 @@ fn frontier_heads_are_known() {
     let p = point(&mut w);
     let mut s = p.section.clone();
     s.frontier[2].entry_hash = [0x42; 32];
-    assert_eq!(check(&w, &p, &s, None), Err(LogReferenceUnknown));
+    assert_eq!(check(&w, &p, &s), Err(LogReferenceUnknown));
 }
 
 #[test]
@@ -517,45 +647,123 @@ fn own_chain_head_before_entry() {
         entry_hash: entry::chain_genesis(&SPACE, 1, &s.frontier[0].chain),
         ..s.frontier[0]
     };
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointMismatch));
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
+    // The right position with another hash.
+    let mut s = p.section.clone();
+    s.frontier[0].entry_hash = [0x42; 32];
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
+}
+
+/// Seq 1 accepted at `o`'s position 2, the chain advanced, `m` writes once
+/// more; returns seq 1 with its hash.
+fn first_point(w: &mut World) -> (Point, [u8; 32]) {
+    let p = point(w);
+    let draft = Draft {
+        content_kind: entry::KIND_CHECKPOINT,
+        op_id: Some(p.entry.op_id),
+        key_epoch: 1,
+        manifest_hash: w.mh(),
+        checkpoint_ref: None,
+        seen_heads: vec![],
+        section: Section::Checkpoint(p.section.clone()),
+    };
+    let signed = w.append(Who::O, draft);
+    assert_eq!(signed.entry, p.entry);
+    w.write(Who::M);
+    (p, signed.entry_ref.entry_hash)
+}
+
+#[test]
+fn second_checkpoint_accepted() {
+    let mut w = world();
+    let (first, hash) = first_point(&mut w);
+    let q = sign_point(&mut w, 2, Some((hash, &first.set)));
+    let prev = PrevCheckpoint {
+        entry_hash: hash,
+        section: &first.section,
+        set: &first.set,
+    };
+    let set = check_checkpoint(&q.entry, &q.section, Some(prev), &w.store, &w.store);
+    // The set grew by the first checkpoint and m's third entry.
+    assert_eq!(set.map(|s| s.len()), Ok(5));
 }
 
 #[test]
 fn checkpoint_regressed() {
     let mut w = world();
-    let p = point(&mut w);
-    let mut prev = p.section.clone();
-    prev.frontier[2].position = 3;
-    let mut s = p.section.clone();
-    s.checkpoint_seq = 2;
-    s.prev_checkpoint_hash = [0x33; 32];
-    let mut e = p.entry.clone();
-    e.checkpoint_ref = Some([0x33; 32]);
-    let q = Point { entry: e, ..p };
-    assert_eq!(check(&w, &q, &s, Some(&prev)), Err(CheckpointRegressed));
+    let (first, hash) = first_point(&mut w);
+    let q = sign_point(&mut w, 2, Some((hash, &first.set)));
+    let mut prev_section = first.section.clone();
+    prev_section.frontier[2].position = 9;
+    let prev = PrevCheckpoint {
+        entry_hash: hash,
+        section: &prev_section,
+        set: &first.set,
+    };
+    assert_eq!(
+        check_with(&w, &q.entry, &q.section, Some(prev)),
+        Err(CheckpointRegressed)
+    );
+    // The same position with another hash: a fork.
+    let mut prev_section = first.section.clone();
+    prev_section.frontier[2] = EntryRef {
+        entry_hash: [0x42; 32],
+        ..q.section.frontier[2]
+    };
+    let prev = PrevCheckpoint {
+        entry_hash: hash,
+        section: &prev_section,
+        set: &first.set,
+    };
+    assert_eq!(
+        check_with(&w, &q.entry, &q.section, Some(prev)),
+        Err(LogFork)
+    );
 }
 
 #[test]
 fn checkpoint_follows_the_previous_one() {
     let mut w = world();
-    let p = point(&mut w);
+    let (first, hash) = first_point(&mut w);
+    let p = point_copy(&first);
     let mut s = p.section.clone();
     s.checkpoint_seq = 2;
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointMismatch));
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
     let mut s = p.section.clone();
     s.prev_checkpoint_hash = [0x33; 32];
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointMismatch));
-    // After seq 1, the section names the checkpoint the header names.
-    let mut s = p.section.clone();
-    s.checkpoint_seq = 2;
-    s.prev_checkpoint_hash = [0x33; 32];
-    let mut e = p.entry.clone();
-    e.checkpoint_ref = Some([0x34; 32]);
-    let q = Point { entry: e, ..p };
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
+    // After seq 1: the header and the section both name the checkpoint
+    // before, by its entry hash.
+    let q = sign_point(&mut w, 2, Some((hash, &first.set)));
+    let prev = |entry_hash| PrevCheckpoint {
+        entry_hash,
+        section: &first.section,
+        set: &first.set,
+    };
     assert_eq!(
-        check(&w, &q, &s, Some(&q.section.clone())),
+        check_with(&w, &q.entry, &q.section, Some(prev([0x34; 32]))),
         Err(CheckpointMismatch)
     );
+    let mut e = q.entry.clone();
+    e.checkpoint_ref = Some([0x34; 32]);
+    assert_eq!(
+        check_with(&w, &e, &q.section, Some(prev(hash))),
+        Err(CheckpointMismatch)
+    );
+    let mut s = q.section.clone();
+    s.checkpoint_seq = 3;
+    assert_eq!(
+        check_with(&w, &q.entry, &s, Some(prev(hash))),
+        Err(CheckpointMismatch)
+    );
+}
+
+fn point_copy(p: &Point) -> Point {
+    Point {
+        entry: p.entry.clone(),
+        section: p.section.clone(),
+        set: p.set.clone(),
+    }
 }
 
 /// A set whose `m` entry names something outside the set.
@@ -567,12 +775,10 @@ fn unclosed(w: &mut World, change: impl FnOnce(&mut Draft, &Signed)) -> Result<(
     let mut draft = Draft::ordinary(w.mh(), STREAM, vec![]);
     change(&mut draft, &outside);
     w.append(Who::M, draft);
-    let mut p = point(w);
-    // The frontier leaves `o2` at 0, as `point` read it before `outside` was
-    // in the builder.
+    let p = point(w);
+    // The frontier leaves `o2` at 0: the builder never saw `outside`.
     assert_eq!(p.section.frontier[1].position, 0);
-    p.set = checkpoint_set(&[], &p.section.frontier, &w.store);
-    check(w, &p, &p.section.clone(), None)
+    check(w, &p, &p.section)
 }
 
 #[test]
@@ -601,15 +807,58 @@ fn frontier_causally_closed_seen_head() {
 }
 
 #[test]
+fn causal_closure_refuses_unknown_references() {
+    let mut w = world();
+    let result = unclosed(&mut w, |d, _| d.checkpoint_ref = Some([0x61; 32]));
+    assert_eq!(result, Err(LogReferenceUnknown));
+    let mut w = world();
+    let result = unclosed(&mut w, |d, _| d.manifest_hash = [0x62; 32]);
+    assert_eq!(result, Err(LogReferenceUnknown));
+    // A seen head whose hash is in the set at another place.
+    let mut w = world();
+    let first = w.write(Who::M);
+    let mut draft = Draft::ordinary(w.mh(), STREAM, vec![]);
+    draft.seen_heads = vec![EntryRef {
+        chain: w.manifest.entry.chain,
+        position: 1,
+        entry_hash: first.entry_ref.entry_hash,
+    }];
+    w.append(Who::R, draft);
+    let p = sign_point(&mut w, 1, None);
+    assert_eq!(check(&w, &p, &p.section), Err(LogReferenceUnknown));
+}
+
+#[test]
+fn inadmissible_entries_are_not_in_the_state() {
+    let mut w = world();
+    w.write(Who::M);
+    // A reader's entry under the frontier: in the set, not in the state.
+    w.write(Who::R);
+    let p = sign_point(&mut w, 1, None);
+    assert_eq!(p.set.len(), 3);
+    assert_eq!(check(&w, &p, &p.section), Ok(()));
+    let all: Vec<(EntryRef, &LogEntry)> = p
+        .set
+        .iter()
+        .map(|r| (*r, w.store.by_hash(&r.entry_hash).unwrap()))
+        .collect();
+    let state = compute_state(&all).encode().unwrap();
+    let mut s = p.section.clone();
+    s.state_len = state.len() as u64;
+    s.state_sha256 = kdf::sha256(&state);
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
+}
+
+#[test]
 fn state_mismatch() {
     let mut w = world();
     let p = point(&mut w);
     let mut s = p.section.clone();
     s.state_sha256 = [0x42; 32];
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointMismatch));
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
     let mut s = p.section.clone();
     s.state_len += 1;
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointMismatch));
+    assert_eq!(check(&w, &p, &s), Err(CheckpointMismatch));
 }
 
 #[test]
@@ -618,5 +867,5 @@ fn state_too_large() {
     let p = point(&mut w);
     let mut s = p.section.clone();
     s.state_len = CHECKPOINT_STATE_MAX_BYTES + 1;
-    assert_eq!(check(&w, &p, &s, None), Err(CheckpointStateTooLarge));
+    assert_eq!(check(&w, &p, &s), Err(CheckpointStateTooLarge));
 }

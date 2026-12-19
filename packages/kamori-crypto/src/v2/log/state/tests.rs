@@ -336,3 +336,87 @@ fn a_second_entry_of_one_operation_is_not_placed() {
     assert_eq!(hashes(&order.placed), vec![0x10]);
     assert_eq!(hashes(&order.blocked), vec![0x20]);
 }
+
+#[test]
+fn the_same_entry_given_twice_is_placed_once() {
+    let one = mk(0x01, STREAM, 1, 0x10, &[]);
+    let set = vec![one.clone(), one];
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.placed), vec![0x10]);
+    assert!(order.blocked.is_empty());
+}
+
+#[test]
+fn version_vector_heads_any_order() {
+    let e = |device: u128, position: u64, op: u128, hash: u8| {
+        let e = op_entry(0x02, STREAM, device, position, op, &[]);
+        (at(&e, hash), e)
+    };
+    // Chain 8 holds two entries at position 2 (a fork in the own store):
+    // the smaller hash is the head, whatever the order given.
+    let set = vec![
+        e(7, 1, 1, 0x10),
+        e(7, 3, 2, 0x30),
+        e(8, 2, 3, 0x50),
+        e(8, 2, 4, 0x20),
+    ];
+    let expected = compute_state(&pairs(&set));
+    assert_eq!(
+        expected.streams[0].view,
+        StreamView::VersionVector {
+            heads: vec![set[1].0, set[3].0]
+        }
+    );
+    for permuted in permutations(&set) {
+        assert_eq!(compute_state(&pairs(&permuted)), expected);
+    }
+}
+
+#[test]
+fn state_size_matches_encoding_in_any_order() {
+    let twin = {
+        let (_, e) = mk(0x01, STREAM, 3, 0x05, &[(7, 1)]);
+        let mut e = e;
+        e.position = 30;
+        (at(&e, 0x05), e)
+    };
+    let set = vec![
+        // 1 waits for 2 until it comes; 3 follows 1 and has a twin with a
+        // smaller hash; 4 is a snapshot after 3; 5 is in a cycle with itself.
+        mk(0x01, STREAM, 1, 0x60, &[(7, 2)]),
+        mk(0x01, STREAM, 2, 0x20, &[]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 1)]),
+        twin,
+        mk(0x03, STREAM, 4, 0x40, &[(7, 3)]),
+        mk(0x01, STREAM, 5, 0x50, &[(7, 5)]),
+        mk(0x01, OTHER, 6, 0x70, &[(7, 2)]),
+    ];
+    for permuted in permutations(&set) {
+        let mut size = StateSize::default();
+        for n in 1..=permuted.len() {
+            let total = size.add(permuted[n - 1].0, &permuted[n - 1].1);
+            let encoded = compute_state(&pairs(&permuted[..n]))
+                .encode()
+                .unwrap()
+                .len() as u64;
+            assert_eq!(
+                total,
+                encoded,
+                "{:?}",
+                hashes(&permuted[..n].iter().map(|p| p.0).collect::<Vec<_>>())
+            );
+        }
+    }
+    // A version vector after a graph.
+    let mut size = StateSize::default();
+    let switch = [
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x02, STREAM, 3, 0x30, &[]),
+    ];
+    for n in 1..=switch.len() {
+        let total = size.add(switch[n - 1].0, &switch[n - 1].1);
+        let encoded = compute_state(&pairs(&switch[..n])).encode().unwrap().len() as u64;
+        assert_eq!(total, encoded);
+    }
+}

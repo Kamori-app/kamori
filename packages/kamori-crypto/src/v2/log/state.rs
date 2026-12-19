@@ -71,7 +71,16 @@ fn order_indices(entries: &[(EntryRef, &LogEntry)]) -> (Vec<usize>, Vec<usize>) 
             by_hash.insert(key, i);
         }
     }
-    let nodes = by_hash.values();
+    // The same entry given twice is one node.
+    let mut nodes: Vec<usize> = Vec::new();
+    for i in by_hash.values() {
+        if nodes
+            .last()
+            .is_none_or(|&last| entries[last].0.entry_hash != entries[i].0.entry_hash)
+        {
+            nodes.push(i);
+        }
+    }
     // One node per operation: a second entry of the same op id (the larger
     // hash) is not placed.
     let mut by_op = Keys::default();
@@ -135,7 +144,9 @@ fn stream_state(stream_id: Uuid, entries: &[(EntryRef, &LogEntry)]) -> StreamSta
         for (i, (r, _)) in entries.iter().enumerate() {
             let key = chain_key(&r.chain);
             match heads.get(&key) {
-                Some(best) if entries[best].0.position >= r.position => {}
+                Some(best)
+                    if (entries[best].0.position, r.entry_hash)
+                        >= (r.position, entries[best].0.entry_hash) => {}
                 _ => {
                     heads.insert(key, i);
                 }
@@ -209,30 +220,146 @@ pub fn compute_state(set: &[(EntryRef, &LogEntry)]) -> CheckpointState {
     }
 }
 
-/// The encoded length of one stream of the state.
-fn stream_len(stream: &StreamState) -> u64 {
-    let view = match &stream.view {
-        // branches: count, then device ‖ op ‖ entry_ref; snapshot: flag ‖ ref.
-        StreamView::Graph { branches, snapshot } => {
-            4 + 96 * branches.len() as u64 + 1 + if snapshot.is_some() { 64 } else { 0 }
-        }
-        StreamView::VersionVector { heads } => 4 + 64 * heads.len() as u64,
-    };
-    16 + 1 + view
-}
-
 /// The count of `streams` and the empty `ext`.
 const STATE_FRAME: u64 = 4 + 4;
 
-/// The entries of one stream and the encoded length of its state.
+/// What the place of one graph entry depends on.
+struct Node {
+    hash: [u8; 32],
+    op: OpRef,
+    parents: Vec<OpRef>,
+    snapshot: bool,
+}
+
+/// The placed part of a graph stream, kept as nodes arrive: Kahn's set
+/// without its order, which the size does not need.
+#[derive(Default)]
+struct Graph {
+    /// Each operation's node: the smallest hash.
+    ops: Keys,
+    placed: Keys,
+    /// Operations that are a parent of a placed node.
+    parented: Keys,
+    /// Per node, the parents it still waits for.
+    waiting: Vec<usize>,
+    /// Per operation not placed yet, the nodes that wait for it.
+    slots: Keys,
+    waiters: Vec<Vec<usize>>,
+    branches: u64,
+    snapshots: u64,
+}
+
+impl Graph {
+    /// Adds node `n`; false when it is a second node of an operation with a
+    /// smaller hash than the first, so that the graph must be built again.
+    fn add(&mut self, nodes: &[Node], n: usize) -> bool {
+        let key = op_key(&nodes[n].op);
+        if let Some(first) = self.ops.get(&key) {
+            return nodes[n].hash >= nodes[first].hash;
+        }
+        self.ops.insert(key, n);
+        if self.waiting.len() <= n {
+            self.waiting.resize(n + 1, 0);
+        }
+        for parent in &nodes[n].parents {
+            let parent = op_key(parent);
+            if self.placed.get(&parent).is_none() {
+                self.waiting[n] += 1;
+                let slot = self.slots.get(&parent).unwrap_or_else(|| {
+                    self.slots.insert(parent, self.waiters.len());
+                    self.waiters.push(Vec::new());
+                    self.waiters.len() - 1
+                });
+                self.waiters[slot].push(n);
+            }
+        }
+        if self.waiting[n] == 0 {
+            self.place(nodes, n);
+        }
+        true
+    }
+
+    fn place(&mut self, nodes: &[Node], n: usize) {
+        let mut work = vec![n];
+        while let Some(n) = work.pop() {
+            let key = op_key(&nodes[n].op);
+            self.placed.insert(key.clone(), n);
+            // A node is a branch until a placed node names it.
+            self.branches += 1;
+            self.snapshots += u64::from(nodes[n].snapshot);
+            for parent in &nodes[n].parents {
+                if self.parented.insert(op_key(parent), 0).is_none() {
+                    self.branches -= 1;
+                }
+            }
+            if let Some(slot) = self.slots.get(&key) {
+                for waiter in std::mem::take(&mut self.waiters[slot]) {
+                    self.waiting[waiter] -= 1;
+                    if self.waiting[waiter] == 0 {
+                        work.push(waiter);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One stream of `StateSize`.
+#[derive(Default)]
 struct SizedStream {
-    id: Uuid,
-    entries: Vec<(EntryRef, LogEntry)>,
+    /// The chains of its entries: the heads of a version vector.
+    chains: Keys,
+    version_vector: bool,
+    nodes: Vec<Node>,
+    graph: Graph,
     len: u64,
 }
 
-/// The size of the state of the next checkpoint, kept as entries arrive: an
-/// entry changes only its own stream, so only that stream is computed again.
+impl SizedStream {
+    fn add(&mut self, entry_ref: &EntryRef, entry: &LogEntry) {
+        self.chains.insert(chain_key(&entry_ref.chain), 0);
+        if !in_graph(entry) && !self.version_vector {
+            // For good: what the graph kept is no longer needed.
+            self.version_vector = true;
+            self.nodes = Vec::new();
+            self.graph = Graph::default();
+        }
+        if !self.version_vector {
+            self.nodes.push(Node {
+                hash: entry_ref.entry_hash,
+                op: op_of(entry),
+                parents: parents_of(entry).to_vec(),
+                snapshot: entry.content_kind == entry::KIND_SNAPSHOT,
+            });
+            if !self.graph.add(&self.nodes, self.nodes.len() - 1) {
+                // In hash order, the first node of each operation wins.
+                self.graph = Graph::default();
+                let mut by_hash = Keys::default();
+                for (n, node) in self.nodes.iter().enumerate() {
+                    let mut key = node.hash.to_vec();
+                    key.extend_from_slice(&index_key(n));
+                    by_hash.insert(key, n);
+                }
+                for n in by_hash.values() {
+                    self.graph.add(&self.nodes, n);
+                }
+            }
+        }
+        // The encoded stream: id, mode, then its view (`stream_len`).
+        self.len = 16
+            + 1
+            + if self.version_vector {
+                4 + 64 * self.chains.len() as u64
+            } else {
+                4 + 96 * self.graph.branches + 1 + if self.graph.snapshots > 0 { 64 } else { 0 }
+            };
+    }
+}
+
+/// The size of the state of the next checkpoint, kept as entries arrive. An
+/// entry changes only its own stream; a graph stream places it among what is
+/// placed already, and a version-vector stream keeps only its chains, so an
+/// entry costs the work of its own parents.
 #[derive(Default)]
 pub struct StateSize {
     by_stream: Keys,
@@ -250,21 +377,14 @@ impl StateSize {
                 Some(at) => at,
                 None => {
                     self.by_stream.insert(key, self.streams.len());
-                    self.streams.push(SizedStream {
-                        id: stream_id,
-                        entries: Vec::new(),
-                        len: 0,
-                    });
+                    self.streams.push(SizedStream::default());
                     self.streams.len() - 1
                 }
             };
             let stream = &mut self.streams[at];
-            stream.entries.push((entry_ref, entry.clone()));
-            let pairs: Vec<(EntryRef, &LogEntry)> =
-                stream.entries.iter().map(|(r, e)| (*r, e)).collect();
-            let len = stream_len(&stream_state(stream.id, &pairs));
-            self.sum = self.sum - stream.len + len;
-            stream.len = len;
+            let before = stream.len;
+            stream.add(&entry_ref, entry);
+            self.sum = self.sum - before + stream.len;
         }
         self.total()
     }

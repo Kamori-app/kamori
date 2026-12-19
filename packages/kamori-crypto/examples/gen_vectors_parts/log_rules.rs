@@ -126,6 +126,29 @@ impl EntryLookup for Known {
     }
 }
 
+impl rights::ManifestHistory for Known {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.entries
+            .iter()
+            .find(|s| s.entry_ref.entry_hash == *manifest_hash)
+            .and_then(|s| match &s.entry.section {
+                Section::Manifest(m) => Some(m),
+                _ => None,
+            })
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.entries
+            .iter()
+            .filter_map(|s| match &s.entry.section {
+                Section::Manifest(m) => Some(m),
+                _ => None,
+            })
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.chain == *chain)
+            .collect()
+    }
+}
+
 impl CertificateLookup for Known {
     fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
         self.certificates.iter().find(|c| c.hash() == *hash)
@@ -482,7 +505,6 @@ fn state_cases() -> Vec<Value> {
 fn checkpoint_case(
     n: u32,
     description: &str,
-    manifest: &Signed,
     prev: Option<&Signed>,
     entry: &Signed,
     entries: &[&Signed],
@@ -492,33 +514,44 @@ fn checkpoint_case(
         entries: entries.iter().map(|s| (*s).clone()).collect(),
         certificates: vec![],
     };
-    let prev_section = prev.map(|p| checkpoint_of(&p.entry));
-    let prev_set = prev_section.map_or_else(Vec::new, |p| {
-        rights::checkpoint_set(&[], &p.frontier, &known)
+    let prev_set = prev.map_or_else(Vec::new, |p| {
+        rights::checkpoint_set(&[], &checkpoint_of(&p.entry).frontier, &known)
+            .expect("the set before is whole")
     });
-    let section = checkpoint_of(&entry.entry);
-    let set = rights::checkpoint_set(&prev_set, &section.frontier, &known);
+    let prev = prev.map(|p| rights::PrevCheckpoint {
+        entry_hash: p.entry_ref.entry_hash,
+        section: checkpoint_of(&p.entry),
+        set: &prev_set,
+    });
     let result = rights::check_checkpoint(
         &entry.entry,
-        section,
-        prev_section,
-        manifest_of(&manifest.entry),
-        &set,
+        checkpoint_of(&entry.entry),
+        prev,
+        &known,
         &known,
     );
-    assert_eq!(result.err(), code, "log-entry-{}", 700 + n);
+    assert_eq!(
+        result.as_ref().err(),
+        code.as_ref(),
+        "log-entry-{}",
+        700 + n
+    );
     let mut input = json!({
         "fn": "check_checkpoint",
-        "manifest": hex_of(&manifest.body),
         "entry": hex_of(&entry.body),
         "entries": bodies(entries),
     });
     if let Some(prev) = prev {
-        input["prev"] = hex_of(&prev.body);
+        input["prev"] = hex_of(
+            &entries
+                .iter()
+                .find(|s| s.entry_ref.entry_hash == prev.entry_hash)
+                .map_or_else(|| panic!("prev listed"), |s| s.body.clone()),
+        );
     }
-    let expect = match code {
-        None => json!({ "ok": { "set_len": set.len() } }),
-        Some(code) => json!({ "error": code.as_str() }),
+    let expect = match result {
+        Ok(set) => json!({ "ok": { "set_len": set.len() } }),
+        Err(code) => json!({ "error": code.as_str() }),
     };
     case(
         format!("log-entry-{}", 700 + n),
@@ -690,11 +723,25 @@ fn checkpoint_cases() -> Vec<Value> {
         Some(seq1_hash),
     );
     let later = [&first, &one, &two, &seq1, &three];
+    // An entry of the editor under another key epoch: in the set, not in
+    // the state.
+    let stray = log2.append(&member, 1, {
+        let mut d = Draft::ordinary(mh, stream, vec![op(&member, three.entry.op_id)]);
+        d.key_epoch = 2;
+        d
+    });
+    let past_stray = vec![log2.head(&chain_of(&owner)), log2.head(&chain_of(&member))];
+    let filtered = point(
+        &mut log2,
+        &owner,
+        section_over(2, seq1_hash, past_stray, &later),
+        Some(seq1_hash),
+    );
+    let with_stray = [&first, &one, &two, &seq1, &three, &stray];
     vec![
         checkpoint_case(
             1,
             "the first checkpoint over the manifest and two entries of the editor",
-            &first,
             None,
             &seq1,
             &all,
@@ -703,7 +750,6 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             2,
             "the first checkpoint before any entry: the editor's chain stands at position 0",
-            &first,
             None,
             &empty,
             &[&first],
@@ -712,7 +758,6 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             3,
             "the second checkpoint, its set grown by the first and one more entry",
-            &first,
             Some(&seq1),
             &seq2,
             &later,
@@ -721,7 +766,6 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             4,
             "replaces_prefix 0x01 waits for 4B",
-            &first,
             None,
             &replacing,
             &all,
@@ -730,7 +774,6 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             5,
             "the signed state hash is not the computed one",
-            &first,
             None,
             &wrong_state,
             &all,
@@ -739,7 +782,6 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             6,
             "the frontier leaves out an open segment",
-            &first,
             None,
             &partial,
             &all,
@@ -748,7 +790,6 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             7,
             "the state is longer than 16 MiB",
-            &first,
             None,
             &too_large,
             &all,
@@ -757,7 +798,6 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             8,
             "an editor signs a checkpoint",
-            &first,
             None,
             &by_editor,
             &all,
@@ -766,11 +806,26 @@ fn checkpoint_cases() -> Vec<Value> {
         checkpoint_case(
             9,
             "a chain behind the checkpoint before",
-            &first,
             Some(&seq1),
             &regressed,
             &later,
             Some(ErrorCode::CheckpointRegressed),
+        ),
+        checkpoint_case(
+            10,
+            "an entry of another key epoch under the frontier is in the set but not in the state",
+            Some(&seq1),
+            &filtered,
+            &with_stray,
+            None,
+        ),
+        checkpoint_case(
+            11,
+            "an entry below the frontier is not known: wait, never a shorter set",
+            None,
+            &seq1,
+            &[&first, &two],
+            Some(ErrorCode::LogReferenceUnknown),
         ),
     ]
 }

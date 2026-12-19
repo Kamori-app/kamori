@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::bounds::MANIFEST_MEMBER_ADD_CLOSED_LIMIT;
 use super::entry::{self, ChainId, EntryRef, LogEntry};
-use super::manifest::{self, Closed, ForkProof, ManifestSection, Member, Role};
+use super::keys::{Keys, uuid_key};
+use super::manifest::{self, Closed, DeviceSlot, ForkProof, ManifestSection, Member, Role};
 use crate::rotation_bounds::ROTATION_PACKAGE_MAX_COUNT;
 use crate::v2::error::ErrorCode;
 use crate::v2::identity::DeviceCertificate;
@@ -16,7 +17,9 @@ pub trait CertificateLookup {
     fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate>;
 }
 
-/// The verified entries a check may name, by chain position and by hash.
+/// The verified entries a check may name, by chain position and by hash. It
+/// holds at most one entry per chain position: the store refuses a second one
+/// as a fork (`log_fork`) before it can be named.
 pub trait EntryLookup {
     fn at(&self, chain: &ChainId, position: u64) -> Option<&LogEntry>;
     fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry>;
@@ -278,38 +281,57 @@ fn check_member_rights(
 /// a certificate does not change without document 2b.
 fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), ErrorCode> {
     let refused = Err(ErrorCode::ManifestChangeNotPermitted);
-    for member in &prev.members {
-        for slot in &member.devices {
-            let closed = next.closure(&slot.chain()).is_some();
-            match next.device(&slot.device_id) {
-                None if !closed => return refused,
-                None => {}
-                Some((after, _)) if after.account_identity_hash != member.account_identity_hash => {
-                    return refused;
-                }
-                Some((after, next_slot)) if next_slot.chain_segment == slot.chain_segment => {
-                    if closed
-                        || next_slot.device_certificate_hash != slot.device_certificate_hash
-                        || after.role() < member.role()
-                    {
-                        return refused;
-                    }
-                }
-                Some((_, next_slot)) if next_slot.chain_segment != next.manifest_seq || !closed => {
-                    return refused;
-                }
-                Some(_) => {}
-            }
-        }
-    }
-    for member in &next.members {
-        for slot in &member.devices {
-            if prev.device(&slot.device_id).is_none() && slot.chain_segment != next.manifest_seq {
+    let (before, before_index) = devices_of(prev);
+    let (after, after_index) = devices_of(next);
+    for (member, slot) in &before {
+        let closed = next.closure(&slot.chain()).is_some();
+        let found = after_index
+            .get(&uuid_key(&slot.device_id))
+            .map(|i| after[i]);
+        match found {
+            None if !closed => return refused,
+            None => {}
+            Some((next_member, _))
+                if next_member.account_identity_hash != member.account_identity_hash =>
+            {
                 return refused;
             }
+            Some((next_member, next_slot)) if next_slot.chain_segment == slot.chain_segment => {
+                if closed
+                    || next_slot.device_certificate_hash != slot.device_certificate_hash
+                    || next_member.role() < member.role()
+                {
+                    return refused;
+                }
+            }
+            Some((_, next_slot)) if next_slot.chain_segment != next.manifest_seq || !closed => {
+                return refused;
+            }
+            Some(_) => {}
+        }
+    }
+    for (_, slot) in &after {
+        if before_index.get(&uuid_key(&slot.device_id)).is_none()
+            && slot.chain_segment != next.manifest_seq
+        {
+            return refused;
         }
     }
     Ok(())
+}
+
+/// The devices of a manifest with their members, and an index by device id:
+/// a lookup per device, not a scan, for up to 2 048 devices.
+fn devices_of(section: &ManifestSection) -> (Vec<(&Member, &DeviceSlot)>, Keys) {
+    let mut devices = Vec::new();
+    let mut index = Keys::default();
+    for member in &section.members {
+        for slot in &member.devices {
+            index.insert(uuid_key(&slot.device_id), devices.len());
+            devices.push((member, slot));
+        }
+    }
+    (devices, index)
 }
 
 /// The position listed for `chain`.
