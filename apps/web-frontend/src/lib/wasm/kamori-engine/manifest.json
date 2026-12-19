@@ -90,7 +90,7 @@
     "packages/kamori-crypto/src/space_metadata.rs": "4f49c4f2599fbac4d9ec3e28e9399f9fa85af98fc6e683acd54eafde0a25dc73",
     "packages/kamori-crypto/src/tests.rs": "83858823ef146216ce4607182b7d2d89a56d2cd1677259ead041680d54b1e92b",
     "packages/kamori-crypto/src/v2/account.rs": "53c704fa5c6ee610c7cfd564422084e2783f1dc24d7fb9fcec8383a4625c22ab",
-    "packages/kamori-crypto/src/v2/codec.rs": "d6bad4edc9e3b4f636c98f183c5ca06b2540ae2559fd1e296f447a1f88302f38",
+    "packages/kamori-crypto/src/v2/codec.rs": "25e52c079ed3d3f26f83e77b6c66d5796dc758a7b33aaac60d8a920dc3678331",
     "packages/kamori-crypto/src/v2/epoch.rs": "d74e5be5a2195e5a5089d6a0e9e7afa1caf730acac495bcb65bd3a56c8afc15e",
     "packages/kamori-crypto/src/v2/error.rs": "2493d1998fde2647bc26f0c8a467947a30b04359de442ddc12a94754bbe102a6",
     "packages/kamori-crypto/src/v2/identity.rs": "f677db5a999ea909e4cd0c0f4eb711900e46b7be4dc61e25f162dca114623918",
@@ -169,8 +169,8 @@
   },
   "outputs": {
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "da0e50f412ec9ddce98dc4eb5fcf9b78cc6ebf6476b62d5417723546006e1aa5",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "afb637a35536cdf993ce438eb8ab3a9dc3f721b061085647378a54ee3125368c",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "b54e9fbd4484d756f9b5ae930ee6df69e95d6db3ec203ad261ab87bf63543193",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "f5a7300b694d80f4c460c843bd1ef239a833bf3bbc489d49302ed134366ee8d8",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "bfd6d5abf0b5b6dea3912ec05ef5f6c4b2bc3f4521a429af4e512812ba9001aa",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "657a39ed8b1a929a354748bbb1d53a368babfc56ee7c1f5007fc522642870a07"
   }
 }
