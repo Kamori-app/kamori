@@ -1,0 +1,1005 @@
+use std::collections::BTreeMap;
+
+use uuid::Uuid;
+
+use super::*;
+use crate::v2::error::ErrorCode::*;
+use crate::v2::log::entry::{self, Section};
+use crate::v2::log::manifest::{
+    self, Closed, DeviceSlot, ForkProof, Member, Role, Source, SourceKind,
+};
+use crate::v2::log::testkit::Signer;
+use crate::v2::tlv::Tlv;
+
+const SPACE: Uuid = Uuid::from_u128(1);
+const PREV_HASH: [u8; 32] = [0x70; 32];
+const ACCOUNT_A: [u8; 32] = [0xA1; 32];
+const ACCOUNT_B: [u8; 32] = [0xB2; 32];
+const ACCOUNT_C: [u8; 32] = [0xC3; 32];
+const ACCOUNT_D: [u8; 32] = [0xD4; 32];
+
+/// The devices of the tests: the owner `o` (account A), the editor `m` and its
+/// second device `m2` (account B), the reader `r` (account C), a device `d`
+/// of account D, and `n` of account B that serves another module.
+struct World {
+    o: Signer,
+    m: Signer,
+    m2: Signer,
+    r: Signer,
+    d: Signer,
+    n: Signer,
+    certs: Certs,
+}
+
+struct Certs(BTreeMap<[u8; 32], DeviceCertificate>);
+
+impl CertificateLookup for Certs {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.0.get(hash)
+    }
+}
+
+#[derive(Default)]
+struct Entries {
+    by_hash: BTreeMap<[u8; 32], LogEntry>,
+}
+
+impl EntryLookup for Entries {
+    fn at(&self, chain: &ChainId, position: u64) -> Option<&LogEntry> {
+        self.by_hash
+            .values()
+            .find(|e| e.chain == *chain && e.position == position)
+    }
+    fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry> {
+        self.by_hash.get(hash)
+    }
+}
+
+fn world() -> World {
+    let o = Signer::new(1, ACCOUNT_A, Uuid::from_u128(0x10), &["pim"]);
+    let m = Signer::new(2, ACCOUNT_B, Uuid::from_u128(0x20), &["pim"]);
+    let m2 = Signer::new(3, ACCOUNT_B, Uuid::from_u128(0x21), &["pim"]);
+    let r = Signer::new(4, ACCOUNT_C, Uuid::from_u128(0x30), &["pim"]);
+    let d = Signer::new(5, ACCOUNT_D, Uuid::from_u128(0x40), &["pim"]);
+    let n = Signer::new(6, ACCOUNT_B, Uuid::from_u128(0x22), &["notes"]);
+    let certs = Certs(
+        [&o, &m, &m2, &r, &d, &n]
+            .iter()
+            .map(|s| (s.certificate_hash, s.certificate.clone()))
+            .collect(),
+    );
+    World {
+        o,
+        m,
+        m2,
+        r,
+        d,
+        n,
+        certs,
+    }
+}
+
+fn direct(role: Role) -> Source {
+    Source {
+        kind: SourceKind::Direct,
+        role,
+        category_space_id: None,
+    }
+}
+
+fn slot(signer: &Signer, segment: u64) -> DeviceSlot {
+    DeviceSlot {
+        device_id: signer.device_id(),
+        chain_segment: segment,
+        device_certificate_hash: signer.certificate_hash,
+    }
+}
+
+fn chain(signer: &Signer, segment: u64) -> ChainId {
+    ChainId {
+        device_id: signer.device_id(),
+        chain_segment: segment,
+    }
+}
+
+fn member(account: [u8; 32], role: Role, devices: Vec<DeviceSlot>) -> Member {
+    Member {
+        account_identity_hash: account,
+        identity_generation: 1,
+        sources: vec![direct(role)],
+        devices,
+    }
+}
+
+/// The manifest of seq 2: owner A with `o` (segment 1), editor B with `m`
+/// (segment 2), reader C with `r` (segment 1).
+fn prev(w: &World) -> ManifestSection {
+    ManifestSection {
+        manifest_seq: 2,
+        prev_manifest_hash: [0x60; 32],
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![
+            member(ACCOUNT_A, Role::Owner, vec![slot(&w.o, 1)]),
+            member(ACCOUNT_B, Role::Editor, vec![slot(&w.m, 2)]),
+            member(ACCOUNT_C, Role::Reader, vec![slot(&w.r, 1)]),
+        ],
+        closed_chains: vec![],
+    }
+}
+
+/// `prev` as the next manifest, seq 3, with nothing changed yet.
+fn next_of(prev: &ManifestSection) -> ManifestSection {
+    ManifestSection {
+        manifest_seq: 3,
+        prev_manifest_hash: PREV_HASH,
+        ..prev.clone()
+    }
+}
+
+/// The entry that carries `next`, signed by `signer` at position 10 of its
+/// segment in `prev`.
+fn entry_by(signer: &Signer, prev: &ManifestSection, next: &ManifestSection) -> LogEntry {
+    let segment = prev
+        .device(&signer.device_id())
+        .map_or(1, |(_, slot)| slot.chain_segment);
+    LogEntry {
+        content_kind: entry::KIND_MANIFEST,
+        space_id: SPACE,
+        log_generation: 1,
+        chain: chain(signer, segment),
+        position: 10,
+        prev_entry_hash: [0x99; 32],
+        device_certificate_hash: signer.certificate_hash,
+        op_id: Uuid::from_u128(0x500),
+        key_epoch: next.key_epoch,
+        manifest_hash: PREV_HASH,
+        checkpoint_ref: None,
+        seen_heads: vec![],
+        section: Section::Manifest(next.clone()),
+        ext: Tlv::default(),
+    }
+}
+
+struct Ctx {
+    entries: Entries,
+    frontiers: Vec<Vec<EntryRef>>,
+    history: BTreeMap<ChainId, u64>,
+    seen: BTreeMap<ChainId, u64>,
+    heads: Option<BTreeMap<ChainId, EntryRef>>,
+}
+
+impl Ctx {
+    fn new() -> Ctx {
+        Ctx {
+            entries: Entries::default(),
+            frontiers: vec![],
+            history: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            heads: None,
+        }
+    }
+}
+
+fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result<(), ErrorCode> {
+    let frontiers: Vec<&[EntryRef]> = c.frontiers.iter().map(Vec::as_slice).collect();
+    let ctx = TransitionContext {
+        profile: Profile::Cloud,
+        space_id: SPACE,
+        log_generation: 1,
+        certificates: &w.certs,
+        entries: &c.entries,
+        accepted_frontiers: &frontiers,
+        history_positions: &c.history,
+        signer_seen: &c.seen,
+        server_heads: c.heads.as_ref(),
+    };
+    let Section::Manifest(next) = &entry.section else {
+        unreachable!()
+    };
+    check_transition(prev, entry, next, &ctx)
+}
+
+/// Signs `next` by `signer` against `prev` and checks it with no history.
+fn run(
+    w: &World,
+    signer: &Signer,
+    prev: &ManifestSection,
+    next: &ManifestSection,
+) -> Result<(), ErrorCode> {
+    check(w, &Ctx::new(), prev, &entry_by(signer, prev, next))
+}
+
+fn sort(next: &mut ManifestSection) {
+    next.members.sort_by_key(|m| m.account_identity_hash);
+    next.closed_chains.sort_by_key(|c| c.chain);
+}
+
+fn plain_closure(chain: ChainId, position: u64, entry_hash: [u8; 32]) -> Closed {
+    Closed {
+        chain,
+        position,
+        entry_hash,
+        fork: None,
+    }
+}
+
+fn member_of(next: &mut ManifestSection, account: [u8; 32]) -> &mut Member {
+    next.members
+        .iter_mut()
+        .find(|m| m.account_identity_hash == account)
+        .unwrap()
+}
+
+// Invariant 1 and the signer (invariant 2).
+
+#[test]
+fn unchanged_manifest_by_owner_is_accepted() {
+    let w = world();
+    let p = prev(&w);
+    assert_eq!(run(&w, &w.o, &p, &next_of(&p)), Ok(()));
+}
+
+#[test]
+fn seq_and_prev_hash_follow_the_previous_manifest() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    n.manifest_seq = 4;
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestStale));
+    let mut n = next_of(&p);
+    n.prev_manifest_hash = [0x71; 32];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestStale));
+}
+
+#[test]
+fn module_never_changes() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    n.module_id = "notes".into();
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn signer_must_act_in_the_previous_manifest() {
+    let w = world();
+    let p = prev(&w);
+    let n = next_of(&p);
+    // Not a device of the manifest.
+    assert_eq!(run(&w, &w.d, &p, &n), Err(LogAuthorNotPermitted));
+    // Another certificate than the slot's.
+    let mut e = entry_by(&w.o, &p, &n);
+    e.device_certificate_hash = w.m.certificate_hash;
+    assert_eq!(check(&w, &Ctx::new(), &p, &e), Err(LogAuthorNotPermitted));
+    // A segment that is not the open one.
+    let mut e = entry_by(&w.m, &p, &n);
+    e.chain.chain_segment = 1;
+    assert_eq!(check(&w, &Ctx::new(), &p, &e), Err(LogAuthorNotPermitted));
+}
+
+// «Кто меняет состав».
+
+#[test]
+fn owner_may_add_a_member() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    n.members
+        .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 3)]));
+    sort(&mut n);
+    assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+}
+
+#[test]
+fn owner_may_remove_a_member_by_closing_its_segments() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    n.members.retain(|m| m.account_identity_hash != ACCOUNT_C);
+    n.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+}
+
+#[test]
+fn owner_may_not_remove_the_last_owner() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_A).sources = vec![direct(Role::Editor)];
+    member_of(&mut n, ACCOUNT_A).devices = vec![slot(&w.o, 3)];
+    n.closed_chains = vec![plain_closure(chain(&w.o, 1), 9, [0x99; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn member_may_add_its_own_device() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.m2, 3));
+    assert_eq!(run(&w, &w.m, &p, &n), Ok(()));
+    // A reader may too: the right belongs to every member.
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.push(slot(&w.d, 3));
+    // `d` is account D's: not the reader's own device.
+    assert_eq!(run(&w, &w.r, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn member_may_not_add_a_device_of_another_account() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    // A certificate of account D under member B.
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.d, 3));
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn member_may_not_change_another_member() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+    let mut n = next_of(&p);
+    n.members.push(member(ACCOUNT_D, Role::Reader, vec![]));
+    sort(&mut n);
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn member_may_not_change_its_role_or_sources() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).sources = vec![direct(Role::Owner)];
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).sources.push(Source {
+        kind: SourceKind::Category,
+        role: Role::Reader,
+        category_space_id: Some(Uuid::from_u128(0x77)),
+    });
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn member_may_close_its_own_segment() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.clear();
+    n.closed_chains = vec![plain_closure(chain(&w.m, 2), 9, [0x99; 32])];
+    assert_eq!(run(&w, &w.m, &p, &n), Ok(()));
+}
+
+#[test]
+fn member_may_not_close_a_segment_of_another_account() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+}
+
+/// `prev` with `count` plain closures of chains no one uses.
+fn with_closures(mut p: ManifestSection, count: u128) -> ManifestSection {
+    p.closed_chains = (0..count)
+        .map(|i| {
+            plain_closure(
+                ChainId {
+                    device_id: Uuid::from_u128(0x1000 + i),
+                    chain_segment: 1,
+                },
+                1,
+                [0x55; 32],
+            )
+        })
+        .collect();
+    p
+}
+
+#[test]
+fn member_may_not_add_a_device_at_448_closures_but_may_close_itself() {
+    let w = world();
+    let p = with_closures(prev(&w), 448);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.m2, 3));
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+    let p = with_closures(prev(&w), 447);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.m2, 3));
+    assert_eq!(run(&w, &w.m, &p, &n), Ok(()));
+    let p = with_closures(prev(&w), 448);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.clear();
+    n.closed_chains
+        .push(plain_closure(chain(&w.m, 2), 9, [0x99; 32]));
+    sort(&mut n);
+    assert_eq!(run(&w, &w.m, &p, &n), Ok(()));
+}
+
+// Segments (invariants 4 and 6).
+
+#[test]
+fn downgrade_requires_close_and_new_segment() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).sources = vec![direct(Role::Reader)];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    // Closed but kept on the old segment.
+    n.closed_chains = vec![plain_closure(chain(&w.m, 2), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    // A new segment without the closure.
+    n.closed_chains.clear();
+    member_of(&mut n, ACCOUNT_B).devices = vec![slot(&w.m, 3)];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    n.closed_chains = vec![plain_closure(chain(&w.m, 2), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+}
+
+#[test]
+fn removing_a_device_requires_its_closure() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn promotion_keeps_the_segment() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).sources = vec![direct(Role::Editor)];
+    assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+}
+
+#[test]
+fn new_segment_equals_seq() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    n.members
+        .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 4)]));
+    sort(&mut n);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).sources = vec![direct(Role::Reader)];
+    member_of(&mut n, ACCOUNT_B).devices = vec![slot(&w.m, 5)];
+    n.closed_chains = vec![plain_closure(chain(&w.m, 2), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn unchanged_device_keeps_segment() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices = vec![slot(&w.r, 3)];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn a_device_may_not_move_to_another_member() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.r, 3));
+    n.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+// The fate of a closure (invariant 3).
+
+#[test]
+fn closure_is_immutable() {
+    let w = world();
+    let mut p = prev(&w);
+    p.closed_chains = vec![plain_closure(chain(&w.d, 1), 5, [0x55; 32])];
+    let mut n = next_of(&p);
+    n.closed_chains[0].position = 6;
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    let mut n = next_of(&p);
+    n.closed_chains[0].entry_hash = [0x56; 32];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn closure_removed_only_when_covered() {
+    let w = world();
+    let mut p = prev(&w);
+    p.closed_chains = vec![plain_closure(chain(&w.d, 1), 5, [0x55; 32])];
+    let mut n = next_of(&p);
+    n.closed_chains.clear();
+    let e = entry_by(&w.o, &p, &n);
+    let mut c = Ctx::new();
+    assert_eq!(check(&w, &c, &p, &e), Err(ManifestChangeNotPermitted));
+    let at = |position| EntryRef {
+        chain: chain(&w.d, 1),
+        position,
+        entry_hash: [0x55; 32],
+    };
+    c.frontiers = vec![vec![at(4)]];
+    assert_eq!(check(&w, &c, &p, &e), Err(ManifestChangeNotPermitted));
+    c.frontiers = vec![vec![at(4)], vec![at(5)]];
+    assert_eq!(check(&w, &c, &p, &e), Ok(()));
+    // A member may not remove a closure even when it is covered.
+    let e = entry_by(&w.m, &p, &n);
+    assert_eq!(check(&w, &c, &p, &e), Err(LogAuthorNotPermitted));
+}
+
+// Where a closure may stand (invariant 5 and `cut_stale`), Review Focus 4.
+
+#[test]
+fn closure_boundaries() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let at = |position: u64| EntryRef {
+        chain: r,
+        position,
+        entry_hash: [position as u8; 32],
+    };
+    let closing = |position: u64| {
+        let mut n = next_of(&p);
+        member_of(&mut n, ACCOUNT_C).devices.clear();
+        n.closed_chains = vec![plain_closure(r, position, [position as u8; 32])];
+        entry_by(&w.o, &p, &n)
+    };
+    let mut c = Ctx::new();
+    c.heads = Some([(r, at(7))].into());
+    assert_eq!(check(&w, &c, &p, &closing(7)), Ok(()));
+    assert_eq!(check(&w, &c, &p, &closing(6)), Err(CutStale));
+    // The server's head matches, the history is higher.
+    c.frontiers = vec![vec![at(2)], vec![at(8)]];
+    assert_eq!(check(&w, &c, &p, &closing(7)), Err(CutBelowHistory));
+    c.frontiers = vec![vec![at(7)]];
+    assert_eq!(check(&w, &c, &p, &closing(7)), Ok(()));
+    c.history = [(r, 8)].into();
+    assert_eq!(check(&w, &c, &p, &closing(7)), Err(CutBelowHistory));
+    c.history = [(r, 7)].into();
+    c.seen = [(r, 8)].into();
+    assert_eq!(check(&w, &c, &p, &closing(7)), Err(CutBelowHistory));
+    c.seen = [(r, 7)].into();
+    assert_eq!(check(&w, &c, &p, &closing(7)), Ok(()));
+    // A client has no server heads: only the history bounds the closure.
+    c.heads = None;
+    assert_eq!(check(&w, &c, &p, &closing(7)), Ok(()));
+    assert_eq!(check(&w, &c, &p, &closing(6)), Err(CutBelowHistory));
+}
+
+#[test]
+fn self_closure_names_previous_position() {
+    let w = world();
+    let p = prev(&w);
+    let close_at = |position: u64, entry_hash: [u8; 32]| {
+        let mut n = next_of(&p);
+        member_of(&mut n, ACCOUNT_B).devices.clear();
+        n.closed_chains = vec![plain_closure(chain(&w.m, 2), position, entry_hash)];
+        n
+    };
+    // The entry stands at position 10 after [0x99; 32].
+    assert_eq!(run(&w, &w.m, &p, &close_at(9, [0x99; 32])), Ok(()));
+    assert_eq!(run(&w, &w.m, &p, &close_at(8, [0x99; 32])), Err(CutStale));
+    assert_eq!(run(&w, &w.m, &p, &close_at(9, [0x98; 32])), Err(CutStale));
+    assert_eq!(run(&w, &w.m, &p, &close_at(10, [0x99; 32])), Err(CutStale));
+}
+
+// Fork closures.
+
+/// Two entries of `signer`'s segment `segment` at `position` after `prev_hash`.
+fn fork_pair(
+    signer: &Signer,
+    segment: u64,
+    position: u64,
+    prev_hash: [u8; 32],
+) -> ([u8; 32], [u8; 32], Entries) {
+    let make = |op: u128| LogEntry {
+        content_kind: entry::KIND_OPERATION,
+        space_id: SPACE,
+        log_generation: 1,
+        chain: chain(signer, segment),
+        position,
+        prev_entry_hash: prev_hash,
+        device_certificate_hash: signer.certificate_hash,
+        op_id: Uuid::from_u128(op),
+        key_epoch: 1,
+        manifest_hash: PREV_HASH,
+        checkpoint_ref: None,
+        seen_heads: vec![],
+        section: Section::Ordinary(entry::OrdinarySection {
+            stream_id: Uuid::from_u128(0x50),
+            parents: vec![],
+            aead_suite: entry::AEAD_SUITE_XCHACHA20_POLY1305,
+            nonce: [0; 24],
+            ciphertext_len: 1,
+            ciphertext_sha256: [0; 32],
+        }),
+        ext: Tlv::default(),
+    };
+    let (a, b) = (make(0x601), make(0x602));
+    let ha = entry::entry_hash(&a.encode().unwrap());
+    let hb = entry::entry_hash(&b.encode().unwrap());
+    let mut entries = Entries::default();
+    entries.by_hash.insert(ha, a);
+    entries.by_hash.insert(hb, b);
+    let (lo, hi) = if ha < hb { (ha, hb) } else { (hb, ha) };
+    (lo, hi, entries)
+}
+
+fn fork_closure(
+    chain: ChainId,
+    position: u64,
+    entry_hash: [u8; 32],
+    fork_position: u64,
+    a: [u8; 32],
+    b: [u8; 32],
+) -> Closed {
+    Closed {
+        chain,
+        position,
+        entry_hash,
+        fork: Some(ForkProof {
+            fork_position,
+            hash_a: a,
+            hash_b: b,
+        }),
+    }
+}
+
+#[test]
+fn fork_closure_at_the_position_before_the_fork_is_accepted() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let (a, b, entries) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    let mut n = next_of(&p);
+    // The reader stays, in a new segment.
+    member_of(&mut n, ACCOUNT_C).devices = vec![slot(&w.r, 3)];
+    n.closed_chains = vec![fork_closure(r, 2, [0x22; 32], 3, a, b)];
+    let e = entry_by(&w.o, &p, &n);
+    let mut c = Ctx::new();
+    c.entries = entries;
+    // `cut_stale` and what the signer saw do not bind a fork closure.
+    c.heads = Some(
+        [(
+            r,
+            EntryRef {
+                chain: r,
+                position: 7,
+                entry_hash: [7; 32],
+            },
+        )]
+        .into(),
+    );
+    c.seen = [(r, 7)].into();
+    assert_eq!(check(&w, &c, &p, &e), Ok(()));
+    // The history of manifests and checkpoints still does.
+    c.history = [(r, 5)].into();
+    assert_eq!(check(&w, &c, &p, &e), Err(CutBelowHistory));
+}
+
+#[test]
+fn fork_closure_at_position_one_names_the_genesis() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let genesis = entry::chain_genesis(&SPACE, 1, &r);
+    let (a, b, entries) = fork_pair(&w.r, 1, 1, genesis);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![fork_closure(r, 0, genesis, 1, a, b)];
+    let mut c = Ctx::new();
+    c.entries = entries;
+    assert_eq!(check(&w, &c, &p, &entry_by(&w.o, &p, &n)), Ok(()));
+}
+
+#[test]
+fn fork_closure_deeper_or_of_another_device_is_refused() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let (a, b, entries) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    let closing = |closed: Closed| {
+        let mut n = next_of(&p);
+        member_of(&mut n, ACCOUNT_C).devices.clear();
+        n.closed_chains = vec![closed];
+        entry_by(&w.o, &p, &n)
+    };
+    let mut c = Ctx::new();
+    c.entries = entries;
+    // Deeper than the fork.
+    let e = closing(fork_closure(r, 1, [0x11; 32], 3, a, b));
+    assert_eq!(check(&w, &c, &p, &e), Err(ForkProofInvalid));
+    // Another prev hash than the pair's.
+    let e = closing(fork_closure(r, 2, [0x23; 32], 3, a, b));
+    assert_eq!(check(&w, &c, &p, &e), Err(ForkProofInvalid));
+    // A fork position the pair does not stand at.
+    let e = closing(fork_closure(r, 3, [0x22; 32], 4, a, b));
+    assert_eq!(check(&w, &c, &p, &e), Err(ForkProofInvalid));
+    // The pair is another device's.
+    let (ma, mb, more) = fork_pair(&w.m, 2, 3, [0x22; 32]);
+    c.entries.by_hash.extend(more.by_hash);
+    let e = closing(fork_closure(r, 2, [0x22; 32], 3, ma, mb));
+    assert_eq!(check(&w, &c, &p, &e), Err(ForkProofInvalid));
+    // One of the pair is not known: the check cannot be made yet.
+    let e = closing(fork_closure(r, 2, [0x22; 32], 3, a, [0xFF; 32]));
+    assert_eq!(check(&w, &c, &p, &e), Err(LogReferenceUnknown));
+}
+
+#[test]
+fn member_may_close_a_fork_of_its_own_device() {
+    let w = world();
+    let p = prev(&w);
+    let m = chain(&w.m, 2);
+    let (a, b, entries) = fork_pair(&w.m, 2, 3, [0x22; 32]);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices = vec![slot(&w.m, 3)];
+    n.closed_chains = vec![fork_closure(m, 2, [0x22; 32], 3, a, b)];
+    let mut c = Ctx::new();
+    c.entries = entries;
+    // Signed from the member's other device, restored from a backup.
+    let mut pp = p.clone();
+    member_of(&mut pp, ACCOUNT_B).devices.push(slot(&w.m2, 2));
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.m2, 2));
+    assert_eq!(check(&w, &c, &pp, &entry_by(&w.m2, &pp, &n)), Ok(()));
+    // Another member's fork is not the reader's to close.
+    let r = chain(&w.r, 1);
+    let (ra, rb, more) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    c.entries.by_hash.extend(more.by_hash);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices = vec![slot(&w.r, 3)];
+    n.closed_chains = vec![fork_closure(r, 2, [0x22; 32], 3, ra, rb)];
+    assert_eq!(
+        check(&w, &c, &p, &entry_by(&w.m, &p, &n)),
+        Err(LogAuthorNotPermitted)
+    );
+}
+
+// Limits and the module (invariant 7, Э4).
+
+#[test]
+fn recipient_limit_2048() {
+    let w = world();
+    let p = prev(&w);
+    let fill = |extra: u128| {
+        let mut n = next_of(&p);
+        for i in 0..extra {
+            let mut account = [0xE0; 32];
+            account[16..].copy_from_slice(&i.to_be_bytes());
+            n.members.push(member(account, Role::Reader, vec![]));
+        }
+        sort(&mut n);
+        n
+    };
+    // Three members with three devices: 6 recipients before the fill.
+    assert_eq!(recipients(&p), 6);
+    let n = fill(2042);
+    assert_eq!(recipients(&n), 2048);
+    assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+    let n = fill(2043);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(EncodingLengthExceeded));
+}
+
+#[test]
+fn device_limit_32() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B)
+        .devices
+        .extend((0..32u128).map(|i| DeviceSlot {
+            device_id: Uuid::from_u128(0x2000 + i),
+            chain_segment: 3,
+            device_certificate_hash: w.m2.certificate_hash,
+        }));
+    assert_eq!(run(&w, &w.o, &p, &n), Err(EncodingLengthExceeded));
+}
+
+#[test]
+fn module_must_be_in_certificate() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.n, 3));
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn unknown_certificate_waits() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    let mut stranger = slot(&w.m2, 3);
+    stranger.device_certificate_hash = [0xAB; 32];
+    member_of(&mut n, ACCOUNT_B).devices.push(stranger);
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogReferenceUnknown));
+}
+
+// What waits for document 2b.
+
+#[test]
+fn epoch_change_refused_until_2b() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    n.key_epoch = 2;
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    let mut n = next_of(&p);
+    n.key_epoch = 0;
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn certificate_change_refused_until_2b() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices[0].device_certificate_hash = w.m2.certificate_hash;
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+// The manifest of seq 1.
+
+fn genesis_section(w: &World, generation: u32, anchor: &[u8; 32]) -> ManifestSection {
+    ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, generation, anchor),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![
+            member(ACCOUNT_A, Role::Owner, vec![slot(&w.o, 1)]),
+            member(ACCOUNT_B, Role::Editor, vec![slot(&w.m, 1)]),
+        ],
+        closed_chains: vec![],
+    }
+}
+
+fn genesis_entry(signer: &Signer, generation: u32, section: &ManifestSection) -> LogEntry {
+    LogEntry {
+        content_kind: entry::KIND_MANIFEST,
+        space_id: SPACE,
+        log_generation: generation,
+        chain: chain(signer, 1),
+        position: 1,
+        prev_entry_hash: entry::chain_genesis(&SPACE, generation, &chain(signer, 1)),
+        device_certificate_hash: signer.certificate_hash,
+        op_id: Uuid::from_u128(0x501),
+        key_epoch: section.key_epoch,
+        manifest_hash: section.prev_manifest_hash,
+        checkpoint_ref: None,
+        seen_heads: vec![],
+        section: Section::Manifest(section.clone()),
+        ext: Tlv::default(),
+    }
+}
+
+fn genesis(
+    w: &World,
+    generation: u32,
+    anchor: &[u8; 32],
+    e: &LogEntry,
+    last: Option<&ManifestSection>,
+) -> Result<(), ErrorCode> {
+    let c = Ctx::new();
+    let ctx = TransitionContext {
+        profile: Profile::Cloud,
+        space_id: SPACE,
+        log_generation: generation,
+        certificates: &w.certs,
+        entries: &c.entries,
+        accepted_frontiers: &[],
+        history_positions: &c.history,
+        signer_seen: &c.seen,
+        server_heads: None,
+    };
+    let Section::Manifest(section) = &e.section else {
+        unreachable!()
+    };
+    check_genesis_manifest(e, section, anchor, last, &ctx)
+}
+
+#[test]
+fn genesis_of_generation_one() {
+    let w = world();
+    let zero = [0; 32];
+    let s = genesis_section(&w, 1, &zero);
+    assert_eq!(
+        genesis(&w, 1, &zero, &genesis_entry(&w.o, 1, &s), None),
+        Ok(())
+    );
+    // Not the owner.
+    assert_eq!(
+        genesis(&w, 1, &zero, &genesis_entry(&w.m, 1, &s), None),
+        Err(LogAuthorNotPermitted)
+    );
+    // Another anchor in the header.
+    let mut e = genesis_entry(&w.o, 1, &s);
+    e.manifest_hash = manifest::manifest_genesis(&SPACE, 1, &[1; 32]);
+    assert_eq!(genesis(&w, 1, &zero, &e, None), Err(ManifestStale));
+    // Not at position 1.
+    let mut e = genesis_entry(&w.o, 1, &s);
+    e.position = 2;
+    assert_eq!(genesis(&w, 1, &zero, &e, None), Err(LogChainMismatch));
+    // A segment other than 1.
+    let mut t = s.clone();
+    t.members[1].devices[0].chain_segment = 2;
+    assert_eq!(
+        genesis(&w, 1, &zero, &genesis_entry(&w.o, 1, &t), None),
+        Err(ManifestChangeNotPermitted)
+    );
+    // An epoch other than the header's.
+    let mut e = genesis_entry(&w.o, 1, &s);
+    e.key_epoch = 2;
+    assert_eq!(
+        genesis(&w, 1, &zero, &e, None),
+        Err(ManifestChangeNotPermitted)
+    );
+    // A closure.
+    let mut t = s.clone();
+    t.closed_chains = vec![plain_closure(chain(&w.d, 1), 1, [1; 32])];
+    assert_eq!(
+        genesis(&w, 1, &zero, &genesis_entry(&w.o, 1, &t), None),
+        Err(ManifestChangeNotPermitted)
+    );
+    // A seq other than 1.
+    let mut t = s.clone();
+    t.manifest_seq = 2;
+    assert_eq!(
+        genesis(&w, 1, &zero, &genesis_entry(&w.o, 1, &t), None),
+        Err(ManifestStale)
+    );
+    // A device whose certificate lacks the module.
+    let mut t = s.clone();
+    t.members[1].devices.push(slot(&w.n, 1));
+    assert_eq!(
+        genesis(&w, 1, &zero, &genesis_entry(&w.o, 1, &t), None),
+        Err(ManifestChangeNotPermitted)
+    );
+}
+
+#[test]
+fn genesis_of_a_later_generation_is_signed_by_an_owner_of_the_last_manifest() {
+    let w = world();
+    let anchor = [0xC5; 32];
+    let s = genesis_section(&w, 2, &anchor);
+    let last = prev(&w);
+    assert_eq!(
+        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&last)),
+        Ok(())
+    );
+    // The last manifest is not known.
+    assert_eq!(
+        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), None),
+        Err(LogReferenceUnknown)
+    );
+    // The signer was not an owner there.
+    let mut owners = s.clone();
+    owners.members[1].sources = vec![direct(Role::Owner)];
+    assert_eq!(
+        genesis(
+            &w,
+            2,
+            &anchor,
+            &genesis_entry(&w.m, 2, &owners),
+            Some(&last)
+        ),
+        Err(LogAuthorNotPermitted)
+    );
+    // The signer was an owner there, but closed.
+    let mut closed = last.clone();
+    closed.members[0].devices.clear();
+    closed.closed_chains = vec![plain_closure(chain(&w.o, 1), 9, [9; 32])];
+    assert_eq!(
+        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&closed)),
+        Err(LogAuthorNotPermitted)
+    );
+}
