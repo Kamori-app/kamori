@@ -11,6 +11,7 @@ pub mod kdf;
 pub mod kem;
 pub mod kem_key;
 pub mod key_package;
+pub mod log;
 pub mod log_kind;
 pub mod master_key_wrap;
 pub mod server_checks;

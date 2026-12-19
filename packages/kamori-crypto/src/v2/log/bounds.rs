@@ -1,0 +1,177 @@
+//! The bounds of document 2a, with the tests that the worst-case manifest and
+//! checkpoint fit the signed body limit.
+
+/// The most `entry_ref`s in `seen_heads` of one entry.
+pub const SEEN_HEADS_MAX: usize = 64;
+/// The most `parents` of one ordinary entry.
+pub const PARENTS_MAX: usize = 16;
+/// The most devices of one member in a manifest.
+pub const MANIFEST_ACCOUNT_DEVICE_MAX: usize = 32;
+/// The most `closed_chains` of one manifest.
+pub const MANIFEST_CLOSED_CHAIN_MAX: usize = 512;
+/// A member may not add a closure once the manifest holds this many; the rest
+/// stays free for self-closures and the owner.
+pub const MANIFEST_MEMBER_ADD_CLOSED_LIMIT: usize = 448;
+/// The most `entry_ref`s in the `frontier` of one checkpoint.
+pub const FRONTIER_MAX: usize = 2_560;
+/// The largest checkpoint state; a write that would make the next state larger
+/// is refused (`space_state_full`).
+pub const CHECKPOINT_STATE_MAX_BYTES: u64 = 16_777_216;
+/// The largest page of a checkpoint state the server hands out.
+pub const CHECKPOINT_STATE_PAGE_BYTES: u64 = 8_388_608;
+/// Manifests per hour a non-owner may append; enforced by the server at hookup.
+pub const MANIFEST_MEMBER_RATE: u32 = 4;
+/// The owner's lease on manifest changes, in seconds; enforced at hookup.
+pub const OWNER_LEASE_SECONDS: u32 = 120;
+/// The largest `body` of a manifest entry.
+pub const MANIFEST_BODY_WORST: usize = 221_992;
+/// The largest `body` of a checkpoint entry.
+pub const CHECKPOINT_BODY_WORST: usize = 184_615;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rotation_bounds::ROTATION_MANIFEST_MAX_BYTES;
+    use crate::v2::sig::BODY_MAX_LEN;
+
+    /// The header of a log entry with a checkpoint reference and no
+    /// `seen_heads`, the size of one `entry_ref`, and the largest `ext`.
+    const HEADER: usize = 206;
+    const ENTRY_REF: usize = 64;
+    const EXT_WORST: usize = 16_384 + 4;
+
+    #[test]
+    fn bounds_fit_body_limit() {
+        const { assert!(MANIFEST_BODY_WORST < 262_144) };
+        const { assert!(CHECKPOINT_BODY_WORST < 262_144) };
+        const { assert!(MANIFEST_BODY_WORST <= ROTATION_MANIFEST_MAX_BYTES) };
+        const { assert!(MANIFEST_BODY_WORST <= BODY_MAX_LEN) };
+    }
+
+    #[test]
+    fn worst_sizes_follow_from_fields() {
+        // 2a «Состав»: 2 048 members with two sources and no devices (64 B each),
+        // 512 fork closures (137 B each), the constant part (86 B).
+        let manifest_section = 2_048 * 64 + MANIFEST_CLOSED_CHAIN_MAX * 137 + 86;
+        let manifest = HEADER + SEEN_HEADS_MAX * ENTRY_REF + manifest_section + EXT_WORST;
+        assert_eq!(manifest, MANIFEST_BODY_WORST);
+        // 2a «Контрольная точка»: the constant part (85 B) and 2 560 frontier refs.
+        let checkpoint_section = 85 + FRONTIER_MAX * ENTRY_REF;
+        let checkpoint = HEADER + SEEN_HEADS_MAX * ENTRY_REF + checkpoint_section + EXT_WORST;
+        assert_eq!(checkpoint, CHECKPOINT_BODY_WORST);
+    }
+
+    #[test]
+    fn member_limits_leave_room_for_self_closure() {
+        const { assert!(MANIFEST_MEMBER_ADD_CLOSED_LIMIT < MANIFEST_CLOSED_CHAIN_MAX) };
+        assert_eq!(MANIFEST_MEMBER_ADD_CLOSED_LIMIT, 448);
+        assert_eq!(CHECKPOINT_STATE_PAGE_BYTES * 2, CHECKPOINT_STATE_MAX_BYTES);
+    }
+
+    /// The worst manifest and checkpoint, built as entries: their bodies are
+    /// exactly the constants, and they parse back.
+    #[test]
+    fn worst_entries_have_the_constant_sizes() {
+        use crate::v2::log::checkpoint::CheckpointSection;
+        use crate::v2::log::entry::{ChainId, EntryRef, LogEntry, Section};
+        use crate::v2::log::manifest::{
+            Closed, ForkProof, ManifestSection, Member, Role, Source, SourceKind,
+        };
+        use crate::v2::tlv::Tlv;
+        use uuid::Uuid;
+
+        let id = |n: u128| Uuid::from_u128(n + 1);
+        let entry_ref = |n: u128| EntryRef {
+            chain: ChainId {
+                device_id: id(n),
+                chain_segment: 1,
+            },
+            position: 1,
+            entry_hash: [7; 32],
+        };
+        let mut ext = Tlv::default();
+        ext.set(1, vec![0; crate::v2::codec::EXT_MAX_LEN - 6]);
+        let header = |kind: u8, section: Section| LogEntry {
+            content_kind: kind,
+            space_id: id(1_000_000),
+            log_generation: 1,
+            chain: ChainId {
+                device_id: id(2_000_000),
+                chain_segment: 1,
+            },
+            position: 5,
+            prev_entry_hash: [1; 32],
+            device_certificate_hash: [2; 32],
+            op_id: id(3_000_000),
+            key_epoch: 1,
+            manifest_hash: [3; 32],
+            checkpoint_ref: Some([4; 32]),
+            seen_heads: (0..SEEN_HEADS_MAX as u128).map(entry_ref).collect(),
+            section,
+            ext: ext.clone(),
+        };
+        let members = (0..2_048u32)
+            .map(|i| {
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&i.to_be_bytes());
+                Member {
+                    account_identity_hash: hash,
+                    identity_generation: 1,
+                    sources: vec![
+                        Source {
+                            kind: SourceKind::Direct,
+                            role: Role::Editor,
+                            category_space_id: None,
+                        },
+                        Source {
+                            kind: SourceKind::Category,
+                            role: Role::Reader,
+                            category_space_id: Some(id(5)),
+                        },
+                    ],
+                    devices: vec![],
+                }
+            })
+            .collect();
+        let closed_chains = (0..MANIFEST_CLOSED_CHAIN_MAX as u128)
+            .map(|n| Closed {
+                chain: entry_ref(n).chain,
+                position: 1,
+                entry_hash: [8; 32],
+                fork: Some(ForkProof {
+                    fork_position: 2,
+                    hash_a: [1; 32],
+                    hash_b: [2; 32],
+                }),
+            })
+            .collect();
+        let manifest = header(
+            0x81,
+            Section::Manifest(ManifestSection {
+                manifest_seq: 2,
+                prev_manifest_hash: [3; 32],
+                key_epoch: 1,
+                module_id: "m".repeat(32),
+                members,
+                closed_chains,
+            }),
+        );
+        let body = manifest.encode().unwrap();
+        assert_eq!(body.len(), MANIFEST_BODY_WORST);
+        assert_eq!(LogEntry::parse(&body), Ok(manifest));
+        let checkpoint = header(
+            0x82,
+            Section::Checkpoint(CheckpointSection {
+                checkpoint_seq: 1,
+                prev_checkpoint_hash: [4; 32],
+                frontier: (0..FRONTIER_MAX as u128).map(entry_ref).collect(),
+                replaces_prefix: 0,
+                state_len: 0,
+                state_sha256: [0; 32],
+            }),
+        );
+        let body = checkpoint.encode().unwrap();
+        assert_eq!(body.len(), CHECKPOINT_BODY_WORST);
+        assert_eq!(LogEntry::parse(&body), Ok(checkpoint));
+    }
+}

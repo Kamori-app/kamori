@@ -36,6 +36,12 @@ use crate::password_policy;
 use crate::purpose::Purpose;
 use crate::space_metadata::{Unsnapshotted, UnsnapshottedReason};
 
+#[path = "vectors_log.rs"]
+mod log_cases;
+/// The field spelling of the log vector files, for the vector generator.
+#[cfg(feature = "vectors")]
+pub use log_cases::{log_entry_json, log_state_json};
+
 /// The only format number of the vector files.
 const FORMAT: u64 = 1;
 
@@ -143,6 +149,11 @@ const FILES: &[FileKind] = &[
         name: "device-certificate",
         classes: &[Class::Deterministic],
         run_case: |case| structure_case(case).map(Verdict::from),
+    },
+    FileKind {
+        name: "log-entry",
+        classes: &[Class::Deterministic],
+        run_case: |case| log_cases::log_entry_case(case).map(Verdict::from),
     },
     FileKind {
         name: "sig-hybrid",

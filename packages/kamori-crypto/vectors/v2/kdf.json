@@ -1766,6 +1766,130 @@
         "fn": "h",
         "label": "kamori/v2/hash/checkpoint"
       }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/chain-genesis",
+      "expect": {
+        "ok": {
+          "okm": "0c5f15443e19b84b4386928986568639bdc0701f0947836d8b84dca5998fdae6"
+        }
+      },
+      "id": "kdf-derive-058",
+      "input": {
+        "context": "a0a1a2a3a4a5a6a7",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/chain-genesis"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/chain-genesis",
+      "expect": {
+        "ok": {
+          "hash": "38aa775ada4416c58d7a2206e00098615cdba168c5c90e9b8540584a08fa11fd"
+        }
+      },
+      "id": "kdf-h-058",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/chain-genesis"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/manifest-genesis",
+      "expect": {
+        "ok": {
+          "okm": "80dd6049426aa7f2124908ceff282cdbbe5d0b915bf0f7334baf3a5a49311d50"
+        }
+      },
+      "id": "kdf-derive-059",
+      "input": {
+        "context": "",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/manifest-genesis"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/manifest-genesis",
+      "expect": {
+        "ok": {
+          "hash": "f5aa84ad775ea001f0ac4a6dcdffe53b4686875a96354d0cc775f059625f3fe7"
+        }
+      },
+      "id": "kdf-h-059",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/manifest-genesis"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/checkpoint-genesis",
+      "expect": {
+        "ok": {
+          "okm": "15ba7640fe5386b63352a07d1850199a75aedcbf2e6b05bc4c1ec9f88b305ee8"
+        }
+      },
+      "id": "kdf-derive-060",
+      "input": {
+        "context": "a0a1a2a3a4a5a6a7",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/checkpoint-genesis"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/checkpoint-genesis",
+      "expect": {
+        "ok": {
+          "hash": "f7fc72cbfda9eacd5a4903bfdc58b5432ff5aad33aab13994ae30ad32c0c5c00"
+        }
+      },
+      "id": "kdf-h-060",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/checkpoint-genesis"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/derived-record-id",
+      "expect": {
+        "ok": {
+          "okm": "c1f8e35234c17d41757d2828c0cc24f31459da604ccfb57f47d272905bc76f6b"
+        }
+      },
+      "id": "kdf-derive-061",
+      "input": {
+        "context": "",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/derived-record-id"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/derived-record-id",
+      "expect": {
+        "ok": {
+          "hash": "f143e268447f06df87f3a7230eff0bcccb5c67071d8f94196ca9d46e73930e14"
+        }
+      },
+      "id": "kdf-h-061",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/derived-record-id"
+      }
     }
   ],
   "file": "kdf",
