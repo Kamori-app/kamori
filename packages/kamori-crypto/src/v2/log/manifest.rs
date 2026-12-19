@@ -157,6 +157,18 @@ impl ManifestSection {
                 return Err(ErrorCode::EncodingNonCanonical);
             }
         }
+        // A device belongs to one member only: two members naming one device
+        // would make `device` ambiguous and let a member act through another's
+        // slot. A rule of this plan; 2a names the device under its member.
+        let mut devices: Vec<Uuid> = self
+            .members
+            .iter()
+            .flat_map(|member| member.devices.iter().map(|d| d.device_id))
+            .collect();
+        devices.sort();
+        if devices.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ErrorCode::EncodingNonCanonical);
+        }
         for closed in &self.closed_chains {
             if closed.chain.device_id.is_nil() || closed.chain.chain_segment == 0 {
                 return Err(ErrorCode::EncodingNonCanonical);
@@ -191,14 +203,16 @@ impl ManifestSection {
         let members = r.keyed_list(MANIFEST_MEMBER_MAX, 32, read_member)?;
         let closed_chains =
             r.keyed_list(MANIFEST_CLOSED_CHAIN_MAX, ENTRY_REF_KEY_LEN, read_closed)?;
-        Ok(ManifestSection {
+        let section = ManifestSection {
             manifest_seq,
             prev_manifest_hash,
             key_epoch,
             module_id,
             members,
             closed_chains,
-        })
+        };
+        section.check()?;
+        Ok(section)
     }
 
     /// The member that holds `device_id`, and its slot.
@@ -569,6 +583,20 @@ mod tests {
         zero.position = 0;
         let s = section(vec![], vec![zero]);
         assert_eq!(parse(&encode(&s).unwrap()), Ok(s));
+    }
+
+    #[test]
+    fn one_device_under_two_members_is_refused() {
+        let first = member(1, 1);
+        let mut second = member(9, 0);
+        second.devices = first.devices.clone();
+        let s = section(vec![first, second], vec![]);
+        assert_eq!(encode(&s), Err(ErrorCode::EncodingNonCanonical));
+        // The same in bytes, written past the check: the parser refuses it.
+        let mut w = Writer::new();
+        s.write(&mut w);
+        let bytes = w.finish();
+        assert_eq!(parse(&bytes), Err(ErrorCode::EncodingNonCanonical));
     }
 
     #[test]

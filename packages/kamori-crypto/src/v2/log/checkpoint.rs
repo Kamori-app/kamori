@@ -62,14 +62,16 @@ impl CheckpointSection {
     }
 
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<CheckpointSection, ErrorCode> {
-        Ok(CheckpointSection {
+        let section = CheckpointSection {
             checkpoint_seq: r.counter64()?,
             prev_checkpoint_hash: read_hash(r)?,
             frontier: r.keyed_list(FRONTIER_MAX, ENTRY_REF_KEY_LEN, EntryRef::read)?,
             replaces_prefix: r.enumeration(&[REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET])?,
             state_len: r.u64()?,
             state_sha256: read_hash(r)?,
-        })
+        };
+        section.check()?;
+        Ok(section)
     }
 }
 
