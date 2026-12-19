@@ -2460,7 +2460,7 @@ impl Lost<'_> {
             "current": {
                 "manifest_hash": hex::encode(self.current.0),
                 "key_epoch": self.current.1,
-                "checkpoint_ref": self.current.2.map(|h| hex::encode(h)),
+                "checkpoint_ref": self.current.2.map(hex::encode),
             },
         });
         if let Some(batch) = &self.batch {

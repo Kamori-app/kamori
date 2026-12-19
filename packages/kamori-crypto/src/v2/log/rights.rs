@@ -280,7 +280,7 @@ pub fn check_checkpoint(
         .map(|r| entries.by_hash(&r.entry_hash))
         .collect::<Option<_>>()
         .ok_or(ErrorCode::LogReferenceUnknown)?;
-    check_causal_closure(&set, &named, entries)?;
+    check_causal_closure(&set, &named, manifests, entries)?;
     // The state counts the admissible ordinary entries; one that waits makes
     // the whole check wait, so the state never depends on what is missing.
     let mut admitted = Vec::with_capacity(set.len());
@@ -304,18 +304,27 @@ pub fn check_checkpoint(
 /// Every manifest, checkpoint and seen head an entry of the set names is in
 /// the set (`checkpoint_not_closed`), else not known at all
 /// (`log_reference_unknown`). Only the manifest of `seq 1` names a genesis
-/// value instead of an entry.
+/// value instead of an entry. A reference to an entry past a closure is not
+/// required (2a «Контрольная точка»).
 fn check_causal_closure(
     set: &[EntryRef],
     named: &[&LogEntry],
+    manifests: &dyn ManifestHistory,
     entries: &dyn EntryLookup,
 ) -> Result<(), ErrorCode> {
     let mut in_set = Keys::default();
     for (i, r) in set.iter().enumerate() {
         in_set.insert(r.entry_hash.to_vec(), i);
     }
+    let past_closure = |e: &LogEntry| {
+        manifests
+            .closures(&e.chain)
+            .iter()
+            .any(|c| c.position < e.position)
+    };
     let refers = |hash: &[u8; 32]| match in_set.get(hash) {
         Some(_) => Ok(()),
+        None if entries.by_hash(hash).is_some_and(past_closure) => Ok(()),
         None if entries.by_hash(hash).is_some() => Err(ErrorCode::CheckpointNotClosed),
         None => Err(ErrorCode::LogReferenceUnknown),
     };
@@ -332,6 +341,11 @@ fn check_causal_closure(
             match in_set.get(&head.entry_hash) {
                 Some(i) if set[i] == *head => {}
                 Some(_) => return Err(ErrorCode::LogReferenceUnknown),
+                // Past a closure by its place, whether it came or not.
+                None if manifests
+                    .closures(&head.chain)
+                    .iter()
+                    .any(|c| c.position < head.position) => {}
                 None => refers(&head.entry_hash)?,
             }
         }

@@ -107,6 +107,9 @@ struct Run<'a> {
     main: &'a [usize],
     /// The outcomes decided so far in this run.
     decided: &'a [EntryOutcome],
+    /// The own store's checkpoints a whole settle left waiting: they hold
+    /// back no sibling (2a «Развилка контрольных точек»).
+    stuck: &'a Keys,
 }
 
 impl Run<'_> {
@@ -656,7 +659,6 @@ impl SpaceView {
                 }
             }
         }
-        let _ = self.own_device;
     }
 
     /// The entries the pins confirm: each pinned head (the earlier session's
@@ -748,8 +750,27 @@ impl SpaceView {
     /// manifests known from the start, so an entry past a cut never counts
     /// (its `op_id` included).
     fn settle(&self, ix: &Index, allowed: Option<&Keys>) -> Pass {
+        let pass = self.settle_with(ix, allowed, &Keys::default());
+        if self.profile != Profile::OwnStore {
+            return pass;
+        }
+        // A checkpoint left waiting holds no sibling back: the honest one
+        // goes on, and the smaller one takes its place once it can come.
+        let mut stuck = Keys::default();
+        for (i, item) in self.items.iter().enumerate() {
+            if pass.out[i] == EntryOutcome::Waiting && point_section(&item.entry).is_some() {
+                stuck.insert(item.entry_ref.entry_hash.to_vec(), i);
+            }
+        }
+        if stuck.len() == 0 {
+            return pass;
+        }
+        self.settle_with(ix, allowed, &stuck)
+    }
+
+    fn settle_with(&self, ix: &Index, allowed: Option<&Keys>, stuck: &Keys) -> Pass {
         let mut closing: Vec<usize> = Vec::new();
-        let mut pass = self.walk(ix, &closing, allowed);
+        let mut pass = self.walk(ix, &closing, allowed, stuck);
         // Each round changes the set of manifests, so there are at most as
         // many rounds as manifests; the check after the walk takes the rest.
         let rounds = self
@@ -765,7 +786,7 @@ impl SpaceView {
             closing = pass.manifests.clone();
             before = Some(std::mem::replace(
                 &mut pass,
-                self.walk(ix, &closing, allowed),
+                self.walk(ix, &closing, allowed, stuck),
             ));
         }
         if pass.manifests == closing {
@@ -800,7 +821,7 @@ impl SpaceView {
     }
 
     /// One run over the chains, given the closures already known.
-    fn walk(&self, ix: &Index, closing: &[usize], allowed: Option<&Keys>) -> Pass {
+    fn walk(&self, ix: &Index, closing: &[usize], allowed: Option<&Keys>, stuck: &Keys) -> Pass {
         let confirmed = self.confirmed(ix);
         let mut out = ix.out.clone();
         let mut integrity: Option<ErrorCode> = None;
@@ -846,10 +867,16 @@ impl SpaceView {
                         }
                         break;
                     };
+                    // In the own store a closure of the manifest's level or
+                    // above does not take its candidacy: only the closures
+                    // below its level judge its place (2a «Развилка составов»).
+                    let own_manifest = self.profile == Profile::OwnStore
+                        && refused[c] == Some(ErrorCode::LogAfterCut)
+                        && self.items[i].entry.content_kind == entry::KIND_MANIFEST;
                     let decision = match refused[c] {
                         // A refusal holds for the rest of the chain.
-                        Some(code) => Decision::Reject(code),
-                        None => {
+                        Some(code) if !own_manifest => Decision::Reject(code),
+                        _ => {
                             let run = Run {
                                 items: &self.items,
                                 by_hash: &ix.by_hash,
@@ -862,6 +889,7 @@ impl SpaceView {
                                 points: &points,
                                 main: &main,
                                 decided: &out,
+                                stuck,
                             };
                             self.decide(&run, i, (last_seq[c], last_point[c]), &ops)
                         }
@@ -889,8 +917,11 @@ impl SpaceView {
                         }
                         Decision::Apply { seq, kind } => {
                             out[i] = EntryOutcome::Applied;
-                            last_seq[c] = seq;
                             let entry = &self.items[i].entry;
+                            // A manifest of another branch is not counted.
+                            if !off_main(&main, &manifest_index, &entry.manifest_hash) {
+                                last_seq[c] = seq;
+                            }
                             if let Some(named) = &entry.checkpoint_ref
                                 && let Some(p) = points
                                     .iter()
@@ -984,6 +1015,7 @@ impl SpaceView {
                 points: &points,
                 main: &main,
                 decided: &[],
+                stuck,
             };
             for (i, outcome) in out.iter_mut().enumerate() {
                 let entry = &self.items[i].entry;
@@ -1231,21 +1263,80 @@ impl SpaceView {
             };
             let manifests = applied(&|e| manifest_section(e).map(|m| m.manifest_seq));
             let points = applied(&|e| point_section(e).map(|c| c.checkpoint_seq));
-            for (pinned, list) in [(pins.manifest, &manifests), (pins.checkpoint, &points)] {
+            for (is_point, pinned, list) in [
+                (false, pins.manifest, &manifests),
+                (true, pins.checkpoint, &points),
+            ] {
                 let Some((seq, hash)) = pinned else { continue };
-                if list.iter().any(|(s, h)| *s == seq && *h != hash) {
+                let other = list.iter().any(|(s, h)| *s == seq && *h != hash);
+                let fork = match self.profile {
+                    Profile::Cloud => other,
+                    // An honest race leaves several manifests at a level, and
+                    // a smaller checkpoint may take the pinned one's place:
+                    // the pinned manifest is the recount's to judge (below),
+                    // a pinned checkpoint only must not leave its level empty.
+                    Profile::OwnStore => {
+                        is_point
+                            && ix.by_hash.get(&hash).is_some_and(|i| {
+                                pass.out[i] != EntryOutcome::Applied
+                                    && pass.out[i] != EntryOutcome::Waiting
+                            })
+                            && !list.iter().any(|(s, _)| *s == seq)
+                    }
+                };
+                if fork {
                     integrity.get_or_insert(ErrorCode::LogFork);
                 } else if self.reached_head && !list.iter().any(|(s, _)| *s >= seq) {
                     integrity.get_or_insert(ErrorCode::LogReferenceRegressed);
                 }
             }
+            // A pinned generation close stays: the next generation may stand
+            // on it.
+            if let Some(close) = &pins.generation_close
+                && ix
+                    .by_hash
+                    .get(close)
+                    .is_some_and(|i| pass.out[i] != EntryOutcome::Applied)
+            {
+                integrity.get_or_insert(ErrorCode::CheckpointMismatch);
+            }
         }
-        // A candidate of a sound state that a later manifest undid: a device
-        // may be compromised.
-        for i in self.candidates.values() {
-            let r = &self.items[i].entry_ref;
-            if ix.by_hash.get(&r.entry_hash) == Some(i) && pass.out[i] != EntryOutcome::Applied {
-                integrity.get_or_insert(ErrorCode::ManifestFork);
+        // A candidate of a sound state (this session's, or one the pins
+        // confirm) that a closure of a level below now cuts: a device may be
+        // compromised (2a «Развилка составов», recount). A candidate that
+        // waits, that a generation close cuts, or that a checkpoint of its
+        // branch makes invalid, is no such sign.
+        if self.profile == Profile::OwnStore {
+            let pinned = self.ancestors(ix, self.pins.iter());
+            let remembered = self.candidates.values().into_iter().chain(
+                self.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        item.entry.content_kind == entry::KIND_MANIFEST
+                            && pinned.get(&item.entry_ref.entry_hash).is_some()
+                    })
+                    .map(|(i, _)| i),
+            );
+            for i in remembered {
+                let r = &self.items[i].entry_ref;
+                let Some(level) = manifest_section(&self.items[i].entry).map(|m| m.manifest_seq)
+                else {
+                    continue;
+                };
+                let cut_below = pass
+                    .manifests
+                    .iter()
+                    .filter_map(|&m| manifest_section(&self.items[m].entry))
+                    .filter(|m| m.manifest_seq < level)
+                    .flat_map(|m| &m.closed_chains)
+                    .any(|c| c.chain == r.chain && c.position < r.position);
+                if ix.by_hash.get(&r.entry_hash) == Some(i)
+                    && pass.out[i] != EntryOutcome::Applied
+                    && cut_below
+                {
+                    integrity.get_or_insert(ErrorCode::ManifestFork);
+                }
             }
         }
         let waiting = pass
@@ -1300,7 +1391,7 @@ impl SpaceView {
             None if is_genesis => 0,
             None => return Decision::Wait,
         };
-        if seq < last_seq {
+        if seq < last_seq && !off_main(run.main, run.manifest_index, &entry.manifest_hash) {
             return Decision::Reject(ErrorCode::LogReferenceRegressed);
         }
         // The checkpoint it names, accepted and not below the chain's last.
@@ -1454,6 +1545,23 @@ impl SpaceView {
     ) -> Option<Decision> {
         let hash = self.items[i].entry_ref.entry_hash;
         let unused = || Some(Decision::Skip(EntryOutcome::Discarded));
+        // A checkpoint its author closed the generation on, right after it in
+        // its chain, holds its level: the close is final.
+        let sealed = |j: usize| {
+            let r = &self.items[j].entry_ref;
+            r.position.checked_add(1).is_some_and(|next| {
+                run.places
+                    .get(&place_key(&r.chain, next))
+                    .map(|k| &self.items[k])
+                    .is_some_and(|k| {
+                        matches!(k.status, Status::Verified)
+                            && k.entry.content_kind == entry::KIND_GENERATION_CLOSE
+                            && k.entry.checkpoint_ref == Some(r.entry_hash)
+                            && k.entry.prev_entry_hash == r.entry_hash
+                    })
+            })
+        };
+        let own_seal = sealed(i);
         for (j, item) in self.items.iter().enumerate() {
             let Some(other) = point_section(&item.entry) else {
                 continue;
@@ -1462,14 +1570,28 @@ impl SpaceView {
                 || !matches!(item.status, Status::Verified)
                 || other.checkpoint_seq != section.checkpoint_seq
                 || other.prev_checkpoint_hash != section.prev_checkpoint_hash
-                || item.entry_ref.entry_hash >= hash
             {
+                continue;
+            }
+            let goes_first = match (own_seal, sealed(j)) {
+                (true, false) => false,
+                (false, true) => true,
+                _ => item.entry_ref.entry_hash < hash,
+            };
+            if !goes_first {
                 continue;
             }
             match run.decided.get(j) {
                 Some(EntryOutcome::Applied) => return unused(),
                 Some(EntryOutcome::Discarded | EntryOutcome::Rejected(_)) => {}
-                // Not decided yet: the smaller one goes first.
+                // Left waiting by a whole settle, or past an accepted
+                // closure: it holds nothing back.
+                _ if run.stuck.get(&item.entry_ref.entry_hash).is_some() => {}
+                _ if run
+                    .closures(&item.entry.chain)
+                    .iter()
+                    .any(|c| c.position < item.entry_ref.position) => {}
+                // Not decided yet: the one that goes first is decided first.
                 _ => return Some(Decision::Wait),
             }
         }
@@ -1977,6 +2099,12 @@ enum Applied {
 struct Point {
     i: usize,
     set: Vec<EntryRef>,
+}
+
+/// Whether `manifest_hash` names an accepted manifest off the own store's
+/// main branch: such a reference does not count for monotonicity.
+fn off_main(main: &[usize], index: &Keys, manifest_hash: &[u8; 32]) -> bool {
+    !main.is_empty() && index.get(manifest_hash).is_some_and(|m| !main.contains(&m))
 }
 
 fn point_section(entry: &LogEntry) -> Option<&CheckpointSection> {
