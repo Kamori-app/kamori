@@ -641,11 +641,12 @@ impl SpaceView {
         self.outcomes = out;
         self.admitted = admitted;
         self.health = health;
+        self.manifests = manifests;
+        self.orders = orders;
+        // After every field above: the pins read them.
         if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
             self.last_good = Some(self.current_pins());
         }
-        self.manifests = manifests;
-        self.orders = orders;
         let _ = self.own_device;
     }
 
