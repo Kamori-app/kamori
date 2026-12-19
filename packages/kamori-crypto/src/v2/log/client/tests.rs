@@ -424,3 +424,74 @@ fn nothing_applies_after_a_generation_close_in_its_chain() {
     }
     assert_ne!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
 }
+
+#[test]
+fn a_held_checkpoint_does_not_roll_back_what_follows_when_the_space_stops() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let section = crate::v2::log::checkpoint::CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier: vec![w.log.head(&ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        })],
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: 30,
+        state_sha256: [0x5A; 32],
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let op = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let lost = w
+        .log
+        .append(&w.r, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &point, &op, &lost] {
+        give(&mut v, &w, s);
+    }
+    let _ = v.take_changes();
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+    assert!(v.take_changes().rolled_back.is_empty());
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn a_gap_behind_a_stop_is_still_withheld() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let unknown = w.log.append(
+        &w.o,
+        1,
+        Draft::control(0x83, mh, Section::UnknownControl(vec![])),
+    );
+    let _missing = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let beyond = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &unknown, &beyond] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+}
+
+#[test]
+fn signatures_kept_for_an_entry_are_bounded() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    let none = Certs(vec![]);
+    for n in 0..100u8 {
+        v.ingest(&op.body, &[n; 8], &none).unwrap();
+    }
+    v.ingest(&op.body, &op.signature, &none).unwrap();
+    let i = v.by_body.get(&op.entry_ref.entry_hash).unwrap();
+    assert!(v.items[i].signatures.len() <= MAX_SIGNATURES);
+    give(&mut v, &w, &w.genesis.clone());
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}

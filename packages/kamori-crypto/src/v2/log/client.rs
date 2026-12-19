@@ -62,6 +62,9 @@ pub struct Changes {
     pub reordered_streams: Vec<Uuid>,
 }
 
+/// Signatures kept for one entry while its certificate is unknown.
+pub(crate) const MAX_SIGNATURES: usize = 4;
+
 #[derive(Clone)]
 enum Status {
     /// Its certificate is not known yet.
@@ -217,9 +220,19 @@ impl SpaceView {
             // The same entry again, or a better signature for it.
             Some(i) => {
                 let known = &mut self.items[i];
-                if !matches!(known.status, Status::Verified)
+                // Only a signature of a possible length, and a few of them:
+                // the oldest goes first.
+                let possible = matches!(
+                    signature.len(),
+                    crate::v2::sig::SIGNATURE_ED25519_LEN | crate::v2::sig::SIGNATURE_HYBRID_LEN
+                );
+                if possible
+                    && !matches!(known.status, Status::Verified)
                     && !known.signatures.iter().any(|s| s == signature)
                 {
+                    if known.signatures.len() >= MAX_SIGNATURES {
+                        known.signatures.remove(0);
+                    }
                     known.signatures.push(signature.to_vec());
                     known.status = Status::Unverified;
                 }
@@ -394,6 +407,10 @@ impl SpaceView {
                     Err(code) => status = Status::Invalid(code),
                 }
             }
+            // Checked and refused: a later copy is checked on its own.
+            if !matches!(status, Status::Verified) {
+                item.signatures.clear();
+            }
             item.status = match status {
                 Status::Verified if item.entry.ext != Tlv::default() => {
                     Status::Invalid(ErrorCode::EncodingNonCanonical)
@@ -471,7 +488,10 @@ impl SpaceView {
                     // Signed by its author and refused for its content: it
                     // takes its place, and the rest of the chain goes with it
                     // (rule 1). A bad signature speaks for no one.
-                    if code != ErrorCode::EncodingNonCanonical {
+                    if code != ErrorCode::EncodingNonCanonical
+                        || item.entry.space_id != self.space_id
+                        || item.entry.log_generation != self.log_generation
+                    {
                         continue;
                     }
                     ix.bad.insert(place, i);
@@ -514,6 +534,10 @@ impl SpaceView {
             closing = pass.manifests.clone();
             pass = self.walk(ix, &closing, allowed);
         }
+        // Manifests whose closures undo each other: no sound state.
+        if pass.manifests != closing {
+            pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
+        }
         pass
     }
 
@@ -543,8 +567,11 @@ impl SpaceView {
                 while !halted[c] && stop_at[c].is_none() {
                     let place = place_key(&chains[c], next[c]);
                     let Some(i) = ix.places.get(&place) else {
-                        // An entry of its author refused on its own.
-                        if let Some(i) = ix.bad.get(&place) {
+                        // An entry of its author refused on its own, right
+                        // after the entry before it.
+                        if let Some(i) = ix.bad.get(&place)
+                            && self.continues(ix, &chains[c], next[c], i)
+                        {
                             if let EntryOutcome::Rejected(code) = ix.out[i] {
                                 refused[c].get_or_insert(code);
                             }
@@ -643,15 +670,24 @@ impl SpaceView {
             }
         }
 
-        // Entries a stop holds back wait for an update, not for the server.
+        // Entries a stop holds back wait for an update, not for the server:
+        // the chain from the stop on, as long as it has no gap.
         let mut held = vec![false; out.len()];
-        for (i, item) in self.items.iter().enumerate() {
-            let r = &item.entry_ref;
-            if let Some(c) = ix.chain_index.get(&chain_key(&r.chain))
-                && stop_at[c].is_some_and(|at| r.position >= at)
-                && out[i] == EntryOutcome::Waiting
-            {
-                held[i] = true;
+        for (c, at) in stop_at.iter().enumerate() {
+            let Some(mut position) = *at else {
+                continue;
+            };
+            let mut prev: Option<[u8; 32]> = None;
+            while let Some(i) = ix.places.get(&place_key(&chains[c], position)) {
+                let item = &self.items[i];
+                if prev.is_some_and(|h| h != item.entry.prev_entry_hash) {
+                    break;
+                }
+                if out[i] == EntryOutcome::Waiting {
+                    held[i] = true;
+                }
+                prev = Some(item.entry_ref.entry_hash);
+                position += 1;
             }
         }
 
@@ -725,6 +761,17 @@ impl SpaceView {
         }
     }
 
+    /// Whether entry `i` at `position` follows the entry before it in `chain`.
+    fn continues(&self, ix: &Index, chain: &ChainId, position: u64, i: usize) -> bool {
+        let prev = &self.items[i].entry.prev_entry_hash;
+        if position == 1 {
+            return *prev == entry::chain_genesis(&self.space_id, self.log_generation, chain);
+        }
+        ix.places
+            .get(&place_key(chain, position - 1))
+            .is_some_and(|j| self.items[j].entry_ref.entry_hash == *prev)
+    }
+
     /// The state of the space after a run.
     fn health_of(&self, ix: &Index, pass: &Pass) -> SpaceHealth {
         let mut integrity = ix.integrity.or(pass.integrity);
@@ -767,12 +814,22 @@ impl SpaceView {
     /// Whether the entry `i`, whose chain is applied up to the position before
     /// it, can be applied now.
     fn decide(&self, run: &Run<'_>, i: usize, last_seq: u64, ops: &Keys) -> Decision {
-        let entry = &self.items[i].entry;
-        if let Some(allowed) = run.allowed
-            && allowed.get(&self.items[i].entry_ref.entry_hash).is_none()
-        {
-            return Decision::Wait;
+        match self.decide_rules(run, i, last_seq, ops) {
+            // A stopped space applies only what it applied when it stopped;
+            // what it held, it holds still.
+            Decision::Apply { .. }
+                if run
+                    .allowed
+                    .is_some_and(|a| a.get(&self.items[i].entry_ref.entry_hash).is_none()) =>
+            {
+                Decision::Wait
+            }
+            decision => decision,
         }
+    }
+
+    fn decide_rules(&self, run: &Run<'_>, i: usize, last_seq: u64, ops: &Keys) -> Decision {
+        let entry = &self.items[i].entry;
         // The manifest it names, known and not below the chain's last.
         let named = run.manifest(&entry.manifest_hash);
         let genesis = manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
