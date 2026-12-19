@@ -2,8 +2,6 @@
 //! «Инварианты перехода», «Кто меняет состав», «Закрытие»): what a manifest
 //! may change against the one before it, and who may sign it.
 
-use std::collections::BTreeMap;
-
 use uuid::Uuid;
 
 use super::bounds::MANIFEST_MEMBER_ADD_CLOSED_LIMIT;
@@ -42,13 +40,15 @@ pub struct TransitionContext<'a> {
     /// the own store when checkpoints fork.
     pub accepted_frontiers: &'a [&'a [EntryRef]],
     /// The highest position of each chain that an entry of the linear history
-    /// of manifests and checkpoints names (invariant 5, second condition).
-    pub history_positions: &'a BTreeMap<ChainId, u64>,
+    /// of manifests and checkpoints names (invariant 5, second condition), one
+    /// pair per chain. Slices, not maps: each map type costs the WASM engine
+    /// module kilobytes, and a lookup here runs once per closure.
+    pub history_positions: &'a [(ChainId, u64)],
     /// The highest position of each chain that the signer's chain has named
-    /// (invariant 5, third condition).
-    pub signer_seen: &'a BTreeMap<ChainId, u64>,
+    /// (invariant 5, third condition), one pair per chain.
+    pub signer_seen: &'a [(ChainId, u64)],
     /// The server's head of each chain, on the server only (`cut_stale`).
-    pub server_heads: Option<&'a BTreeMap<ChainId, EntryRef>>,
+    pub server_heads: Option<&'a [EntryRef]>,
 }
 
 /// The manifest of `seq 1` of a generation, checked against its own section
@@ -277,48 +277,46 @@ fn check_member_rights(
 /// segment is `seq`, a lower role or a removed device closes the segment, and
 /// a certificate does not change without document 2b.
 fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), ErrorCode> {
-    let devices = |section: &ManifestSection| {
-        section
-            .members
-            .iter()
-            .flat_map(|member| {
-                member.devices.iter().map(move |slot| {
-                    (
-                        slot.device_id,
-                        (member.account_identity_hash, *slot, member.role()),
-                    )
-                })
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let (before, after) = (devices(prev), devices(next));
     let refused = Err(ErrorCode::ManifestChangeNotPermitted);
-    for (device_id, (account, slot, role)) in &before {
-        let closed = next.closure(&slot.chain()).is_some();
-        match after.get(device_id) {
-            None if !closed => return refused,
-            None => {}
-            Some((next_account, _, _)) if next_account != account => return refused,
-            Some((_, next_slot, next_role)) if next_slot.chain_segment == slot.chain_segment => {
-                if closed
-                    || next_slot.device_certificate_hash != slot.device_certificate_hash
-                    || next_role < role
-                {
+    for member in &prev.members {
+        for slot in &member.devices {
+            let closed = next.closure(&slot.chain()).is_some();
+            match next.device(&slot.device_id) {
+                None if !closed => return refused,
+                None => {}
+                Some((after, _)) if after.account_identity_hash != member.account_identity_hash => {
                     return refused;
                 }
+                Some((after, next_slot)) if next_slot.chain_segment == slot.chain_segment => {
+                    if closed
+                        || next_slot.device_certificate_hash != slot.device_certificate_hash
+                        || after.role() < member.role()
+                    {
+                        return refused;
+                    }
+                }
+                Some((_, next_slot)) if next_slot.chain_segment != next.manifest_seq || !closed => {
+                    return refused;
+                }
+                Some(_) => {}
             }
-            Some((_, next_slot, _)) if next_slot.chain_segment != next.manifest_seq || !closed => {
-                return refused;
-            }
-            Some(_) => {}
         }
     }
-    for (device_id, (_, slot, _)) in &after {
-        if !before.contains_key(device_id) && slot.chain_segment != next.manifest_seq {
-            return refused;
+    for member in &next.members {
+        for slot in &member.devices {
+            if prev.device(&slot.device_id).is_none() && slot.chain_segment != next.manifest_seq {
+                return refused;
+            }
         }
     }
     Ok(())
+}
+
+/// The position listed for `chain`.
+fn position_of(list: &[(ChainId, u64)], chain: &ChainId) -> Option<u64> {
+    list.iter()
+        .find(|(listed, _)| listed == chain)
+        .map(|(_, position)| *position)
 }
 
 /// Invariants 3 and 5, `cut_stale`, self-closure and fork closures.
@@ -364,10 +362,8 @@ fn check_closures(
                 .iter()
                 .any(|head| head.chain == closed.chain && closed.position < head.position)
         });
-        let below_history = ctx
-            .history_positions
-            .get(&closed.chain)
-            .is_some_and(|position| closed.position < *position);
+        let below_history = position_of(ctx.history_positions, &closed.chain)
+            .is_some_and(|position| closed.position < position);
         if below_frontier || below_history {
             return Err(ErrorCode::CutBelowHistory);
         }
@@ -396,10 +392,8 @@ fn check_plain_closure(
     entry: &LogEntry,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
-    if ctx
-        .signer_seen
-        .get(&closed.chain)
-        .is_some_and(|position| closed.position < *position)
+    if position_of(ctx.signer_seen, &closed.chain)
+        .is_some_and(|position| closed.position < position)
     {
         return Err(ErrorCode::CutBelowHistory);
     }
@@ -412,7 +406,8 @@ fn check_plain_closure(
         return Ok(());
     }
     if let Some(heads) = ctx.server_heads {
-        let (position, entry_hash) = heads.get(&closed.chain).map_or_else(
+        let head = heads.iter().find(|head| head.chain == closed.chain);
+        let (position, entry_hash) = head.map_or_else(
             || {
                 (
                     0,

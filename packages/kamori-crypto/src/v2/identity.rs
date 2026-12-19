@@ -231,7 +231,7 @@ impl DeviceCertificate {
         device_certificate_hash(&self.encode_body())
     }
 
-    fn decode(body: &[u8]) -> Result<DeviceCertificate, ErrorCode> {
+    pub(crate) fn decode(body: &[u8]) -> Result<DeviceCertificate, ErrorCode> {
         let mut r = Reader::new(body);
         let service_scope = read_scope(&mut r)?;
         let account_identity_hash = hash32(&mut r)?;

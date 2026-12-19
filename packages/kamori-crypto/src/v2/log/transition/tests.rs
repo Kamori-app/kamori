@@ -164,9 +164,9 @@ fn entry_by(signer: &Signer, prev: &ManifestSection, next: &ManifestSection) -> 
 struct Ctx {
     entries: Entries,
     frontiers: Vec<Vec<EntryRef>>,
-    history: BTreeMap<ChainId, u64>,
-    seen: BTreeMap<ChainId, u64>,
-    heads: Option<BTreeMap<ChainId, EntryRef>>,
+    history: Vec<(ChainId, u64)>,
+    seen: Vec<(ChainId, u64)>,
+    heads: Option<Vec<EntryRef>>,
 }
 
 impl Ctx {
@@ -174,8 +174,8 @@ impl Ctx {
         Ctx {
             entries: Entries::default(),
             frontiers: vec![],
-            history: BTreeMap::new(),
-            seen: BTreeMap::new(),
+            history: Vec::new(),
+            seen: Vec::new(),
             heads: None,
         }
     }
@@ -192,7 +192,7 @@ fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result
         accepted_frontiers: &frontiers,
         history_positions: &c.history,
         signer_seen: &c.seen,
-        server_heads: c.heads.as_ref(),
+        server_heads: c.heads.as_deref(),
     };
     let Section::Manifest(next) = &entry.section else {
         unreachable!()
@@ -555,7 +555,7 @@ fn closure_boundaries() {
         entry_by(&w.o, &p, &n)
     };
     let mut c = Ctx::new();
-    c.heads = Some([(r, at(7))].into());
+    c.heads = Some(vec![at(7)]);
     assert_eq!(check(&w, &c, &p, &closing(7)), Ok(()));
     assert_eq!(check(&w, &c, &p, &closing(6)), Err(CutStale));
     // The server's head matches, the history is higher.
@@ -669,17 +669,11 @@ fn fork_closure_at_the_position_before_the_fork_is_accepted() {
     let mut c = Ctx::new();
     c.entries = entries;
     // `cut_stale` and what the signer saw do not bind a fork closure.
-    c.heads = Some(
-        [(
-            r,
-            EntryRef {
-                chain: r,
-                position: 7,
-                entry_hash: [7; 32],
-            },
-        )]
-        .into(),
-    );
+    c.heads = Some(vec![EntryRef {
+        chain: r,
+        position: 7,
+        entry_hash: [7; 32],
+    }]);
     c.seen = [(r, 7)].into();
     assert_eq!(check(&w, &c, &p, &e), Ok(()));
     // The history of manifests and checkpoints still does.

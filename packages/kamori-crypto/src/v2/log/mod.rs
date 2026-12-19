@@ -5,7 +5,10 @@
 pub mod bounds;
 pub mod checkpoint;
 pub mod entry;
+mod keys;
 pub mod manifest;
+pub mod rights;
+pub mod state;
 #[cfg(any(test, feature = "vectors"))]
 pub mod testkit;
 pub mod transition;

@@ -7,9 +7,15 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{Case, ErrorCode, Expect, Input, compare_fields};
-use crate::v2::log::checkpoint::{self, CheckpointState, StreamView};
+use crate::v2::identity::DeviceCertificate;
+use crate::v2::log::checkpoint::{self, CheckpointSection, CheckpointState, StreamView};
 use crate::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OperationPlaintext, Section};
 use crate::v2::log::manifest::{self, Closed, ManifestSection};
+use crate::v2::log::rights;
+use crate::v2::log::state::{StateSize, compute_state};
+use crate::v2::log::transition::{
+    self, CertificateLookup, EntryLookup, Profile, TransitionContext,
+};
 use crate::v2::sig::PublicKey;
 
 fn hex_of(bytes: &[u8]) -> Value {
@@ -152,6 +158,171 @@ fn u64_input(input: &Input<'_>, name: &str) -> Result<u64, ErrorCode> {
         .ok_or(ErrorCode::VectorFileMalformed)
 }
 
+/// The fields a check gives, or the code it refuses with.
+type Checked = Result<Vec<(&'static str, Value)>, ErrorCode>;
+
+/// The entries and certificates a case names, by hash.
+#[derive(Default)]
+struct Known {
+    entries: Vec<(EntryRef, LogEntry)>,
+    certificates: Vec<([u8; 32], DeviceCertificate)>,
+}
+
+impl EntryLookup for Known {
+    fn at(&self, chain: &ChainId, position: u64) -> Option<&LogEntry> {
+        self.entries
+            .iter()
+            .find(|(r, _)| r.chain == *chain && r.position == position)
+            .map(|(_, e)| e)
+    }
+    fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry> {
+        self.entries
+            .iter()
+            .find(|(r, _)| r.entry_hash == *hash)
+            .map(|(_, e)| e)
+    }
+}
+
+impl CertificateLookup for Known {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.certificates
+            .iter()
+            .find(|(h, _)| h == hash)
+            .map(|(_, c)| c)
+    }
+}
+
+/// The entry body under `name`, with its reference.
+fn entry_input(input: &Input<'_>, name: &str) -> Result<(EntryRef, LogEntry), ErrorCode> {
+    entry_of(&input.hex(name)?)
+}
+
+fn entry_of(body: &[u8]) -> Result<(EntryRef, LogEntry), ErrorCode> {
+    let e = LogEntry::parse(body).map_err(|_| ErrorCode::VectorFileMalformed)?;
+    Ok((e.entry_ref(entry::entry_hash(body)), e))
+}
+
+/// The hex bodies listed under `name`, absent as an empty list.
+fn bodies(input: &Input<'_>, name: &str) -> Result<Vec<Vec<u8>>, ErrorCode> {
+    let Some(list) = input.0.get(name) else {
+        return Ok(Vec::new());
+    };
+    list.as_array()
+        .ok_or(ErrorCode::VectorFileMalformed)?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .ok_or(ErrorCode::VectorFileMalformed)
+        })
+        .collect()
+}
+
+fn known(input: &Input<'_>) -> Result<Known, ErrorCode> {
+    let mut known = Known::default();
+    for body in bodies(input, "entries")? {
+        known.entries.push(entry_of(&body)?);
+    }
+    for body in bodies(input, "certificates")? {
+        let c = DeviceCertificate::decode(&body).map_err(|_| ErrorCode::VectorFileMalformed)?;
+        known.certificates.push((c.hash(), c));
+    }
+    Ok(known)
+}
+
+fn manifest_of(e: &LogEntry) -> Result<&ManifestSection, ErrorCode> {
+    match &e.section {
+        Section::Manifest(m) => Ok(m),
+        _ => Err(ErrorCode::VectorFileMalformed),
+    }
+}
+
+fn checkpoint_of(e: &LogEntry) -> Result<&CheckpointSection, ErrorCode> {
+    match &e.section {
+        Section::Checkpoint(c) => Ok(c),
+        _ => Err(ErrorCode::VectorFileMalformed),
+    }
+}
+
+/// `check_transition` in the cloud profile, from the manifest entry `prev` to
+/// the manifest entry `entry`; `server_heads`, when present, lists the
+/// entries at the server's heads.
+fn transition_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
+    let (_, prev) = entry_input(input, "prev")?;
+    let (_, e) = entry_input(input, "entry")?;
+    let known = known(input)?;
+    let heads: Option<Vec<EntryRef>> = match input.0.get("server_heads") {
+        None => None,
+        Some(_) => Some(
+            bodies(input, "server_heads")?
+                .iter()
+                .map(|b| entry_of(b).map(|(r, _)| r))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    let ctx = TransitionContext {
+        profile: Profile::Cloud,
+        space_id: e.space_id,
+        log_generation: e.log_generation,
+        certificates: &known,
+        entries: &known,
+        accepted_frontiers: &[],
+        history_positions: &[],
+        signer_seen: &[],
+        server_heads: heads.as_deref(),
+    };
+    let next = manifest_of(&e)?;
+    Ok(
+        transition::check_transition(manifest_of(&prev)?, &e, next, &ctx).map(|()| {
+            vec![(
+                "recipients",
+                Value::from(transition::recipients(next) as u64),
+            )]
+        }),
+    )
+}
+
+/// The state over the listed entries, and the size `StateSize` keeps for it.
+fn state_case(input: &Input<'_>) -> Result<Vec<(&'static str, Value)>, ErrorCode> {
+    let known = known(input)?;
+    let mut size = StateSize::default();
+    for (r, e) in &known.entries {
+        size.add(*r, e);
+    }
+    let set: Vec<(EntryRef, &LogEntry)> = known.entries.iter().map(|(r, e)| (*r, e)).collect();
+    let state = compute_state(&set);
+    let bytes = state.encode()?;
+    Ok(vec![
+        ("streams", log_state_json(&state)),
+        ("state_len", Value::from(bytes.len() as u64)),
+        ("state_size", Value::from(size.total())),
+        ("state_sha256", hex_of(&crate::v2::kdf::sha256(&bytes))),
+    ])
+}
+
+/// `check_checkpoint` of the checkpoint entry `entry` under the manifest
+/// entry `manifest`, after the checkpoint entry `prev` when present. Each
+/// set is the one `checkpoint_set` gives over the listed entries.
+fn checkpoint_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
+    let (_, m) = entry_input(input, "manifest")?;
+    let (_, e) = entry_input(input, "entry")?;
+    let known = known(input)?;
+    let prev = match input.0.get("prev") {
+        None => None,
+        Some(_) => Some(entry_input(input, "prev")?.1),
+    };
+    let prev = prev.as_ref().map(checkpoint_of).transpose()?;
+    let prev_set = prev.map_or_else(Vec::new, |p| {
+        rights::checkpoint_set(&[], &p.frontier, &known)
+    });
+    let section = checkpoint_of(&e)?;
+    let set = rights::checkpoint_set(&prev_set, &section.frontier, &known);
+    Ok(
+        rights::check_checkpoint(&e, section, prev, manifest_of(&m)?, &set, &known)
+            .map(|()| vec![("set_len", Value::from(set.len() as u64))]),
+    )
+}
+
 /// One case of `log-entry.json`.
 pub(super) fn log_entry_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
     let input = &case.input;
@@ -244,6 +415,9 @@ pub(super) fn log_entry_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
                 ]
             }))
         }
+        "check_transition" => fields(transition_case(input)?),
+        "compute_state" => fields(Ok(state_case(input)?)),
+        "check_checkpoint" => fields(checkpoint_case(input)?),
         _ => Err(ErrorCode::VectorFileMalformed),
     }
 }
