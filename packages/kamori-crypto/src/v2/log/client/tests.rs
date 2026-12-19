@@ -495,3 +495,67 @@ fn signatures_kept_for_an_entry_are_bounded() {
     give(&mut v, &w, &w.genesis.clone());
     assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
 }
+
+/// `m`'s next entry with a non-empty `ext`, signed by `m`, after `prev`.
+fn with_ext(w: &World, prev: &EntryRef, mh: [u8; 32], op: u128) -> Signed {
+    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(op));
+    let mut b = w.log.clone();
+    b.advance(prev);
+    let mut s = b.sign(&w.m, 1, d);
+    s.entry.ext.set(1, vec![1]);
+    s.body = s.entry.encode().unwrap();
+    s.signature = crate::v2::log::testkit::sign_body(&w.m.key, &s.body);
+    s.entry_ref = s.entry.entry_ref(entry::entry_hash(&s.body));
+    s
+}
+
+#[test]
+fn two_entries_with_ext_in_a_row_refuse_the_rest_of_the_chain() {
+    let w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let start = w.log.head(&ChainId {
+        device_id: w.m.device_id(),
+        chain_segment: 1,
+    });
+    let first = with_ext(&w, &start, mh, 0x901);
+    let second = with_ext(&w, &first.entry_ref, mh, 0x902);
+    let mut b = w.log.clone();
+    b.advance(&second.entry_ref);
+    let third = b.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &second, &third] {
+        give(&mut v, &w, s);
+    }
+    let refused = Some(EntryOutcome::Rejected(ErrorCode::EncodingNonCanonical));
+    assert_eq!(v.outcome(&second.entry_ref), refused);
+    assert_eq!(v.outcome(&third.entry_ref), refused);
+    // An author's refusal is final: another signature does not reopen it.
+    v.ingest(
+        &first.body,
+        &[7; crate::v2::sig::SIGNATURE_HYBRID_LEN],
+        &w.certs,
+    )
+    .unwrap();
+    assert_eq!(v.outcome(&first.entry_ref), refused);
+}
+
+#[test]
+fn signatures_pushed_out_leave_the_entry_waiting() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    let none = Certs(vec![]);
+    v.ingest(&op.body, &op.signature, &none).unwrap();
+    for n in 0..8u8 {
+        v.ingest(&op.body, &[n; crate::v2::sig::SIGNATURE_HYBRID_LEN], &none)
+            .unwrap();
+    }
+    give(&mut v, &w, &w.genesis.clone());
+    v.ingest(&w.genesis.body, &w.genesis.signature, &w.certs)
+        .unwrap();
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Waiting));
+    give(&mut v, &w, &op);
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}

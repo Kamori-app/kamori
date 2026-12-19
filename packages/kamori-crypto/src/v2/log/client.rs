@@ -78,6 +78,9 @@ struct Item {
     body: Vec<u8>,
     /// Every signature given for it while none was checked.
     signatures: Vec<Vec<u8>>,
+    /// Some signature was pushed out: if the rest fail, the entry waits for
+    /// another copy rather than being refused.
+    overflowed: bool,
     entry_ref: EntryRef,
     entry: LogEntry,
     status: Status,
@@ -212,6 +215,7 @@ impl SpaceView {
         let item = Item {
             body: body.to_vec(),
             signatures: vec![signature.to_vec()],
+            overflowed: false,
             entry_ref,
             entry,
             status: Status::Unverified,
@@ -226,12 +230,16 @@ impl SpaceView {
                     signature.len(),
                     crate::v2::sig::SIGNATURE_ED25519_LEN | crate::v2::sig::SIGNATURE_HYBRID_LEN
                 );
-                if possible
-                    && !matches!(known.status, Status::Verified)
-                    && !known.signatures.iter().any(|s| s == signature)
-                {
+                // A refusal for the entry's content is its author's: final.
+                let open = match known.status {
+                    Status::Verified => false,
+                    Status::Invalid(code) => code != ErrorCode::EncodingNonCanonical,
+                    Status::Unverified => true,
+                };
+                if possible && open && !known.signatures.iter().any(|s| s == signature) {
                     if known.signatures.len() >= MAX_SIGNATURES {
                         known.signatures.remove(0);
+                        known.overflowed = true;
                     }
                     known.signatures.push(signature.to_vec());
                     known.status = Status::Unverified;
@@ -273,6 +281,7 @@ impl SpaceView {
         self.evidence.push(Item {
             body: body.to_vec(),
             signatures: vec![signature.to_vec()],
+            overflowed: false,
             entry_ref: entry.entry_ref(hash),
             entry,
             status,
@@ -384,7 +393,7 @@ impl SpaceView {
             }
         }
         for item in &mut self.items {
-            if !matches!(item.status, Status::Unverified) {
+            if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
                 continue;
             }
             let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash)
@@ -407,9 +416,14 @@ impl SpaceView {
                     Err(code) => status = Status::Invalid(code),
                 }
             }
-            // Checked and refused: a later copy is checked on its own.
+            // Checked and refused: a later copy is checked on its own. If a
+            // signature was pushed out unchecked, the entry waits for one.
             if !matches!(status, Status::Verified) {
                 item.signatures.clear();
+                if item.overflowed {
+                    item.overflowed = false;
+                    continue;
+                }
             }
             item.status = match status {
                 Status::Verified if item.entry.ext != Tlv::default() => {
@@ -767,8 +781,10 @@ impl SpaceView {
         if position == 1 {
             return *prev == entry::chain_genesis(&self.space_id, self.log_generation, chain);
         }
+        let before = place_key(chain, position - 1);
         ix.places
-            .get(&place_key(chain, position - 1))
+            .get(&before)
+            .or_else(|| ix.bad.get(&before))
             .is_some_and(|j| self.items[j].entry_ref.entry_hash == *prev)
     }
 
