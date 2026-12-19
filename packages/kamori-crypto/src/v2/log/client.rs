@@ -700,19 +700,23 @@ impl SpaceView {
 
         // A fork is gone when a closure below it cuts both entries; the one
         // that did not hold the place is cut as well. Otherwise: a fork.
+        // What waits past an accepted closure never comes back: it is cut
+        // (a self-closing manifest past it is applied, not waiting).
+        for (i, item) in self.items.iter().enumerate() {
+            if out[i] == EntryOutcome::Waiting
+                && matches!(item.status, Status::Verified)
+                && self.cut_of(&manifests, closing, &item.entry_ref).is_some()
+            {
+                out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+            }
+        }
         for &i in &ix.forks {
             let r = &self.items[i].entry_ref;
-            // Both are cut, the one at the place too: a self-closing manifest
-            // past the closure is admitted, and with another entry there it
-            // is a fork.
+            // A fork is gone when the closure cuts both: only an applied
+            // entry at the place (a self-closing manifest) survives one.
             let holder = ix.places.get(&place_key(&r.chain, r.position));
-            let holder_cut = holder.is_some_and(|h| {
-                matches!(
-                    out[h],
-                    EntryOutcome::Rejected(_) | EntryOutcome::ReturnedToQueue
-                )
-            });
-            if holder_cut && self.cut_of(&manifests, closing, r).is_some() {
+            let holder_applied = holder.is_some_and(|h| out[h] == EntryOutcome::Applied);
+            if !holder_applied && self.cut_of(&manifests, closing, r).is_some() {
                 out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
             } else {
                 integrity.get_or_insert(ErrorCode::LogFork);

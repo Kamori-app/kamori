@@ -591,3 +591,54 @@ fn two_self_closing_manifests_at_one_place_are_a_fork() {
         assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
     }
 }
+
+#[test]
+fn a_fork_whose_first_entry_waits_is_still_closed() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    // The first entry at `m`'s position 1 names a manifest nobody gave.
+    let mut d = Draft::ordinary([0x77; 32], STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(0xC01));
+    let a = w.log.sign(&w.m, 1, d);
+    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(0xC02));
+    let b = w.log.sign(&w.m, 1, d);
+    let (x, y) = if a.entry_ref.entry_hash < b.entry_ref.entry_hash {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let Section::Manifest(mut next) = w.genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    next.members[1].devices[0].chain_segment = 2;
+    next.closed_chains = vec![crate::v2::log::manifest::Closed {
+        chain: a.entry_ref.chain,
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, &a.entry_ref.chain),
+        fork: Some(crate::v2::log::manifest::ForkProof {
+            fork_position: 1,
+            hash_a: x.entry_ref.entry_hash,
+            hash_b: y.entry_ref.entry_hash,
+        }),
+    }];
+    let close = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next)),
+    );
+    for order in [[&a, &b], [&b, &a]] {
+        let mut v = view();
+        for s in [&w.genesis.clone(), order[0], order[1], &close] {
+            give(&mut v, &w, s);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(
+            v.outcome(&a.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+        );
+    }
+}
