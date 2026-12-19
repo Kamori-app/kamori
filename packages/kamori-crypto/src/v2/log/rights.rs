@@ -5,7 +5,7 @@
 use super::bounds::CHECKPOINT_STATE_MAX_BYTES;
 use super::checkpoint::{self, CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, Section};
-use super::keys::{Keys, chain_key};
+use super::keys::{Keys, chain_key, place_key};
 use super::manifest::{Closed, ManifestSection, Role};
 use super::state::compute_state;
 use super::transition::EntryLookup;
@@ -122,13 +122,6 @@ fn self_closing(entry: &LogEntry, closed: &Closed) -> bool {
     closed.position.checked_add(1) == Some(entry.position)
         && closed.entry_hash == entry.prev_entry_hash
         && section.closure(&entry.chain) == Some(closed)
-}
-
-/// The key of a place in a chain: chain, then position.
-fn place_key(chain: &ChainId, position: u64) -> Vec<u8> {
-    let mut key = chain_key(chain);
-    key.extend_from_slice(&position.to_be_bytes());
-    key
 }
 
 /// The set of a checkpoint (2a «Набор точки»): the set of the one before and

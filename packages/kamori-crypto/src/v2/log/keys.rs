@@ -55,6 +55,13 @@ pub(crate) fn op_key(op: &OpRef) -> Vec<u8> {
     key
 }
 
+/// The key of a place in a chain: chain, then position.
+pub(crate) fn place_key(chain: &ChainId, position: u64) -> Vec<u8> {
+    let mut key = chain_key(chain);
+    key.extend_from_slice(&position.to_be_bytes());
+    key
+}
+
 pub(crate) fn uuid_key(id: &Uuid) -> Vec<u8> {
     id.as_bytes().to_vec()
 }
