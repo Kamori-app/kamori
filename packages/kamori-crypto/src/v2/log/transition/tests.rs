@@ -1046,7 +1046,7 @@ fn a_new_closure_names_an_open_segment() {
 }
 
 #[test]
-fn member_reopening_its_device_takes_a_place_unless_a_fork_closed_it() {
+fn member_reopening_its_device_takes_a_place() {
     let w = world();
     let p = with_closures(prev(&w), 448);
     let mut n = next_of(&p);
@@ -1071,4 +1071,122 @@ fn a_fork_closure_of_the_signers_own_chain_is_a_self_closure() {
     c.entries = entries;
     assert_eq!(check(&w, &c, &p, &entry_by(&w.m, &p, &n)), Err(CutStale));
     assert_eq!(check(&w, &c, &p, &entry_by(&w.o, &p, &n)), Ok(()));
+}
+
+// Minor findings of the review of task 4.
+
+#[test]
+fn counters_at_their_maximum_do_not_overflow() {
+    let w = world();
+    let mut p = prev(&w);
+    p.manifest_seq = u64::MAX;
+    let mut n = next_of(&prev(&w));
+    n.manifest_seq = 1;
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestStale));
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![plain_closure(chain(&w.r, 1), u64::MAX, [1; 32])];
+    let mut e = entry_by(&w.r, &p, &n);
+    e.position = 1;
+    // Signed by the reader itself: its own chain, a self-closure.
+    assert_eq!(check(&w, &Ctx::new(), &p, &e), Err(CutStale));
+    let r = chain(&w.r, 1);
+    let (a, b, entries) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![fork_closure(r, u64::MAX, [0x22; 32], 3, a, b)];
+    let mut c = Ctx::new();
+    c.entries = entries;
+    assert_eq!(
+        check(&w, &c, &p, &entry_by(&w.o, &p, &n)),
+        Err(ForkProofInvalid)
+    );
+}
+
+#[test]
+fn covering_checkpoint_at_the_closure_names_its_hash() {
+    let w = world();
+    let mut p = prev(&w);
+    p.closed_chains = vec![plain_closure(chain(&w.d, 1), 5, [0x55; 32])];
+    let mut n = next_of(&p);
+    n.closed_chains.clear();
+    let e = entry_by(&w.o, &p, &n);
+    let mut c = Ctx::new();
+    c.frontiers = vec![vec![EntryRef {
+        chain: chain(&w.d, 1),
+        position: 5,
+        entry_hash: [0x56; 32],
+    }]];
+    assert_eq!(check(&w, &c, &p, &e), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn fork_proof_entries_are_of_this_space_and_generation() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let (a, b, mut entries) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    for e in entries.by_hash.values_mut() {
+        e.log_generation = 2;
+    }
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![fork_closure(r, 2, [0x22; 32], 3, a, b)];
+    let mut c = Ctx::new();
+    c.entries = entries;
+    assert_eq!(
+        check(&w, &c, &p, &entry_by(&w.o, &p, &n)),
+        Err(ForkProofInvalid)
+    );
+}
+
+#[test]
+fn refusals_come_before_waiting_for_a_certificate() {
+    let w = world();
+    let p = prev(&w);
+    let mut stranger = slot(&w.m2, 3);
+    stranger.device_certificate_hash = [0xAB; 32];
+    // No owner left: refused, not waiting.
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_A).sources = vec![direct(Role::Editor)];
+    member_of(&mut n, ACCOUNT_B).devices.push(stranger);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    // A member closing another's segment: refused, not waiting.
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.push(stranger);
+    n.closed_chains = vec![plain_closure(chain(&w.o, 1), 1, [1; 32])];
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn past_the_limit_a_member_closes_its_fork_but_an_owner_reopens_the_device() {
+    let w = world();
+    let p = with_closures(prev(&w), 448);
+    let m = chain(&w.m, 2);
+    let (a, b, entries) = fork_pair(&w.m, 2, 3, [0x22; 32]);
+    let mut c = Ctx::new();
+    c.entries = entries;
+    let mut pp = p.clone();
+    member_of(&mut pp, ACCOUNT_B).devices.push(slot(&w.m2, 2));
+    let closing = |reopen: bool| {
+        let mut n = next_of(&pp);
+        let devices = &mut member_of(&mut n, ACCOUNT_B).devices;
+        devices.retain(|d| d.device_id != w.m.device_id());
+        if reopen {
+            devices.insert(0, slot(&w.m, 3));
+        }
+        n.closed_chains
+            .push(fork_closure(m, 2, [0x22; 32], 3, a, b));
+        sort(&mut n);
+        n
+    };
+    let n = closing(true);
+    assert_eq!(
+        check(&w, &c, &pp, &entry_by(&w.m2, &pp, &n)),
+        Err(ManifestChangeNotPermitted)
+    );
+    assert_eq!(check(&w, &c, &pp, &entry_by(&w.o, &pp, &n)), Ok(()));
+    let n = closing(false);
+    assert_eq!(check(&w, &c, &pp, &entry_by(&w.m2, &pp, &n)), Ok(()));
 }

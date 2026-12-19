@@ -120,7 +120,8 @@ pub fn check_transition(
     next.check()?;
     check_place(entry, ctx)?;
     // Invariant 1.
-    if next.manifest_seq != prev.manifest_seq + 1 || next.prev_manifest_hash != entry.manifest_hash
+    if prev.manifest_seq.checked_add(1) != Some(next.manifest_seq)
+        || next.prev_manifest_hash != entry.manifest_hash
     {
         return Err(ErrorCode::ManifestStale);
     }
@@ -147,11 +148,12 @@ pub fn check_transition(
     }
     check_devices(prev, next)?;
     check_closures(prev, entry, next, ctx)?;
-    check_devices_known(next, ctx)?;
     if !next.members.iter().any(|m| m.role() == Role::Owner) {
         return Err(ErrorCode::ManifestChangeNotPermitted);
     }
-    Ok(())
+    // Last: an unknown certificate makes the check wait, so every refusal
+    // that does not need one comes first.
+    check_devices_known(next, ctx)
 }
 
 /// The recipients of a manifest: its devices plus its members (2a
@@ -208,6 +210,21 @@ fn check_member_rights(
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     let account = signer.account_identity_hash;
+    let own = |device_id: &Uuid| signer.devices.iter().any(|d| d.device_id == *device_id);
+    if prev
+        .closed_chains
+        .iter()
+        .any(|c| next.closure(&c.chain).is_none())
+    {
+        return Err(ErrorCode::LogAuthorNotPermitted);
+    }
+    if next
+        .closed_chains
+        .iter()
+        .any(|c| prev.closure(&c.chain).is_none() && !own(&c.chain.device_id))
+    {
+        return Err(ErrorCode::LogAuthorNotPermitted);
+    }
     if prev.members.len() != next.members.len() {
         return Err(ErrorCode::LogAuthorNotPermitted);
     }
@@ -235,17 +252,11 @@ fn check_member_rights(
             {
                 Some(old) if old.chain_segment == slot.chain_segment => continue,
                 // A device reopened in a new segment takes a place like an
-                // added one, unless a fork closed its old segment: recovery is
-                // a security action and is never blocked.
-                Some(old) => {
-                    let forked = next
-                        .closure(&old.chain())
-                        .is_some_and(|closed| closed.fork.is_some());
-                    if full && !forked {
-                        return Err(ErrorCode::ManifestChangeNotPermitted);
-                    }
-                    continue;
-                }
+                // added one, after a fork too: a member could fork its own
+                // chain at will. The closure itself is never blocked; past the
+                // limit an owner reopens the device.
+                Some(_) if full => return Err(ErrorCode::ManifestChangeNotPermitted),
+                Some(_) => continue,
                 // 64 places are the owner's.
                 None if full => return Err(ErrorCode::ManifestChangeNotPermitted),
                 None => {}
@@ -258,21 +269,6 @@ fn check_member_rights(
                 return Err(ErrorCode::ManifestChangeNotPermitted);
             }
         }
-    }
-    let own = |device_id: &Uuid| signer.devices.iter().any(|d| d.device_id == *device_id);
-    if prev
-        .closed_chains
-        .iter()
-        .any(|c| next.closure(&c.chain).is_none())
-    {
-        return Err(ErrorCode::LogAuthorNotPermitted);
-    }
-    if next
-        .closed_chains
-        .iter()
-        .any(|c| prev.closure(&c.chain).is_none() && !own(&c.chain.device_id))
-    {
-        return Err(ErrorCode::LogAuthorNotPermitted);
     }
     Ok(())
 }
@@ -339,9 +335,12 @@ fn check_closures(
             Some(_) => return Err(ErrorCode::ManifestChangeNotPermitted),
             None => {
                 let covered = ctx.accepted_frontiers.iter().any(|frontier| {
-                    frontier
-                        .iter()
-                        .any(|head| head.chain == closed.chain && head.position >= closed.position)
+                    frontier.iter().any(|head| {
+                        head.chain == closed.chain
+                            && (head.position > closed.position
+                                || (head.position == closed.position
+                                    && head.entry_hash == closed.entry_hash))
+                    })
                 });
                 if !covered {
                     return Err(ErrorCode::ManifestChangeNotPermitted);
@@ -377,7 +376,7 @@ fn check_closures(
                 // The signer's own chain: the manifest entry is the last of
                 // the segment, so the closure stands right before it.
                 if closed.chain == entry.chain
-                    && (closed.position + 1 != entry.position
+                    && (closed.position.checked_add(1) != Some(entry.position)
                         || closed.entry_hash != entry.prev_entry_hash)
                 {
                     return Err(ErrorCode::CutStale);
@@ -405,7 +404,9 @@ fn check_plain_closure(
         return Err(ErrorCode::CutBelowHistory);
     }
     if closed.chain == entry.chain {
-        if closed.position + 1 != entry.position || closed.entry_hash != entry.prev_entry_hash {
+        if closed.position.checked_add(1) != Some(entry.position)
+            || closed.entry_hash != entry.prev_entry_hash
+        {
             return Err(ErrorCode::CutStale);
         }
         return Ok(());
@@ -434,7 +435,7 @@ fn check_fork_closure(
     proof: &ForkProof,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
-    if proof.hash_a >= proof.hash_b || closed.position + 1 != proof.fork_position {
+    if proof.hash_a >= proof.hash_b || closed.position.checked_add(1) != Some(proof.fork_position) {
         return Err(ErrorCode::ForkProofInvalid);
     }
     if closed.position == 0
@@ -449,7 +450,9 @@ fn check_fork_closure(
             .entries
             .by_hash(hash)
             .ok_or(ErrorCode::LogReferenceUnknown)?;
-        if forked.chain != closed.chain
+        if forked.space_id != ctx.space_id
+            || forked.log_generation != ctx.log_generation
+            || forked.chain != closed.chain
             || forked.position != proof.fork_position
             || forked.prev_entry_hash != closed.entry_hash
         {
