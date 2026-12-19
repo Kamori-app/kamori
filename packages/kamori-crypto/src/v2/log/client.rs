@@ -236,6 +236,9 @@ impl SpaceView {
             return Ok(());
         }
         let status = match certificates.certificate(&entry.device_certificate_hash) {
+            Some(c) if c.device_id != entry.chain.device_id => {
+                Status::Invalid(ErrorCode::LogAuthorNotPermitted)
+            }
             Some(c) => match entry::verify_entry(&c.sig_public_key, body, signature) {
                 Ok(_) => Status::Verified,
                 Err(code) => Status::Invalid(code),
@@ -288,6 +291,27 @@ impl SpaceView {
                 }
             }
         }
+        // Never below the pins of an earlier session; while the space is in
+        // error or withheld, those pins stay as they were.
+        if let Some(earlier) = &self.pins {
+            if matches!(
+                self.health,
+                SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
+            ) {
+                return earlier.clone();
+            }
+            for pinned in &earlier.chain_heads {
+                let key = chain_key(&pinned.chain);
+                match index.get(&key) {
+                    Some(at) if chain_heads[at].position >= pinned.position => {}
+                    Some(at) => chain_heads[at] = *pinned,
+                    None => {
+                        index.insert(key, chain_heads.len());
+                        chain_heads.push(*pinned);
+                    }
+                }
+            }
+        }
         let mut order = Keys::default();
         for (i, head) in chain_heads.iter().enumerate() {
             order.insert(chain_key(&head.chain), i);
@@ -296,10 +320,16 @@ impl SpaceView {
             log_generation: self.log_generation,
             generation_close: None,
             chain_heads: order.values().into_iter().map(|i| chain_heads[i]).collect(),
-            manifest: self.manifests.last().and_then(|&i| {
-                manifest_section(&self.items[i].entry)
-                    .map(|m| (m.manifest_seq, self.items[i].entry_ref.entry_hash))
-            }),
+            manifest: self
+                .manifests
+                .last()
+                .and_then(|&i| {
+                    manifest_section(&self.items[i].entry)
+                        .map(|m| (m.manifest_seq, self.items[i].entry_ref.entry_hash))
+                })
+                .into_iter()
+                .chain(self.pins.as_ref().and_then(|p| p.manifest))
+                .max_by_key(|(seq, _)| *seq),
             checkpoint: None,
         }
     }
@@ -325,6 +355,12 @@ impl SpaceView {
             else {
                 continue;
             };
+            // A certificate is the key of one device: another device's one
+            // cannot sign in this chain, and such an entry takes no place.
+            if certificate.device_id != item.entry.chain.device_id {
+                item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
+                continue;
+            }
             item.status =
                 match entry::verify_entry(&certificate.sig_public_key, &item.body, &item.signature)
                 {
@@ -466,7 +502,10 @@ impl SpaceView {
                     && entry.content_kind != entry::KIND_MANIFEST
                     && let Err(code) = rights::check_entry_rights(entry, &run, &run)
                 {
-                    *outcome = EntryOutcome::Rejected(code);
+                    *outcome = match code {
+                        ErrorCode::LogReferenceUnknown => EntryOutcome::Waiting,
+                        code => EntryOutcome::Rejected(code),
+                    };
                 }
             }
         }
@@ -630,6 +669,16 @@ impl SpaceView {
             other => other,
         };
         match checked {
+            // A checkpoint and a generation close are not applied before the
+            // client checks them (task 9); until then they wait.
+            Ok(())
+                if matches!(
+                    entry.section,
+                    Section::Checkpoint(_) | Section::GenerationClose
+                ) =>
+            {
+                Decision::Wait
+            }
             Ok(()) => Decision::Apply {
                 seq,
                 manifest: false,

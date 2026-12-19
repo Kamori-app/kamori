@@ -133,3 +133,74 @@ fn what_still_waits_at_the_servers_head_is_withheld() {
     assert_eq!(v.health(), SpaceHealth::Withheld);
     let _ = &w.o;
 }
+
+#[test]
+fn an_entry_under_another_devices_certificate_is_refused_alone() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let real = w.log.sign(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    // The same place of `m`'s chain, signed by `r` under its own certificate.
+    let mut forged = real.entry.clone();
+    forged.op_id = Uuid::from_u128(0x999);
+    forged.device_certificate_hash = w.r.certificate_hash;
+    let body = forged.encode().unwrap();
+    let signature = crate::v2::log::testkit::sign_body(&w.r.key, &body);
+    let forged_ref = forged.entry_ref(entry::entry_hash(&body));
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    v.ingest(&body, &signature, &w.certs).unwrap();
+    give(&mut v, &w, &real);
+    assert_eq!(
+        v.outcome(&forged_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted))
+    );
+    assert_eq!(v.outcome(&real.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn a_checkpoint_is_not_applied_before_it_is_checked() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let section = crate::v2::log::checkpoint::CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier: vec![w.log.head(&ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        })],
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: 30,
+        state_sha256: [0x5A; 32],
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &point);
+    assert_ne!(v.outcome(&point.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn pins_never_fall_below_the_earlier_ones() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let second = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let pins = Pins {
+        log_generation: 1,
+        generation_close: None,
+        chain_heads: vec![second.entry_ref],
+        manifest: Some((1, mh)),
+        checkpoint: None,
+    };
+    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, Some(pins));
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &first);
+    let now = v.pins();
+    assert!(now.chain_heads.contains(&second.entry_ref));
+    assert!(!now.chain_heads.contains(&first.entry_ref));
+}
