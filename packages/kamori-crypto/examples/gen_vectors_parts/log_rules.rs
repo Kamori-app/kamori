@@ -1,0 +1,831 @@
+//! The rule cases of `log-entry.json`: manifest transitions, the state of a
+//! checkpoint and the checkpoint itself (document 2a, «Кто меняет состав»,
+//! «Порядок и причинная история», «Контрольная точка»). Every expectation is
+//! what the library gives; the generator asserts each code it names.
+
+use kamori_crypto::v2::error::ErrorCode;
+use kamori_crypto::v2::identity::DeviceCertificate;
+use kamori_crypto::v2::kdf;
+use kamori_crypto::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
+use kamori_crypto::v2::log::checkpoint::{
+    self, CheckpointSection, REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET,
+};
+use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
+use kamori_crypto::v2::log::manifest::{
+    self, Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
+};
+use kamori_crypto::v2::log::rights;
+use kamori_crypto::v2::log::state::{StateSize, compute_state};
+use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+use kamori_crypto::v2::log::transition::{
+    self, CertificateLookup, EntryLookup, Profile, TransitionContext,
+};
+use kamori_crypto::v2::vectors::log_state_json;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::case;
+
+fn hex_of(bytes: &[u8]) -> Value {
+    Value::String(hex::encode(bytes))
+}
+
+fn id(n: u128) -> Uuid {
+    Uuid::from_u128(0x6b61_6d6f_7269_0000_0000_0000_0000_0000 + n)
+}
+
+const SPACE: u128 = 1;
+const OWNER_ACCOUNT: [u8; 32] = [0xA1; 32];
+const MEMBER_ACCOUNT: [u8; 32] = [0xB2; 32];
+const READER_ACCOUNT: [u8; 32] = [0xC3; 32];
+
+fn owner() -> Signer {
+    Signer::new(0x11, OWNER_ACCOUNT, id(0x10), &["pim"])
+}
+
+fn member() -> Signer {
+    Signer::new(0x22, MEMBER_ACCOUNT, id(0x20), &["pim"])
+}
+
+/// A second device of the editor.
+fn member_second() -> Signer {
+    Signer::new(0x23, MEMBER_ACCOUNT, id(0x21), &["pim"])
+}
+
+fn reader() -> Signer {
+    Signer::new(0x33, READER_ACCOUNT, id(0x30), &["pim"])
+}
+
+fn direct(role: Role) -> Source {
+    Source {
+        kind: SourceKind::Direct,
+        role,
+        category_space_id: None,
+    }
+}
+
+fn slot(signer: &Signer, segment: u64) -> DeviceSlot {
+    DeviceSlot {
+        device_id: signer.device_id(),
+        chain_segment: segment,
+        device_certificate_hash: signer.certificate_hash,
+    }
+}
+
+fn chain_of(signer: &Signer) -> ChainId {
+    ChainId {
+        device_id: signer.device_id(),
+        chain_segment: 1,
+    }
+}
+
+/// The manifest of seq 1: the owner and one editor with one device each.
+fn genesis_manifest() -> ManifestSection {
+    ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&id(SPACE), 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![
+            Member {
+                account_identity_hash: OWNER_ACCOUNT,
+                identity_generation: 1,
+                sources: vec![direct(Role::Owner)],
+                devices: vec![slot(&owner(), 1)],
+            },
+            Member {
+                account_identity_hash: MEMBER_ACCOUNT,
+                identity_generation: 1,
+                sources: vec![direct(Role::Editor)],
+                devices: vec![slot(&member(), 1)],
+            },
+        ],
+        closed_chains: vec![],
+    }
+}
+
+/// The entries and certificates a case lists.
+#[derive(Default)]
+struct Known {
+    entries: Vec<Signed>,
+    certificates: Vec<DeviceCertificate>,
+}
+
+impl EntryLookup for Known {
+    fn at(&self, chain: &ChainId, position: u64) -> Option<&LogEntry> {
+        self.entries
+            .iter()
+            .find(|s| s.entry.chain == *chain && s.entry.position == position)
+            .map(|s| &s.entry)
+    }
+    fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry> {
+        self.entries
+            .iter()
+            .find(|s| s.entry_ref.entry_hash == *hash)
+            .map(|s| &s.entry)
+    }
+}
+
+impl rights::ManifestHistory for Known {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.entries
+            .iter()
+            .find(|s| s.entry_ref.entry_hash == *manifest_hash)
+            .and_then(|s| match &s.entry.section {
+                Section::Manifest(m) => Some(m),
+                _ => None,
+            })
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.entries
+            .iter()
+            .filter_map(|s| match &s.entry.section {
+                Section::Manifest(m) => Some(m),
+                _ => None,
+            })
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.chain == *chain)
+            .collect()
+    }
+}
+
+impl CertificateLookup for Known {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.certificates.iter().find(|c| c.hash() == *hash)
+    }
+}
+
+fn bodies(entries: &[&Signed]) -> Value {
+    Value::Array(entries.iter().map(|s| hex_of(&s.body)).collect())
+}
+
+fn manifest_of(e: &LogEntry) -> &ManifestSection {
+    match &e.section {
+        Section::Manifest(m) => m,
+        _ => panic!("a manifest entry"),
+    }
+}
+
+fn checkpoint_of(e: &LogEntry) -> &CheckpointSection {
+    match &e.section {
+        Section::Checkpoint(c) => c,
+        _ => panic!("a checkpoint entry"),
+    }
+}
+
+pub fn log_rule_cases() -> Vec<Value> {
+    let mut cases = transition_cases();
+    cases.extend(state_cases());
+    cases.extend(checkpoint_cases());
+    cases
+}
+
+// Transitions.
+
+struct TransitionCase<'a> {
+    prev: &'a Signed,
+    entry: Signed,
+    certificates: Vec<&'a Signer>,
+    server_heads: Option<Vec<&'a Signed>>,
+}
+
+fn transition_case(
+    n: u32,
+    description: &str,
+    c: TransitionCase<'_>,
+    code: Option<ErrorCode>,
+) -> Value {
+    let known = Known {
+        entries: vec![c.prev.clone()],
+        certificates: c
+            .certificates
+            .iter()
+            .map(|s| s.certificate.clone())
+            .collect(),
+    };
+    let heads: Option<Vec<EntryRef>> = c
+        .server_heads
+        .as_ref()
+        .map(|h| h.iter().map(|s| s.entry_ref).collect());
+    let ctx = TransitionContext {
+        profile: Profile::Cloud,
+        space_id: id(SPACE),
+        log_generation: 1,
+        certificates: &known,
+        entries: &known,
+        accepted_frontiers: &[],
+        history_positions: &[],
+        signer_seen: &[],
+        server_heads: heads.as_deref(),
+    };
+    let next = manifest_of(&c.entry.entry);
+    let result =
+        transition::check_transition(manifest_of(&c.prev.entry), &c.entry.entry, next, &ctx);
+    assert_eq!(result.err(), code, "log-entry-{}", 500 + n);
+    let mut input = json!({
+        "fn": "check_transition",
+        "prev": hex_of(&c.prev.body),
+        "entry": hex_of(&c.entry.body),
+        "entries": bodies(&[c.prev]),
+        "certificates": Value::Array(
+            c.certificates.iter().map(|s| hex_of(&s.certificate.encode_body())).collect()
+        ),
+    });
+    if let Some(heads) = &c.server_heads {
+        input["server_heads"] = bodies(heads);
+    }
+    let expect = match code {
+        None => json!({ "ok": { "recipients": transition::recipients(next) } }),
+        Some(code) => json!({ "error": code.as_str() }),
+    };
+    case(
+        format!("log-entry-{}", 500 + n),
+        "deterministic",
+        description,
+        input,
+        expect,
+    )
+}
+
+fn transition_cases() -> Vec<Value> {
+    let (owner, member, second, reader) = (owner(), member(), member_second(), reader());
+    let mut log = LogBuilder::new(id(SPACE), 1);
+    let genesis = genesis_manifest();
+    let first = log.append(
+        &owner,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            genesis.prev_manifest_hash,
+            Section::Manifest(genesis.clone()),
+        ),
+    );
+    let current = first.entry_ref.entry_hash;
+    let next = |change: &dyn Fn(&mut ManifestSection)| {
+        let mut m = genesis.clone();
+        m.manifest_seq = 2;
+        m.prev_manifest_hash = current;
+        change(&mut m);
+        m
+    };
+    let mut sign = |signer: &Signer, m: ManifestSection| {
+        log.sign(
+            signer,
+            1,
+            Draft::control(entry::KIND_MANIFEST, current, Section::Manifest(m)),
+        )
+    };
+    let add_reader = next(&|m| {
+        m.members.push(Member {
+            account_identity_hash: READER_ACCOUNT,
+            identity_generation: 1,
+            sources: vec![direct(Role::Reader)],
+            devices: vec![slot(&reader, 2)],
+        })
+    });
+    let own_device = next(&|m| {
+        m.members[1].devices.push(slot(&member_second(), 2));
+        m.members[1].devices.sort_by_key(|d| d.device_id);
+    });
+    let close_member = |position: u64, entry_hash: [u8; 32]| {
+        next(&|m| {
+            m.members[1].devices.clear();
+            m.closed_chains = vec![Closed {
+                chain: chain_of(&member),
+                position,
+                entry_hash,
+                fork: None,
+            }];
+        })
+    };
+    let genesis_of_member = entry::chain_genesis(&id(SPACE), 1, &chain_of(&member));
+    let all = || vec![&owner, &member];
+    vec![
+        transition_case(
+            1,
+            "the owner adds a reader with one device; recipients are members and devices",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&owner, add_reader.clone()),
+                certificates: vec![&owner, &member, &reader],
+                server_heads: None,
+            },
+            None,
+        ),
+        transition_case(
+            2,
+            "an editor adds a device of its own account",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&member, own_device.clone()),
+                certificates: vec![&owner, &member, &second],
+                server_heads: None,
+            },
+            None,
+        ),
+        transition_case(
+            3,
+            "the owner removes the editor's device and closes its chain at the server's head (position 0)",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&owner, close_member(0, genesis_of_member)),
+                certificates: all(),
+                server_heads: Some(vec![]),
+            },
+            None,
+        ),
+        transition_case(
+            11,
+            "the next manifest skips a seq",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&owner, {
+                    let mut m = add_reader.clone();
+                    m.manifest_seq = 3;
+                    m
+                }),
+                certificates: vec![&owner, &member, &reader],
+                server_heads: None,
+            },
+            Some(ErrorCode::ManifestStale),
+        ),
+        transition_case(
+            12,
+            "an editor adds another member",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&member, add_reader.clone()),
+                certificates: vec![&owner, &member, &reader],
+                server_heads: None,
+            },
+            Some(ErrorCode::LogAuthorNotPermitted),
+        ),
+        transition_case(
+            13,
+            "a new device whose certificate is not known yet",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&owner, add_reader),
+                certificates: all(),
+                server_heads: None,
+            },
+            Some(ErrorCode::LogReferenceUnknown),
+        ),
+        transition_case(
+            14,
+            "a closure that is not the server's head",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&owner, close_member(0, [0x42; 32])),
+                certificates: all(),
+                server_heads: Some(vec![]),
+            },
+            Some(ErrorCode::CutStale),
+        ),
+        transition_case(
+            15,
+            "the module of the space changes",
+            TransitionCase {
+                prev: &first,
+                entry: sign(&owner, next(&|m| m.module_id = "notes".into())),
+                certificates: all(),
+                server_heads: None,
+            },
+            Some(ErrorCode::ManifestChangeNotPermitted),
+        ),
+    ]
+}
+
+// The state.
+
+fn state_case(n: u32, description: &str, entries: &[&Signed]) -> Value {
+    let set: Vec<(EntryRef, &LogEntry)> = entries.iter().map(|s| (s.entry_ref, &s.entry)).collect();
+    let state = compute_state(&set);
+    let bytes = state.encode().expect("a state within the limit");
+    let mut size = StateSize::default();
+    for (r, e) in &set {
+        size.add(*r, e);
+    }
+    assert_eq!(size.total(), bytes.len() as u64, "log-entry-{}", 600 + n);
+    case(
+        format!("log-entry-{}", 600 + n),
+        "deterministic",
+        description,
+        json!({ "fn": "compute_state", "entries": bodies(entries) }),
+        json!({ "ok": {
+            "streams": log_state_json(&state),
+            "state_len": bytes.len(),
+            "state_size": bytes.len(),
+            "state_sha256": hex_of(&kdf::sha256(&bytes)),
+        }}),
+    )
+}
+
+fn op(signer: &Signer, op_id: Uuid) -> OpRef {
+    OpRef {
+        device_id: signer.device_id(),
+        op_id,
+    }
+}
+
+fn state_cases() -> Vec<Value> {
+    let (owner, member) = (owner(), member());
+    let mut log = LogBuilder::new(id(SPACE), 1);
+    let mh = [0x5A; 32];
+    let (stream, other) = (id(0x50), id(0x51));
+    let mut write = |signer: &Signer, kind: u8, stream: Uuid, op_id: u128, parents: Vec<OpRef>| {
+        let mut parents = parents;
+        parents.sort();
+        let mut draft = Draft::ordinary(mh, stream, parents);
+        draft.content_kind = kind;
+        draft.op_id = Some(id(op_id));
+        log.append(signer, 1, draft)
+    };
+    let root = write(&member, 0x01, stream, 0x101, vec![]);
+    let left = write(&member, 0x03, stream, 0x102, vec![op(&member, id(0x101))]);
+    let right = write(&owner, 0x01, stream, 0x103, vec![op(&member, id(0x101))]);
+    let merge = write(
+        &member,
+        0x01,
+        stream,
+        0x104,
+        vec![op(&member, id(0x102)), op(&owner, id(0x103))],
+    );
+    let elsewhere = write(&owner, 0x01, other, 0x105, vec![]);
+    let vv_a = write(&member, 0x01, id(0x52), 0x106, vec![]);
+    let vv_b = write(&member, 0x02, id(0x52), 0x107, vec![]);
+    let vv_c = write(&owner, 0x02, id(0x52), 0x108, vec![]);
+    let orphan = write(&owner, 0x01, id(0x53), 0x109, vec![op(&owner, id(0x1FF))]);
+    let crossed = write(&member, 0x01, id(0x54), 0x10A, vec![op(&owner, id(0x105))]);
+    let loop_a = write(&member, 0x01, id(0x55), 0x10B, vec![op(&owner, id(0x10C))]);
+    let loop_b = write(&owner, 0x01, id(0x55), 0x10C, vec![op(&member, id(0x10B))]);
+    let twin = {
+        let mut draft = Draft::ordinary(mh, id(0x56), vec![]);
+        draft.op_id = Some(id(0x10D));
+        let first = log.append(&owner, 1, draft.clone());
+        let again = log.append(&owner, 1, draft);
+        (first, again)
+    };
+    vec![
+        state_case(
+            1,
+            "one stream: a merge after two branches, the last placed 0x03 is the snapshot",
+            &[&root, &left, &right, &merge],
+        ),
+        state_case(
+            2,
+            "two branches of one stream and a second stream, listed in any order",
+            &[&elsewhere, &right, &left, &root],
+        ),
+        state_case(
+            3,
+            "a stream with another kind is a version vector: the highest entry of each chain",
+            &[&vv_a, &vv_b, &vv_c],
+        ),
+        state_case(
+            4,
+            "a missing parent: the stream is listed without branches",
+            &[&orphan],
+        ),
+        state_case(
+            5,
+            "a parent from another stream does not place the entry",
+            &[&elsewhere, &crossed],
+        ),
+        state_case(
+            6,
+            "a cycle and a second entry of one operation are not placed",
+            &[&loop_a, &loop_b, &twin.0, &twin.1],
+        ),
+    ]
+}
+
+// The checkpoint.
+
+fn checkpoint_case(
+    n: u32,
+    description: &str,
+    prev: Option<&Signed>,
+    entry: &Signed,
+    entries: &[&Signed],
+    code: Option<ErrorCode>,
+) -> Value {
+    let known = Known {
+        entries: entries.iter().map(|s| (*s).clone()).collect(),
+        certificates: vec![],
+    };
+    let prev_set = prev.map_or_else(Vec::new, |p| {
+        rights::checkpoint_set(&[], &checkpoint_of(&p.entry).frontier, &known)
+            .expect("the set before is whole")
+    });
+    let prev = prev.map(|p| rights::PrevCheckpoint {
+        entry_hash: p.entry_ref.entry_hash,
+        section: checkpoint_of(&p.entry),
+        set: &prev_set,
+    });
+    let result = rights::check_checkpoint(
+        &entry.entry,
+        checkpoint_of(&entry.entry),
+        prev,
+        &known,
+        &known,
+    );
+    assert_eq!(
+        result.as_ref().err(),
+        code.as_ref(),
+        "log-entry-{}",
+        700 + n
+    );
+    let mut input = json!({
+        "fn": "check_checkpoint",
+        "entry": hex_of(&entry.body),
+        "entries": bodies(entries),
+    });
+    if let Some(prev) = prev {
+        input["prev"] = hex_of(
+            &entries
+                .iter()
+                .find(|s| s.entry_ref.entry_hash == prev.entry_hash)
+                .map_or_else(|| panic!("prev listed"), |s| s.body.clone()),
+        );
+    }
+    let expect = match result {
+        Ok(set) => json!({ "ok": { "set_len": set.len() } }),
+        Err(code) => json!({ "error": code.as_str() }),
+    };
+    case(
+        format!("log-entry-{}", 700 + n),
+        "deterministic",
+        description,
+        input,
+        expect,
+    )
+}
+
+/// The section of a checkpoint over `set` with `frontier`.
+fn section_over(
+    seq: u64,
+    prev_hash: [u8; 32],
+    frontier: Vec<EntryRef>,
+    set: &[&Signed],
+) -> CheckpointSection {
+    let pairs: Vec<(EntryRef, &LogEntry)> = set.iter().map(|s| (s.entry_ref, &s.entry)).collect();
+    let state = compute_state(&pairs)
+        .encode()
+        .expect("a state within the limit");
+    let mut frontier = frontier;
+    frontier.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+    CheckpointSection {
+        checkpoint_seq: seq,
+        prev_checkpoint_hash: prev_hash,
+        frontier,
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: kdf::sha256(&state),
+    }
+}
+
+fn checkpoint_cases() -> Vec<Value> {
+    let (owner, member) = (owner(), member());
+    let mut log = LogBuilder::new(id(SPACE), 1);
+    let genesis = genesis_manifest();
+    let first = log.append(
+        &owner,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            genesis.prev_manifest_hash,
+            Section::Manifest(genesis.clone()),
+        ),
+    );
+    let mh = first.entry_ref.entry_hash;
+    let stream = id(0x50);
+    let empty_frontier = vec![log.head(&chain_of(&owner)), log.head(&chain_of(&member))];
+    let write = |log: &mut LogBuilder, parents: Vec<OpRef>| {
+        log.append(&member, 1, Draft::ordinary(mh, stream, parents))
+    };
+    let one = write(&mut log, vec![]);
+    let two = write(&mut log, vec![op(&member, one.entry.op_id)]);
+    let point = |log: &mut LogBuilder,
+                 signer: &Signer,
+                 section: CheckpointSection,
+                 checkpoint_ref: Option<[u8; 32]>| {
+        let mut draft = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section));
+        draft.checkpoint_ref = checkpoint_ref;
+        log.sign(signer, 1, draft)
+    };
+    let genesis_hash = checkpoint::checkpoint_genesis(&id(SPACE), 1);
+    let frontier = vec![log.head(&chain_of(&owner)), log.head(&chain_of(&member))];
+    let good = section_over(1, genesis_hash, frontier.clone(), &[&first, &one, &two]);
+    let seq1 = point(&mut log, &owner, good.clone(), None);
+    let all = [&first, &one, &two];
+    let empty = point(
+        &mut log,
+        &owner,
+        section_over(1, genesis_hash, empty_frontier, &[&first]),
+        None,
+    );
+    let with = |change: &dyn Fn(&mut CheckpointSection)| {
+        let mut s = good.clone();
+        change(&mut s);
+        s
+    };
+    let replacing = point(
+        &mut log,
+        &owner,
+        with(&|s| s.replaces_prefix = REPLACES_PREFIX_SET),
+        None,
+    );
+    let wrong_state = point(
+        &mut log,
+        &owner,
+        with(&|s| s.state_sha256 = [0x42; 32]),
+        None,
+    );
+    let partial = point(
+        &mut log,
+        &owner,
+        with(&|s| s.frontier.retain(|h| h.chain != chain_of(&member))),
+        None,
+    );
+    let too_large = point(
+        &mut log,
+        &owner,
+        with(&|s| s.state_len = CHECKPOINT_STATE_MAX_BYTES + 1),
+        None,
+    );
+    // The editor's own chain stands at its head before its entry.
+    let by_editor = {
+        let mut s = good.clone();
+        s.frontier = vec![log.head(&chain_of(&owner)), log.head(&chain_of(&member))];
+        point(&mut log, &member, s, None)
+    };
+    // The owner's checkpoint advances the owner's chain; the editor writes one
+    // more entry; seq 2 follows seq 1.
+    let mut log2 = LogBuilder::new(id(SPACE), 1);
+    for s in [&first, &one, &two] {
+        let signer = if s.entry.chain == chain_of(&owner) {
+            &owner
+        } else {
+            &member
+        };
+        let again = log2.append(
+            signer,
+            1,
+            Draft {
+                content_kind: s.entry.content_kind,
+                op_id: Some(s.entry.op_id),
+                key_epoch: s.entry.key_epoch,
+                manifest_hash: s.entry.manifest_hash,
+                checkpoint_ref: s.entry.checkpoint_ref,
+                seen_heads: s.entry.seen_heads.clone(),
+                section: s.entry.section.clone(),
+            },
+        );
+        assert_eq!(again.body, s.body);
+    }
+    let seq1_again = log2.append(&owner, 1, {
+        let mut d = Draft::control(
+            entry::KIND_CHECKPOINT,
+            mh,
+            Section::Checkpoint(good.clone()),
+        );
+        d.op_id = Some(seq1.entry.op_id);
+        d
+    });
+    assert_eq!(seq1_again.body, seq1.body);
+    let three = log2.append(
+        &member,
+        1,
+        Draft::ordinary(mh, stream, vec![op(&member, two.entry.op_id)]),
+    );
+    let seq1_hash = seq1.entry_ref.entry_hash;
+    let later_frontier = vec![log2.head(&chain_of(&owner)), log2.head(&chain_of(&member))];
+    let seq2 = point(
+        &mut log2,
+        &owner,
+        section_over(
+            2,
+            seq1_hash,
+            later_frontier.clone(),
+            &[&first, &one, &two, &seq1, &three],
+        ),
+        Some(seq1_hash),
+    );
+    let regressed = point(
+        &mut log2,
+        &owner,
+        {
+            let mut s = section_over(2, seq1_hash, later_frontier, &[&first, &one, &seq1]);
+            s.frontier[1] = one.entry_ref;
+            s
+        },
+        Some(seq1_hash),
+    );
+    let later = [&first, &one, &two, &seq1, &three];
+    // An entry of the editor under another key epoch: in the set, not in
+    // the state.
+    let stray = log2.append(&member, 1, {
+        let mut d = Draft::ordinary(mh, stream, vec![op(&member, three.entry.op_id)]);
+        d.key_epoch = 2;
+        d
+    });
+    let past_stray = vec![log2.head(&chain_of(&owner)), log2.head(&chain_of(&member))];
+    let filtered = point(
+        &mut log2,
+        &owner,
+        section_over(2, seq1_hash, past_stray, &later),
+        Some(seq1_hash),
+    );
+    let with_stray = [&first, &one, &two, &seq1, &three, &stray];
+    vec![
+        checkpoint_case(
+            1,
+            "the first checkpoint over the manifest and two entries of the editor",
+            None,
+            &seq1,
+            &all,
+            None,
+        ),
+        checkpoint_case(
+            2,
+            "the first checkpoint before any entry: the editor's chain stands at position 0",
+            None,
+            &empty,
+            &[&first],
+            None,
+        ),
+        checkpoint_case(
+            3,
+            "the second checkpoint, its set grown by the first and one more entry",
+            Some(&seq1),
+            &seq2,
+            &later,
+            None,
+        ),
+        checkpoint_case(
+            4,
+            "replaces_prefix 0x01 waits for 4B",
+            None,
+            &replacing,
+            &all,
+            Some(ErrorCode::LogKindNotAccepted),
+        ),
+        checkpoint_case(
+            5,
+            "the signed state hash is not the computed one",
+            None,
+            &wrong_state,
+            &all,
+            Some(ErrorCode::CheckpointMismatch),
+        ),
+        checkpoint_case(
+            6,
+            "the frontier leaves out an open segment",
+            None,
+            &partial,
+            &all,
+            Some(ErrorCode::CheckpointMismatch),
+        ),
+        checkpoint_case(
+            7,
+            "the state is longer than 16 MiB",
+            None,
+            &too_large,
+            &all,
+            Some(ErrorCode::CheckpointStateTooLarge),
+        ),
+        checkpoint_case(
+            8,
+            "an editor signs a checkpoint",
+            None,
+            &by_editor,
+            &all,
+            Some(ErrorCode::LogAuthorNotPermitted),
+        ),
+        checkpoint_case(
+            9,
+            "a chain behind the checkpoint before",
+            Some(&seq1),
+            &regressed,
+            &later,
+            Some(ErrorCode::CheckpointRegressed),
+        ),
+        checkpoint_case(
+            10,
+            "an entry of another key epoch under the frontier is in the set but not in the state",
+            Some(&seq1),
+            &filtered,
+            &with_stray,
+            None,
+        ),
+        checkpoint_case(
+            11,
+            "an entry below the frontier is not known: wait, never a shorter set",
+            None,
+            &seq1,
+            &[&first, &two],
+            Some(ErrorCode::LogReferenceUnknown),
+        ),
+    ]
+}

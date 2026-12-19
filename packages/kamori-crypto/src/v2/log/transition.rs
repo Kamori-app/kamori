@@ -1,0 +1,483 @@
+//! The rules of a membership manifest (document 2a, «Проверка `seq 1`»,
+//! «Инварианты перехода», «Кто меняет состав», «Закрытие»): what a manifest
+//! may change against the one before it, and who may sign it.
+
+use uuid::Uuid;
+
+use super::bounds::MANIFEST_MEMBER_ADD_CLOSED_LIMIT;
+use super::entry::{self, ChainId, EntryRef, LogEntry};
+use super::keys::{Keys, uuid_key};
+use super::manifest::{self, Closed, DeviceSlot, ForkProof, ManifestSection, Member, Role};
+use crate::rotation_bounds::ROTATION_PACKAGE_MAX_COUNT;
+use crate::v2::error::ErrorCode;
+use crate::v2::identity::DeviceCertificate;
+
+/// The device certificates a check may name: only verified ones.
+pub trait CertificateLookup {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate>;
+}
+
+/// The verified entries a check may name, by chain position and by hash. It
+/// holds at most one entry per chain position: the store refuses a second one
+/// as a fork (`log_fork`) before it can be named.
+pub trait EntryLookup {
+    fn at(&self, chain: &ChainId, position: u64) -> Option<&LogEntry>;
+    fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry>;
+}
+
+/// Where the log lives: on the cloud server or in the user's own store (Э8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Cloud,
+    OwnStore,
+}
+
+/// What a manifest check needs beyond the two manifests.
+pub struct TransitionContext<'a> {
+    pub profile: Profile,
+    pub space_id: Uuid,
+    pub log_generation: u32,
+    pub certificates: &'a dyn CertificateLookup,
+    pub entries: &'a dyn EntryLookup,
+    /// The `frontier` of every accepted checkpoint: one in the cloud, more in
+    /// the own store when checkpoints fork.
+    pub accepted_frontiers: &'a [&'a [EntryRef]],
+    /// The highest position of each chain that an entry of the linear history
+    /// of manifests and checkpoints names (invariant 5, second condition), one
+    /// pair per chain. Slices, not maps: each map type costs the WASM engine
+    /// module kilobytes, and a lookup here runs once per closure.
+    pub history_positions: &'a [(ChainId, u64)],
+    /// The highest position of each chain that the signer's chain has named
+    /// (invariant 5, third condition), one pair per chain.
+    pub signer_seen: &'a [(ChainId, u64)],
+    /// The server's head of each chain, on the server only (`cut_stale`).
+    pub server_heads: Option<&'a [EntryRef]>,
+}
+
+/// The manifest of `seq 1` of a generation, checked against its own section
+/// (2a «Проверка `seq 1`»). For a generation after the first, `last` is the
+/// last manifest of the generation before, whose owner signs this one.
+pub fn check_genesis_manifest(
+    entry: &LogEntry,
+    section: &ManifestSection,
+    anchor: &[u8; 32],
+    previous_generation_last: Option<&ManifestSection>,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    section.check()?;
+    check_place(entry, ctx)?;
+    let genesis = manifest::manifest_genesis(&ctx.space_id, ctx.log_generation, anchor);
+    if section.manifest_seq != 1
+        || entry.manifest_hash != genesis
+        || section.prev_manifest_hash != genesis
+    {
+        return Err(ErrorCode::ManifestStale);
+    }
+    if entry.position != 1 || entry.chain.chain_segment != 1 {
+        return Err(ErrorCode::LogChainMismatch);
+    }
+    if entry.key_epoch != section.key_epoch
+        || !section.closed_chains.is_empty()
+        || section
+            .members
+            .iter()
+            .flat_map(|m| &m.devices)
+            .any(|slot| slot.chain_segment != 1)
+    {
+        return Err(ErrorCode::ManifestChangeNotPermitted);
+    }
+    let signer = match section.device(&entry.chain.device_id) {
+        Some((member, slot))
+            if member.role() == Role::Owner
+                && slot.device_certificate_hash == entry.device_certificate_hash =>
+        {
+            member
+        }
+        _ => return Err(ErrorCode::LogAuthorNotPermitted),
+    };
+    if ctx.log_generation > 1 {
+        let last = previous_generation_last.ok_or(ErrorCode::LogReferenceUnknown)?;
+        // An open slot there of the same account's owner, with the same
+        // certificate: a device id alone is not an identity (another account
+        // may name it in a certificate of its own).
+        match last.device(&entry.chain.device_id) {
+            Some((member, slot))
+                if member.role() == Role::Owner
+                    && member.account_identity_hash == signer.account_identity_hash
+                    && slot.device_certificate_hash == entry.device_certificate_hash => {}
+            _ => return Err(ErrorCode::LogAuthorNotPermitted),
+        }
+    }
+    check_devices_known(section, ctx)
+}
+
+/// The manifest `next`, carried by `entry`, against the manifest `prev` that
+/// `entry.manifest_hash` names (2a «Инварианты перехода», «Кто меняет
+/// состав»).
+pub fn check_transition(
+    prev: &ManifestSection,
+    entry: &LogEntry,
+    next: &ManifestSection,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    next.check()?;
+    check_place(entry, ctx)?;
+    // Invariant 1.
+    if prev.manifest_seq.checked_add(1) != Some(next.manifest_seq)
+        || next.prev_manifest_hash != entry.manifest_hash
+    {
+        return Err(ErrorCode::ManifestStale);
+    }
+    // The epoch changes only with the key rotation of document 2b
+    // (invariant 8): until then any change is refused.
+    if next.module_id != prev.module_id
+        || next.key_epoch != prev.key_epoch
+        || entry.key_epoch != prev.key_epoch
+    {
+        return Err(ErrorCode::ManifestChangeNotPermitted);
+    }
+    // Invariant 2: the signer acts in `prev` with its open segment.
+    let signer = match prev.device(&entry.chain.device_id) {
+        Some((member, slot))
+            if slot.chain_segment == entry.chain.chain_segment
+                && slot.device_certificate_hash == entry.device_certificate_hash =>
+        {
+            member
+        }
+        _ => return Err(ErrorCode::LogAuthorNotPermitted),
+    };
+    if signer.role() != Role::Owner {
+        check_member_rights(prev, next, signer, ctx)?;
+    }
+    check_devices(prev, next)?;
+    check_closures(prev, entry, next, ctx)?;
+    if !next.members.iter().any(|m| m.role() == Role::Owner) {
+        return Err(ErrorCode::ManifestChangeNotPermitted);
+    }
+    // Last: an unknown certificate makes the check wait, so every refusal
+    // that does not need one comes first.
+    check_devices_known(next, ctx)
+}
+
+/// The recipients of a manifest: its devices plus its members (2a
+/// «Получатели»). At most `ROTATION_PACKAGE_MAX_COUNT`.
+pub fn recipients(section: &ManifestSection) -> usize {
+    section.members.len()
+        + section
+            .members
+            .iter()
+            .map(|m| m.devices.len())
+            .sum::<usize>()
+}
+
+/// The entry belongs to this space and generation.
+fn check_place(entry: &LogEntry, ctx: &TransitionContext<'_>) -> Result<(), ErrorCode> {
+    if entry.space_id != ctx.space_id || entry.log_generation != ctx.log_generation {
+        return Err(ErrorCode::LogChainMismatch);
+    }
+    Ok(())
+}
+
+/// Every device of `section` has a known certificate of its member's account
+/// that serves the space's module (Э4); the recipients fit (invariant 7).
+fn check_devices_known(
+    section: &ManifestSection,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    if recipients(section) > ROTATION_PACKAGE_MAX_COUNT {
+        return Err(ErrorCode::EncodingLengthExceeded);
+    }
+    for member in &section.members {
+        for slot in &member.devices {
+            let certificate = ctx
+                .certificates
+                .certificate(&slot.device_certificate_hash)
+                .ok_or(ErrorCode::LogReferenceUnknown)?;
+            if certificate.device_id != slot.device_id
+                || certificate.account_identity_hash != member.account_identity_hash
+                || !certificate.device_modules.contains(&section.module_id)
+            {
+                return Err(ErrorCode::ManifestChangeNotPermitted);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a member that is not an owner may change: for its own account only,
+/// add a device, close a segment of its own device (2a «Кто меняет состав»).
+fn check_member_rights(
+    prev: &ManifestSection,
+    next: &ManifestSection,
+    signer: &Member,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    let account = signer.account_identity_hash;
+    let own = |device_id: &Uuid| signer.devices.iter().any(|d| d.device_id == *device_id);
+    if prev
+        .closed_chains
+        .iter()
+        .any(|c| next.closure(&c.chain).is_none())
+    {
+        return Err(ErrorCode::LogAuthorNotPermitted);
+    }
+    if next
+        .closed_chains
+        .iter()
+        .any(|c| prev.closure(&c.chain).is_none() && !own(&c.chain.device_id))
+    {
+        return Err(ErrorCode::LogAuthorNotPermitted);
+    }
+    if prev.members.len() != next.members.len() {
+        return Err(ErrorCode::LogAuthorNotPermitted);
+    }
+    for (before, after) in prev.members.iter().zip(&next.members) {
+        if before.account_identity_hash != after.account_identity_hash {
+            return Err(ErrorCode::LogAuthorNotPermitted);
+        }
+        if before.account_identity_hash != account {
+            if before != after {
+                return Err(ErrorCode::LogAuthorNotPermitted);
+            }
+            continue;
+        }
+        if before.identity_generation != after.identity_generation
+            || before.sources != after.sources
+        {
+            return Err(ErrorCode::LogAuthorNotPermitted);
+        }
+        for slot in &after.devices {
+            let full = prev.closed_chains.len() >= MANIFEST_MEMBER_ADD_CLOSED_LIMIT;
+            match before
+                .devices
+                .iter()
+                .find(|d| d.device_id == slot.device_id)
+            {
+                Some(old) if old.chain_segment == slot.chain_segment => continue,
+                // A device reopened in a new segment takes a place like an
+                // added one, after a fork too: a member could fork its own
+                // chain at will. The closure itself is never blocked; past the
+                // limit an owner reopens the device.
+                Some(_) if full => return Err(ErrorCode::ManifestChangeNotPermitted),
+                Some(_) => continue,
+                // 64 places are the owner's.
+                None if full => return Err(ErrorCode::ManifestChangeNotPermitted),
+                None => {}
+            }
+            let certificate = ctx
+                .certificates
+                .certificate(&slot.device_certificate_hash)
+                .ok_or(ErrorCode::LogReferenceUnknown)?;
+            if certificate.account_identity_hash != account {
+                return Err(ErrorCode::ManifestChangeNotPermitted);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Invariants 4 and 6: a device keeps its segment unless it is closed, a new
+/// segment is `seq`, a lower role or a removed device closes the segment, and
+/// a certificate does not change without document 2b.
+fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), ErrorCode> {
+    let refused = Err(ErrorCode::ManifestChangeNotPermitted);
+    let (before, before_index) = devices_of(prev);
+    let (after, after_index) = devices_of(next);
+    for (member, slot) in &before {
+        let closed = next.closure(&slot.chain()).is_some();
+        let found = after_index
+            .get(&uuid_key(&slot.device_id))
+            .map(|i| after[i]);
+        match found {
+            None if !closed => return refused,
+            None => {}
+            Some((next_member, _))
+                if next_member.account_identity_hash != member.account_identity_hash =>
+            {
+                return refused;
+            }
+            Some((next_member, next_slot)) if next_slot.chain_segment == slot.chain_segment => {
+                if closed
+                    || next_slot.device_certificate_hash != slot.device_certificate_hash
+                    || next_member.role() < member.role()
+                {
+                    return refused;
+                }
+            }
+            Some((_, next_slot)) if next_slot.chain_segment != next.manifest_seq || !closed => {
+                return refused;
+            }
+            Some(_) => {}
+        }
+    }
+    for (_, slot) in &after {
+        if before_index.get(&uuid_key(&slot.device_id)).is_none()
+            && slot.chain_segment != next.manifest_seq
+        {
+            return refused;
+        }
+    }
+    Ok(())
+}
+
+/// The devices of a manifest with their members, and an index by device id:
+/// a lookup per device, not a scan, for up to 2 048 devices.
+fn devices_of(section: &ManifestSection) -> (Vec<(&Member, &DeviceSlot)>, Keys) {
+    let mut devices = Vec::new();
+    let mut index = Keys::default();
+    for member in &section.members {
+        for slot in &member.devices {
+            index.insert(uuid_key(&slot.device_id), devices.len());
+            devices.push((member, slot));
+        }
+    }
+    (devices, index)
+}
+
+/// The position listed for `chain`.
+fn position_of(list: &[(ChainId, u64)], chain: &ChainId) -> Option<u64> {
+    list.iter()
+        .find(|(listed, _)| listed == chain)
+        .map(|(_, position)| *position)
+}
+
+/// Invariants 3 and 5, `cut_stale`, self-closure and fork closures.
+fn check_closures(
+    prev: &ManifestSection,
+    entry: &LogEntry,
+    next: &ManifestSection,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    // Invariant 3: a closure stays as written until a checkpoint covers it.
+    for closed in &prev.closed_chains {
+        match next.closure(&closed.chain) {
+            Some(kept) if kept == closed => {}
+            Some(_) => return Err(ErrorCode::ManifestChangeNotPermitted),
+            None => {
+                let covered = ctx.accepted_frontiers.iter().any(|frontier| {
+                    frontier.iter().any(|head| {
+                        head.chain == closed.chain
+                            && (head.position > closed.position
+                                || (head.position == closed.position
+                                    && head.entry_hash == closed.entry_hash))
+                    })
+                });
+                if !covered {
+                    return Err(ErrorCode::ManifestChangeNotPermitted);
+                }
+            }
+        }
+    }
+    for closed in &next.closed_chains {
+        if prev.closure(&closed.chain).is_some() {
+            continue;
+        }
+        // A new closure closes a segment that is open in `prev`: not one that
+        // no device holds, nor an old segment of a device.
+        match prev.device(&closed.chain.device_id) {
+            Some((_, slot)) if slot.chain_segment == closed.chain.chain_segment => {}
+            _ => return Err(ErrorCode::ManifestChangeNotPermitted),
+        }
+        // Invariant 5: not below any accepted checkpoint or the history.
+        let below_frontier = ctx.accepted_frontiers.iter().any(|frontier| {
+            frontier
+                .iter()
+                .any(|head| head.chain == closed.chain && closed.position < head.position)
+        });
+        let below_history = position_of(ctx.history_positions, &closed.chain)
+            .is_some_and(|position| closed.position < position);
+        if below_frontier || below_history {
+            return Err(ErrorCode::CutBelowHistory);
+        }
+        match &closed.fork {
+            Some(proof) => {
+                // The signer's own chain: the manifest entry is the last of
+                // the segment, so the closure stands right before it.
+                if closed.chain == entry.chain
+                    && (closed.position.checked_add(1) != Some(entry.position)
+                        || closed.entry_hash != entry.prev_entry_hash)
+                {
+                    return Err(ErrorCode::CutStale);
+                }
+                check_fork_closure(closed, proof, ctx)?
+            }
+            None => check_plain_closure(closed, entry, ctx)?,
+        }
+    }
+    Ok(())
+}
+
+/// A plain closure: not below what the signer saw, on the server's head, and
+/// a self-closure names the position and hash before its own entry.
+fn check_plain_closure(
+    closed: &Closed,
+    entry: &LogEntry,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    if position_of(ctx.signer_seen, &closed.chain)
+        .is_some_and(|position| closed.position < position)
+    {
+        return Err(ErrorCode::CutBelowHistory);
+    }
+    if closed.chain == entry.chain {
+        if closed.position.checked_add(1) != Some(entry.position)
+            || closed.entry_hash != entry.prev_entry_hash
+        {
+            return Err(ErrorCode::CutStale);
+        }
+        return Ok(());
+    }
+    if let Some(heads) = ctx.server_heads {
+        let head = heads.iter().find(|head| head.chain == closed.chain);
+        let (position, entry_hash) = head.map_or_else(
+            || {
+                (
+                    0,
+                    entry::chain_genesis(&ctx.space_id, ctx.log_generation, &closed.chain),
+                )
+            },
+            |head| (head.position, head.entry_hash),
+        );
+        if closed.position != position || closed.entry_hash != entry_hash {
+            return Err(ErrorCode::CutStale);
+        }
+    }
+    Ok(())
+}
+
+/// A fork closure stands right before the fork, and both entries of its proof
+/// are of the closed segment at `fork_position`, after the closure's hash.
+fn check_fork_closure(
+    closed: &Closed,
+    proof: &ForkProof,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    if proof.hash_a >= proof.hash_b || closed.position.checked_add(1) != Some(proof.fork_position) {
+        return Err(ErrorCode::ForkProofInvalid);
+    }
+    if closed.position == 0
+        && closed.entry_hash
+            != entry::chain_genesis(&ctx.space_id, ctx.log_generation, &closed.chain)
+    {
+        return Err(ErrorCode::ForkProofInvalid);
+    }
+    for hash in [&proof.hash_a, &proof.hash_b] {
+        // The entry travels beside the manifest; without it the check waits.
+        let forked = ctx
+            .entries
+            .by_hash(hash)
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        if forked.space_id != ctx.space_id
+            || forked.log_generation != ctx.log_generation
+            || forked.chain != closed.chain
+            || forked.position != proof.fork_position
+            || forked.prev_entry_hash != closed.entry_hash
+        {
+            return Err(ErrorCode::ForkProofInvalid);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

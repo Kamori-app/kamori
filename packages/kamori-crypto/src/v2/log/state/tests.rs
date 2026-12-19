@@ -1,0 +1,422 @@
+use super::*;
+use crate::v2::log::entry::{ChainId, OrdinarySection};
+
+const STREAM: Uuid = Uuid::from_u128(0x50);
+const OTHER: Uuid = Uuid::from_u128(0x51);
+
+/// An entry of device `device`, segment 1, at `position`, with op id `op`.
+fn op_entry(
+    kind: u8,
+    stream: Uuid,
+    device: u128,
+    position: u64,
+    op: u128,
+    parents: &[(u128, u128)],
+) -> LogEntry {
+    let mut parents: Vec<OpRef> = parents
+        .iter()
+        .map(|(d, o)| OpRef {
+            device_id: Uuid::from_u128(*d),
+            op_id: Uuid::from_u128(*o),
+        })
+        .collect();
+    parents.sort_by_key(|p| (p.device_id, p.op_id));
+    LogEntry {
+        content_kind: kind,
+        space_id: Uuid::from_u128(1),
+        log_generation: 1,
+        chain: ChainId {
+            device_id: Uuid::from_u128(device),
+            chain_segment: 1,
+        },
+        position,
+        prev_entry_hash: [0; 32],
+        device_certificate_hash: [0; 32],
+        op_id: Uuid::from_u128(op),
+        key_epoch: 1,
+        manifest_hash: [0; 32],
+        checkpoint_ref: None,
+        seen_heads: vec![],
+        section: Section::Ordinary(OrdinarySection {
+            stream_id: stream,
+            parents,
+            aead_suite: entry::AEAD_SUITE_XCHACHA20_POLY1305,
+            nonce: [0; 24],
+            ciphertext_len: 1,
+            ciphertext_sha256: [0; 32],
+        }),
+        ext: Tlv::default(),
+    }
+}
+
+/// The reference of `e` with a chosen hash, so that a test sets the ties.
+fn at(e: &LogEntry, hash: u8) -> EntryRef {
+    e.entry_ref([hash; 32])
+}
+
+fn pairs(entries: &[(EntryRef, LogEntry)]) -> Vec<(EntryRef, &LogEntry)> {
+    entries.iter().map(|(r, e)| (*r, e)).collect()
+}
+
+fn hashes(refs: &[EntryRef]) -> Vec<u8> {
+    refs.iter().map(|r| r.entry_hash[0]).collect()
+}
+
+/// Device 7 writes ops 1..: `n` with `hash`, `parents` as (device, op).
+fn mk(
+    kind: u8,
+    stream: Uuid,
+    op: u128,
+    hash: u8,
+    parents: &[(u128, u128)],
+) -> (EntryRef, LogEntry) {
+    let e = op_entry(kind, stream, 7, op as u64, op, parents);
+    (at(&e, hash), e)
+}
+
+// Order.
+
+#[test]
+fn kahn_ties_by_entry_hash() {
+    // 1 is the root; 2 and 3 both follow it; 4 follows both.
+    let set = vec![
+        mk(0x01, STREAM, 4, 0x10, &[(7, 2), (7, 3)]),
+        mk(0x01, STREAM, 3, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 2, 0x30, &[(7, 1)]),
+        mk(0x01, STREAM, 1, 0x40, &[]),
+    ];
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.placed), vec![0x40, 0x20, 0x30, 0x10]);
+    assert!(order.blocked.is_empty());
+}
+
+#[test]
+fn missing_parent_blocks_descendants() {
+    let set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 9)]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 2)]),
+        mk(0x01, STREAM, 4, 0x40, &[(7, 1)]),
+    ];
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.placed), vec![0x10, 0x40]);
+    assert_eq!(hashes(&order.blocked), vec![0x20, 0x30]);
+}
+
+#[test]
+fn cross_stream_parent_blocks() {
+    let set = vec![
+        mk(0x01, OTHER, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 3, 0x30, &[]),
+    ];
+    let order = order_stream(&pairs(&set[1..]));
+    assert_eq!(hashes(&order.placed), vec![0x30]);
+    assert_eq!(hashes(&order.blocked), vec![0x20]);
+    // Given the other stream's entry too, it is still not a parent here.
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.blocked), vec![0x20]);
+}
+
+#[test]
+fn cycle_blocks() {
+    let set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[(7, 2)]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 3)]),
+        mk(0x01, STREAM, 4, 0x40, &[]),
+    ];
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.placed), vec![0x40]);
+    assert_eq!(hashes(&order.blocked), vec![0x10, 0x20, 0x30]);
+}
+
+#[test]
+fn other_kinds_are_not_in_the_graph() {
+    let set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x02, STREAM, 2, 0x20, &[(7, 1)]),
+    ];
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.placed), vec![0x10]);
+    assert!(order.blocked.is_empty());
+}
+
+// State.
+
+fn streams(set: &[(EntryRef, LogEntry)]) -> Vec<StreamState> {
+    compute_state(&pairs(set)).streams
+}
+
+fn branch(r: &(EntryRef, LogEntry)) -> Branch {
+    Branch {
+        op: OpRef {
+            device_id: r.1.chain.device_id,
+            op_id: r.1.op_id,
+        },
+        entry: r.0,
+    }
+}
+
+#[test]
+fn branches_are_unparented_placed() {
+    let set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 1)]),
+        mk(0x01, STREAM, 4, 0x40, &[(7, 9)]),
+    ];
+    assert_eq!(
+        streams(&set),
+        vec![StreamState {
+            stream_id: STREAM,
+            view: StreamView::Graph {
+                branches: vec![branch(&set[1]), branch(&set[2])],
+                snapshot: None,
+            },
+        }]
+    );
+}
+
+#[test]
+fn stream_with_no_placed_entries_is_listed() {
+    let set = vec![mk(0x01, STREAM, 1, 0x10, &[(7, 9)])];
+    assert_eq!(
+        streams(&set),
+        vec![StreamState {
+            stream_id: STREAM,
+            view: StreamView::Graph {
+                branches: vec![],
+                snapshot: None,
+            },
+        }]
+    );
+}
+
+#[test]
+fn snapshot_is_last_placed_0x03() {
+    // Order: 1, then 2 (0x03, hash 0x20) and 3 (0x03, hash 0x30), then 4.
+    let set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x03, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x03, STREAM, 3, 0x30, &[(7, 1)]),
+        mk(0x01, STREAM, 4, 0x40, &[(7, 2), (7, 3)]),
+    ];
+    let state = streams(&set);
+    let StreamView::Graph { snapshot, branches } = &state[0].view else {
+        panic!("a graph stream")
+    };
+    assert_eq!(*snapshot, Some(set[2].0));
+    assert_eq!(*branches, vec![branch(&set[3])]);
+}
+
+#[test]
+fn other_kind_switches_representation_only() {
+    let set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x02, STREAM, 2, 0x20, &[]),
+        mk(0x01, OTHER, 3, 0x30, &[]),
+    ];
+    let state = streams(&set);
+    assert_eq!(state.len(), 2);
+    assert!(matches!(state[0].view, StreamView::VersionVector { .. }));
+    assert!(matches!(state[1].view, StreamView::Graph { .. }));
+    // The order of the stream does not change: it is the same graph.
+    assert_eq!(hashes(&order_stream(&pairs(&set[..2])).placed), vec![0x10]);
+}
+
+#[test]
+fn version_vector_heads_per_chain() {
+    // Device 7 at 1 and 4, device 8 at 2; another stream's entry of device 8
+    // at 5 is not this stream's head.
+    let e = |kind, stream, device, position, hash| {
+        let e = op_entry(
+            kind,
+            stream,
+            device,
+            position,
+            position as u128 + device * 100,
+            &[],
+        );
+        (at(&e, hash), e)
+    };
+    let set = vec![
+        e(0x01, STREAM, 7, 1, 0x10),
+        e(0x02, STREAM, 7, 4, 0x40),
+        e(0x01, STREAM, 8, 2, 0x20),
+        e(0x01, OTHER, 8, 5, 0x50),
+    ];
+    let state = streams(&set);
+    assert_eq!(
+        state[0].view,
+        StreamView::VersionVector {
+            heads: vec![set[1].0, set[2].0]
+        }
+    );
+}
+
+/// Every permutation of `items`.
+fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(i);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first.clone());
+            out.push(tail);
+        }
+    }
+    out
+}
+
+#[test]
+fn same_set_any_order_same_state() {
+    let set = vec![
+        mk(0x01, STREAM, 1, 0x60, &[]),
+        mk(0x03, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 1)]),
+        mk(0x01, STREAM, 4, 0x10, &[(7, 2), (7, 3)]),
+        mk(0x01, STREAM, 5, 0x50, &[(7, 8)]),
+        mk(0x02, OTHER, 6, 0x40, &[]),
+    ];
+    let expected = compute_state(&pairs(&set));
+    let all = permutations(&set);
+    assert_eq!(all.len(), 720);
+    for permuted in all {
+        assert_eq!(compute_state(&pairs(&permuted)), expected);
+    }
+}
+
+#[test]
+fn state_size_matches_encoding() {
+    let set = [
+        mk(0x01, STREAM, 1, 0x60, &[]),
+        mk(0x03, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 1)]),
+        mk(0x01, OTHER, 4, 0x10, &[]),
+        mk(0x01, STREAM, 5, 0x50, &[(7, 9)]),
+        mk(0x02, OTHER, 6, 0x40, &[]),
+        mk(0x01, STREAM, 7, 0x70, &[(7, 2), (7, 3)]),
+    ];
+    let mut size = StateSize::default();
+    assert_eq!(
+        size.total(),
+        CheckpointState::default().encode().unwrap().len() as u64
+    );
+    for n in 1..=set.len() {
+        let total = size.add(set[n - 1].0, &set[n - 1].1);
+        let encoded = compute_state(&pairs(&set[..n])).encode().unwrap().len() as u64;
+        assert_eq!(
+            (total, size.total()),
+            (encoded, encoded),
+            "after {n} entries"
+        );
+    }
+}
+
+#[test]
+fn control_entries_are_not_in_the_state() {
+    let mut control = op_entry(0x01, STREAM, 7, 1, 1, &[]);
+    control.content_kind = entry::KIND_GENERATION_CLOSE;
+    control.section = Section::GenerationClose;
+    let set = vec![(at(&control, 1), control)];
+    assert_eq!(streams(&set), vec![]);
+}
+
+#[test]
+fn a_second_entry_of_one_operation_is_not_placed() {
+    let first = mk(0x01, STREAM, 1, 0x20, &[]);
+    let mut again = first.1.clone();
+    again.position = 9;
+    let set = vec![first.clone(), (at(&again, 0x10), again)];
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.placed), vec![0x10]);
+    assert_eq!(hashes(&order.blocked), vec![0x20]);
+}
+
+#[test]
+fn the_same_entry_given_twice_is_placed_once() {
+    let one = mk(0x01, STREAM, 1, 0x10, &[]);
+    let set = vec![one.clone(), one];
+    let order = order_stream(&pairs(&set));
+    assert_eq!(hashes(&order.placed), vec![0x10]);
+    assert!(order.blocked.is_empty());
+}
+
+#[test]
+fn version_vector_heads_any_order() {
+    let e = |device: u128, position: u64, op: u128, hash: u8| {
+        let e = op_entry(0x02, STREAM, device, position, op, &[]);
+        (at(&e, hash), e)
+    };
+    // Chain 8 holds two entries at position 2 (a fork in the own store):
+    // the smaller hash is the head, whatever the order given.
+    let set = vec![
+        e(7, 1, 1, 0x10),
+        e(7, 3, 2, 0x30),
+        e(8, 2, 3, 0x50),
+        e(8, 2, 4, 0x20),
+    ];
+    let expected = compute_state(&pairs(&set));
+    assert_eq!(
+        expected.streams[0].view,
+        StreamView::VersionVector {
+            heads: vec![set[1].0, set[3].0]
+        }
+    );
+    for permuted in permutations(&set) {
+        assert_eq!(compute_state(&pairs(&permuted)), expected);
+    }
+}
+
+#[test]
+fn state_size_matches_encoding_in_any_order() {
+    let twin = {
+        let (_, e) = mk(0x01, STREAM, 3, 0x05, &[(7, 1)]);
+        let mut e = e;
+        e.position = 30;
+        (at(&e, 0x05), e)
+    };
+    let set = vec![
+        // 1 waits for 2 until it comes; 3 follows 1 and has a twin with a
+        // smaller hash; 4 is a snapshot after 3; 5 is in a cycle with itself.
+        mk(0x01, STREAM, 1, 0x60, &[(7, 2)]),
+        mk(0x01, STREAM, 2, 0x20, &[]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 1)]),
+        twin,
+        mk(0x03, STREAM, 4, 0x40, &[(7, 3)]),
+        mk(0x01, STREAM, 5, 0x50, &[(7, 5)]),
+        mk(0x01, OTHER, 6, 0x70, &[(7, 2)]),
+    ];
+    for permuted in permutations(&set) {
+        let mut size = StateSize::default();
+        for n in 1..=permuted.len() {
+            let total = size.add(permuted[n - 1].0, &permuted[n - 1].1);
+            let encoded = compute_state(&pairs(&permuted[..n]))
+                .encode()
+                .unwrap()
+                .len() as u64;
+            assert_eq!(
+                total,
+                encoded,
+                "{:?}",
+                hashes(&permuted[..n].iter().map(|p| p.0).collect::<Vec<_>>())
+            );
+        }
+    }
+    // A version vector after a graph.
+    let mut size = StateSize::default();
+    let switch = [
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x02, STREAM, 3, 0x30, &[]),
+    ];
+    for n in 1..=switch.len() {
+        let total = size.add(switch[n - 1].0, &switch[n - 1].1);
+        let encoded = compute_state(&pairs(&switch[..n])).encode().unwrap().len() as u64;
+        assert_eq!(total, encoded);
+    }
+}

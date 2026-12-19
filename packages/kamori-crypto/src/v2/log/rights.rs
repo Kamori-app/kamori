@@ -1,0 +1,408 @@
+//! The checks the client and the server share (document 2a, «Правило
+//! применения записи», «Контрольная точка»): whether an entry may apply, the
+//! set of a checkpoint, and the checkpoint itself.
+
+use super::bounds::CHECKPOINT_STATE_MAX_BYTES;
+use super::checkpoint::{self, CheckpointSection, REPLACES_PREFIX_NONE};
+use super::entry::{self, ChainId, EntryRef, LogEntry, Section};
+use super::keys::{Keys, chain_key};
+use super::manifest::{Closed, ManifestSection, Role};
+use super::state::compute_state;
+use super::transition::EntryLookup;
+use crate::v2::error::ErrorCode;
+use crate::v2::kdf;
+
+/// The accepted manifests a check may name.
+pub trait ManifestHistory {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection>;
+    /// The closures of `chain` in every accepted manifest; in the own store,
+    /// their union. For a checkpoint, only the manifests up to it (2a: later
+    /// closures do not count).
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed>;
+}
+
+/// The checkpoint before the one under check: its `entry_hash`, its section
+/// and the set `check_checkpoint` gave for it.
+#[derive(Clone, Copy)]
+pub struct PrevCheckpoint<'a> {
+    pub entry_hash: [u8; 32],
+    pub section: &'a CheckpointSection,
+    pub set: &'a [EntryRef],
+}
+
+/// Rules of application 1–3 for `entry` (2a «Правило применения записи»).
+/// The manifest of `seq 1` names no accepted manifest: it is checked by
+/// `transition::check_genesis_manifest` instead.
+///
+/// `entries` holds one entry per chain position (`EntryLookup`): rule 1 ties
+/// an entry to the one before it, and the anchor of a closure ties the
+/// prefix below it, so an entry below a closure whose anchor is not known
+/// waits (`log_reference_unknown`).
+pub fn check_entry_rights(
+    entry: &LogEntry,
+    manifests: &dyn ManifestHistory,
+    entries: &dyn EntryLookup,
+) -> Result<(), ErrorCode> {
+    // Rule 1: the entry continues its chain.
+    if entry.position == 1 {
+        if entry.prev_entry_hash
+            != entry::chain_genesis(&entry.space_id, entry.log_generation, &entry.chain)
+        {
+            return Err(ErrorCode::LogChainMismatch);
+        }
+    } else if entry.position == 0 {
+        return Err(ErrorCode::LogChainMismatch);
+    } else {
+        match entries.by_hash(&entry.prev_entry_hash) {
+            Some(before)
+                if before.chain == entry.chain
+                    && before.position.checked_add(1) == Some(entry.position) => {}
+            Some(_) => return Err(ErrorCode::LogChainMismatch),
+            // Another entry stands at the position before: not this chain.
+            None if entries.at(&entry.chain, entry.position - 1).is_some() => {
+                return Err(ErrorCode::LogChainMismatch);
+            }
+            None => return Err(ErrorCode::LogReferenceUnknown),
+        }
+    }
+    // Rule 2: the rights by the named manifest.
+    let manifest = manifests
+        .manifest(&entry.manifest_hash)
+        .ok_or(ErrorCode::LogReferenceUnknown)?;
+    let member = match manifest.device(&entry.chain.device_id) {
+        Some((member, slot))
+            if slot.chain_segment == entry.chain.chain_segment
+                && slot.device_certificate_hash == entry.device_certificate_hash
+                && entry.key_epoch == manifest.key_epoch =>
+        {
+            member
+        }
+        _ => return Err(ErrorCode::LogAuthorNotPermitted),
+    };
+    let allowed = match entry.content_kind {
+        kind if kind < 0x80 => member.role() >= Role::Editor,
+        // What a manifest may change is `check_transition`'s to decide.
+        entry::KIND_MANIFEST => true,
+        entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE => member.role() == Role::Owner,
+        _ => return Err(ErrorCode::LogControlKindUnknown),
+    };
+    if !allowed {
+        return Err(ErrorCode::LogAuthorNotPermitted);
+    }
+    // Rule 3: closures in accepted manifests.
+    let closures = manifests.closures(&entry.chain);
+    if closures.is_empty() {
+        return Ok(());
+    }
+    let hash = entry::entry_hash(&entry.encode()?);
+    for closed in closures {
+        if entry.position < closed.position {
+            match entries.by_hash(&closed.entry_hash) {
+                Some(anchor)
+                    if anchor.chain == entry.chain && anchor.position == closed.position => {}
+                _ => return Err(ErrorCode::LogReferenceUnknown),
+            }
+        } else if entry.position == closed.position {
+            if hash != closed.entry_hash {
+                return Err(ErrorCode::LogFork);
+            }
+        } else if !self_closing(entry, closed) {
+            return Err(ErrorCode::LogAfterCut);
+        }
+    }
+    Ok(())
+}
+
+/// The manifest entry that closes its own segment right before itself: the
+/// last entry the segment admits.
+fn self_closing(entry: &LogEntry, closed: &Closed) -> bool {
+    let Section::Manifest(section) = &entry.section else {
+        return false;
+    };
+    closed.position.checked_add(1) == Some(entry.position)
+        && closed.entry_hash == entry.prev_entry_hash
+        && section.closure(&entry.chain) == Some(closed)
+}
+
+/// The key of a place in a chain: chain, then position.
+fn place_key(chain: &ChainId, position: u64) -> Vec<u8> {
+    let mut key = chain_key(chain);
+    key.extend_from_slice(&position.to_be_bytes());
+    key
+}
+
+/// The set of a checkpoint (2a «Набор точки»): the set of the one before and
+/// every entry up to `frontier`, by chain and position. A chain left out of
+/// `frontier` keeps the positions the set before had. The walk back from
+/// each head ends at the chain's start or at the same entry of the set
+/// before: an unknown ancestor is `log_reference_unknown` (wait, never a
+/// shorter set), another hash at a place of the set before `log_fork`, a hash
+/// that stands elsewhere `log_chain_mismatch`.
+pub fn checkpoint_set(
+    prev_set: &[EntryRef],
+    frontier: &[EntryRef],
+    entries: &dyn EntryLookup,
+) -> Result<Vec<EntryRef>, ErrorCode> {
+    let mut places = Keys::default();
+    let mut set: Vec<EntryRef> = Vec::new();
+    for r in prev_set {
+        places.insert(place_key(&r.chain, r.position), set.len());
+        set.push(*r);
+    }
+    for head in frontier {
+        let mut at = *head;
+        while at.position > 0 {
+            let key = place_key(&at.chain, at.position);
+            if let Some(i) = places.get(&key) {
+                if set[i].entry_hash != at.entry_hash {
+                    return Err(ErrorCode::LogFork);
+                }
+                break;
+            }
+            let found = entries
+                .by_hash(&at.entry_hash)
+                .ok_or(ErrorCode::LogReferenceUnknown)?;
+            if found.chain != at.chain || found.position != at.position {
+                return Err(ErrorCode::LogChainMismatch);
+            }
+            places.insert(key, set.len());
+            set.push(at);
+            if at.position == 1
+                && found.prev_entry_hash
+                    != entry::chain_genesis(&found.space_id, found.log_generation, &found.chain)
+            {
+                return Err(ErrorCode::LogChainMismatch);
+            }
+            at = EntryRef {
+                chain: at.chain,
+                position: at.position - 1,
+                entry_hash: found.prev_entry_hash,
+            };
+        }
+    }
+    Ok(places.values().iter().map(|&i| set[i]).collect())
+}
+
+/// The checkpoint `section`, carried by `entry`, after `prev` (2a
+/// «Контрольная точка», «Что проверяет сервер» 10). The manifest is the one
+/// `entry` names; `manifests` holds the manifests up to the checkpoint. The
+/// set is computed here from `prev`'s set and the frontier, the state from
+/// the set's admissible ordinary entries (rules 1–3), and both compared with
+/// what is signed. Gives the set, for the checkpoint after.
+pub fn check_checkpoint(
+    entry: &LogEntry,
+    section: &CheckpointSection,
+    prev: Option<PrevCheckpoint<'_>>,
+    manifests: &dyn ManifestHistory,
+    entries: &dyn EntryLookup,
+) -> Result<Vec<EntryRef>, ErrorCode> {
+    section.check()?;
+    // A decision of the plan: the prefix replacement waits for 4Б.
+    if section.replaces_prefix != REPLACES_PREFIX_NONE {
+        return Err(ErrorCode::LogKindNotAccepted);
+    }
+    let manifest = manifests
+        .manifest(&entry.manifest_hash)
+        .ok_or(ErrorCode::LogReferenceUnknown)?;
+    match manifest.device(&entry.chain.device_id) {
+        Some((member, slot))
+            if member.role() == Role::Owner
+                && slot.chain_segment == entry.chain.chain_segment
+                && slot.device_certificate_hash == entry.device_certificate_hash
+                && entry.key_epoch == manifest.key_epoch => {}
+        _ => return Err(ErrorCode::LogAuthorNotPermitted),
+    }
+    let follows = match prev {
+        None => {
+            section.checkpoint_seq == 1
+                && section.prev_checkpoint_hash
+                    == checkpoint::checkpoint_genesis(&entry.space_id, entry.log_generation)
+                && entry.checkpoint_ref.is_none()
+        }
+        Some(before) => {
+            before.section.checkpoint_seq.checked_add(1) == Some(section.checkpoint_seq)
+                && section.prev_checkpoint_hash == before.entry_hash
+                && entry.checkpoint_ref == Some(before.entry_hash)
+        }
+    };
+    if !follows {
+        return Err(ErrorCode::CheckpointMismatch);
+    }
+    if section.state_len > CHECKPOINT_STATE_MAX_BYTES {
+        return Err(ErrorCode::CheckpointStateTooLarge);
+    }
+    check_frontier(entry, section, prev.map(|p| p.section), manifest, entries)?;
+    let set = checkpoint_set(prev.map_or(&[][..], |p| p.set), &section.frontier, entries)?;
+    let named: Vec<&LogEntry> = set
+        .iter()
+        .map(|r| entries.by_hash(&r.entry_hash))
+        .collect::<Option<_>>()
+        .ok_or(ErrorCode::LogReferenceUnknown)?;
+    check_causal_closure(&set, &named, entries)?;
+    // The state counts the admissible ordinary entries; one that waits makes
+    // the whole check wait, so the state never depends on what is missing.
+    let mut admitted = Vec::with_capacity(set.len());
+    for (r, e) in set.iter().zip(&named) {
+        if e.content_kind >= 0x80 {
+            continue;
+        }
+        match check_entry_rights(e, manifests, entries) {
+            Ok(()) => admitted.push((*r, *e)),
+            Err(ErrorCode::LogReferenceUnknown) => return Err(ErrorCode::LogReferenceUnknown),
+            Err(_) => {}
+        }
+    }
+    let state = compute_state(&admitted).encode()?;
+    if state.len() as u64 != section.state_len || kdf::sha256(&state) != section.state_sha256 {
+        return Err(ErrorCode::CheckpointMismatch);
+    }
+    Ok(set)
+}
+
+/// Every manifest, checkpoint and seen head an entry of the set names is in
+/// the set (`checkpoint_not_closed`), else not known at all
+/// (`log_reference_unknown`). Only the manifest of `seq 1` names a genesis
+/// value instead of an entry.
+fn check_causal_closure(
+    set: &[EntryRef],
+    named: &[&LogEntry],
+    entries: &dyn EntryLookup,
+) -> Result<(), ErrorCode> {
+    let mut in_set = Keys::default();
+    for (i, r) in set.iter().enumerate() {
+        in_set.insert(r.entry_hash.to_vec(), i);
+    }
+    let refers = |hash: &[u8; 32]| match in_set.get(hash) {
+        Some(_) => Ok(()),
+        None if entries.by_hash(hash).is_some() => Err(ErrorCode::CheckpointNotClosed),
+        None => Err(ErrorCode::LogReferenceUnknown),
+    };
+    for e in named {
+        let genesis = matches!(&e.section, Section::Manifest(m)
+            if m.manifest_seq == 1 && e.manifest_hash == m.prev_manifest_hash);
+        if !genesis {
+            refers(&e.manifest_hash)?;
+        }
+        if let Some(hash) = &e.checkpoint_ref {
+            refers(hash)?;
+        }
+        for head in &e.seen_heads {
+            match in_set.get(&head.entry_hash) {
+                Some(i) if set[i] == *head => {}
+                Some(_) => return Err(ErrorCode::LogReferenceUnknown),
+                None => refers(&head.entry_hash)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `frontier`: one head per open and closed segment of the manifest; a
+/// closed one not past its closure, at it with its hash, below it an
+/// ancestor of it; the signer's own chain at the entry before; no chain
+/// behind the checkpoint before, nor at its position with another hash;
+/// every head known.
+fn check_frontier(
+    entry: &LogEntry,
+    section: &CheckpointSection,
+    prev: Option<&CheckpointSection>,
+    manifest: &ManifestSection,
+    entries: &dyn EntryLookup,
+) -> Result<(), ErrorCode> {
+    // The frontier's chains are distinct (a keyed list), so the same count
+    // and every chain expected make the same set.
+    let mut expected = Keys::default();
+    for member in &manifest.members {
+        for slot in &member.devices {
+            expected.insert(chain_key(&slot.chain()), 0);
+        }
+    }
+    for closed in &manifest.closed_chains {
+        expected.insert(chain_key(&closed.chain), 0);
+    }
+    let mut heads = Keys::default();
+    for (i, head) in section.frontier.iter().enumerate() {
+        heads.insert(chain_key(&head.chain), i);
+    }
+    if section.frontier.len() != expected.len()
+        || section
+            .frontier
+            .iter()
+            .any(|head| expected.get(&chain_key(&head.chain)).is_none())
+        || heads.get(&chain_key(&entry.chain)).is_none()
+    {
+        return Err(ErrorCode::CheckpointMismatch);
+    }
+    for head in &section.frontier {
+        if head.chain == entry.chain
+            && (head.position.checked_add(1) != Some(entry.position)
+                || head.entry_hash != entry.prev_entry_hash)
+        {
+            return Err(ErrorCode::CheckpointMismatch);
+        }
+    }
+    if let Some(before) = prev {
+        for old in &before.frontier {
+            if let Some(i) = heads.get(&chain_key(&old.chain)) {
+                let head = &section.frontier[i];
+                if head.position < old.position {
+                    return Err(ErrorCode::CheckpointRegressed);
+                }
+                if head.position == old.position && head.entry_hash != old.entry_hash {
+                    return Err(ErrorCode::LogFork);
+                }
+            }
+        }
+    }
+    for head in &section.frontier {
+        let known = if head.position == 0 {
+            head.entry_hash
+                == entry::chain_genesis(&entry.space_id, entry.log_generation, &head.chain)
+        } else {
+            entries
+                .by_hash(&head.entry_hash)
+                .is_some_and(|e| e.chain == head.chain && e.position == head.position)
+        };
+        if !known {
+            return Err(ErrorCode::LogReferenceUnknown);
+        }
+        if let Some(closed) = manifest.closure(&head.chain) {
+            check_below_closure(head, closed, entries)?;
+        }
+    }
+    Ok(())
+}
+
+/// A head of a closed chain is the closure's entry or one of its ancestors.
+fn check_below_closure(
+    head: &EntryRef,
+    closed: &Closed,
+    entries: &dyn EntryLookup,
+) -> Result<(), ErrorCode> {
+    if head.position > closed.position {
+        return Err(ErrorCode::CheckpointMismatch);
+    }
+    let mut at = EntryRef {
+        chain: closed.chain,
+        position: closed.position,
+        entry_hash: closed.entry_hash,
+    };
+    while at.position > head.position {
+        let found = entries
+            .by_hash(&at.entry_hash)
+            .filter(|e| e.chain == at.chain && e.position == at.position)
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        at = EntryRef {
+            chain: at.chain,
+            position: at.position - 1,
+            entry_hash: found.prev_entry_hash,
+        };
+    }
+    if at.entry_hash != head.entry_hash {
+        return Err(ErrorCode::LogFork);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
