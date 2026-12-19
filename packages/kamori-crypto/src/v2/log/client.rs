@@ -1,0 +1,772 @@
+//! The client's view of one space in one generation (document 2a «Роли и
+//! закрытие», «Порядок и причинная история», «Обнаружение сокрытия»).
+//!
+//! The view is a function of the set of entries it was given: every call that
+//! adds something runs the whole generation again, so the order of arrival
+//! does not change what is applied. Only what stops the whole space (an
+//! unknown control kind, `integrity-withheld`, an integrity error) depends on
+//! the moment: from it on nothing new is applied.
+
+use uuid::Uuid;
+
+use super::checkpoint::REPLACES_PREFIX_NONE;
+use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
+use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
+use super::manifest::{self, Closed, ManifestSection};
+use super::rights::{self, ManifestHistory};
+use super::state::order_stream;
+use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
+use crate::v2::error::ErrorCode;
+use crate::v2::tlv::Tlv;
+
+/// What became of one entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryOutcome {
+    Applied,
+    Rejected(ErrorCode),
+    Waiting,
+    BlockedCausalHistory,
+    ReturnedToQueue,
+    /// Only in the own store: an invalid manifest, a checkpoint that does
+    /// not match.
+    Discarded,
+}
+
+/// The state of the whole space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceHealth {
+    Ok,
+    IntegrityError(ErrorCode),
+    Withheld,
+    StoppedUntilUpdate,
+    Syncing,
+}
+
+/// What the client keeps between sessions (2a «Закрепления клиента»).
+/// `chain_heads` is ordered by chain, one per chain: a list, not a map, as
+/// every map type costs the WASM engine module kilobytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pins {
+    pub log_generation: u32,
+    pub generation_close: Option<[u8; 32]>,
+    pub chain_heads: Vec<EntryRef>,
+    pub manifest: Option<(u64, [u8; 32])>,
+    pub checkpoint: Option<(u64, [u8; 32])>,
+}
+
+/// What changed for the engine since the last `take_changes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub rolled_back: Vec<EntryRef>,
+    pub blocked: Vec<EntryRef>,
+    pub reordered_streams: Vec<Uuid>,
+}
+
+#[derive(Clone)]
+enum Status {
+    /// Its certificate is not known yet.
+    Unverified,
+    Invalid(ErrorCode),
+    Verified,
+}
+
+#[derive(Clone)]
+struct Item {
+    body: Vec<u8>,
+    signature: Vec<u8>,
+    entry_ref: EntryRef,
+    entry: LogEntry,
+    status: Status,
+}
+
+/// The view of the entries during one run: verified entries by hash and by
+/// place, and the manifests accepted so far.
+struct Run<'a> {
+    items: &'a [Item],
+    by_hash: &'a Keys,
+    places: &'a Keys,
+    manifests: &'a [usize],
+    manifest_index: &'a Keys,
+}
+
+impl EntryLookup for Run<'_> {
+    fn at(&self, chain: &ChainId, position: u64) -> Option<&LogEntry> {
+        self.places
+            .get(&place_key(chain, position))
+            .map(|i| &self.items[i].entry)
+    }
+    fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry> {
+        self.by_hash.get(hash).map(|i| &self.items[i].entry)
+    }
+}
+
+fn manifest_section(entry: &LogEntry) -> Option<&ManifestSection> {
+    match &entry.section {
+        Section::Manifest(m) => Some(m),
+        _ => None,
+    }
+}
+
+impl ManifestHistory for Run<'_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.manifest_index
+            .get(manifest_hash)
+            .and_then(|i| manifest_section(&self.items[i].entry))
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.manifests
+            .iter()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.chain == *chain)
+            .collect()
+    }
+}
+
+/// The client's view of one space in one generation.
+pub struct SpaceView {
+    profile: Profile,
+    space_id: Uuid,
+    log_generation: u32,
+    anchor: [u8; 32],
+    previous_generation_last: Option<ManifestSection>,
+    own_device: Option<Uuid>,
+    pins: Option<Pins>,
+    items: Vec<Item>,
+    by_body: Keys,
+    /// Entries that prove a fork, given beside a manifest; never applied.
+    evidence: Vec<Item>,
+    /// The certificates of the devices the manifests name, as given.
+    certificates: Kept,
+    reached_head: bool,
+    outcomes: Vec<EntryOutcome>,
+    /// Which entries the rules admit, before a stop holds them back: what the
+    /// pins record, whatever the order of arrival.
+    admitted: Vec<bool>,
+    health: SpaceHealth,
+    /// The hashes applied when the space stopped; nothing else is applied
+    /// while it stays stopped.
+    frozen: Option<Keys>,
+    manifests: Vec<usize>,
+    /// The placed order of each stream, for `reordered_streams`.
+    orders: Vec<(Uuid, Vec<[u8; 32]>)>,
+    changes: Changes,
+}
+
+impl SpaceView {
+    pub fn new(
+        profile: Profile,
+        space_id: Uuid,
+        log_generation: u32,
+        anchor: [u8; 32],
+        previous_generation_last: Option<ManifestSection>,
+        own_device: Option<Uuid>,
+        pins: Option<Pins>,
+    ) -> SpaceView {
+        SpaceView {
+            profile,
+            space_id,
+            log_generation,
+            anchor,
+            previous_generation_last,
+            own_device,
+            pins,
+            items: Vec::new(),
+            by_body: Keys::default(),
+            evidence: Vec::new(),
+            certificates: Kept::default(),
+            reached_head: false,
+            outcomes: Vec::new(),
+            admitted: Vec::new(),
+            health: SpaceHealth::Ok,
+            frozen: None,
+            manifests: Vec::new(),
+            orders: Vec::new(),
+            changes: Changes::default(),
+        }
+    }
+
+    /// Takes an entry, in any order. `Err` only for bytes that are not an
+    /// entry; a bad signature is the entry's outcome.
+    pub fn ingest(
+        &mut self,
+        body: &[u8],
+        signature: &[u8],
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(), ErrorCode> {
+        let entry = LogEntry::parse(body)?;
+        let hash = entry::entry_hash(body);
+        let entry_ref = entry.entry_ref(hash);
+        let item = Item {
+            body: body.to_vec(),
+            signature: signature.to_vec(),
+            entry_ref,
+            entry,
+            status: Status::Unverified,
+        };
+        match self.by_body.get(&hash) {
+            // The same entry again, or a better signature for it.
+            Some(i) => {
+                if !matches!(self.items[i].status, Status::Verified) {
+                    self.items[i].signature = item.signature;
+                    self.items[i].status = Status::Unverified;
+                }
+            }
+            None => {
+                self.by_body.insert(hash.to_vec(), self.items.len());
+                self.items.push(item);
+            }
+        }
+        self.verify(certificates);
+        self.evaluate();
+        Ok(())
+    }
+
+    /// Takes an entry that proves a fork, given beside a manifest. It is
+    /// read for that proof only and never applied.
+    pub fn ingest_evidence(
+        &mut self,
+        body: &[u8],
+        signature: &[u8],
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(), ErrorCode> {
+        let entry = LogEntry::parse(body)?;
+        let hash = entry::entry_hash(body);
+        if self.evidence.iter().any(|e| e.entry_ref.entry_hash == hash) {
+            return Ok(());
+        }
+        let status = match certificates.certificate(&entry.device_certificate_hash) {
+            Some(c) => match entry::verify_entry(&c.sig_public_key, body, signature) {
+                Ok(_) => Status::Verified,
+                Err(code) => Status::Invalid(code),
+            },
+            None => Status::Unverified,
+        };
+        self.evidence.push(Item {
+            body: body.to_vec(),
+            signature: signature.to_vec(),
+            entry_ref: entry.entry_ref(hash),
+            entry,
+            status,
+        });
+        self.evaluate();
+        Ok(())
+    }
+
+    /// The client has read the log up to the server's head: what still waits
+    /// for something the server should have given is withheld.
+    pub fn reached_server_head(&mut self) {
+        self.reached_head = true;
+        self.evaluate();
+    }
+
+    pub fn outcome(&self, entry_ref: &EntryRef) -> Option<EntryOutcome> {
+        self.by_body
+            .get(&entry_ref.entry_hash)
+            .filter(|&i| self.items[i].entry_ref == *entry_ref)
+            .map(|i| self.outcomes[i])
+    }
+
+    pub fn health(&self) -> SpaceHealth {
+        self.health
+    }
+
+    pub fn pins(&self) -> Pins {
+        let mut chain_heads: Vec<EntryRef> = Vec::new();
+        let mut index = Keys::default();
+        for (i, item) in self.items.iter().enumerate() {
+            if !self.admitted[i] {
+                continue;
+            }
+            let key = chain_key(&item.entry_ref.chain);
+            match index.get(&key) {
+                Some(at) if chain_heads[at].position >= item.entry_ref.position => {}
+                Some(at) => chain_heads[at] = item.entry_ref,
+                None => {
+                    index.insert(key, chain_heads.len());
+                    chain_heads.push(item.entry_ref);
+                }
+            }
+        }
+        let mut order = Keys::default();
+        for (i, head) in chain_heads.iter().enumerate() {
+            order.insert(chain_key(&head.chain), i);
+        }
+        Pins {
+            log_generation: self.log_generation,
+            generation_close: None,
+            chain_heads: order.values().into_iter().map(|i| chain_heads[i]).collect(),
+            manifest: self.manifests.last().and_then(|&i| {
+                manifest_section(&self.items[i].entry)
+                    .map(|m| (m.manifest_seq, self.items[i].entry_ref.entry_hash))
+            }),
+            checkpoint: None,
+        }
+    }
+
+    pub fn take_changes(&mut self) -> Changes {
+        core::mem::take(&mut self.changes)
+    }
+
+    fn verify(&mut self, certificates: &dyn CertificateLookup) {
+        for item in &self.items {
+            if let Section::Manifest(m) = &item.entry.section {
+                for slot in m.members.iter().flat_map(|member| &member.devices) {
+                    self.certificates
+                        .keep(&slot.device_certificate_hash, certificates);
+                }
+            }
+        }
+        for item in &mut self.items {
+            if !matches!(item.status, Status::Unverified) {
+                continue;
+            }
+            let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash)
+            else {
+                continue;
+            };
+            item.status =
+                match entry::verify_entry(&certificate.sig_public_key, &item.body, &item.signature)
+                {
+                    Ok(_) if item.entry.ext != Tlv::default() => {
+                        Status::Invalid(ErrorCode::EncodingNonCanonical)
+                    }
+                    Ok(_) => Status::Verified,
+                    Err(code) => Status::Invalid(code),
+                };
+        }
+    }
+
+    /// The whole generation again, from the entries given so far.
+    fn evaluate(&mut self) {
+        let n = self.items.len();
+        let mut out = vec![EntryOutcome::Waiting; n];
+        let mut integrity: Option<ErrorCode> = None;
+        let mut stopped = false;
+
+        // Verified entries by hash and by place; two at one place: a fork.
+        let mut by_hash = Keys::default();
+        let mut places = Keys::default();
+        let mut chains: Vec<ChainId> = Vec::new();
+        let mut chain_index = Keys::default();
+        for (i, item) in self.items.iter().enumerate() {
+            match item.status {
+                Status::Invalid(code) => out[i] = EntryOutcome::Rejected(code),
+                Status::Unverified => {}
+                Status::Verified => {
+                    let r = &item.entry_ref;
+                    by_hash.insert(r.entry_hash.to_vec(), i);
+                    if places.insert(place_key(&r.chain, r.position), i).is_some() {
+                        integrity.get_or_insert(ErrorCode::LogFork);
+                    }
+                    if chain_index.get(&chain_key(&r.chain)).is_none() {
+                        chain_index.insert(chain_key(&r.chain), chains.len());
+                        chains.push(r.chain);
+                    }
+                }
+            }
+        }
+        if self.items.iter().any(|item| {
+            matches!(item.status, Status::Verified)
+                && (item.entry.space_id != self.space_id
+                    || item.entry.log_generation != self.log_generation)
+        }) {
+            integrity.get_or_insert(ErrorCode::LogChainMismatch);
+        }
+        let chain_order: Vec<usize> = chain_index.values();
+
+        // Every chain from its first position, again and again until nothing
+        // moves: a manifest accepted in one chain lets others go on.
+        let mut next = vec![1u64; chains.len()];
+        let mut refused: Vec<Option<ErrorCode>> = vec![None; chains.len()];
+        // A discarded manifest holds its author's chain where it is.
+        let mut halted = vec![false; chains.len()];
+        let mut last_seq = vec![0u64; chains.len()];
+        let mut manifests: Vec<usize> = Vec::new();
+        let mut manifest_index = Keys::default();
+        let mut ops = Keys::default();
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for &c in &chain_order {
+                while !halted[c] {
+                    let Some(i) = places.get(&place_key(&chains[c], next[c])) else {
+                        break;
+                    };
+                    let decision = match refused[c] {
+                        // A refusal holds for the rest of the chain.
+                        Some(code) => Decision::Reject(code),
+                        None => {
+                            let run = Run {
+                                items: &self.items,
+                                by_hash: &by_hash,
+                                places: &places,
+                                manifests: &manifests,
+                                manifest_index: &manifest_index,
+                            };
+                            self.decide(&run, i, last_seq[c], &ops)
+                        }
+                    };
+                    match decision {
+                        Decision::Wait => break,
+                        Decision::Stop => {
+                            stopped = true;
+                            break;
+                        }
+                        Decision::Discard => {
+                            out[i] = EntryOutcome::Discarded;
+                            halted[c] = true;
+                            break;
+                        }
+                        Decision::Reject(code) => {
+                            out[i] = EntryOutcome::Rejected(code);
+                            refused[c] = Some(code);
+                        }
+                        Decision::Integrity(code) => {
+                            out[i] = EntryOutcome::Rejected(code);
+                            refused[c] = Some(code);
+                            integrity.get_or_insert(code);
+                        }
+                        Decision::Apply { seq, manifest } => {
+                            out[i] = EntryOutcome::Applied;
+                            last_seq[c] = seq;
+                            let entry = &self.items[i].entry;
+                            ops.insert(
+                                op_key(&OpRef {
+                                    device_id: entry.chain.device_id,
+                                    op_id: entry.op_id,
+                                }),
+                                i,
+                            );
+                            if manifest {
+                                manifest_index
+                                    .insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
+                                manifests.push(i);
+                            }
+                        }
+                    }
+                    next[c] += 1;
+                    moved = true;
+                }
+            }
+        }
+
+        // A closure accepted after an entry was applied still binds it.
+        {
+            let run = Run {
+                items: &self.items,
+                by_hash: &by_hash,
+                places: &places,
+                manifests: &manifests,
+                manifest_index: &manifest_index,
+            };
+            for (i, outcome) in out.iter_mut().enumerate() {
+                let entry = &self.items[i].entry;
+                if *outcome == EntryOutcome::Applied
+                    && entry.content_kind != entry::KIND_MANIFEST
+                    && let Err(code) = rights::check_entry_rights(entry, &run, &run)
+                {
+                    *outcome = EntryOutcome::Rejected(code);
+                }
+            }
+        }
+
+        // The graph of each stream over the applied ordinary entries.
+        let mut streams = Keys::default();
+        let mut members: Vec<(Uuid, Vec<usize>)> = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if out[i] != EntryOutcome::Applied || !in_graph(&item.entry) {
+                continue;
+            }
+            let Section::Ordinary(section) = &item.entry.section else {
+                continue;
+            };
+            let key = uuid_key(&section.stream_id);
+            match streams.get(&key) {
+                Some(at) => members[at].1.push(i),
+                None => {
+                    streams.insert(key, members.len());
+                    members.push((section.stream_id, vec![i]));
+                }
+            }
+        }
+        let mut orders = Vec::new();
+        for at in streams.values() {
+            let (stream_id, indices) = &members[at];
+            let entries: Vec<(EntryRef, &LogEntry)> = indices
+                .iter()
+                .map(|&i| (self.items[i].entry_ref, &self.items[i].entry))
+                .collect();
+            let order = order_stream(&entries);
+            for blocked in &order.blocked {
+                if let Some(i) = by_hash.get(&blocked.entry_hash) {
+                    // A missing parent waits; in the cloud, past the server's
+                    // head, the entry is blocked until the parent comes.
+                    out[i] = if self.reached_head && self.profile == Profile::Cloud {
+                        EntryOutcome::BlockedCausalHistory
+                    } else {
+                        EntryOutcome::Waiting
+                    };
+                }
+            }
+            orders.push((
+                *stream_id,
+                order.placed.iter().map(|r| r.entry_hash).collect(),
+            ));
+        }
+
+        // References to entries that are not here.
+        let mut dangling = false;
+        for (i, item) in self.items.iter().enumerate() {
+            if out[i] != EntryOutcome::Applied {
+                continue;
+            }
+            for seen in &item.entry.seen_heads {
+                let known = by_hash
+                    .get(&seen.entry_hash)
+                    .is_some_and(|j| self.items[j].entry_ref == *seen);
+                dangling |= !known;
+            }
+        }
+
+        // Pins of an earlier session: the same content at every pinned place,
+        // nothing below a pin once the head is read.
+        if let Some(pins) = &self.pins {
+            for pinned in &pins.chain_heads {
+                match places.get(&place_key(&pinned.chain, pinned.position)) {
+                    Some(i) if self.items[i].entry_ref.entry_hash != pinned.entry_hash => {
+                        integrity.get_or_insert(ErrorCode::LogFork);
+                    }
+                    None if self.reached_head => {
+                        integrity.get_or_insert(ErrorCode::LogReferenceRegressed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let waiting = out.contains(&EntryOutcome::Waiting);
+        let health = match integrity {
+            Some(code) => SpaceHealth::IntegrityError(code),
+            None if self.profile == Profile::Cloud
+                && self.reached_head
+                && (waiting || dangling) =>
+            {
+                SpaceHealth::Withheld
+            }
+            None if stopped => SpaceHealth::StoppedUntilUpdate,
+            None if self.profile == Profile::OwnStore && (waiting || dangling) => {
+                SpaceHealth::Syncing
+            }
+            None => SpaceHealth::Ok,
+        };
+
+        let admitted: Vec<bool> = out.iter().map(|o| *o == EntryOutcome::Applied).collect();
+        // From the moment the space stops, nothing new is applied.
+        let stops = !matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing);
+        if stops {
+            let frozen = self.frozen.get_or_insert_with(|| {
+                let mut applied = Keys::default();
+                for (i, outcome) in self.outcomes.iter().enumerate() {
+                    if *outcome == EntryOutcome::Applied {
+                        applied.insert(self.items[i].entry_ref.entry_hash.to_vec(), 0);
+                    }
+                }
+                applied
+            });
+            for (i, outcome) in out.iter_mut().enumerate() {
+                if *outcome == EntryOutcome::Applied
+                    && frozen.get(&self.items[i].entry_ref.entry_hash).is_none()
+                {
+                    *outcome = EntryOutcome::Waiting;
+                }
+            }
+        } else {
+            self.frozen = None;
+        }
+
+        self.record_changes(&out, &orders);
+        self.outcomes = out;
+        self.admitted = admitted;
+        self.health = health;
+        self.manifests = manifests;
+        self.orders = orders;
+        let _ = self.own_device;
+    }
+
+    /// Whether the entry `i`, whose chain is applied up to the position before
+    /// it, can be applied now.
+    fn decide(&self, run: &Run<'_>, i: usize, last_seq: u64, ops: &Keys) -> Decision {
+        let entry = &self.items[i].entry;
+        // The manifest it names, known and not below the chain's last.
+        let named = run.manifest(&entry.manifest_hash);
+        let genesis = manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
+        let is_genesis = entry.content_kind == entry::KIND_MANIFEST
+            && run.manifests.is_empty()
+            && entry.manifest_hash == genesis;
+        let seq = match named {
+            Some(m) => m.manifest_seq,
+            None if is_genesis => 0,
+            None => return Decision::Wait,
+        };
+        if seq < last_seq {
+            return Decision::Reject(ErrorCode::LogReferenceRegressed);
+        }
+        let op = op_key(&OpRef {
+            device_id: entry.chain.device_id,
+            op_id: entry.op_id,
+        });
+        if ops.get(&op).is_some() {
+            return Decision::Reject(ErrorCode::LogOpIdConflict);
+        }
+        if let Section::Manifest(next) = &entry.section {
+            return self.decide_manifest(run, entry, next, is_genesis, seq);
+        }
+        // Only a set from the start of the generation, until 4Б.
+        let replaces = matches!(&entry.section,
+            Section::Checkpoint(c) if c.replaces_prefix != REPLACES_PREFIX_NONE);
+        let checked = match rights::check_entry_rights(entry, run, run) {
+            Ok(()) if replaces => Err(ErrorCode::LogKindNotAccepted),
+            other => other,
+        };
+        match checked {
+            Ok(()) => Decision::Apply {
+                seq,
+                manifest: false,
+            },
+            Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
+            Err(ErrorCode::LogControlKindUnknown) => Decision::Stop,
+            Err(code) => Decision::Reject(code),
+        }
+    }
+
+    fn decide_manifest(
+        &self,
+        run: &Run<'_>,
+        entry: &LogEntry,
+        next: &ManifestSection,
+        is_genesis: bool,
+        seq: u64,
+    ) -> Decision {
+        let history = Vec::new();
+        let seen = Vec::new();
+        let ctx = TransitionContext {
+            profile: self.profile,
+            space_id: self.space_id,
+            log_generation: self.log_generation,
+            certificates: &self.certificates,
+            entries: run,
+            accepted_frontiers: &[],
+            history_positions: &history,
+            signer_seen: &seen,
+            server_heads: None,
+        };
+        let checked = if is_genesis {
+            transition::check_genesis_manifest(
+                entry,
+                next,
+                &self.anchor,
+                self.previous_generation_last.as_ref(),
+                &ctx,
+            )
+            .map(|()| 1)
+        } else {
+            let tip = run
+                .manifests
+                .last()
+                .map(|&t| self.items[t].entry_ref.entry_hash);
+            if tip != Some(entry.manifest_hash) || next.prev_manifest_hash != entry.manifest_hash {
+                // A second manifest after one already accepted: the server
+                // takes only one on top of the current one.
+                return Decision::Integrity(ErrorCode::ManifestStale);
+            }
+            match run.manifest(&entry.manifest_hash) {
+                Some(prev) => rights::check_entry_rights(entry, run, run)
+                    .and_then(|()| transition::check_transition(prev, entry, next, &ctx))
+                    .map(|()| seq),
+                None => return Decision::Wait,
+            }
+        };
+        match checked {
+            Ok(_) => Decision::Apply {
+                seq: next.manifest_seq.max(seq),
+                manifest: true,
+            },
+            Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
+            // The server had to refuse it: in the cloud an invalid manifest it
+            // served is an integrity error.
+            Err(code) if self.profile == Profile::Cloud => Decision::Integrity(code),
+            Err(_) => Decision::Discard,
+        }
+    }
+
+    fn record_changes(&mut self, out: &[EntryOutcome], orders: &[(Uuid, Vec<[u8; 32]>)]) {
+        for (i, before) in self.outcomes.iter().enumerate() {
+            let now = out[i];
+            let entry_ref = self.items[i].entry_ref;
+            if *before == EntryOutcome::Applied && matches!(now, EntryOutcome::Rejected(_)) {
+                self.changes.rolled_back.push(entry_ref);
+            }
+            if now == EntryOutcome::BlockedCausalHistory && *before != now {
+                self.changes.blocked.push(entry_ref);
+            }
+        }
+        for (stream_id, order) in orders {
+            let Some((_, before)) = self.orders.iter().find(|(id, _)| id == stream_id) else {
+                continue;
+            };
+            let kept: Vec<&[u8; 32]> = order.iter().filter(|h| before.contains(h)).collect();
+            let reordered = kept.len() != before.len()
+                || kept.iter().zip(before).any(|(a, b)| *a != b)
+                || order.iter().take(before.len()).ne(before.iter());
+            if reordered && !self.changes.reordered_streams.contains(stream_id) {
+                self.changes.reordered_streams.push(*stream_id);
+            }
+        }
+    }
+}
+
+enum Decision {
+    Wait,
+    Stop,
+    Reject(ErrorCode),
+    Integrity(ErrorCode),
+    Discard,
+    Apply { seq: u64, manifest: bool },
+}
+
+/// Entries of the graph of a stream (2a «Граф потока»).
+fn in_graph(entry: &LogEntry) -> bool {
+    matches!(
+        entry.content_kind,
+        entry::KIND_OPERATION | entry::KIND_SNAPSHOT
+    )
+}
+
+/// Certificates kept by hash.
+#[derive(Default)]
+struct Kept {
+    index: Keys,
+    list: Vec<crate::v2::identity::DeviceCertificate>,
+}
+
+impl Kept {
+    fn keep(&mut self, hash: &[u8; 32], from: &dyn CertificateLookup) {
+        if self.index.get(hash).is_some() {
+            return;
+        }
+        if let Some(certificate) = from.certificate(hash) {
+            self.index.insert(hash.to_vec(), self.list.len());
+            self.list.push(certificate.clone());
+        }
+    }
+}
+
+impl CertificateLookup for Kept {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&crate::v2::identity::DeviceCertificate> {
+        self.index.get(hash).map(|i| &self.list[i])
+    }
+}
+
+#[cfg(test)]
+mod tests;

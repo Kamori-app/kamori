@@ -4,6 +4,7 @@
 
 pub mod bounds;
 pub mod checkpoint;
+pub mod client;
 pub mod entry;
 mod keys;
 pub mod manifest;

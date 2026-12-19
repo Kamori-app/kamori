@@ -38,16 +38,24 @@ use crate::space_metadata::{Unsnapshotted, UnsnapshottedReason};
 
 #[path = "vectors_log.rs"]
 mod log_cases;
+#[path = "vectors_scenarios.rs"]
+mod log_scenarios;
 /// The field spelling of the log vector files, for the vector generator.
 #[cfg(feature = "vectors")]
 pub use log_cases::{log_entry_json, log_state_json};
+/// The client and server runs of a log scenario, for the permutation tests.
+#[cfg(feature = "vectors")]
+pub use log_scenarios::run_client_steps;
+#[cfg(feature = "vectors")]
+pub use log_scenarios::run_server_steps;
 
 /// The only format number of the vector files.
 const FORMAT: u64 = 1;
 
 /// What one case gave. `Skip` is returned only for a fixed-randomness case in a
-/// build without the `vectors` feature, and only after its inputs and expected
-/// values are read, so both builds find the same files malformed.
+/// build without the `vectors` feature, or for the server case of a log
+/// scenario in a build without `log-server`, and only after its inputs and
+/// expected values are read, so both builds find the same files malformed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
     Pass,
@@ -154,6 +162,16 @@ const FILES: &[FileKind] = &[
         name: "log-entry",
         classes: &[Class::Deterministic],
         run_case: |case| log_cases::log_entry_case(case).map(Verdict::from),
+    },
+    FileKind {
+        name: "log-scenarios",
+        classes: &[Class::Deterministic],
+        run_case: |case| {
+            log_scenarios::log_scenarios_case(case).map(|passed| match passed {
+                Some(passed) => Verdict::from(passed),
+                None => Verdict::Skip,
+            })
+        },
     },
     FileKind {
         name: "sig-hybrid",
@@ -369,6 +387,10 @@ pub fn run(file: &[u8]) -> Result<VectorReport, ErrorCode> {
             Verdict::Pass => report.passed += 1,
             Verdict::Fail => report.failed.push(case.id.to_owned()),
             Verdict::Skip if case.class == Class::FixedRandomness && !cfg!(feature = "vectors") => {
+                report.skipped += 1
+            }
+            // A server case of a log scenario, in a build without the server.
+            Verdict::Skip if kind.name == "log-scenarios" && !cfg!(feature = "log-server") => {
                 report.skipped += 1
             }
             Verdict::Skip => return Err(malformed),
