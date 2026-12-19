@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::checkpoint::{Branch, CheckpointState, StreamState, StreamView};
 use super::entry::{self, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, index_key, op_key, uuid_key};
+use crate::v2::error::ErrorCode;
 use crate::v2::tlv::Tlv;
 
 /// The entries of one stream in the order they apply, and those that do not
@@ -224,6 +225,7 @@ pub fn compute_state(set: &[(EntryRef, &LogEntry)]) -> CheckpointState {
 const STATE_FRAME: u64 = 4 + 4;
 
 /// What the place of one graph entry depends on.
+#[derive(Clone)]
 struct Node {
     hash: [u8; 32],
     op: OpRef,
@@ -233,7 +235,7 @@ struct Node {
 
 /// The placed part of a graph stream, kept as nodes arrive: Kahn's set
 /// without its order, which the size does not need.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Graph {
     /// Each operation's node: the smallest hash.
     ops: Keys,
@@ -305,7 +307,7 @@ impl Graph {
 }
 
 /// One stream of `StateSize`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SizedStream {
     /// The chains of its entries: the heads of a version vector.
     chains: Keys,
@@ -316,8 +318,9 @@ struct SizedStream {
 }
 
 impl SizedStream {
-    fn add(&mut self, entry_ref: &EntryRef, entry: &LogEntry) {
-        self.chains.insert(chain_key(&entry_ref.chain), 0);
+    /// Adds an entry; whether its chain is new to the stream.
+    fn add(&mut self, entry_ref: &EntryRef, entry: &LogEntry) -> bool {
+        let new_chain = self.chains.insert(chain_key(&entry_ref.chain), 0).is_none();
         if !in_graph(entry) && !self.version_vector {
             // For good: what the graph kept is no longer needed.
             self.version_vector = true;
@@ -332,19 +335,29 @@ impl SizedStream {
                 snapshot: entry.content_kind == entry::KIND_SNAPSHOT,
             });
             if !self.graph.add(&self.nodes, self.nodes.len() - 1) {
-                // In hash order, the first node of each operation wins.
-                self.graph = Graph::default();
-                let mut by_hash = Keys::default();
-                for (n, node) in self.nodes.iter().enumerate() {
-                    let mut key = node.hash.to_vec();
-                    key.extend_from_slice(&index_key(n));
-                    by_hash.insert(key, n);
-                }
-                for n in by_hash.values() {
-                    self.graph.add(&self.nodes, n);
-                }
+                self.rebuild();
             }
         }
+        self.measure();
+        new_chain
+    }
+
+    /// The graph again from its nodes: in hash order, the first node of
+    /// each operation wins.
+    fn rebuild(&mut self) {
+        self.graph = Graph::default();
+        let mut by_hash = Keys::default();
+        for (n, node) in self.nodes.iter().enumerate() {
+            let mut key = node.hash.to_vec();
+            key.extend_from_slice(&index_key(n));
+            by_hash.insert(key, n);
+        }
+        for n in by_hash.values() {
+            self.graph.add(&self.nodes, n);
+        }
+    }
+
+    fn measure(&mut self) {
         // The encoded stream: id, mode, then its view (`stream_len`).
         self.len = 16
             + 1
@@ -368,6 +381,55 @@ pub struct StateSize {
 }
 
 impl StateSize {
+    /// Adds an entry unless the state would then be longer than `limit`
+    /// (`space_state_full`, 2a «Контрольная точка»); a refused entry leaves
+    /// no trace. Undoing costs the touched stream once, on refusal only.
+    pub fn add_within(
+        &mut self,
+        entry_ref: EntryRef,
+        entry: &LogEntry,
+        limit: u64,
+    ) -> Result<u64, ErrorCode> {
+        let Some(stream_id) = stream_of(entry) else {
+            return Ok(self.total());
+        };
+        let key = uuid_key(&stream_id);
+        let (at, created) = match self.by_stream.get(&key) {
+            Some(at) => (at, false),
+            None => {
+                self.by_stream.insert(key.clone(), self.streams.len());
+                self.streams.push(SizedStream::default());
+                (self.streams.len() - 1, true)
+            }
+        };
+        let stream = &mut self.streams[at];
+        let switching = !in_graph(entry) && !stream.version_vector;
+        let backup = switching.then(|| stream.clone());
+        let before = stream.len;
+        let new_chain = stream.add(&entry_ref, entry);
+        let total = STATE_FRAME + self.sum - before + stream.len;
+        if total <= limit {
+            self.sum = self.sum - before + stream.len;
+            return Ok(total);
+        }
+        if created {
+            self.by_stream.remove(&key);
+            self.streams.pop();
+        } else if let Some(backup) = backup {
+            *stream = backup;
+        } else {
+            if new_chain {
+                stream.chains.remove(&chain_key(&entry_ref.chain));
+            }
+            if !stream.version_vector {
+                stream.nodes.pop();
+                stream.rebuild();
+            }
+            stream.measure();
+        }
+        Err(ErrorCode::SpaceStateFull)
+    }
+
     /// Adds an entry and returns the new total. An entry without an ordinary
     /// section does not change the state.
     pub fn add(&mut self, entry_ref: EntryRef, entry: &LogEntry) -> u64 {

@@ -1,0 +1,1059 @@
+use uuid::Uuid;
+
+use super::*;
+use crate::v2::error::ErrorCode::*;
+use crate::v2::identity::DeviceCertificate;
+use crate::v2::kdf;
+use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
+use crate::v2::log::checkpoint::{self, REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET};
+use crate::v2::log::manifest::{DeviceSlot, ForkProof, Member, Role, Source, SourceKind};
+use crate::v2::log::state::compute_state;
+use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, sign_body};
+
+const SPACE: Uuid = Uuid::from_u128(1);
+const STREAM: Uuid = Uuid::from_u128(0x50);
+const OTHER: Uuid = Uuid::from_u128(0x51);
+
+struct Certs(Vec<DeviceCertificate>);
+
+impl CertificateLookup for Certs {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.0.iter().find(|c| c.hash() == *hash)
+    }
+}
+
+fn direct(role: Role) -> Source {
+    Source {
+        kind: SourceKind::Direct,
+        role,
+        category_space_id: None,
+    }
+}
+
+fn slot(signer: &Signer) -> DeviceSlot {
+    DeviceSlot {
+        device_id: signer.device_id(),
+        chain_segment: 1,
+        device_certificate_hash: signer.certificate_hash,
+    }
+}
+
+fn chain(signer: &Signer) -> ChainId {
+    ChainId {
+        device_id: signer.device_id(),
+        chain_segment: 1,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Who {
+    O,
+    O2,
+    M,
+    R,
+    N,
+}
+
+/// Owner A with `o`; editor B with `m` and `n` (whose certificate holds only
+/// the "notes" module); reader C with `r`.
+struct World {
+    o: Signer,
+    o2: Signer,
+    m: Signer,
+    r: Signer,
+    n: Signer,
+    log: LogBuilder,
+    certs: Certs,
+    space: ServerSpace,
+    genesis: ManifestSection,
+    /// The hash of the current manifest.
+    mh: [u8; 32],
+}
+
+fn world_with(state_limit: u64) -> World {
+    let o = Signer::new(1, [0xA1; 32], Uuid::from_u128(0x10), &["pim"]);
+    let o2 = Signer::new(5, [0xA1; 32], Uuid::from_u128(0x11), &["pim"]);
+    let m = Signer::new(2, [0xB2; 32], Uuid::from_u128(0x20), &["pim"]);
+    let n = Signer::new(3, [0xB2; 32], Uuid::from_u128(0x21), &["notes"]);
+    let r = Signer::new(4, [0xC3; 32], Uuid::from_u128(0x30), &["pim"]);
+    let genesis = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![
+            Member {
+                account_identity_hash: [0xA1; 32],
+                identity_generation: 1,
+                sources: vec![direct(Role::Owner)],
+                devices: vec![slot(&o), slot(&o2)],
+            },
+            Member {
+                account_identity_hash: [0xB2; 32],
+                identity_generation: 1,
+                sources: vec![direct(Role::Editor)],
+                devices: vec![slot(&m)],
+            },
+            Member {
+                account_identity_hash: [0xC3; 32],
+                identity_generation: 1,
+                sources: vec![direct(Role::Reader)],
+                devices: vec![slot(&r)],
+            },
+        ],
+        closed_chains: vec![],
+    };
+    let certs = Certs(vec![
+        o.certificate.clone(),
+        o2.certificate.clone(),
+        m.certificate.clone(),
+        n.certificate.clone(),
+        r.certificate.clone(),
+    ]);
+    let mut w = World {
+        o,
+        o2,
+        m,
+        r,
+        n,
+        log: LogBuilder::new(SPACE, 1),
+        certs,
+        space: ServerSpace::genesis(SPACE, 1, [0; 32], None, state_limit),
+        genesis: genesis.clone(),
+        mh: [0; 32],
+    };
+    let first = w.sign(
+        Who::O,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            genesis.prev_manifest_hash,
+            Section::Manifest(genesis),
+        ),
+    );
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    w.mh = first.entry_ref.entry_hash;
+    w
+}
+
+fn world() -> World {
+    world_with(CHECKPOINT_STATE_MAX_BYTES)
+}
+
+impl World {
+    /// Signs `draft` at the next position of `who`'s chain as the builder
+    /// knows it; the builder follows what the server accepts in `send`.
+    fn sign(&mut self, who: Who, draft: Draft) -> Signed {
+        let signer = match who {
+            Who::O => &self.o,
+            Who::O2 => &self.o2,
+            Who::M => &self.m,
+            Who::R => &self.r,
+            Who::N => &self.n,
+        };
+        self.log.sign(signer, 1, draft)
+    }
+
+    fn send_batch(&mut self, batch: &[&Signed]) -> Vec<Result<EntryRef, ErrorCode>> {
+        self.send_with(batch, &[], &|_| Some(64))
+    }
+
+    fn send_with(
+        &mut self,
+        batch: &[&Signed],
+        evidence: &[&Signed],
+        ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
+    ) -> Vec<Result<EntryRef, ErrorCode>> {
+        let pairs: Vec<(&[u8], &[u8])> = batch
+            .iter()
+            .map(|s| (s.body.as_slice(), s.signature.as_slice()))
+            .collect();
+        let proofs: Vec<(&[u8], &[u8])> = evidence
+            .iter()
+            .map(|s| (s.body.as_slice(), s.signature.as_slice()))
+            .collect();
+        let answers = self.space.append(&pairs, &proofs, &self.certs, ciphertexts);
+        // The builder's chains follow what was accepted.
+        for (s, answer) in batch.iter().zip(&answers) {
+            if answer.is_ok() {
+                self.log.advance(&s.entry_ref);
+            }
+        }
+        answers
+    }
+
+    fn send(&mut self, signed: &Signed) -> Result<EntryRef, ErrorCode> {
+        self.send_batch(&[signed])[0]
+    }
+
+    fn op(&mut self, who: Who) -> Signed {
+        let draft = Draft::ordinary(self.mh, STREAM, vec![]);
+        self.sign(who, draft)
+    }
+
+    /// An accepted operation of `who`.
+    fn write(&mut self, who: Who) -> Signed {
+        let signed = self.op(who);
+        assert_eq!(self.send(&signed), Ok(signed.entry_ref));
+        signed
+    }
+
+    /// The heads of every chain, a closed one at its closure.
+    fn frontier(&self) -> Vec<EntryRef> {
+        let current = self.space.current().map(|(_, m)| m.clone());
+        [&self.o, &self.o2, &self.m, &self.r]
+            .iter()
+            .map(|s| {
+                let c = chain(s);
+                match current.as_ref().and_then(|m| m.closure(&c)) {
+                    Some(closed) => EntryRef {
+                        chain: c,
+                        position: closed.position,
+                        entry_hash: closed.entry_hash,
+                    },
+                    None => self.log.head(&c),
+                }
+            })
+            .collect()
+    }
+
+    /// The checkpoint of `seq` over the current heads, as the server will
+    /// compute it, after `prev` (its hash and set).
+    fn point(&mut self, seq: u64, prev: Option<([u8; 32], &[EntryRef])>) -> Signed {
+        let frontier = self.frontier();
+        let set =
+            rights::checkpoint_set(prev.map_or(&[][..], |p| p.1), &frontier, &self.space).unwrap();
+        let admitted: Vec<(EntryRef, &LogEntry)> = set
+            .iter()
+            .map(|r| (*r, self.space.by_hash(&r.entry_hash).unwrap()))
+            .filter(|(_, e)| {
+                e.content_kind < 0x80
+                    && rights::check_entry_rights(e, &self.space, &self.space).is_ok()
+            })
+            .collect();
+        let state = compute_state(&admitted).encode().unwrap();
+        let section = CheckpointSection {
+            checkpoint_seq: seq,
+            prev_checkpoint_hash: prev.map_or(checkpoint::checkpoint_genesis(&SPACE, 1), |p| p.0),
+            frontier,
+            replaces_prefix: REPLACES_PREFIX_NONE,
+            state_len: state.len() as u64,
+            state_sha256: kdf::sha256(&state),
+        };
+        let mut draft = Draft::control(
+            entry::KIND_CHECKPOINT,
+            self.mh,
+            Section::Checkpoint(section),
+        );
+        draft.checkpoint_ref = prev.map(|p| p.0);
+        self.sign(Who::O, draft)
+    }
+
+    fn close_after(&mut self, point: &Signed) -> Signed {
+        let mut draft = Draft::control(
+            entry::KIND_GENERATION_CLOSE,
+            self.mh,
+            Section::GenerationClose,
+        );
+        draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+        // Signed right after the checkpoint, before the server took it.
+        let mut log = self.log.clone();
+        log.advance(&point.entry_ref);
+        log.sign(&self.o, 1, draft)
+    }
+
+    /// The second manifest: the same members, seq 2.
+    fn second_manifest(&mut self) -> Signed {
+        let mut next = self.genesis.clone();
+        next.manifest_seq = 2;
+        next.prev_manifest_hash = self.mh;
+        let draft = Draft::control(entry::KIND_MANIFEST, self.mh, Section::Manifest(next));
+        let signed = self.sign(Who::O, draft);
+        assert_eq!(self.send(&signed), Ok(signed.entry_ref));
+        self.mh = signed.entry_ref.entry_hash;
+        signed
+    }
+}
+
+/// Re-signs `entry` as `signer` after a change the draft cannot make.
+fn resign(signer: &Signer, entry: &LogEntry) -> Signed {
+    let body = entry.encode().unwrap();
+    let signature = sign_body(&signer.key, &body);
+    let entry_ref = entry.entry_ref(entry::entry_hash(&body));
+    Signed {
+        entry: entry.clone(),
+        body,
+        signature,
+        entry_ref,
+    }
+}
+
+// The genesis and the order of checks.
+
+#[test]
+fn genesis_manifest_opens_the_space() {
+    let w = world();
+    assert_eq!(w.space.head(&chain(&w.o)).map(|h| h.position), Some(1));
+    assert_eq!(w.space.head(&chain(&w.m)), None);
+}
+
+#[test]
+fn nothing_but_the_manifest_of_seq_1_opens_it() {
+    let o = Signer::new(1, [0xA1; 32], Uuid::from_u128(0x10), &["pim"]);
+    let mut space = ServerSpace::genesis(SPACE, 1, [0; 32], None, CHECKPOINT_STATE_MAX_BYTES);
+    let mut log = LogBuilder::new(SPACE, 1);
+    let op = log.sign(&o, 1, Draft::ordinary([0x11; 32], STREAM, vec![]));
+    let certs = Certs(vec![o.certificate.clone()]);
+    let answers = space.append(&[(&op.body, &op.signature)], &[], &certs, &|_| Some(64));
+    assert_eq!(answers, vec![Err(LogReferenceUnknown)]);
+}
+
+// 1. Limits, parse, `ext`, signature.
+
+#[test]
+fn check_1_parse_and_signature() {
+    let mut w = world();
+    let op = w.op(Who::M);
+    let truncated = Signed {
+        body: op.body[..40].to_vec(),
+        ..op.clone()
+    };
+    assert_eq!(w.send(&truncated), Err(EncodingTruncated));
+    let mut forged = op.clone();
+    let last = forged.signature.len() - 1;
+    forged.signature[last] ^= 1;
+    assert!(w.send(&forged).is_err_and(|c| c != LogChainMismatch));
+    let by_other = Signed {
+        signature: sign_body(&w.r.key, &op.body),
+        ..op.clone()
+    };
+    assert_eq!(w.send(&by_other), Err(SignatureInvalid));
+    assert_eq!(w.send(&op), Ok(op.entry_ref));
+}
+
+#[test]
+fn check_1_unknown_certificate() {
+    let mut w = world();
+    let op = w.op(Who::M);
+    w.certs.0.retain(|c| c.device_id != w.m.device_id());
+    assert_eq!(w.send(&op), Err(LogReferenceUnknown));
+}
+
+#[test]
+fn check_1_ext_is_empty() {
+    let mut w = world();
+    let mut entry = w.op(Who::M).entry;
+    entry.ext.set(0x10, vec![1]);
+    let signed = resign(&w.m, &entry);
+    assert_eq!(w.send(&signed), Err(EncodingNonCanonical));
+}
+
+// 2. Space, open generation, epoch.
+
+#[test]
+fn check_2_key_epoch_is_the_current_one() {
+    let mut w = world();
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.key_epoch = 2;
+    let signed = w.sign(Who::M, draft);
+    assert_eq!(w.send(&signed), Err(ManifestStale));
+}
+
+#[test]
+fn check_2_other_space() {
+    let mut w = world();
+    let mut entry = w.op(Who::M).entry;
+    entry.space_id = Uuid::from_u128(2);
+    let signed = resign(&w.m, &entry);
+    assert_eq!(w.send(&signed), Err(OuterFieldMismatch));
+}
+
+// 3. The current manifest.
+
+#[test]
+fn check_3_manifest_is_current() {
+    let mut w = world();
+    let old = w.mh;
+    let named_old = {
+        let draft = Draft::ordinary(old, STREAM, vec![]);
+        w.sign(Who::M, draft)
+    };
+    w.second_manifest();
+    assert_eq!(w.send(&named_old), Err(ManifestStale));
+    let unknown = {
+        let draft = Draft::ordinary([0x77; 32], STREAM, vec![]);
+        w.sign(Who::M, draft)
+    };
+    assert_eq!(w.send(&unknown), Err(LogReferenceUnknown));
+    // A manifest follows the current one.
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 3;
+    next.prev_manifest_hash = old;
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let behind = w.sign(Who::O, draft);
+    assert_eq!(w.send(&behind), Err(ManifestStale));
+}
+
+// 4. Rights, member, module, monotonicity.
+
+#[test]
+fn check_4_rights_member_and_module() {
+    let mut w = world();
+    let read = w.op(Who::R);
+    assert_eq!(w.send(&read), Err(LogAuthorNotPermitted));
+    let notes = w.op(Who::N);
+    assert_eq!(w.send(&notes), Err(LogAuthorNotPermitted));
+    // A generation close outside a request with its checkpoint, by an editor.
+    let draft = Draft::control(entry::KIND_GENERATION_CLOSE, w.mh, Section::GenerationClose);
+    let close = w.sign(Who::M, draft);
+    assert_eq!(w.send(&close), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn check_4_checkpoint_named_does_not_regress() {
+    let mut w = world();
+    w.write(Who::M);
+    let first = w.point(1, None);
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    let first_set = w.space.checkpoints[0].set.clone();
+    let second = w.point(2, Some((first.entry_ref.entry_hash, &first_set)));
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.checkpoint_ref = Some(second.entry_ref.entry_hash);
+    let named_second = w.sign(Who::M, draft);
+    assert_eq!(w.send(&named_second), Ok(named_second.entry_ref));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.checkpoint_ref = Some(first.entry_ref.entry_hash);
+    let named_first = w.sign(Who::M, draft);
+    assert_eq!(w.send(&named_first), Err(LogReferenceRegressed));
+}
+
+// 5. The chain's CAS.
+
+#[test]
+fn check_5_chain_cas() {
+    let mut w = world();
+    let first = w.op(Who::M);
+    let mut ahead = w.log.clone();
+    ahead.advance(&first.entry_ref);
+    let second = ahead.sign(&w.m, 1, Draft::ordinary(w.mh, STREAM, vec![]));
+    assert_eq!(w.send(&second), Err(LogChainMismatch));
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    // A second entry at a position already taken.
+    let rival = {
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x999));
+        let mut log = LogBuilder::new(SPACE, 1);
+        log.sign(&w.m, 1, draft)
+    };
+    assert_eq!(w.send(&rival), Err(LogChainMismatch));
+    // The next position, after another entry.
+    let mut entry = w.op(Who::M).entry;
+    entry.prev_entry_hash = [0x45; 32];
+    let wrong_prev = resign(&w.m, &entry);
+    assert_eq!(w.send(&wrong_prev), Err(LogChainMismatch));
+}
+
+// 6. References known.
+
+#[test]
+fn check_6_references_known() {
+    let mut w = world();
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.seen_heads = vec![EntryRef {
+        chain: chain(&w.o),
+        position: 1,
+        entry_hash: [0x42; 32],
+    }];
+    let unknown_head = w.sign(Who::M, draft);
+    assert_eq!(w.send(&unknown_head), Err(LogReferenceUnknown));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.seen_heads = vec![EntryRef {
+        chain: chain(&w.o),
+        position: 2,
+        entry_hash: w.mh,
+    }];
+    let misplaced = w.sign(Who::M, draft);
+    assert_eq!(w.send(&misplaced), Err(LogReferenceUnknown));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.checkpoint_ref = Some([0x43; 32]);
+    let unknown_point = w.sign(Who::M, draft);
+    assert_eq!(w.send(&unknown_point), Err(LogReferenceUnknown));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.seen_heads = vec![EntryRef {
+        chain: chain(&w.o),
+        position: 1,
+        entry_hash: w.mh,
+    }];
+    let known = w.sign(Who::M, draft);
+    assert_eq!(w.send(&known), Ok(known.entry_ref));
+}
+
+// 7. One entry per operation; the same bytes again.
+
+#[test]
+fn check_7_op_id_conflict() {
+    let mut w = world();
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x500));
+    let first = w.sign(Who::M, draft.clone());
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    let again = w.sign(Who::M, draft);
+    assert_eq!(w.send(&again), Err(LogOpIdConflict));
+}
+
+#[test]
+fn replay_same_bytes_returns_same_result() {
+    let mut w = world();
+    let op = w.write(Who::M);
+    let size = w.space.state.total();
+    assert_eq!(w.send(&op), Ok(op.entry_ref));
+    assert_eq!(w.space.state.total(), size);
+    assert_eq!(w.space.entries.len(), 2);
+}
+
+// 8. Kinds.
+
+#[test]
+fn kinds_from_table() {
+    let mut w = world();
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.content_kind = 0x02;
+    let other = w.sign(Who::M, draft);
+    assert_eq!(w.send(&other), Err(LogKindNotAccepted));
+    let draft = Draft::control(0x83, w.mh, Section::UnknownControl(vec![]));
+    let cascade = w.sign(Who::O, draft);
+    assert_eq!(w.send(&cascade), Err(LogControlKindUnknown));
+    let snapshot = {
+        let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+        draft.content_kind = entry::KIND_SNAPSHOT;
+        w.sign(Who::M, draft)
+    };
+    assert_eq!(w.send(&snapshot), Ok(snapshot.entry_ref));
+}
+
+// 9. The ciphertext.
+
+#[test]
+fn check_9_ciphertext_uploaded_and_of_its_length() {
+    let mut w = world();
+    let op = w.op(Who::M);
+    assert_eq!(
+        w.send_with(&[&op], &[], &|_| None),
+        vec![Err(LogReferenceUnknown)]
+    );
+    assert_eq!(
+        w.send_with(&[&op], &[], &|_| Some(63)),
+        vec![Err(OuterFieldMismatch)]
+    );
+    assert_eq!(
+        w.send_with(&[&op], &[], &|_| Some(64)),
+        vec![Ok(op.entry_ref)]
+    );
+}
+
+// 10. Manifests.
+
+#[test]
+fn check_10_manifest_transition() {
+    let mut w = world();
+    // An editor may not add a member.
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[2].sources = vec![direct(Role::Editor)];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let by_editor = w.sign(Who::M, draft);
+    assert_eq!(w.send(&by_editor), Err(LogAuthorNotPermitted));
+    // A closure that is not the server's head.
+    let first = w.write(Who::M);
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1]
+        .devices
+        .retain(|d| d.device_id != w.m.device_id());
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, &chain(&w.m)),
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next.clone()));
+    let stale = w.sign(Who::O, draft);
+    assert_eq!(w.send(&stale), Err(CutStale));
+    next.closed_chains[0].position = 1;
+    next.closed_chains[0].entry_hash = first.entry_ref.entry_hash;
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let at_head = w.sign(Who::O, draft);
+    assert_eq!(w.send(&at_head), Ok(at_head.entry_ref));
+    // The editor's device is closed now.
+    w.mh = at_head.entry_ref.entry_hash;
+    let after = w.op(Who::M);
+    assert_eq!(w.send(&after), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn check_10_fork_closure_needs_its_evidence() {
+    let mut w = world();
+    let mine = w.write(Who::M);
+    // Another entry at position 1 of `m`, which the server never saw.
+    let rival = {
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x998));
+        let mut log = LogBuilder::new(SPACE, 1);
+        log.sign(&w.m, 1, draft)
+    };
+    let (hash_a, hash_b) = if mine.entry_ref.entry_hash < rival.entry_ref.entry_hash {
+        (mine.entry_ref.entry_hash, rival.entry_ref.entry_hash)
+    } else {
+        (rival.entry_ref.entry_hash, mine.entry_ref.entry_hash)
+    };
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1]
+        .devices
+        .retain(|d| d.device_id != w.m.device_id());
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, &chain(&w.m)),
+        fork: Some(ForkProof {
+            fork_position: 1,
+            hash_a,
+            hash_b,
+        }),
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::O, draft);
+    assert_eq!(w.send(&closing), Err(ForkProofInvalid));
+    // Evidence that does not verify is no evidence.
+    let mut forged = rival.clone();
+    forged.signature = sign_body(&w.r.key, &rival.body);
+    assert_eq!(
+        w.send_with(&[&closing], &[&forged], &|_| Some(64)),
+        vec![Err(ForkProofInvalid)]
+    );
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Ok(closing.entry_ref)]
+    );
+    // The evidence is read, never written.
+    assert!(w.space.by_hash(&rival.entry_ref.entry_hash).is_none());
+}
+
+// 10. Checkpoints.
+
+#[test]
+fn check_10_checkpoint() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    // An editor's checkpoint.
+    let mut entry = w.point(2, None).entry;
+    entry.chain = chain(&w.m);
+    entry.device_certificate_hash = w.m.certificate_hash;
+    let head = w.space.head(&chain(&w.m)).unwrap();
+    entry.position = head.position + 1;
+    entry.prev_entry_hash = head.entry_hash;
+    let by_editor = resign(&w.m, &entry);
+    assert_eq!(w.send(&by_editor), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn replaces_prefix_1_refused() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let Section::Checkpoint(mut section) = point.entry.section.clone() else {
+        unreachable!()
+    };
+    section.replaces_prefix = REPLACES_PREFIX_SET;
+    let draft = Draft::control(entry::KIND_CHECKPOINT, w.mh, Section::Checkpoint(section));
+    let replacing = w.sign(Who::O, draft);
+    assert_eq!(w.send(&replacing), Err(LogKindNotAccepted));
+}
+
+#[test]
+fn checkpoint_state_over_the_space_limit() {
+    let mut w = world_with(1_000);
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let Section::Checkpoint(mut section) = point.entry.section.clone() else {
+        unreachable!()
+    };
+    section.state_len = 1_001;
+    let draft = Draft::control(entry::KIND_CHECKPOINT, w.mh, Section::Checkpoint(section));
+    let large = w.sign(Who::O, draft);
+    assert_eq!(w.send(&large), Err(CheckpointStateTooLarge));
+}
+
+#[test]
+fn state_limit_boundary() {
+    // One graph stream with one branch: 8 + 16 + 1 + 4 + 96 + 1 bytes.
+    let one = 126;
+    let mut w = world_with(one);
+    w.write(Who::M);
+    assert_eq!(w.space.state.total(), one);
+    let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x501));
+    let second = w.sign(Who::M, draft);
+    assert_eq!(w.send(&second), Err(SpaceStateFull));
+    assert_eq!(w.space.state.total(), one);
+    let mut w = world_with(one - 1);
+    let first = w.op(Who::M);
+    assert_eq!(w.send(&first), Err(SpaceStateFull));
+    // A refused entry is not in the log: its chain did not move.
+    assert_eq!(w.space.head(&chain(&w.m)), None);
+}
+
+// Requests.
+
+#[test]
+fn batch_stops_at_first_rejection() {
+    let mut w = world();
+    let first = w.op(Who::M);
+    let mut ahead = w.log.clone();
+    ahead.advance(&first.entry_ref);
+    let read = w.op(Who::R);
+    let second = ahead.sign(&w.m, 1, Draft::ordinary(w.mh, STREAM, vec![]));
+    let answers = w.send_batch(&[&first, &read, &second]);
+    assert_eq!(
+        answers,
+        vec![Ok(first.entry_ref), Err(LogAuthorNotPermitted)]
+    );
+    assert_eq!(w.space.head(&chain(&w.m)), Some(first.entry_ref));
+}
+
+#[test]
+fn checkpoint_and_close_are_one_transaction() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    // A close that names an unknown checkpoint: both refused, nothing kept.
+    let mut wrong = w.close_after(&point);
+    wrong.entry.checkpoint_ref = Some([0x44; 32]);
+    let wrong = resign(&w.o, &wrong.entry);
+    assert_eq!(
+        w.send_batch(&[&point, &wrong]),
+        vec![Err(LogReferenceUnknown), Err(LogReferenceUnknown)]
+    );
+    assert_eq!(w.space.head(&chain(&w.o)).map(|h| h.position), Some(1));
+    assert!(w.space.checkpoints.is_empty());
+    // The checkpoint alone, then a close alone.
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    let alone = w.close_after(&point);
+    let alone = {
+        let mut entry = alone.entry;
+        let head = w.space.head(&chain(&w.o)).unwrap();
+        entry.position = head.position + 1;
+        entry.prev_entry_hash = head.entry_hash;
+        resign(&w.o, &entry)
+    };
+    assert_eq!(w.send(&alone), Err(CheckpointMismatch));
+    let set = w.space.checkpoints[0].set.clone();
+    let prev = (point.entry_ref.entry_hash, set.as_slice());
+    // A final checkpoint that leaves a head behind, and a close that names
+    // another checkpoint: refused together, nothing kept.
+    let behind = w.point(2, Some(prev));
+    let elsewhere = {
+        let mut entry = w.close_after(&behind).entry;
+        entry.checkpoint_ref = Some(point.entry_ref.entry_hash);
+        resign(&w.o, &entry)
+    };
+    assert_eq!(
+        w.send_batch(&[&behind, &elsewhere]),
+        vec![Err(CheckpointMismatch), Err(CheckpointMismatch)]
+    );
+    w.write(Who::M);
+    let close = w.close_after(&behind);
+    assert_eq!(
+        w.send_batch(&[&behind, &close]),
+        vec![Err(CheckpointMismatch), Err(CheckpointMismatch)]
+    );
+    assert_eq!(w.space.checkpoints.len(), 1);
+    // Both, at the heads: the generation is closed.
+    let last = w.point(2, Some(prev));
+    let close = w.close_after(&last);
+    assert_eq!(
+        w.send_batch(&[&last, &close]),
+        vec![Ok(last.entry_ref), Ok(close.entry_ref)]
+    );
+    let after = w.op(Who::M);
+    assert_eq!(w.send(&after), Err(LogAfterCut));
+}
+
+#[test]
+fn close_follows_its_checkpoint_in_the_same_chain() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let mut draft = Draft::control(entry::KIND_GENERATION_CLOSE, w.mh, Section::GenerationClose);
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let by_other = w.sign(Who::O2, draft);
+    assert_eq!(
+        w.send_batch(&[&point, &by_other]),
+        vec![Err(CheckpointMismatch), Err(CheckpointMismatch)]
+    );
+}
+
+#[test]
+fn replay_with_another_signature_is_checked() {
+    let mut w = world();
+    let op = w.write(Who::M);
+    let forged = Signed {
+        signature: sign_body(&w.r.key, &op.body),
+        ..op.clone()
+    };
+    assert_eq!(w.send(&forged), Err(SignatureInvalid));
+}
+
+#[test]
+fn head_for_p08() {
+    let mut w = world();
+    assert_eq!(w.space.head(&chain(&w.m)), None);
+    let op = w.write(Who::M);
+    assert_eq!(w.space.head(&chain(&w.m)), Some(op.entry_ref));
+}
+
+#[test]
+fn a_replayed_checkpoint_closes_only_at_the_heads() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    w.write(Who::M);
+    // The checkpoint again, now behind a head, with a close after it.
+    let close = w.close_after(&point);
+    let answers = w.send_batch(&[&point, &close]);
+    assert_eq!(answers[1], Err(CheckpointMismatch));
+    let after = w.op(Who::M);
+    assert_eq!(w.send(&after), Ok(after.entry_ref));
+}
+
+#[test]
+fn state_size_follows_a_fork_closure_below_the_head() {
+    let mut w = world();
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x700));
+    let first = w.sign(Who::M, draft);
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x701));
+    let second = w.sign(Who::M, draft);
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    // Two branches of one stream.
+    assert_eq!(w.space.state.total(), 8 + 16 + 1 + 4 + 96 * 2 + 1);
+    // Another entry at position 2 of `m`, and a closure before it.
+    let rival = {
+        let mut log = w.log.clone();
+        log.advance(&first.entry_ref);
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x702));
+        log.sign(&w.m, 1, draft)
+    };
+    let (hash_a, hash_b) = if second.entry_ref.entry_hash < rival.entry_ref.entry_hash {
+        (second.entry_ref.entry_hash, rival.entry_ref.entry_hash)
+    } else {
+        (rival.entry_ref.entry_hash, second.entry_ref.entry_hash)
+    };
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: 1,
+        entry_hash: first.entry_ref.entry_hash,
+        fork: Some(ForkProof {
+            fork_position: 2,
+            hash_a,
+            hash_b,
+        }),
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::O, draft);
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Ok(closing.entry_ref)]
+    );
+    // The entry past the closure is not in the next checkpoint's state.
+    assert_eq!(w.space.state.total(), 8 + 16 + 1 + 4 + 96 + 1);
+}
+
+/// A fork closure of `m`'s segment 1 at `position` after `anchor`, with
+/// `pair` the two entries at the next position; `m` leaves the space.
+fn fork_closing(w: &mut World, position: u64, anchor: [u8; 32], pair: [&Signed; 2]) -> Signed {
+    let (x, y) = (pair[0].entry_ref.entry_hash, pair[1].entry_ref.entry_hash);
+    let (hash_a, hash_b) = if x < y { (x, y) } else { (y, x) };
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position,
+        entry_hash: anchor,
+        fork: Some(ForkProof {
+            fork_position: position + 1,
+            hash_a,
+            hash_b,
+        }),
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    w.sign(Who::O, draft)
+}
+
+/// An entry of `m` at the position after `after`, which the server never saw.
+fn unseen(w: &World, after: Option<&EntryRef>, op: u128, stream: Uuid) -> Signed {
+    let mut log = w.log.clone();
+    if let Some(after) = after {
+        log.advance(after);
+    }
+    let mut draft = Draft::ordinary(w.mh, stream, vec![]);
+    draft.op_id = Some(Uuid::from_u128(op));
+    log.sign(&w.m, 1, draft)
+}
+
+#[test]
+fn fork_closure_anchor_is_in_the_servers_log() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    // An entry at position 2 the server never took, and a fork after it.
+    let anchor = unseen(&w, Some(&first.entry_ref), 0x710, OTHER);
+    let a = unseen(&w, Some(&anchor.entry_ref), 0x711, STREAM);
+    let b = unseen(&w, Some(&anchor.entry_ref), 0x712, OTHER);
+    let closing = fork_closing(&mut w, 2, anchor.entry_ref.entry_hash, [&a, &b]);
+    assert_eq!(
+        w.send_with(&[&closing], &[&anchor, &a, &b], &|_| Some(64)),
+        vec![Err(ForkProofInvalid)]
+    );
+}
+
+#[test]
+fn a_fork_closure_that_would_overfill_the_state_is_refused() {
+    // Two roots and a merge of both by `m`, then another root: two branches.
+    let mut w = world_with(8 + 16 + 1 + 4 + 96 * 2 + 1);
+    let op = |w: &mut World, who: Who, id: u128, parents: Vec<OpRef>| {
+        let mut draft = Draft::ordinary(w.mh, STREAM, parents);
+        draft.op_id = Some(Uuid::from_u128(id));
+        let signed = w.sign(who, draft);
+        assert_eq!(w.send(&signed), Ok(signed.entry_ref));
+        signed
+    };
+    let ref_of = |w: &World, id: u128| OpRef {
+        device_id: w.o.device_id(),
+        op_id: Uuid::from_u128(id),
+    };
+    op(&mut w, Who::O, 0x720, vec![]);
+    op(&mut w, Who::O, 0x721, vec![]);
+    let parents = {
+        let mut p = vec![ref_of(&w, 0x720), ref_of(&w, 0x721)];
+        p.sort_by_key(|r| (r.device_id, r.op_id));
+        p
+    };
+    let merge = op(&mut w, Who::M, 0x722, parents);
+    op(&mut w, Who::O, 0x723, vec![]);
+    // Without the merge, three branches.
+    let rival = {
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x724));
+        LogBuilder::new(SPACE, 1).sign(&w.m, 1, draft)
+    };
+    let genesis = entry::chain_genesis(&SPACE, 1, &chain(&w.m));
+    let closing = fork_closing(&mut w, 0, genesis, [&merge, &rival]);
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Err(SpaceStateFull)]
+    );
+}
+
+#[test]
+fn a_manifest_names_the_current_checkpoint() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next.clone()));
+    let without = w.sign(Who::O, draft);
+    assert_eq!(w.send(&without), Err(ManifestStale));
+    let mut draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let named = w.sign(Who::O, draft);
+    assert_eq!(w.send(&named), Ok(named.entry_ref));
+}
+
+#[test]
+fn a_fork_closure_is_not_below_a_manifest_entry() {
+    let mut w = world();
+    // `o2` signs manifest 2 at position 1 of its chain.
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let second = w.sign(Who::O2, draft);
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    w.mh = second.entry_ref.entry_hash;
+    let rival = {
+        let mut log = LogBuilder::new(SPACE, 1);
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x730));
+        log.sign(&w.o2, 1, draft)
+    };
+    let (x, y) = (second.entry_ref.entry_hash, rival.entry_ref.entry_hash);
+    let (hash_a, hash_b) = if x < y { (x, y) } else { (y, x) };
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 3;
+    next.prev_manifest_hash = w.mh;
+    next.members[0]
+        .devices
+        .retain(|d| d.device_id != w.o2.device_id());
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.o2),
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, &chain(&w.o2)),
+        fork: Some(ForkProof {
+            fork_position: 1,
+            hash_a,
+            hash_b,
+        }),
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::O, draft);
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Err(CutBelowHistory)]
+    );
+}
+
+#[test]
+fn a_self_closing_entry_is_covered_with_its_segment() {
+    let mut w = world();
+    let last = w.write(Who::M);
+    // The editor closes its own device's segment.
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: last.entry_ref.position,
+        entry_hash: last.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::M, draft);
+    assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+    w.mh = closing.entry_ref.entry_hash;
+    w.write(Who::O);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    assert_eq!(
+        w.send_batch(&[&point, &close]),
+        vec![Ok(point.entry_ref), Ok(close.entry_ref)]
+    );
+}

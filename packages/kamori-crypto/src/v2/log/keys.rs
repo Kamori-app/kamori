@@ -22,6 +22,10 @@ impl Keys {
         self.0.get(key).copied()
     }
 
+    pub(crate) fn remove(&mut self, key: &[u8]) -> Option<usize> {
+        self.0.remove(key)
+    }
+
     /// Removes the smallest key and gives its value.
     pub(crate) fn pop_first(&mut self) -> Option<usize> {
         self.0.pop_first().map(|(_, value)| value)
@@ -48,6 +52,13 @@ pub(crate) fn chain_key(chain: &ChainId) -> Vec<u8> {
 pub(crate) fn op_key(op: &OpRef) -> Vec<u8> {
     let mut key = op.device_id.as_bytes().to_vec();
     key.extend_from_slice(op.op_id.as_bytes());
+    key
+}
+
+/// The key of a place in a chain: chain, then position.
+pub(crate) fn place_key(chain: &ChainId, position: u64) -> Vec<u8> {
+    let mut key = chain_key(chain);
+    key.extend_from_slice(&position.to_be_bytes());
     key
 }
 

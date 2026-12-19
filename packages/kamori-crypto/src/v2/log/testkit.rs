@@ -125,6 +125,7 @@ impl Draft {
 }
 
 /// Keeps the head of every chain and appends signed entries to them.
+#[derive(Clone)]
 pub struct LogBuilder {
     pub space_id: Uuid,
     pub log_generation: u32,
@@ -153,6 +154,13 @@ impl LogBuilder {
             position,
             entry_hash,
         }
+    }
+
+    /// Moves the head of `entry_ref`'s chain to it: an entry signed with
+    /// [`LogBuilder::sign`] that was accepted after all.
+    pub fn advance(&mut self, entry_ref: &EntryRef) {
+        self.heads
+            .insert(entry_ref.chain, (entry_ref.position, entry_ref.entry_hash));
     }
 
     /// The entry `draft` at the next position of `signer`'s segment `segment`,

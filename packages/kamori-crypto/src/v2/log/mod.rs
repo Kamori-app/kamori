@@ -4,10 +4,13 @@
 
 pub mod bounds;
 pub mod checkpoint;
+pub mod client;
 pub mod entry;
 mod keys;
 pub mod manifest;
 pub mod rights;
+#[cfg(feature = "log-server")]
+pub mod server;
 pub mod state;
 #[cfg(any(test, feature = "vectors"))]
 pub mod testkit;

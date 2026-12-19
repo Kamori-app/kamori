@@ -55,5 +55,8 @@ default = ["webauthn"]
 webauthn = ["webauthn-rs"]
 
 [dev-dependencies]
+# The tests run the v2 log scenarios through the server checks of the core
+# (document 2a); the server build itself does not use them until it is wired.
+kamori-crypto = { path = "../../packages/kamori-crypto", features = ["log-server"] }
 libc = "0.2"
 openssl = "0.10"

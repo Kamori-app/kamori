@@ -24,6 +24,8 @@ use uuid::Uuid;
 
 #[path = "gen_vectors_parts/log_rules.rs"]
 mod log_rules;
+#[path = "gen_vectors_parts/log_scenarios.rs"]
+mod log_scenarios;
 #[path = "gen_vectors_parts/log.rs"]
 mod log_vectors;
 
@@ -1099,6 +1101,7 @@ fn main() {
             cases.extend(log_rules::log_rule_cases());
             cases
         }),
+        write("log-scenarios", log_scenarios::log_scenario_cases()),
         write("transcript", transcript_cases()),
         write("tlv", tlv_cases()),
         write("account-identity", s.account_identity_cases()),

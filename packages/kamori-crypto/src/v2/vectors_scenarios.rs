@@ -1,0 +1,446 @@
+//! The cases of log-scenarios.json: each scenario twice, as `<name>/client`
+//! (a `SpaceView` takes the steps) and `<name>/server` (a `ServerSpace` takes
+//! them, only with the `log-server` feature).
+
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+
+use super::{Case, ErrorCode, Expect};
+use crate::v2::identity::DeviceCertificate;
+use crate::v2::log::client::{EntryOutcome, Pins, SpaceHealth, SpaceView};
+use crate::v2::log::entry::{self, EntryRef, LogEntry, Section};
+use crate::v2::log::manifest::ManifestSection;
+use crate::v2::log::transition::{CertificateLookup, Profile};
+
+const MALFORMED: ErrorCode = ErrorCode::VectorFileMalformed;
+
+fn hex_of(bytes: &[u8]) -> Value {
+    Value::String(hex::encode(bytes))
+}
+
+fn hex_field(map: &Map<String, Value>, name: &str) -> Result<Vec<u8>, ErrorCode> {
+    map.get(name)
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h).ok())
+        .ok_or(MALFORMED)
+}
+
+fn hex32(map: &Map<String, Value>, name: &str) -> Result<[u8; 32], ErrorCode> {
+    hex_field(map, name)?.try_into().map_err(|_| MALFORMED)
+}
+
+fn uuid_field(map: &Map<String, Value>, name: &str) -> Result<Uuid, ErrorCode> {
+    map.get(name)
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or(MALFORMED)
+}
+
+/// The name of an outcome in the files.
+pub fn outcome_name(outcome: EntryOutcome) -> String {
+    match outcome {
+        EntryOutcome::Applied => "applied".into(),
+        EntryOutcome::Rejected(code) => format!("rejected:{}", code.as_str()),
+        EntryOutcome::Waiting => "waiting".into(),
+        EntryOutcome::BlockedCausalHistory => "blocked_causal_history".into(),
+        EntryOutcome::ReturnedToQueue => "returned_to_queue".into(),
+        EntryOutcome::Discarded => "discarded".into(),
+    }
+}
+
+/// The name of a health in the files.
+pub fn health_name(health: SpaceHealth) -> String {
+    match health {
+        SpaceHealth::Ok => "ok".into(),
+        SpaceHealth::IntegrityError(code) => format!("integrity_error:{}", code.as_str()),
+        SpaceHealth::Withheld => "withheld".into(),
+        SpaceHealth::StoppedUntilUpdate => "stopped_until_update".into(),
+        SpaceHealth::Syncing => "syncing".into(),
+    }
+}
+
+fn entry_ref_value(r: &EntryRef) -> Value {
+    hex_of(&r.encode())
+}
+
+/// Pins in the files.
+pub fn pins_json(pins: &Pins) -> Value {
+    json!({
+        "log_generation": pins.log_generation,
+        "generation_close": pins.generation_close.map(|h| hex_of(&h)),
+        "chain_heads": pins.chain_heads.iter().map(entry_ref_value).collect::<Vec<_>>(),
+        "manifest": pins.manifest.map(|(seq, h)| json!({"seq": seq, "hash": hex_of(&h)})),
+        "checkpoint": pins.checkpoint.map(|(seq, h)| json!({"seq": seq, "hash": hex_of(&h)})),
+    })
+}
+
+fn pins_of(value: &Value) -> Result<Pins, ErrorCode> {
+    let map = value.as_object().ok_or(MALFORMED)?;
+    let pair = |name: &str| -> Result<Option<(u64, [u8; 32])>, ErrorCode> {
+        match map.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(p)) => Ok(Some((
+                p.get("seq").and_then(Value::as_u64).ok_or(MALFORMED)?,
+                hex32(p, "hash")?,
+            ))),
+            _ => Err(MALFORMED),
+        }
+    };
+    Ok(Pins {
+        log_generation: map
+            .get("log_generation")
+            .and_then(Value::as_u64)
+            .and_then(|g| u32::try_from(g).ok())
+            .ok_or(MALFORMED)?,
+        generation_close: match map.get("generation_close") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(hex32(map, "generation_close")?),
+        },
+        chain_heads: map
+            .get("chain_heads")
+            .and_then(Value::as_array)
+            .ok_or(MALFORMED)?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| EntryRef::parse(&b).ok())
+                    .ok_or(MALFORMED)
+            })
+            .collect::<Result<_, _>>()?,
+        manifest: pair("manifest")?,
+        checkpoint: pair("checkpoint")?,
+    })
+}
+
+#[derive(Default)]
+struct Certificates(Vec<([u8; 32], DeviceCertificate)>);
+
+impl CertificateLookup for Certificates {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.0.iter().find(|(h, _)| h == hash).map(|(_, c)| c)
+    }
+}
+
+enum Step {
+    Entry {
+        body: Vec<u8>,
+        signature: Vec<u8>,
+        #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
+        batch: Option<u64>,
+    },
+    Evidence {
+        body: Vec<u8>,
+        signature: Vec<u8>,
+    },
+    ReachedServerHead,
+}
+
+/// The input of one scenario.
+struct Scenario {
+    profile: Profile,
+    space_id: Uuid,
+    log_generation: u32,
+    anchor: [u8; 32],
+    previous_generation_last: Option<ManifestSection>,
+    own_device: Option<Uuid>,
+    pins: Option<Pins>,
+    #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
+    state_limit: Option<u64>,
+    certificates: Certificates,
+    #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
+    ciphertexts: Vec<([u8; 32], u64)>,
+    steps: Vec<Step>,
+}
+
+fn signed(map: &Map<String, Value>) -> Result<(Vec<u8>, Vec<u8>), ErrorCode> {
+    Ok((hex_field(map, "body")?, hex_field(map, "signature")?))
+}
+
+fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
+    let profile = match input.get("profile").and_then(Value::as_str) {
+        Some("cloud") => Profile::Cloud,
+        Some("own_store") => Profile::OwnStore,
+        _ => return Err(MALFORMED),
+    };
+    let previous_generation_last = match input.get("previous_generation_last") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let body = hex_field(input, "previous_generation_last")?;
+            match LogEntry::parse(&body).map_err(|_| MALFORMED)?.section {
+                Section::Manifest(m) => Some(m),
+                _ => return Err(MALFORMED),
+            }
+        }
+    };
+    let mut certificates = Certificates::default();
+    for v in input
+        .get("certificates")
+        .and_then(Value::as_array)
+        .ok_or(MALFORMED)?
+    {
+        let bytes = v
+            .as_str()
+            .and_then(|h| hex::decode(h).ok())
+            .ok_or(MALFORMED)?;
+        let c = DeviceCertificate::decode(&bytes).map_err(|_| MALFORMED)?;
+        certificates.0.push((c.hash(), c));
+    }
+    let mut ciphertexts = Vec::new();
+    for v in input
+        .get("ciphertexts")
+        .and_then(Value::as_array)
+        .ok_or(MALFORMED)?
+    {
+        let map = v.as_object().ok_or(MALFORMED)?;
+        ciphertexts.push((
+            hex32(map, "sha256")?,
+            map.get("len").and_then(Value::as_u64).ok_or(MALFORMED)?,
+        ));
+    }
+    let mut steps = Vec::new();
+    for v in input
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or(MALFORMED)?
+    {
+        let map = v.as_object().ok_or(MALFORMED)?;
+        let step = if let Some(e) = map.get("entry") {
+            let (body, signature) = signed(e.as_object().ok_or(MALFORMED)?)?;
+            let batch = match map.get("batch") {
+                None => None,
+                Some(b) => Some(b.as_u64().ok_or(MALFORMED)?),
+            };
+            Step::Entry {
+                body,
+                signature,
+                batch,
+            }
+        } else if let Some(e) = map.get("evidence") {
+            let (body, signature) = signed(e.as_object().ok_or(MALFORMED)?)?;
+            Step::Evidence { body, signature }
+        } else if map.get("event").and_then(Value::as_str) == Some("reached_server_head") {
+            Step::ReachedServerHead
+        } else {
+            return Err(MALFORMED);
+        };
+        steps.push(step);
+    }
+    Ok(Scenario {
+        profile,
+        space_id: uuid_field(input, "space_id")?,
+        log_generation: input
+            .get("log_generation")
+            .and_then(Value::as_u64)
+            .and_then(|g| u32::try_from(g).ok())
+            .filter(|g| *g != 0)
+            .ok_or(MALFORMED)?,
+        anchor: hex32(input, "anchor")?,
+        previous_generation_last,
+        own_device: match input.get("own_device") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(uuid_field(input, "own_device")?),
+        },
+        pins: match input.get("pins") {
+            None | Some(Value::Null) => None,
+            Some(p) => Some(pins_of(p)?),
+        },
+        state_limit: match input.get("state_limit") {
+            None => None,
+            Some(l) => Some(l.as_u64().ok_or(MALFORMED)?),
+        },
+        certificates,
+        ciphertexts,
+        steps,
+    })
+}
+
+/// The client's run of the scenario `input` with its steps in `order` (a
+/// permutation of their indices): `{after_step, final}`.
+pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<Value, ErrorCode> {
+    let s = scenario(input)?;
+    if order.len() != s.steps.len() {
+        return Err(MALFORMED);
+    }
+    let mut view = SpaceView::new(
+        s.profile,
+        s.space_id,
+        s.log_generation,
+        s.anchor,
+        s.previous_generation_last.clone(),
+        s.own_device,
+        s.pins.clone(),
+    );
+    let mut after = Vec::with_capacity(order.len());
+    let mut entries: Vec<EntryRef> = Vec::new();
+    for &k in order {
+        let step = s.steps.get(k).ok_or(MALFORMED)?;
+        after.push(match step {
+            Step::Entry {
+                body, signature, ..
+            } => {
+                let e = LogEntry::parse(body).map_err(|_| MALFORMED)?;
+                let r = e.entry_ref(entry::entry_hash(body));
+                view.ingest(body, signature, &s.certificates)
+                    .map_err(|_| MALFORMED)?;
+                if !entries.contains(&r) {
+                    entries.push(r);
+                }
+                Value::String(outcome_name(view.outcome(&r).ok_or(MALFORMED)?))
+            }
+            Step::Evidence { body, signature } => {
+                view.ingest_evidence(body, signature, &s.certificates)
+                    .map_err(|_| MALFORMED)?;
+                Value::Null
+            }
+            Step::ReachedServerHead => {
+                view.reached_server_head();
+                Value::Null
+            }
+        });
+    }
+    let mut outcomes = Map::new();
+    for r in &entries {
+        let outcome = view.outcome(r).ok_or(MALFORMED)?;
+        outcomes.insert(hex::encode(r.entry_hash), outcome_name(outcome).into());
+    }
+    let changes = view.take_changes();
+    let refs = |list: &[EntryRef]| list.iter().map(entry_ref_value).collect::<Vec<_>>();
+    Ok(json!({
+        "after_step": after,
+        "final": {
+            "outcomes": outcomes,
+            "health": health_name(view.health()),
+            "changes": {
+                "rolled_back": refs(&changes.rolled_back),
+                "blocked": refs(&changes.blocked),
+                "reordered_streams": changes
+                    .reordered_streams
+                    .iter()
+                    .map(|id| Value::String(id.to_string()))
+                    .collect::<Vec<_>>(),
+            },
+            "states": Map::new(),
+            "pins": pins_json(&view.pins()),
+        },
+    }))
+}
+
+/// The server's answers to the steps of `input`, in the given order:
+/// `accepted`, a code, or `not_sent` (an event, evidence, the own store, an
+/// entry of a request that stopped before it).
+#[cfg(feature = "log-server")]
+pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
+    use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
+    use crate::v2::log::server::ServerSpace;
+
+    let s = scenario(input)?;
+    let mut answers = vec![Value::String("not_sent".into()); s.steps.len()];
+    if s.profile == Profile::OwnStore {
+        return Ok(Value::Array(answers));
+    }
+    let mut space = ServerSpace::genesis(
+        s.space_id,
+        s.log_generation,
+        s.anchor,
+        s.previous_generation_last.clone(),
+        s.state_limit.unwrap_or(CHECKPOINT_STATE_MAX_BYTES),
+    );
+    let ciphertexts = |hash: &[u8; 32]| {
+        s.ciphertexts
+            .iter()
+            .find(|(h, _)| h == hash)
+            .map(|(_, len)| *len)
+    };
+    let mut k = 0;
+    let mut evidence: Vec<(&[u8], &[u8])> = Vec::new();
+    while k < s.steps.len() {
+        match &s.steps[k] {
+            Step::Evidence { body, signature } => {
+                evidence.push((body, signature));
+                k += 1;
+            }
+            Step::ReachedServerHead => k += 1,
+            Step::Entry { batch, .. } => {
+                // The steps of one request: the same batch, one after another.
+                let mut end = k + 1;
+                while let (Some(b), Some(Step::Entry { batch: next, .. })) =
+                    (batch, s.steps.get(end))
+                {
+                    if next.as_ref() != Some(b) {
+                        break;
+                    }
+                    end += 1;
+                }
+                let request: Vec<(&[u8], &[u8])> = s.steps[k..end]
+                    .iter()
+                    .map(|step| match step {
+                        Step::Entry {
+                            body, signature, ..
+                        } => (body.as_slice(), signature.as_slice()),
+                        _ => unreachable!("a request holds entries only"),
+                    })
+                    .collect();
+                let got = space.append(&request, &evidence, &s.certificates, &ciphertexts);
+                for (j, answer) in got.iter().enumerate() {
+                    answers[k + j] = Value::String(match answer {
+                        Ok(_) => "accepted".into(),
+                        Err(code) => code.as_str().into(),
+                    });
+                }
+                evidence.clear();
+                k = end;
+            }
+        }
+    }
+    Ok(Value::Array(answers))
+}
+
+/// One case of log-scenarios.json.
+pub(super) fn log_scenarios_case(case: &Case<'_>) -> Result<Option<bool>, ErrorCode> {
+    let Expect::Ok(expect) = case.expect else {
+        return Err(MALFORMED);
+    };
+    let input = case.input.0;
+    if input
+        .get("order_sensitive")
+        .and_then(Value::as_bool)
+        .is_none()
+    {
+        return Err(MALFORMED);
+    }
+    if case.id.ends_with("/client") {
+        let order: Vec<usize> = (0..input
+            .get("steps")
+            .and_then(Value::as_array)
+            .ok_or(MALFORMED)?
+            .len())
+            .collect();
+        let got = run_client_steps(input, &order)?;
+        let got = got.as_object().ok_or(MALFORMED)?;
+        if expect.len() != 2 || !expect.contains_key("after_step") || !expect.contains_key("final")
+        {
+            return Err(MALFORMED);
+        }
+        return Ok(Some(
+            expect.get("after_step") == got.get("after_step")
+                && expect.get("final") == got.get("final"),
+        ));
+    }
+    if case.id.ends_with("/server") {
+        if expect.len() != 1 || !expect.contains_key("after_step") {
+            return Err(MALFORMED);
+        }
+        #[cfg(feature = "log-server")]
+        {
+            let got = run_server_steps(input)?;
+            return Ok(Some(expect.get("after_step") == Some(&got)));
+        }
+        #[cfg(not(feature = "log-server"))]
+        {
+            scenario(input)?;
+            return Ok(None);
+        }
+    }
+    Err(MALFORMED)
+}

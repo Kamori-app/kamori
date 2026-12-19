@@ -5,7 +5,7 @@
 use super::bounds::CHECKPOINT_STATE_MAX_BYTES;
 use super::checkpoint::{self, CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, Section};
-use super::keys::{Keys, chain_key};
+use super::keys::{Keys, chain_key, place_key};
 use super::manifest::{Closed, ManifestSection, Role};
 use super::state::compute_state;
 use super::transition::EntryLookup;
@@ -84,7 +84,20 @@ pub fn check_entry_rights(
         // What a manifest may change is `check_transition`'s to decide.
         entry::KIND_MANIFEST => true,
         entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE => member.role() == Role::Owner,
-        _ => return Err(ErrorCode::LogControlKindUnknown),
+        // Unknown: decided after rule 3, so one past a cut is after the cut.
+        _ => true,
+    };
+    let known = || {
+        if entry.content_kind >= 0x80
+            && !matches!(
+                entry.content_kind,
+                entry::KIND_MANIFEST | entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE
+            )
+        {
+            Err(ErrorCode::LogControlKindUnknown)
+        } else {
+            Ok(())
+        }
     };
     if !allowed {
         return Err(ErrorCode::LogAuthorNotPermitted);
@@ -92,7 +105,7 @@ pub fn check_entry_rights(
     // Rule 3: closures in accepted manifests.
     let closures = manifests.closures(&entry.chain);
     if closures.is_empty() {
-        return Ok(());
+        return known();
     }
     let hash = entry::entry_hash(&entry.encode()?);
     for closed in closures {
@@ -110,7 +123,7 @@ pub fn check_entry_rights(
             return Err(ErrorCode::LogAfterCut);
         }
     }
-    Ok(())
+    known()
 }
 
 /// The manifest entry that closes its own segment right before itself: the
@@ -122,13 +135,6 @@ fn self_closing(entry: &LogEntry, closed: &Closed) -> bool {
     closed.position.checked_add(1) == Some(entry.position)
         && closed.entry_hash == entry.prev_entry_hash
         && section.closure(&entry.chain) == Some(closed)
-}
-
-/// The key of a place in a chain: chain, then position.
-fn place_key(chain: &ChainId, position: u64) -> Vec<u8> {
-    let mut key = chain_key(chain);
-    key.extend_from_slice(&position.to_be_bytes());
-    key
 }
 
 /// The set of a checkpoint (2a «Набор точки»): the set of the one before and
@@ -183,6 +189,41 @@ pub fn checkpoint_set(
     Ok(places.values().iter().map(|&i| set[i]).collect())
 }
 
+/// A frontier that covers a closure at `c` covers the self-closing manifest
+/// entry right after it too (2a «Закрытие»): it joins the set, so that the
+/// entries naming that manifest are causally closed.
+fn add_self_closing(
+    set: &mut Vec<EntryRef>,
+    frontier: &[EntryRef],
+    manifests: &dyn ManifestHistory,
+    entries: &dyn EntryLookup,
+) -> Result<(), ErrorCode> {
+    for head in frontier {
+        for closed in manifests.closures(&head.chain) {
+            if closed.position != head.position || closed.entry_hash != head.entry_hash {
+                continue;
+            }
+            let Some(next) = entries.at(&head.chain, head.position + 1) else {
+                continue;
+            };
+            if !self_closing(next, closed) {
+                continue;
+            }
+            let r = next.entry_ref(entry::entry_hash(&next.encode()?));
+            let key = place_key(&r.chain, r.position);
+            if set.contains(&r) {
+                continue;
+            }
+            let at = set
+                .iter()
+                .position(|s| place_key(&s.chain, s.position) > key)
+                .unwrap_or(set.len());
+            set.insert(at, r);
+        }
+    }
+    Ok(())
+}
+
 /// The checkpoint `section`, carried by `entry`, after `prev` (2a
 /// «Контрольная точка», «Что проверяет сервер» 10). The manifest is the one
 /// `entry` names; `manifests` holds the manifests up to the checkpoint. The
@@ -232,7 +273,8 @@ pub fn check_checkpoint(
         return Err(ErrorCode::CheckpointStateTooLarge);
     }
     check_frontier(entry, section, prev.map(|p| p.section), manifest, entries)?;
-    let set = checkpoint_set(prev.map_or(&[][..], |p| p.set), &section.frontier, entries)?;
+    let mut set = checkpoint_set(prev.map_or(&[][..], |p| p.set), &section.frontier, entries)?;
+    add_self_closing(&mut set, &section.frontier, manifests, entries)?;
     let named: Vec<&LogEntry> = set
         .iter()
         .map(|r| entries.by_hash(&r.entry_hash))

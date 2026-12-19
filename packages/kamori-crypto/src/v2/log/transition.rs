@@ -374,10 +374,10 @@ fn check_closures(
         }
         // A new closure closes a segment that is open in `prev`: not one that
         // no device holds, nor an old segment of a device.
-        match prev.device(&closed.chain.device_id) {
-            Some((_, slot)) if slot.chain_segment == closed.chain.chain_segment => {}
+        let slot = match prev.device(&closed.chain.device_id) {
+            Some((_, slot)) if slot.chain_segment == closed.chain.chain_segment => slot,
             _ => return Err(ErrorCode::ManifestChangeNotPermitted),
-        }
+        };
         // Invariant 5: not below any accepted checkpoint or the history.
         let below_frontier = ctx.accepted_frontiers.iter().any(|frontier| {
             frontier
@@ -399,7 +399,7 @@ fn check_closures(
                 {
                     return Err(ErrorCode::CutStale);
                 }
-                check_fork_closure(closed, proof, ctx)?
+                check_fork_closure(closed, proof, &slot.device_certificate_hash, ctx)?
             }
             None => check_plain_closure(closed, entry, ctx)?,
         }
@@ -446,10 +446,15 @@ fn check_plain_closure(
 }
 
 /// A fork closure stands right before the fork, and both entries of its proof
-/// are of the closed segment at `fork_position`, after the closure's hash.
+/// are of the closed segment at `fork_position`, after the closure's hash,
+/// signed with the segment's certificate: a certificate is the key of one
+/// device of one account, and only the segment's own names its device (a
+/// device id alone is not an identity). Until 2b a segment keeps its
+/// certificate.
 fn check_fork_closure(
     closed: &Closed,
     proof: &ForkProof,
+    certificate_hash: &[u8; 32],
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     if proof.hash_a >= proof.hash_b || closed.position.checked_add(1) != Some(proof.fork_position) {
@@ -472,8 +477,19 @@ fn check_fork_closure(
             || forked.chain != closed.chain
             || forked.position != proof.fork_position
             || forked.prev_entry_hash != closed.entry_hash
+            || forked.device_certificate_hash != *certificate_hash
         {
             return Err(ErrorCode::ForkProofInvalid);
+        }
+    }
+    // The anchor is an entry of the chain at the closure's position: an
+    // unknown one could never be covered, and would hold every check below
+    // the closure for ever.
+    if closed.position > 0 {
+        match ctx.entries.by_hash(&closed.entry_hash) {
+            Some(anchor) if anchor.chain == closed.chain && anchor.position == closed.position => {}
+            Some(_) => return Err(ErrorCode::ForkProofInvalid),
+            None => return Err(ErrorCode::LogReferenceUnknown),
         }
     }
     Ok(())

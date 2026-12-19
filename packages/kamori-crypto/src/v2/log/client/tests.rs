@@ -1,0 +1,561 @@
+use uuid::Uuid;
+
+use super::*;
+use crate::v2::identity::DeviceCertificate;
+use crate::v2::log::manifest::{DeviceSlot, Member, Role, Source, SourceKind};
+use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+
+const SPACE: Uuid = Uuid::from_u128(1);
+const STREAM: Uuid = Uuid::from_u128(0x50);
+
+struct Certs(Vec<DeviceCertificate>);
+
+impl CertificateLookup for Certs {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.0.iter().find(|c| c.hash() == *hash)
+    }
+}
+
+fn member(account: [u8; 32], role: Role, signer: &Signer) -> Member {
+    Member {
+        account_identity_hash: account,
+        identity_generation: 1,
+        sources: vec![Source {
+            kind: SourceKind::Direct,
+            role,
+            category_space_id: None,
+        }],
+        devices: vec![DeviceSlot {
+            device_id: signer.device_id(),
+            chain_segment: 1,
+            device_certificate_hash: signer.certificate_hash,
+        }],
+    }
+}
+
+struct World {
+    o: Signer,
+    /// A second owner, whose chain comes after `m`'s.
+    p: Signer,
+    m: Signer,
+    r: Signer,
+    log: LogBuilder,
+    certs: Certs,
+    genesis: Signed,
+}
+
+fn world() -> World {
+    let o = Signer::new(1, [0xA1; 32], Uuid::from_u128(0x10), &["pim"]);
+    let m = Signer::new(2, [0xB2; 32], Uuid::from_u128(0x20), &["pim"]);
+    let r = Signer::new(4, [0xC3; 32], Uuid::from_u128(0x30), &["pim"]);
+    let p = Signer::new(5, [0xD4; 32], Uuid::from_u128(0x40), &["pim"]);
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![
+            member([0xA1; 32], Role::Owner, &o),
+            member([0xB2; 32], Role::Editor, &m),
+            member([0xC3; 32], Role::Reader, &r),
+            member([0xD4; 32], Role::Owner, &p),
+        ],
+        closed_chains: vec![],
+    };
+    let mut log = LogBuilder::new(SPACE, 1);
+    let genesis = log.append(
+        &o,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    );
+    let certs = Certs(vec![
+        o.certificate.clone(),
+        m.certificate.clone(),
+        r.certificate.clone(),
+        p.certificate.clone(),
+    ]);
+    World {
+        o,
+        p,
+        m,
+        r,
+        log,
+        certs,
+        genesis,
+    }
+}
+
+fn view() -> SpaceView {
+    SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, None)
+}
+
+fn give(v: &mut SpaceView, w: &World, s: &Signed) {
+    v.ingest(&s.body, &s.signature, &w.certs).unwrap();
+}
+
+#[test]
+fn an_entry_waits_for_its_manifest_then_applies() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    give(&mut v, &w, &op);
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Waiting));
+    give(&mut v, &w, &w.genesis.clone());
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn a_reader_entry_is_rejected_and_so_is_its_chain() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.r, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let second = w.log.append(&w.r, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&second, &w.genesis.clone(), &first] {
+        give(&mut v, &w, s);
+    }
+    let refused = Some(EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted));
+    assert_eq!(v.outcome(&first.entry_ref), refused);
+    assert_eq!(v.outcome(&second.entry_ref), refused);
+}
+
+#[test]
+fn what_still_waits_at_the_servers_head_is_withheld() {
+    let mut w = world();
+    let op = w
+        .log
+        .append(&w.m, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &op);
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+    let _ = &w.o;
+}
+
+#[test]
+fn an_entry_under_another_devices_certificate_is_refused_alone() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let real = w.log.sign(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    // The same place of `m`'s chain, signed by `r` under its own certificate.
+    let mut forged = real.entry.clone();
+    forged.op_id = Uuid::from_u128(0x999);
+    forged.device_certificate_hash = w.r.certificate_hash;
+    let body = forged.encode().unwrap();
+    let signature = crate::v2::log::testkit::sign_body(&w.r.key, &body);
+    let forged_ref = forged.entry_ref(entry::entry_hash(&body));
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    v.ingest(&body, &signature, &w.certs).unwrap();
+    give(&mut v, &w, &real);
+    assert_eq!(
+        v.outcome(&forged_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted))
+    );
+    assert_eq!(v.outcome(&real.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn a_checkpoint_is_not_applied_before_it_is_checked() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let section = crate::v2::log::checkpoint::CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier: vec![w.log.head(&ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        })],
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: 30,
+        state_sha256: [0x5A; 32],
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &point);
+    assert_ne!(v.outcome(&point.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn pins_never_fall_below_the_earlier_ones() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let second = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let pins = Pins {
+        log_generation: 1,
+        generation_close: None,
+        chain_heads: vec![second.entry_ref],
+        manifest: Some((1, mh)),
+        checkpoint: None,
+    };
+    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, Some(pins));
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &first);
+    let now = v.pins();
+    assert!(now.chain_heads.contains(&second.entry_ref));
+    assert!(!now.chain_heads.contains(&first.entry_ref));
+}
+
+#[test]
+fn a_manifest_after_an_unchecked_checkpoint_still_applies() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let section = crate::v2::log::checkpoint::CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier: vec![w.log.head(&ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        })],
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: 30,
+        state_sha256: [0x5A; 32],
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let Section::Manifest(mut next) = w.genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    let mut draft = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next));
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let second = w.log.append(&w.o, 1, draft);
+    let mut v = view();
+    for s in [&w.genesis.clone(), &point, &second] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn pins_hold_the_last_good_heads_through_an_error() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.sign(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let rival = {
+        let mut d = Draft::ordinary(mh, STREAM, vec![]);
+        d.op_id = Some(Uuid::from_u128(0x998));
+        w.log.sign(&w.m, 1, d)
+    };
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &op);
+    give(&mut v, &w, &rival);
+    assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+    assert!(v.pins().chain_heads.contains(&op.entry_ref));
+}
+
+fn closing_m(w: &mut World, at: &Signed) -> Signed {
+    closing_m_by(w, at, false)
+}
+
+fn closing_m_by(w: &mut World, at: &Signed, by_p: bool) -> Signed {
+    let mh = w.genesis.entry_ref.entry_hash;
+    let Section::Manifest(mut next) = w.genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    next.members[1].devices[0].chain_segment = 2;
+    next.closed_chains = vec![crate::v2::log::manifest::Closed {
+        chain: at.entry_ref.chain,
+        position: at.entry_ref.position,
+        entry_hash: at.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next));
+    if by_p {
+        w.log.append(&w.p, 1, draft)
+    } else {
+        w.log.append(&w.o, 1, draft)
+    }
+}
+
+#[test]
+fn an_unknown_control_kind_stays_stopped_at_the_servers_head() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let unknown = w.log.append(
+        &w.o,
+        1,
+        Draft::control(0x83, mh, Section::UnknownControl(vec![])),
+    );
+    let after = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &unknown, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+}
+
+#[test]
+fn an_operation_resent_in_the_new_segment_applies_whatever_the_ids() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(0x777));
+    let cut = w.log.append(&w.m, 1, d);
+    let m2 = closing_m_by(&mut w, &first, true);
+    let mh2 = m2.entry_ref.entry_hash;
+    let mut d = Draft::ordinary(mh2, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(0x777));
+    let resent = w.log.append(&w.m, 2, d);
+    let next = w.log.append(&w.m, 2, Draft::ordinary(mh2, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &cut, &m2, &resent, &next] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(
+        v.outcome(&cut.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    assert_eq!(v.outcome(&resent.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&next.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn a_stopped_space_lets_nothing_new_act() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let second = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let lost = w
+        .log
+        .append(&w.r, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &second, &lost] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+    let _ = v.take_changes();
+    let m2 = closing_m(&mut w, &first);
+    give(&mut v, &w, &m2);
+    assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
+    assert!(v.take_changes().rolled_back.is_empty());
+    assert_eq!(v.pins().manifest.map(|(seq, _)| seq), Some(1));
+}
+
+#[test]
+fn an_unknown_control_kind_past_a_cut_is_after_the_cut() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let unknown = w.log.append(
+        &w.m,
+        1,
+        Draft::control(0x85, mh, Section::UnknownControl(vec![])),
+    );
+    let m2 = closing_m(&mut w, &first);
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &unknown, &m2] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(
+        v.outcome(&unknown.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn a_good_signature_is_not_lost_to_a_bad_copy() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    let none = Certs(vec![]);
+    v.ingest(&op.body, &op.signature, &none).unwrap();
+    v.ingest(&op.body, &[0u8; 8], &none).unwrap();
+    give(&mut v, &w, &w.genesis.clone());
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn an_entry_of_another_space_is_rejected() {
+    let mut w = world();
+    let mut other = LogBuilder::new(Uuid::from_u128(2), 1);
+    let mh = w.genesis.entry_ref.entry_hash;
+    let foreign = other.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &foreign);
+    assert!(matches!(
+        v.outcome(&foreign.entry_ref),
+        Some(EntryOutcome::Rejected(_))
+    ));
+    let _ = &mut w;
+}
+
+#[test]
+fn nothing_applies_after_a_generation_close_in_its_chain() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let close = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose),
+    );
+    let after = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &close, &after] {
+        give(&mut v, &w, s);
+    }
+    assert_ne!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn a_held_checkpoint_does_not_roll_back_what_follows_when_the_space_stops() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let section = crate::v2::log::checkpoint::CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier: vec![w.log.head(&ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        })],
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: 30,
+        state_sha256: [0x5A; 32],
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let op = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let lost = w
+        .log
+        .append(&w.r, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &point, &op, &lost] {
+        give(&mut v, &w, s);
+    }
+    let _ = v.take_changes();
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+    assert!(v.take_changes().rolled_back.is_empty());
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn a_gap_behind_a_stop_is_still_withheld() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let unknown = w.log.append(
+        &w.o,
+        1,
+        Draft::control(0x83, mh, Section::UnknownControl(vec![])),
+    );
+    let _missing = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let beyond = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &unknown, &beyond] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+}
+
+#[test]
+fn signatures_kept_for_an_entry_are_bounded() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    let none = Certs(vec![]);
+    for n in 0..100u8 {
+        v.ingest(&op.body, &[n; 8], &none).unwrap();
+    }
+    v.ingest(&op.body, &op.signature, &none).unwrap();
+    let i = v.by_body.get(&op.entry_ref.entry_hash).unwrap();
+    assert!(v.items[i].signatures.len() <= MAX_SIGNATURES);
+    give(&mut v, &w, &w.genesis.clone());
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}
+
+/// `m`'s next entry with a non-empty `ext`, signed by `m`, after `prev`.
+fn with_ext(w: &World, prev: &EntryRef, mh: [u8; 32], op: u128) -> Signed {
+    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(op));
+    let mut b = w.log.clone();
+    b.advance(prev);
+    let mut s = b.sign(&w.m, 1, d);
+    s.entry.ext.set(1, vec![1]);
+    s.body = s.entry.encode().unwrap();
+    s.signature = crate::v2::log::testkit::sign_body(&w.m.key, &s.body);
+    s.entry_ref = s.entry.entry_ref(entry::entry_hash(&s.body));
+    s
+}
+
+#[test]
+fn two_entries_with_ext_in_a_row_refuse_the_rest_of_the_chain() {
+    let w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let start = w.log.head(&ChainId {
+        device_id: w.m.device_id(),
+        chain_segment: 1,
+    });
+    let first = with_ext(&w, &start, mh, 0x901);
+    let second = with_ext(&w, &first.entry_ref, mh, 0x902);
+    let mut b = w.log.clone();
+    b.advance(&second.entry_ref);
+    let third = b.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &second, &third] {
+        give(&mut v, &w, s);
+    }
+    let refused = Some(EntryOutcome::Rejected(ErrorCode::EncodingNonCanonical));
+    assert_eq!(v.outcome(&second.entry_ref), refused);
+    assert_eq!(v.outcome(&third.entry_ref), refused);
+    // An author's refusal is final: another signature does not reopen it.
+    v.ingest(
+        &first.body,
+        &[7; crate::v2::sig::SIGNATURE_HYBRID_LEN],
+        &w.certs,
+    )
+    .unwrap();
+    assert_eq!(v.outcome(&first.entry_ref), refused);
+}
+
+#[test]
+fn signatures_pushed_out_leave_the_entry_waiting() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    let none = Certs(vec![]);
+    v.ingest(&op.body, &op.signature, &none).unwrap();
+    for n in 0..8u8 {
+        v.ingest(&op.body, &[n; crate::v2::sig::SIGNATURE_HYBRID_LEN], &none)
+            .unwrap();
+    }
+    give(&mut v, &w, &w.genesis.clone());
+    v.ingest(&w.genesis.body, &w.genesis.signature, &w.certs)
+        .unwrap();
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Waiting));
+    give(&mut v, &w, &op);
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}
