@@ -1,4 +1,5 @@
 use super::*;
+use crate::v2::error::ErrorCode;
 use crate::v2::log::entry::{ChainId, OrdinarySection};
 
 const STREAM: Uuid = Uuid::from_u128(0x50);
@@ -418,5 +419,49 @@ fn state_size_matches_encoding_in_any_order() {
         let total = size.add(switch[n - 1].0, &switch[n - 1].1);
         let encoded = compute_state(&pairs(&switch[..n])).encode().unwrap().len() as u64;
         assert_eq!(total, encoded);
+    }
+}
+
+#[test]
+fn add_within_refuses_past_the_limit_and_forgets_the_entry() {
+    let set = [
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, OTHER, 3, 0x30, &[]),
+        mk(0x02, STREAM, 4, 0x40, &[]),
+        mk(0x01, STREAM, 5, 0x50, &[(7, 2)]),
+    ];
+    // For every entry and every limit around the size it would give, the
+    // refused entry leaves the size as if it never came.
+    for skip in 0..set.len() {
+        let mut before = StateSize::default();
+        for (r, e) in &set[..skip] {
+            before.add(*r, e);
+        }
+        let mut alone = StateSize::default();
+        for (r, e) in &set[..skip] {
+            alone.add(*r, e);
+        }
+        let would = {
+            let mut probe = StateSize::default();
+            for (r, e) in &set[..=skip] {
+                probe.add(*r, e);
+            }
+            probe.total()
+        };
+        let (r, e) = &set[skip];
+        assert_eq!(
+            before.add_within(*r, e, would - 1),
+            Err(ErrorCode::SpaceStateFull)
+        );
+        assert_eq!(before.total(), alone.total());
+        for (r, e) in &set[skip + 1..] {
+            assert_eq!(before.add(*r, e), alone.add(*r, e), "after refusing {skip}");
+        }
+        let mut exact = StateSize::default();
+        for (r, e) in &set[..skip] {
+            exact.add(*r, e);
+        }
+        assert_eq!(exact.add_within(*r, e, would), Ok(would));
     }
 }

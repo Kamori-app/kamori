@@ -22,6 +22,10 @@ impl Keys {
         self.0.get(key).copied()
     }
 
+    pub(crate) fn remove(&mut self, key: &[u8]) -> Option<usize> {
+        self.0.remove(key)
+    }
+
     /// Removes the smallest key and gives its value.
     pub(crate) fn pop_first(&mut self) -> Option<usize> {
         self.0.pop_first().map(|(_, value)| value)
