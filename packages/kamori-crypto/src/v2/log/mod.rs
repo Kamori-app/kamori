@@ -3,3 +3,4 @@
 //! Nothing outside the vector runner uses it until the formats freeze.
 
 pub mod bounds;
+pub mod entry;
