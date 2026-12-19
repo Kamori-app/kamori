@@ -879,3 +879,30 @@ fn only_the_own_certificate_goes_back_to_the_queue() {
         Some(EntryOutcome::Rejected(_))
     ));
 }
+
+#[test]
+fn only_ancestors_of_a_pinned_head_pass_an_unknown_anchor() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let mut other = w.log.clone();
+    let _m1 = w.log.append(&w.m, 1, opd(mh, 0x6001, vec![]));
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0x6002, vec![]));
+    let _m3 = w.log.append(&w.m, 1, opd(mh, 0x6003, vec![]));
+    let m4 = w.log.append(&w.m, 1, opd(mh, 0x6004, vec![]));
+    let man = closing_m(&mut w, &m4);
+    // Not an ancestor of the pinned head, at a position below it.
+    let forged = other.append(&w.m, 1, opd(mh, 0x6999, vec![]));
+    let pins = Pins {
+        log_generation: 1,
+        generation_close: None,
+        chain_heads: vec![g.entry_ref, m2.entry_ref],
+        manifest: Some((1, mh)),
+        checkpoint: None,
+    };
+    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, Some(pins));
+    for s in [&g, &forged, &man] {
+        give(&mut v, &w, s);
+    }
+    assert_ne!(v.outcome(&forged.entry_ref), Some(EntryOutcome::Applied));
+}

@@ -98,21 +98,17 @@ struct Run<'a> {
     closing: &'a [usize],
     /// When the space is stopped: the only entries that may apply.
     allowed: Option<&'a Keys>,
-    /// The highest position of each chain the pins confirm: the earlier
-    /// session's and the last good state of this one.
-    confirmed: &'a [(ChainId, u64)],
+    /// The entries the pins confirm, by hash: the pinned heads (the earlier
+    /// session's and the last good state of this one) and their ancestors.
+    confirmed: &'a Keys,
 }
 
 impl Run<'_> {
     /// The rights of `entry` (rule 3 included). A closure whose anchor has
     /// not come yet holds back only what is past the confirmed head: what
     /// the pins confirm stays applied (2a, rule 3 and «withheld»).
-    fn rights(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
-        let confirmed = self
-            .confirmed
-            .iter()
-            .any(|(c, p)| *c == entry.chain && entry.position <= *p);
-        if confirmed {
+    fn rights(&self, entry: &LogEntry, hash: &[u8; 32]) -> Result<(), ErrorCode> {
+        if self.confirmed.get(hash).is_some() {
             let view = Confirmed {
                 run: self,
                 position: entry.position,
@@ -530,22 +526,31 @@ impl SpaceView {
         let _ = self.own_device;
     }
 
-    /// The highest pinned position of each chain: the earlier session's pins
-    /// and the last good state of this session.
-    fn confirmed(&self) -> Vec<(ChainId, u64)> {
-        let mut list: Vec<(ChainId, u64)> = Vec::new();
+    /// The entries the pins confirm: each pinned head (the earlier session's
+    /// pins and the last good state of this session) that is here, and its
+    /// ancestors by hash as far as they are here.
+    fn confirmed(&self, ix: &Index) -> Keys {
+        let mut set = Keys::default();
         for head in self
             .pins
             .iter()
             .chain(&self.last_good)
             .flat_map(|p| &p.chain_heads)
         {
-            match list.iter_mut().find(|(c, _)| *c == head.chain) {
-                Some((_, p)) => *p = (*p).max(head.position),
-                None => list.push((head.chain, head.position)),
+            let mut at = head.entry_hash;
+            while let Some(i) = ix.by_hash.get(&at) {
+                let item = &self.items[i];
+                if item.entry_ref.chain != head.chain
+                    || !matches!(item.status, Status::Verified)
+                    || set.get(&at).is_some()
+                {
+                    break;
+                }
+                set.insert(at.to_vec(), i);
+                at = item.entry.prev_entry_hash;
             }
         }
-        list
+        set
     }
 
     /// The entries by hash and by place, once per evaluation.
@@ -663,7 +668,7 @@ impl SpaceView {
 
     /// One run over the chains, given the closures already known.
     fn walk(&self, ix: &Index, closing: &[usize], allowed: Option<&Keys>) -> Pass {
-        let confirmed = self.confirmed();
+        let confirmed = self.confirmed(ix);
         let mut out = ix.out.clone();
         let mut integrity: Option<ErrorCode> = None;
         let chains = &ix.chains;
@@ -783,7 +788,7 @@ impl SpaceView {
                 let entry = &self.items[i].entry;
                 if *outcome == EntryOutcome::Applied
                     && entry.content_kind != entry::KIND_MANIFEST
-                    && let Err(code) = run.rights(entry)
+                    && let Err(code) = run.rights(entry, &self.items[i].entry_ref.entry_hash)
                 {
                     *outcome = match code {
                         ErrorCode::LogReferenceUnknown => EntryOutcome::Waiting,
@@ -1056,12 +1061,13 @@ impl SpaceView {
             return Decision::Reject(ErrorCode::LogOpIdConflict);
         }
         if let Section::Manifest(next) = &entry.section {
-            return self.decide_manifest(run, entry, next, is_genesis, seq);
+            let hash = &self.items[i].entry_ref.entry_hash;
+            return self.decide_manifest(run, entry, hash, next, is_genesis, seq);
         }
         // Only a set from the start of the generation, until 4Б.
         let replaces = matches!(&entry.section,
             Section::Checkpoint(c) if c.replaces_prefix != REPLACES_PREFIX_NONE);
-        let checked = match run.rights(entry) {
+        let checked = match run.rights(entry, &self.items[i].entry_ref.entry_hash) {
             Ok(()) if replaces => Err(ErrorCode::LogKindNotAccepted),
             other => other,
         };
@@ -1088,6 +1094,7 @@ impl SpaceView {
         &self,
         run: &Run<'_>,
         entry: &LogEntry,
+        hash: &[u8; 32],
         next: &ManifestSection,
         is_genesis: bool,
         seq: u64,
@@ -1130,7 +1137,7 @@ impl SpaceView {
             }
             match run.manifest(&entry.manifest_hash) {
                 Some(prev) => run
-                    .rights(entry)
+                    .rights(entry, hash)
                     .and_then(|()| transition::check_transition(prev, entry, next, &ctx))
                     .map(|()| seq),
                 None => return Decision::Wait,
