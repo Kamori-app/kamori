@@ -730,6 +730,28 @@ fn fork_closure_deeper_or_of_another_device_is_refused() {
 }
 
 #[test]
+fn fork_proof_is_signed_with_the_certificate_of_its_segment() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    // Entries of `r`'s chain under another device's certificate: the
+    // signatures may check, yet the segment's device did not sign them.
+    let (a, b, mut entries) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    for forked in entries.by_hash.values_mut() {
+        forked.device_certificate_hash = w.m.certificate_hash;
+    }
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![fork_closure(r, 2, [0x22; 32], 3, a, b)];
+    let mut c = Ctx::new();
+    c.entries = entries;
+    assert_eq!(
+        check(&w, &c, &p, &entry_by(&w.o, &p, &n)),
+        Err(ForkProofInvalid)
+    );
+}
+
+#[test]
 fn member_may_close_a_fork_of_its_own_device() {
     let w = world();
     let p = prev(&w);

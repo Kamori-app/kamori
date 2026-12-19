@@ -804,3 +804,68 @@ fn head_for_p08() {
     let op = w.write(Who::M);
     assert_eq!(w.space.head(&chain(&w.m)), Some(op.entry_ref));
 }
+
+#[test]
+fn a_replayed_checkpoint_closes_only_at_the_heads() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    w.write(Who::M);
+    // The checkpoint again, now behind a head, with a close after it.
+    let close = w.close_after(&point);
+    let answers = w.send_batch(&[&point, &close]);
+    assert_eq!(answers[1], Err(CheckpointMismatch));
+    let after = w.op(Who::M);
+    assert_eq!(w.send(&after), Ok(after.entry_ref));
+}
+
+#[test]
+fn state_size_follows_a_fork_closure_below_the_head() {
+    let mut w = world();
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x700));
+    let first = w.sign(Who::M, draft);
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x701));
+    let second = w.sign(Who::M, draft);
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    // Two branches of one stream.
+    assert_eq!(w.space.state.total(), 8 + 16 + 1 + 4 + 96 * 2 + 1);
+    // Another entry at position 2 of `m`, and a closure before it.
+    let rival = {
+        let mut log = w.log.clone();
+        log.advance(&first.entry_ref);
+        let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x702));
+        log.sign(&w.m, 1, draft)
+    };
+    let (hash_a, hash_b) = if second.entry_ref.entry_hash < rival.entry_ref.entry_hash {
+        (second.entry_ref.entry_hash, rival.entry_ref.entry_hash)
+    } else {
+        (rival.entry_ref.entry_hash, second.entry_ref.entry_hash)
+    };
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: 1,
+        entry_hash: first.entry_ref.entry_hash,
+        fork: Some(ForkProof {
+            fork_position: 2,
+            hash_a,
+            hash_b,
+        }),
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::O, draft);
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Ok(closing.entry_ref)]
+    );
+    // The entry past the closure is not in the next checkpoint's state.
+    assert_eq!(w.space.state.total(), 8 + 16 + 1 + 4 + 96 + 1);
+}

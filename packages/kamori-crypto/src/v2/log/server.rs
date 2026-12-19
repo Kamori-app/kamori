@@ -34,11 +34,9 @@ struct Accepted {
 }
 
 /// Where an entry stands in its request.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Pair {
     Single,
-    /// The checkpoint before a `generation-close` in the same request.
-    FinalCheckpoint,
     /// The `generation-close` after the checkpoint with this hash.
     Close([u8; 32]),
 }
@@ -190,7 +188,7 @@ impl ServerSpace {
                         evidence,
                         certificates,
                         ciphertexts,
-                        Pair::FinalCheckpoint,
+                        Pair::Single,
                     )
                     .and_then(|point| {
                         let (body, signature) = batch[i + 1];
@@ -385,14 +383,16 @@ impl ServerSpace {
                     set: &c.set,
                 });
                 set = Some(rights::check_checkpoint(&entry, section, prev, self, self)?);
-                if pair == Pair::FinalCheckpoint {
-                    self.check_final_frontier(section)?;
-                }
             }
             Section::GenerationClose => match pair {
-                // Right after its checkpoint, in the same chain.
+                // Right after its checkpoint, in the same chain. The frontier
+                // is checked here, not with the checkpoint: a checkpoint
+                // accepted earlier comes back as a replay.
                 Pair::Close(point)
-                    if entry.checkpoint_ref == Some(point) && entry.prev_entry_hash == point => {}
+                    if entry.checkpoint_ref == Some(point) && entry.prev_entry_hash == point =>
+                {
+                    self.check_final_frontier(&entry.chain, &point)?;
+                }
                 _ => return Err(ErrorCode::CheckpointMismatch),
             },
             Section::UnknownControl(_) => return Err(ErrorCode::LogControlKindUnknown),
@@ -521,10 +521,20 @@ impl ServerSpace {
         positions
     }
 
-    /// A checkpoint that a `generation-close` follows names every chain at
-    /// the server's head.
-    fn check_final_frontier(&self, section: &CheckpointSection) -> Result<(), ErrorCode> {
-        for named in &section.frontier {
+    /// The checkpoint `point` that a `generation-close` in `own` follows
+    /// names every other chain at the server's head; its own chain it names
+    /// right before itself (`check_frontier`). A chain the frontier does not
+    /// name holds only entries past a closure that a covering checkpoint
+    /// removed: none of them counts.
+    fn check_final_frontier(&self, own: &ChainId, point: &[u8; 32]) -> Result<(), ErrorCode> {
+        let i = self
+            .checkpoint_index
+            .get(point)
+            .ok_or(ErrorCode::CheckpointMismatch)?;
+        for named in &self.checkpoints[i].section.frontier {
+            if named.chain == *own {
+                continue;
+            }
             let at_head = match self.head(&named.chain) {
                 Some(head) => head == *named,
                 None => named.position == 0,
@@ -564,9 +574,18 @@ impl ServerSpace {
         }
         match &entry.section {
             Section::Manifest(m) => {
+                let new_fork = m.closed_chains.iter().any(|closed| {
+                    closed.fork.is_some()
+                        && self
+                            .current()
+                            .is_none_or(|(_, prev)| prev.closure(&closed.chain) != Some(closed))
+                });
                 self.manifest_index
                     .insert(entry_ref.entry_hash.to_vec(), self.manifests.len());
                 self.manifests.push((entry_ref.entry_hash, m.clone()));
+                if new_fork {
+                    self.rebuild_state();
+                }
             }
             Section::Checkpoint(c) => {
                 self.checkpoint_index
@@ -581,6 +600,23 @@ impl ServerSpace {
             _ => {}
         }
         self.entries.push((entry_ref, entry));
+    }
+
+    /// The state size again from the admissible ordinary entries: a fork
+    /// closure below the head takes entries out of the next checkpoint's
+    /// state, and taking one out can make the state longer (its parents
+    /// become branches), so the size is counted again, not lowered. Fork
+    /// closures are few: one per forked segment.
+    fn rebuild_state(&mut self) {
+        let mut state = StateSize::default();
+        for (entry_ref, entry) in &self.entries {
+            if matches!(entry.section, Section::Ordinary(_))
+                && rights::check_entry_rights(entry, self, self).is_ok()
+            {
+                state.add(*entry_ref, entry);
+            }
+        }
+        self.state = state;
     }
 
     fn mark(&self) -> Mark {
