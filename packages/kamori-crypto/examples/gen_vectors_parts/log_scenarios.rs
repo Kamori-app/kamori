@@ -1780,9 +1780,27 @@ fn generation_close() -> Vec<Value> {
     s.entry(&m1, APPLIED, ACCEPTED);
     s.entry_in(&point, APPLIED, ACCEPTED, 1);
     s.entry_in(&close, APPLIED, ACCEPTED, 1);
+    s.states.insert("1".into(), state_hash(&point));
+    let _ = late;
+    s.cases("ok")
+}
+
+fn entry_past_generation_close_served() -> Vec<Value> {
+    let (w, genesis, m1, point, close, late) = closed_generation();
+    let mut s = Scenario::new(
+        "entry_past_generation_close_served",
+        "an entry past the final checkpoint's frontier, which the server refused, served anyway: the rules would admit it, and an honest server holds nothing past the frontier, an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry_in(&point, APPLIED, ACCEPTED, 1);
+    s.entry_in(&close, APPLIED, ACCEPTED, 1);
     s.entry(&late, AFTER_CUT, "log_after_cut");
     s.states.insert("1".into(), state_hash(&point));
-    s.cases("ok")
+    s.pins_from = Some(vec![genesis, m1, point, close]);
+    s.cases("integrity_error:checkpoint_mismatch")
 }
 
 fn next_generation_genesis() -> Vec<Value> {
@@ -1911,6 +1929,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(checkpoint_not_closed());
     cases.extend(space_state_full());
     cases.extend(generation_close());
+    cases.extend(entry_past_generation_close_served());
     cases.extend(next_generation_genesis());
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());

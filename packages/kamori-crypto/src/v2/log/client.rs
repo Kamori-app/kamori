@@ -946,10 +946,12 @@ impl SpaceView {
                     if matches!(out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
                         && matches!(item.status, Status::Verified)
                     {
-                        // The pins confirm it, or the server took it from the
-                        // own device: the final frontier is below what the
-                        // server holds.
-                        let held = pinned.get(&item.entry_ref.entry_hash).is_some()
+                        // The rules admit it, the pins confirm it, or the server
+                        // took it from the own device: an honest server holds
+                        // nothing past the final frontier, so the frontier is
+                        // below what it served.
+                        let held = out[i] == EntryOutcome::Applied
+                            || pinned.get(&item.entry_ref.entry_hash).is_some()
                             || self.own_device == Some(item.entry.chain.device_id);
                         if held && self.profile == Profile::Cloud {
                             integrity.get_or_insert(ErrorCode::CheckpointMismatch);
