@@ -41,8 +41,10 @@ pub struct ChainId {
 }
 
 impl ChainId {
+    /// Writes the fields as they are; a nil device or segment 0 is refused by
+    /// [`ChainId::read`] and by [`LogEntry::encode`], never by a panic.
     fn write(&self, w: &mut Writer) {
-        w.uuid(&self.device_id).counter64(self.chain_segment);
+        w.fixed(self.device_id.as_bytes()).u64(self.chain_segment);
     }
 
     fn read(r: &mut Reader<'_>) -> Result<ChainId, ErrorCode> {
@@ -64,6 +66,8 @@ pub struct EntryRef {
 }
 
 impl EntryRef {
+    /// The 64 bytes of this reference, whatever its fields: [`EntryRef::parse`]
+    /// refuses a nil device or segment 0.
     pub fn encode(&self) -> [u8; ENTRY_REF_LEN] {
         let mut w = Writer::new();
         self.write(&mut w);
@@ -213,20 +217,31 @@ impl LogEntry {
             return Err(ErrorCode::EncodingLengthExceeded);
         }
         check_seen_heads(&self.chain, &self.seen_heads)?;
-        let mut keys: Vec<_> = self.seen_heads.iter().map(|head| head.chain).collect();
-        keys.sort();
-        if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        // Lists are kept in wire order, ascending and without a repeated key,
+        // so that `parse(encode(e)) == e` holds for every `e` that encodes.
+        if self
+            .seen_heads
+            .windows(2)
+            .any(|pair| pair[0].chain >= pair[1].chain)
+        {
             return Err(ErrorCode::EncodingNonCanonical);
+        }
+        match &self.section {
+            // The rest of an unknown control kind already holds its `ext`.
+            Section::UnknownControl(_) if self.ext != Tlv::default() => {
+                return Err(ErrorCode::EncodingNonCanonical);
+            }
+            Section::UnknownControl(_) => {}
+            _ => check_ext(&self.ext)?,
         }
         if let Section::Ordinary(section) = &self.section {
             if section.parents.len() > PARENTS_MAX {
                 return Err(ErrorCode::EncodingLengthExceeded);
             }
-            let mut parents = section.parents.clone();
-            parents.sort();
             if section.stream_id.is_nil()
-                || parents.windows(2).any(|pair| pair[0] == pair[1])
-                || parents
+                || section.parents.windows(2).any(|pair| pair[0] >= pair[1])
+                || section
+                    .parents
                     .iter()
                     .any(|parent| parent.device_id.is_nil() || parent.op_id.is_nil())
             {
@@ -277,7 +292,9 @@ impl LogEntry {
             KIND_GENERATION_CLOSE => (Section::GenerationClose, r.ext(&[])?),
             _ => {
                 // An unknown control kind: its section format is not known, so
-                // the rest is kept whole and the entry is only stored.
+                // the rest is kept whole and not checked at all (an empty rest
+                // without even an `ext` passes); the entry is only stored and
+                // stops the space (2a «Неизвестный управляющий вид»).
                 let rest = r.fixed(r.remaining())?.to_vec();
                 (Section::UnknownControl(rest), Tlv::default())
             }
@@ -304,12 +321,26 @@ impl LogEntry {
     }
 }
 
-/// `seen_heads`: no position 0 and not the entry's own chain.
+/// An `ext` the parser would take: at most 16 384 bytes, no critical tag.
+pub(crate) fn check_ext(ext: &Tlv) -> Result<(), ErrorCode> {
+    if ext.encode().len() > codec::EXT_MAX_LEN {
+        return Err(ErrorCode::EncodingLengthExceeded);
+    }
+    if ext.tags().any(|tag| tag >= 0x8000) {
+        return Err(ErrorCode::TlvUnknownCritical);
+    }
+    Ok(())
+}
+
+/// `seen_heads`: no position 0, not the entry's own chain, no nil device or
+/// segment 0.
 fn check_seen_heads(own: &ChainId, heads: &[EntryRef]) -> Result<(), ErrorCode> {
-    if heads
-        .iter()
-        .any(|head| head.position == 0 || head.chain == *own)
-    {
+    if heads.iter().any(|head| {
+        head.position == 0
+            || head.chain == *own
+            || head.chain.device_id.is_nil()
+            || head.chain.chain_segment == 0
+    }) {
         return Err(ErrorCode::EncodingNonCanonical);
     }
     Ok(())
@@ -327,7 +358,7 @@ pub fn entry_hash(body: &[u8]) -> [u8; 32] {
 /// `H(HASH_CHAIN_GENESIS, space_id ‖ u32(log_generation) ‖ device_id ‖ u64(chain_segment))`.
 pub fn chain_genesis(space_id: &Uuid, log_generation: u32, chain: &ChainId) -> [u8; 32] {
     let mut w = Writer::new();
-    w.uuid(space_id).counter(log_generation);
+    w.fixed(space_id.as_bytes()).u32(log_generation);
     chain.write(&mut w);
     kdf::h(labels::HASH_CHAIN_GENESIS, &w.finish())
 }
@@ -357,11 +388,11 @@ pub fn entry_aad(entry: &LogEntry) -> Option<Vec<u8>> {
         .u8(u8::try_from(label.len()).expect("labels are short"))
         .fixed(label)
         .u8(entry.content_kind)
-        .uuid(&entry.space_id)
-        .counter(entry.log_generation)
-        .uuid(&entry.chain.device_id)
-        .uuid(&entry.op_id)
-        .uuid(&section.stream_id)
+        .fixed(entry.space_id.as_bytes())
+        .u32(entry.log_generation)
+        .fixed(entry.chain.device_id.as_bytes())
+        .fixed(entry.op_id.as_bytes())
+        .fixed(section.stream_id.as_bytes())
         .u32(entry.key_epoch);
     Some(w.finish())
 }
@@ -390,6 +421,9 @@ pub struct OperationPlaintext {
 
 impl OperationPlaintext {
     pub fn encode(&self) -> Result<Vec<u8>, ErrorCode> {
+        if self.schema_id.len() > SCHEMA_ID_MAX {
+            return Err(ErrorCode::EncodingLengthExceeded);
+        }
         if !is_schema_id_form(self.schema_id.as_bytes()) {
             return Err(ErrorCode::EncodingNonCanonical);
         }
@@ -450,7 +484,9 @@ fn is_schema_id_form(bytes: &[u8]) -> bool {
 /// `H(HASH_DERIVED_RECORD_ID, space_id ‖ u16(len) ‖ schema_id ‖ u32(len) ‖ inputs)`.
 pub fn derived_stream_id(space_id: &Uuid, schema_id: &str, inputs: &[u8]) -> Uuid {
     let mut w = Writer::new();
-    w.uuid(space_id)
+    // The caller checks `schema_id` (`is_schema_id`); a longer one than u16
+    // is a programming error.
+    w.fixed(space_id.as_bytes())
         .bytes16(schema_id.as_bytes())
         .bytes32(inputs);
     let hash = kdf::h(labels::HASH_DERIVED_RECORD_ID, &w.finish());
@@ -589,10 +625,7 @@ mod tests {
     #[test]
     fn rejects_zero_counters() {
         let e = entry(false, 0, 0);
-        for at in [AT_GENERATION, AT_SEGMENT + 4, AT_POSITION + 4] {
-            // Zero the whole counter: generation is u32, segment and position u64.
-            let width = if at == AT_GENERATION { 4 } else { 8 };
-            let at = if at == AT_GENERATION { at } else { at - 4 };
+        for (at, width) in [(AT_GENERATION, 4), (AT_SEGMENT, 8), (AT_POSITION, 8)] {
             assert_eq!(
                 LogEntry::parse(&patched(&e, at, &vec![0; width])),
                 Err(ErrorCode::EncodingNonCanonical),
@@ -711,6 +744,96 @@ mod tests {
     }
 
     #[test]
+    fn encode_refuses_what_parse_refuses() {
+        // A seen head with a nil device or segment 0: no panic, the parser's code.
+        for bad in [
+            EntryRef {
+                chain: ChainId {
+                    device_id: Uuid::nil(),
+                    chain_segment: 1,
+                },
+                ..head(0x10, 1, 1)
+            },
+            head(0x10, 0, 1),
+        ] {
+            let mut e = entry(false, 0, 0);
+            e.seen_heads = vec![bad];
+            assert_eq!(e.encode(), Err(ErrorCode::EncodingNonCanonical));
+            let mut body = entry(false, 1, 0).encode().unwrap();
+            let at = AT_SEEN_HEADS_NONE + 4;
+            body[at..at + 64].copy_from_slice(&bad.encode());
+            assert_eq!(LogEntry::parse(&body), Err(ErrorCode::EncodingNonCanonical));
+        }
+        // Lists out of order are refused, not sorted behind the caller's back.
+        let mut e = entry(false, 2, 2);
+        e.seen_heads.reverse();
+        assert_eq!(e.encode(), Err(ErrorCode::EncodingNonCanonical));
+        let mut e = entry(false, 0, 2);
+        let Section::Ordinary(section) = &mut e.section else {
+            unreachable!()
+        };
+        section.parents.reverse();
+        assert_eq!(e.encode(), Err(ErrorCode::EncodingNonCanonical));
+        // An `ext` the parser would refuse.
+        let mut e = entry(false, 0, 0);
+        e.ext.set(0x8001, vec![1]);
+        assert_eq!(e.encode(), Err(ErrorCode::TlvUnknownCritical));
+        let mut e = entry(false, 0, 0);
+        e.ext.set(1, vec![0; codec::EXT_MAX_LEN]);
+        assert_eq!(e.encode(), Err(ErrorCode::EncodingLengthExceeded));
+        // An unknown control kind keeps its `ext` inside the rest.
+        let mut e = LogEntry {
+            content_kind: 0x85,
+            section: Section::UnknownControl(vec![0, 0, 0, 0]),
+            ..generation_close()
+        };
+        e.ext.set(1, vec![1]);
+        assert_eq!(e.encode(), Err(ErrorCode::EncodingNonCanonical));
+    }
+
+    #[test]
+    fn rejects_bad_header_bytes() {
+        let e = entry(true, 0, 1);
+        // Nil space_id (at 1) and op_id (at 117).
+        assert_eq!(
+            LogEntry::parse(&patched(&e, 1, &[0; 16])),
+            Err(ErrorCode::EncodingNonCanonical)
+        );
+        assert_eq!(
+            LogEntry::parse(&patched(&e, 117, &[0; 16])),
+            Err(ErrorCode::EncodingNonCanonical)
+        );
+        // The checkpoint_ref flag is 0x00 or 0x01.
+        assert_eq!(
+            LogEntry::parse(&patched(&e, 169, &[0x02])),
+            Err(ErrorCode::EncodingNonCanonical)
+        );
+        // Nil stream_id and nil parent, after 33 bytes of checkpoint_ref and
+        // the empty seen_heads.
+        let stream_at = 169 + 33 + 4;
+        assert_eq!(
+            LogEntry::parse(&patched(&e, stream_at, &[0; 16])),
+            Err(ErrorCode::EncodingNonCanonical)
+        );
+        assert_eq!(
+            LogEntry::parse(&patched(&e, stream_at + 16 + 4, &[0; 32])),
+            Err(ErrorCode::EncodingNonCanonical)
+        );
+        // A non-critical ext entry is kept; a critical one refuses the entry.
+        let mut with_ext = entry(false, 0, 0);
+        with_ext.ext.set(7, vec![9]);
+        let body = with_ext.encode().unwrap();
+        assert_eq!(LogEntry::parse(&body), Ok(with_ext));
+        let mut critical = body.clone();
+        let tag_at = body.len() - 7;
+        critical[tag_at..tag_at + 2].copy_from_slice(&0x8007u16.to_be_bytes());
+        assert_eq!(
+            LogEntry::parse(&critical),
+            Err(ErrorCode::TlvUnknownCritical)
+        );
+    }
+
+    #[test]
     fn rejects_trailing_byte_and_cuts() {
         let body = entry(true, 1, 1).encode().unwrap();
         let mut longer = body.clone();
@@ -819,8 +942,11 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
-        let long = format!("pim/{}", "a".repeat(SCHEMA_ID_MAX - 4 + 1));
-        assert!(!is_schema_id(long.as_bytes(), "pim"));
+        // 33 + 1 + 31 = 65 bytes: the module part is too long first, so the
+        // 64-byte limit cannot be reached alone; both refuse.
+        let long = format!("{}/{}", "m".repeat(33), "r".repeat(31));
+        assert_eq!(long.len(), 65);
+        assert!(!is_schema_id(long.as_bytes(), &"m".repeat(33)));
         let longest = format!("{}/{}", "m".repeat(32), "r".repeat(31));
         assert_eq!(longest.len(), 64);
         assert!(is_schema_id(longest.as_bytes(), &"m".repeat(32)));
