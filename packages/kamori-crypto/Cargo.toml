@@ -49,12 +49,15 @@ ml-kem = { version = "=0.3.8", default-features = false, features = ["hazmat"] }
 [features]
 # Opens the fixed-randomness inputs (ML-DSA with a given `rnd`, HPKE with a given
 # generator) for the vector generator and `cargo test`; never in a shipped build.
-vectors = ["vectors-account"]
+vectors = ["vectors-account", "log-server"]
 # The vector files of the account code: password-policy, invite-secret,
 # kit-invite and master-key-wrap. The mobile core and the tests run them; the
 # web engine module leaves them out, since it ships none of that code, and
 # answers `vector_file_not_in_module` for them.
 vectors-account = []
+# The server's checks of the v2 log (`v2::log::server`, document 2a): the server
+# and the tests use them; the web engine module and the mobile core leave them out.
+log-server = []
 
 [[example]]
 name = "gen_vectors"

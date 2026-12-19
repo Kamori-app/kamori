@@ -59,6 +59,12 @@ impl Writer {
         self.u32(value)
     }
 
+    /// A 64-bit counter that starts at 1; 0 is a programming error.
+    pub fn counter64(&mut self, value: u64) -> &mut Writer {
+        assert_ne!(value, 0, "counters start at 1");
+        self.u64(value)
+    }
+
     /// A UUID; the nil UUID is a programming error.
     pub fn uuid(&mut self, value: &Uuid) -> &mut Writer {
         assert!(!value.is_nil(), "the nil UUID is not encodable");
@@ -213,6 +219,14 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A 64-bit counter that starts at 1: 0 is `encoding_non_canonical`.
+    pub fn counter64(&mut self) -> Result<u64, ErrorCode> {
+        match self.u64()? {
+            0 => Err(ErrorCode::EncodingNonCanonical),
+            value => Ok(value),
+        }
+    }
+
     /// A UUID; the nil UUID is `encoding_non_canonical`.
     pub fn uuid(&mut self) -> Result<Uuid, ErrorCode> {
         let uuid = Uuid::from_bytes(self.array()?);
@@ -355,6 +369,21 @@ pub fn check_canonical(received: &[u8], reencoded: &[u8]) -> Result<(), ErrorCod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter64_starts_at_one() {
+        let bytes = Writer::new().counter64(7).finish();
+        assert_eq!(bytes, 7u64.to_be_bytes());
+        assert_eq!(Reader::new(&bytes).counter64(), Ok(7));
+        assert_eq!(
+            Reader::new(&0u64.to_be_bytes()).counter64(),
+            Err(ErrorCode::EncodingNonCanonical)
+        );
+        assert_eq!(
+            Reader::new(&[0; 7]).counter64(),
+            Err(ErrorCode::EncodingTruncated)
+        );
+    }
 
     /// A structure with one field of every kind, used by the tests and by the
     /// cut-at-every-byte loop.
