@@ -392,7 +392,7 @@ impl SpaceView {
                 }
             }
         }
-        for item in &mut self.items {
+        for item in self.items.iter_mut().chain(self.evidence.iter_mut()) {
             if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
                 continue;
             }
@@ -491,6 +491,7 @@ impl SpaceView {
             chains: Vec::new(),
             chain_index: Keys::default(),
             integrity: None,
+            forks: Vec::new(),
         };
         for (i, item) in self.items.iter().enumerate() {
             let r = &item.entry_ref;
@@ -520,9 +521,13 @@ impl SpaceView {
                 }
                 Status::Verified => {
                     ix.by_hash.insert(r.entry_hash.to_vec(), i);
-                    // Two entries at one place: a fork.
-                    if ix.places.insert(place, i).is_some() {
-                        ix.integrity.get_or_insert(ErrorCode::LogFork);
+                    // Two entries at one place: a fork, unless a closure
+                    // below it ends up cutting both. The first given keeps
+                    // the place.
+                    if ix.places.get(&place).is_some() {
+                        ix.forks.push(i);
+                    } else {
+                        ix.places.insert(place, i);
                     }
                 }
             }
@@ -684,6 +689,42 @@ impl SpaceView {
             }
         }
 
+        // A fork is gone when a closure below it cuts both entries; the one
+        // that did not hold the place is cut as well. Otherwise: a fork.
+        for &i in &ix.forks {
+            if self
+                .cut_of(&manifests, closing, &self.items[i].entry_ref)
+                .is_some()
+            {
+                out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+            } else {
+                integrity.get_or_insert(ErrorCode::LogFork);
+            }
+        }
+
+        // The own device's entries cut by a closure (2a «Закрытие»): a fork
+        // closure, or any closure in the own store, sends them back to its
+        // queue; in the cloud a plain closure below an entry the server took
+        // broke `cut_stale`.
+        if let Some(own) = self.own_device {
+            for (i, item) in self.items.iter().enumerate() {
+                if item.entry.chain.device_id != own
+                    || out[i] != EntryOutcome::Rejected(ErrorCode::LogAfterCut)
+                {
+                    continue;
+                }
+                match self.cut_of(&manifests, closing, &item.entry_ref) {
+                    Some(closed) if closed.fork.is_some() || self.profile == Profile::OwnStore => {
+                        out[i] = EntryOutcome::ReturnedToQueue;
+                    }
+                    Some(_) => {
+                        integrity.get_or_insert(ErrorCode::CutStale);
+                    }
+                    None => {}
+                }
+            }
+        }
+
         // Entries a stop holds back wait for an update, not for the server:
         // the chain from the stop on, as long as it has no gap.
         let mut held = vec![false; out.len()];
@@ -732,14 +773,17 @@ impl SpaceView {
                 .map(|&i| (self.items[i].entry_ref, &self.items[i].entry))
                 .collect();
             let order = order_stream(&entries);
-            for blocked in &order.blocked {
+            let missing = self.waits_for_parents(ix, &order.blocked);
+            for (blocked, waits) in order.blocked.iter().zip(missing) {
                 if let Some(i) = ix.by_hash.get(&blocked.entry_hash) {
-                    // A missing parent waits; in the cloud, past the server's
-                    // head, the entry is blocked until the parent comes.
-                    out[i] = if self.reached_head && self.profile == Profile::Cloud {
-                        EntryOutcome::BlockedCausalHistory
-                    } else {
+                    // A parent not given yet: the entry waits; in the cloud,
+                    // past the server's head, it is blocked until the parent
+                    // comes. A parent given but not in the order (refused,
+                    // of another stream, a cycle): blocked.
+                    out[i] = if waits && !(self.reached_head && self.profile == Profile::Cloud) {
                         EntryOutcome::Waiting
+                    } else {
+                        EntryOutcome::BlockedCausalHistory
                     };
                 }
             }
@@ -749,8 +793,19 @@ impl SpaceView {
             ));
         }
 
-        // References to entries that are not here.
-        let mut dangling = false;
+        // References to entries that are not here: the anchors of the
+        // accepted closures, and the `seen_heads` of applied entries.
+        let mut dangling = manifests
+            .iter()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.position > 0)
+            .any(|c| {
+                !ix.by_hash.get(&c.entry_hash).is_some_and(|j| {
+                    let r = &self.items[j].entry_ref;
+                    r.chain == c.chain && r.position == c.position
+                })
+            });
         for (i, item) in self.items.iter().enumerate() {
             if out[i] != EntryOutcome::Applied {
                 continue;
@@ -890,6 +945,8 @@ impl SpaceView {
             },
             Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
             Err(ErrorCode::LogControlKindUnknown) => Decision::Stop,
+            // Another entry at a closure's place: a fork.
+            Err(ErrorCode::LogFork) => Decision::Integrity(ErrorCode::LogFork),
             Err(code) => Decision::Reject(code),
         }
     }
@@ -902,14 +959,18 @@ impl SpaceView {
         is_genesis: bool,
         seq: u64,
     ) -> Decision {
-        let history = Vec::new();
-        let seen = Vec::new();
+        let history = self.history_positions(run);
+        let seen = self.signer_seen(run, entry);
+        let proofs = Proofs {
+            run,
+            evidence: &self.evidence,
+        };
         let ctx = TransitionContext {
             profile: self.profile,
             space_id: self.space_id,
             log_generation: self.log_generation,
             certificates: &self.certificates,
-            entries: run,
+            entries: &proofs,
             accepted_frontiers: &[],
             history_positions: &history,
             signer_seen: &seen,
@@ -942,8 +1003,10 @@ impl SpaceView {
             }
         };
         match checked {
+            // Monotonicity counts the manifest an entry names (2a «Модель
+            // журнала»): a manifest names the one before it.
             Ok(_) => Decision::Apply {
-                seq: next.manifest_seq.max(seq),
+                seq,
                 manifest: true,
             },
             Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
@@ -954,16 +1017,159 @@ impl SpaceView {
         }
     }
 
+    /// For each blocked entry, whether it only waits: some parent of it, or
+    /// of a blocked ancestor, was never given, and nothing else blocks it.
+    fn waits_for_parents(&self, ix: &Index, blocked: &[EntryRef]) -> Vec<bool> {
+        let mut given = Keys::default();
+        for (i, item) in self.items.iter().enumerate() {
+            if matches!(item.status, Status::Verified) {
+                given.insert(
+                    op_key(&OpRef {
+                        device_id: item.entry.chain.device_id,
+                        op_id: item.entry.op_id,
+                    }),
+                    i,
+                );
+            }
+        }
+        let mut index = Keys::default();
+        let parents: Vec<&[OpRef]> = blocked
+            .iter()
+            .enumerate()
+            .map(|(k, r)| {
+                let i = ix.by_hash.get(&r.entry_hash);
+                if let Some(i) = i {
+                    let e = &self.items[i].entry;
+                    index.insert(
+                        op_key(&OpRef {
+                            device_id: e.chain.device_id,
+                            op_id: e.op_id,
+                        }),
+                        k,
+                    );
+                }
+                match i.map(|i| &self.items[i].entry.section) {
+                    Some(Section::Ordinary(o)) => o.parents.as_slice(),
+                    _ => &[],
+                }
+            })
+            .collect();
+        // Hard: a parent given but not blocked and not placed, or a hard
+        // blocked parent. Soft: a parent never given, or a soft one.
+        let mut hard = vec![false; blocked.len()];
+        let mut soft = vec![false; blocked.len()];
+        for (k, list) in parents.iter().enumerate() {
+            for p in *list {
+                let key = op_key(p);
+                if index.get(&key).is_some() {
+                    continue;
+                }
+                if given.get(&key).is_some() {
+                    hard[k] = true;
+                } else {
+                    soft[k] = true;
+                }
+            }
+        }
+        let mut moved = true;
+        while moved {
+            moved = false;
+            for (k, list) in parents.iter().enumerate() {
+                for p in *list {
+                    if let Some(j) = index.get(&op_key(p)) {
+                        if hard[j] && !hard[k] {
+                            hard[k] = true;
+                            moved = true;
+                        }
+                        if soft[j] && !soft[k] {
+                            soft[k] = true;
+                            moved = true;
+                        }
+                    }
+                }
+            }
+        }
+        // A cycle with nothing missing never places.
+        (0..blocked.len()).map(|k| soft[k] && !hard[k]).collect()
+    }
+
+    /// The closure of an accepted manifest that `r` lies past, if any.
+    fn cut_of<'s>(
+        &'s self,
+        manifests: &[usize],
+        closing: &[usize],
+        r: &EntryRef,
+    ) -> Option<&'s Closed> {
+        closing
+            .iter()
+            .chain(manifests.iter())
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .flat_map(|m| &m.closed_chains)
+            .find(|c| c.chain == r.chain && c.position < r.position)
+    }
+
+    /// Invariant 5, second condition: the highest position of each chain
+    /// the linear history of manifests names (their own places and their
+    /// closures; checkpoints come with task 9).
+    fn history_positions(&self, run: &Run<'_>) -> Vec<(ChainId, u64)> {
+        let mut list: Vec<(ChainId, u64)> = Vec::new();
+        let mut note =
+            |chain: ChainId, position: u64| match list.iter_mut().find(|(c, _)| *c == chain) {
+                Some((_, p)) => *p = (*p).max(position),
+                None => list.push((chain, position)),
+            };
+        for &i in run.manifests {
+            let item = &self.items[i];
+            note(item.entry_ref.chain, item.entry_ref.position);
+            if let Some(m) = manifest_section(&item.entry) {
+                for closed in &m.closed_chains {
+                    note(closed.chain, closed.position);
+                }
+            }
+        }
+        list
+    }
+
+    /// Invariant 5, third condition: the highest position of each chain the
+    /// signer's chain named before `entry` (its `seen_heads`).
+    fn signer_seen(&self, run: &Run<'_>, entry: &LogEntry) -> Vec<(ChainId, u64)> {
+        let mut list: Vec<(ChainId, u64)> = Vec::new();
+        for position in 1..entry.position {
+            let Some(i) = run.places.get(&place_key(&entry.chain, position)) else {
+                break;
+            };
+            for seen in &self.items[i].entry.seen_heads {
+                match list.iter_mut().find(|(c, _)| *c == seen.chain) {
+                    Some((_, p)) => *p = (*p).max(seen.position),
+                    None => list.push((seen.chain, seen.position)),
+                }
+            }
+        }
+        list
+    }
+
     fn record_changes(&mut self, out: &[EntryOutcome], orders: &[(Uuid, Vec<[u8; 32]>)]) {
         for (i, before) in self.outcomes.iter().enumerate() {
             let now = out[i];
             let entry_ref = self.items[i].entry_ref;
             // Whatever leaves the applied: the engine undoes it.
-            if *before == EntryOutcome::Applied && now != EntryOutcome::Applied {
+            if *before == EntryOutcome::Applied
+                && now != EntryOutcome::Applied
+                && now != EntryOutcome::BlockedCausalHistory
+            {
                 self.changes.rolled_back.push(entry_ref);
             }
             if now == EntryOutcome::BlockedCausalHistory && *before != now {
                 self.changes.blocked.push(entry_ref);
+            }
+        }
+        // A stream the rollback emptied is ordered again too.
+        for (stream_id, before) in &self.orders {
+            if !before.is_empty()
+                && !orders.iter().any(|(id, _)| id == stream_id)
+                && !self.changes.reordered_streams.contains(stream_id)
+            {
+                self.changes.reordered_streams.push(*stream_id);
             }
         }
         for (stream_id, order) in orders {
@@ -988,6 +1194,27 @@ impl SpaceView {
     }
 }
 
+/// The entries of the log and, for a fork proof only, those given beside a
+/// manifest.
+struct Proofs<'a> {
+    run: &'a Run<'a>,
+    evidence: &'a [Item],
+}
+
+impl EntryLookup for Proofs<'_> {
+    fn at(&self, chain: &ChainId, position: u64) -> Option<&LogEntry> {
+        self.run.at(chain, position)
+    }
+    fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry> {
+        self.run.by_hash(hash).or_else(|| {
+            self.evidence
+                .iter()
+                .find(|e| matches!(e.status, Status::Verified) && e.entry_ref.entry_hash == *hash)
+                .map(|e| &e.entry)
+        })
+    }
+}
+
 /// The entries by hash and by place, for every run of one evaluation.
 struct Index {
     /// Before any rule: refused by verification, else waiting.
@@ -999,6 +1226,8 @@ struct Index {
     chains: Vec<ChainId>,
     chain_index: Keys,
     integrity: Option<ErrorCode>,
+    /// Verified entries at a place another one holds.
+    forks: Vec<usize>,
 }
 
 /// What one run of the rules gave.
