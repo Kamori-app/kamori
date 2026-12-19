@@ -642,3 +642,240 @@ fn a_fork_whose_first_entry_waits_is_still_closed() {
         );
     }
 }
+
+use crate::v2::log::manifest::{Closed, ForkProof};
+
+fn next_manifest(w: &World, prev: &Signed, edit: impl FnOnce(&mut ManifestSection)) -> Draft {
+    let Section::Manifest(before) = &prev.entry.section else {
+        unreachable!()
+    };
+    let mut next = before.clone();
+    next.manifest_seq = before.manifest_seq + 1;
+    next.prev_manifest_hash = prev.entry_ref.entry_hash;
+    edit(&mut next);
+    let _ = w;
+    Draft::control(
+        entry::KIND_MANIFEST,
+        prev.entry_ref.entry_hash,
+        Section::Manifest(next),
+    )
+}
+fn opd(mh: [u8; 32], op: u128, parents: Vec<OpRef>) -> Draft {
+    let mut d = Draft::ordinary(mh, STREAM, parents);
+    d.op_id = Some(Uuid::from_u128(op));
+    d
+}
+fn opref(s: &Signer, op: u128) -> OpRef {
+    OpRef {
+        device_id: s.device_id(),
+        op_id: Uuid::from_u128(op),
+    }
+}
+fn fork_closed(chain: ChainId, position: u64, hash: [u8; 32], a: &Signed, b: &Signed) -> Closed {
+    let (x, y) = if a.entry_ref.entry_hash < b.entry_ref.entry_hash {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    Closed {
+        chain,
+        position,
+        entry_hash: hash,
+        fork: Some(ForkProof {
+            fork_position: position + 1,
+            hash_a: x.entry_ref.entry_hash,
+            hash_b: y.entry_ref.entry_hash,
+        }),
+    }
+}
+fn mchain(w: &World) -> ChainId {
+    ChainId {
+        device_id: w.m.device_id(),
+        chain_segment: 1,
+    }
+}
+
+#[test]
+fn a_placed_parent_does_not_block_an_entry_that_waits_for_another() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let p1 = w.log.append(&w.o, 1, opd(mh, 0xA01, vec![]));
+    let child = w.log.append(
+        &w.m,
+        1,
+        opd(mh, 0xA02, vec![opref(&w.o, 0xA01), opref(&w.p, 0xA99)]),
+    );
+    for profile in [Profile::Cloud, Profile::OwnStore] {
+        let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None);
+        for s in [&w.genesis.clone(), &p1, &child] {
+            give(&mut v, &w, s);
+        }
+        assert_eq!(v.outcome(&child.entry_ref), Some(EntryOutcome::Waiting));
+    }
+}
+
+#[test]
+fn a_parent_that_waits_makes_its_child_wait() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let _gap = w.log.append(&w.p, 1, opd(mh, 0xB00, vec![]));
+    let parent = w.log.append(&w.p, 1, opd(mh, 0xB01, vec![]));
+    let child = w
+        .log
+        .append(&w.m, 1, opd(mh, 0xB02, vec![opref(&w.p, 0xB01)]));
+    for profile in [Profile::Cloud, Profile::OwnStore] {
+        let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None);
+        for s in [&w.genesis.clone(), &parent, &child] {
+            give(&mut v, &w, s);
+        }
+        assert_eq!(v.outcome(&parent.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(v.outcome(&child.entry_ref), Some(EntryOutcome::Waiting));
+    }
+}
+
+#[test]
+fn a_closure_with_an_unknown_anchor_keeps_what_was_applied() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0x3001, vec![]));
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0x3002, vec![]));
+    let _m3 = w.log.append(&w.m, 1, opd(mh, 0x3003, vec![]));
+    let m4 = w.log.append(&w.m, 1, opd(mh, 0x3004, vec![]));
+    let man = closing_m(&mut w, &m4);
+    let mut v = view();
+    for s in [&g, &m1, &m2] {
+        give(&mut v, &w, s);
+    }
+    let _ = v.take_changes();
+    give(&mut v, &w, &man);
+    assert_eq!(v.outcome(&m2.entry_ref), Some(EntryOutcome::Applied));
+    assert!(v.take_changes().rolled_back.is_empty());
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+    assert!(v.pins().chain_heads.contains(&m2.entry_ref));
+}
+
+#[test]
+fn a_manifest_below_a_closure_with_an_unknown_anchor_waits() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let m2 = {
+        let d = next_manifest(&w, &g, |_| {});
+        w.log.append(&w.o, 1, d)
+    };
+    let o3 = w
+        .log
+        .append(&w.o, 1, opd(m2.entry_ref.entry_hash, 0xD01, vec![]));
+    let ochain = ChainId {
+        device_id: w.o.device_id(),
+        chain_segment: 1,
+    };
+    let m3 = {
+        let at = o3.entry_ref;
+        let d = next_manifest(&w, &m2, |n| {
+            n.members[0].sources[0].role = Role::Editor;
+            n.members[0].devices[0].chain_segment = 3;
+            n.closed_chains = vec![Closed {
+                chain: ochain,
+                position: at.position,
+                entry_hash: at.entry_hash,
+                fork: None,
+            }];
+        });
+        w.log.append(&w.p, 1, d)
+    };
+    for order in [[&g, &m2, &m3], [&g, &m3, &m2]] {
+        for (profile, at_head) in [
+            (Profile::Cloud, SpaceHealth::Withheld),
+            (Profile::OwnStore, SpaceHealth::Syncing),
+        ] {
+            let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None);
+            for s in order {
+                give(&mut v, &w, s);
+            }
+            assert!(!matches!(v.health(), SpaceHealth::IntegrityError(_)));
+            v.reached_server_head();
+            assert_eq!(v.health(), at_head);
+            give(&mut v, &w, &o3);
+            assert_eq!(v.health(), SpaceHealth::Ok);
+            assert_eq!(v.outcome(&m3.entry_ref), Some(EntryOutcome::Applied));
+        }
+    }
+}
+
+#[test]
+fn a_pin_on_either_entry_of_a_closed_fork_holds() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a = w.log.sign(&w.m, 1, opd(mh, 0x1002, vec![]));
+    let b = w.log.sign(&w.m, 1, opd(mh, 0x1003, vec![]));
+    let chain = mchain(&w);
+    let start = entry::chain_genesis(&SPACE, 1, &chain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members[1].devices[0].chain_segment = 2;
+        n.closed_chains = vec![fork_closed(chain, 0, start, &a, &b)];
+    });
+    let m2 = w.log.append(&w.o, 1, d);
+    for order in [[&g, &a, &b, &m2], [&g, &b, &a, &m2]] {
+        for profile in [Profile::Cloud, Profile::OwnStore] {
+            let pins = Pins {
+                log_generation: 1,
+                generation_close: None,
+                chain_heads: vec![a.entry_ref],
+                manifest: Some((1, mh)),
+                checkpoint: None,
+            };
+            let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, Some(pins));
+            for s in order {
+                give(&mut v, &w, s);
+            }
+            assert_eq!(v.health(), SpaceHealth::Ok);
+            assert_eq!(
+                v.outcome(&a.entry_ref),
+                Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_own_certificate_goes_back_to_the_queue() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a = w.log.sign(&w.m, 1, opd(mh, 0x4002, vec![]));
+    let b = w.log.sign(&w.m, 1, opd(mh, 0x4003, vec![]));
+    w.log.advance(&a.entry_ref);
+    // Another account's certificate under `m`'s device id.
+    let x = Signer::new(9, [0xEE; 32], w.m.device_id(), &["pim"]);
+    w.certs.0.push(x.certificate.clone());
+    let forged = w.log.append(&x, 1, opd(mh, 0x4999, vec![]));
+    let chain = mchain(&w);
+    let start = entry::chain_genesis(&SPACE, 1, &chain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members[1].devices[0].chain_segment = 2;
+        n.closed_chains = vec![fork_closed(chain, 0, start, &a, &b)];
+    });
+    let m2 = w.log.append(&w.o, 1, d);
+    let mut v = SpaceView::new(
+        Profile::Cloud,
+        SPACE,
+        1,
+        [0; 32],
+        None,
+        Some(w.m.device_id()),
+        None,
+    );
+    for s in [&g, &a, &forged] {
+        give(&mut v, &w, s);
+    }
+    v.ingest_evidence(&b.body, &b.signature, &w.certs).unwrap();
+    give(&mut v, &w, &m2);
+    assert_eq!(v.outcome(&a.entry_ref), Some(EntryOutcome::ReturnedToQueue));
+    assert!(matches!(
+        v.outcome(&forged.entry_ref),
+        Some(EntryOutcome::Rejected(_))
+    ));
+}

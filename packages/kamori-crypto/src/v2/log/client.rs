@@ -14,7 +14,7 @@ use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
 use super::manifest::{self, Closed, ManifestSection};
 use super::rights::{self, ManifestHistory};
-use super::state::order_stream;
+use super::state::{StreamOrder, order_stream};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
 use crate::v2::error::ErrorCode;
 use crate::v2::tlv::Tlv;
@@ -98,6 +98,52 @@ struct Run<'a> {
     closing: &'a [usize],
     /// When the space is stopped: the only entries that may apply.
     allowed: Option<&'a Keys>,
+    /// The highest position of each chain the pins confirm: the earlier
+    /// session's and the last good state of this one.
+    confirmed: &'a [(ChainId, u64)],
+}
+
+impl Run<'_> {
+    /// The rights of `entry` (rule 3 included). A closure whose anchor has
+    /// not come yet holds back only what is past the confirmed head: what
+    /// the pins confirm stays applied (2a, rule 3 and «withheld»).
+    fn rights(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
+        let confirmed = self
+            .confirmed
+            .iter()
+            .any(|(c, p)| *c == entry.chain && entry.position <= *p);
+        if confirmed {
+            let view = Confirmed {
+                run: self,
+                position: entry.position,
+            };
+            rights::check_entry_rights(entry, &view, self)
+        } else {
+            rights::check_entry_rights(entry, self, self)
+        }
+    }
+}
+
+/// The manifests of a run, without the closures whose anchor is unknown and
+/// stands past `position`.
+struct Confirmed<'r, 'a> {
+    run: &'r Run<'a>,
+    position: u64,
+}
+
+impl ManifestHistory for Confirmed<'_, '_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.run.manifest(manifest_hash)
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.run
+            .closures(chain)
+            .into_iter()
+            .filter(|c| {
+                c.position <= self.position || self.run.by_hash.get(&c.entry_hash).is_some()
+            })
+            .collect()
+    }
 }
 
 impl EntryLookup for Run<'_> {
@@ -484,6 +530,24 @@ impl SpaceView {
         let _ = self.own_device;
     }
 
+    /// The highest pinned position of each chain: the earlier session's pins
+    /// and the last good state of this session.
+    fn confirmed(&self) -> Vec<(ChainId, u64)> {
+        let mut list: Vec<(ChainId, u64)> = Vec::new();
+        for head in self
+            .pins
+            .iter()
+            .chain(&self.last_good)
+            .flat_map(|p| &p.chain_heads)
+        {
+            match list.iter_mut().find(|(c, _)| *c == head.chain) {
+                Some((_, p)) => *p = (*p).max(head.position),
+                None => list.push((head.chain, head.position)),
+            }
+        }
+        list
+    }
+
     /// The entries by hash and by place, once per evaluation.
     fn index(&self) -> Index {
         let mut ix = Index {
@@ -555,22 +619,51 @@ impl SpaceView {
             .iter()
             .filter(|i| i.entry.content_kind == entry::KIND_MANIFEST)
             .count();
+        let mut before: Option<Pass> = None;
         for _ in 0..rounds {
             if pass.manifests == closing {
                 break;
             }
             closing = pass.manifests.clone();
-            pass = self.walk(ix, &closing, allowed);
+            before = Some(std::mem::replace(
+                &mut pass,
+                self.walk(ix, &closing, allowed),
+            ));
         }
-        // Manifests whose closures undo each other: no sound state.
-        if pass.manifests != closing {
-            pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
+        if pass.manifests == closing {
+            return pass;
+        }
+        // A closure whose anchor has not come makes what it holds back flip
+        // with the manifests that close: all that differs waits for the
+        // anchor. Without such a closure, closures undo each other: no sound
+        // state.
+        let unknown_anchor = pass
+            .manifests
+            .iter()
+            .chain(&closing)
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .flat_map(|m| &m.closed_chains)
+            .any(|c| c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none());
+        match before {
+            Some(other) if unknown_anchor => {
+                for (o, x) in pass.out.iter_mut().zip(&other.out) {
+                    if o != x {
+                        *o = EntryOutcome::Waiting;
+                    }
+                }
+                pass.manifests.retain(|i| other.manifests.contains(i));
+                pass.dangling = true;
+            }
+            _ => {
+                pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
+            }
         }
         pass
     }
 
     /// One run over the chains, given the closures already known.
     fn walk(&self, ix: &Index, closing: &[usize], allowed: Option<&Keys>) -> Pass {
+        let confirmed = self.confirmed();
         let mut out = ix.out.clone();
         let mut integrity: Option<ErrorCode> = None;
         let chains = &ix.chains;
@@ -621,6 +714,7 @@ impl SpaceView {
                                 manifest_index: &manifest_index,
                                 closing,
                                 allowed,
+                                confirmed: &confirmed,
                             };
                             self.decide(&run, i, last_seq[c], &ops)
                         }
@@ -683,12 +777,13 @@ impl SpaceView {
                 manifest_index: &manifest_index,
                 closing,
                 allowed,
+                confirmed: &confirmed,
             };
             for (i, outcome) in out.iter_mut().enumerate() {
                 let entry = &self.items[i].entry;
                 if *outcome == EntryOutcome::Applied
                     && entry.content_kind != entry::KIND_MANIFEST
-                    && let Err(code) = rights::check_entry_rights(entry, &run, &run)
+                    && let Err(code) = run.rights(entry)
                 {
                     *outcome = match code {
                         ErrorCode::LogReferenceUnknown => EntryOutcome::Waiting,
@@ -729,7 +824,19 @@ impl SpaceView {
         // broke `cut_stale`.
         if let Some(own) = self.own_device {
             for (i, item) in self.items.iter().enumerate() {
+                // The segment's own certificate, as an accepted manifest
+                // names it: an entry of another account under the same
+                // device id is not the own device's.
+                let certified = manifests
+                    .iter()
+                    .filter_map(|&j| manifest_section(&self.items[j].entry))
+                    .filter_map(|m| m.device(&own))
+                    .any(|(_, slot)| {
+                        slot.chain() == item.entry.chain
+                            && slot.device_certificate_hash == item.entry.device_certificate_hash
+                    });
                 if item.entry.chain.device_id != own
+                    || !certified
                     || out[i] != EntryOutcome::Rejected(ErrorCode::LogAfterCut)
                 {
                     continue;
@@ -794,7 +901,7 @@ impl SpaceView {
                 .map(|&i| (self.items[i].entry_ref, &self.items[i].entry))
                 .collect();
             let order = order_stream(&entries);
-            let missing = self.waits_for_parents(ix, &order.blocked);
+            let missing = self.waits_for_parents(ix, &out, &order);
             for (blocked, waits) in order.blocked.iter().zip(missing) {
                 if let Some(i) = ix.by_hash.get(&blocked.entry_hash) {
                     // A parent not given yet: the entry waits; in the cloud,
@@ -871,8 +978,13 @@ impl SpaceView {
         // nothing below a pin once the head is read.
         if let Some(pins) = &self.pins {
             for pinned in &pins.chain_heads {
+                // Either entry of a fork at the place may be the pinned one;
+                // the fork itself is the walk's to judge.
+                let forked = ix.forks.iter().any(|&j| self.items[j].entry_ref == *pinned);
                 match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
-                    Some(i) if self.items[i].entry_ref.entry_hash != pinned.entry_hash => {
+                    Some(i)
+                        if self.items[i].entry_ref.entry_hash != pinned.entry_hash && !forked =>
+                    {
                         integrity.get_or_insert(ErrorCode::LogFork);
                     }
                     None if self.reached_head => {
@@ -949,7 +1061,7 @@ impl SpaceView {
         // Only a set from the start of the generation, until 4Б.
         let replaces = matches!(&entry.section,
             Section::Checkpoint(c) if c.replaces_prefix != REPLACES_PREFIX_NONE);
-        let checked = match rights::check_entry_rights(entry, run, run) {
+        let checked = match run.rights(entry) {
             Ok(()) if replaces => Err(ErrorCode::LogKindNotAccepted),
             other => other,
         };
@@ -1017,7 +1129,8 @@ impl SpaceView {
                 return Decision::Integrity(ErrorCode::ManifestStale);
             }
             match run.manifest(&entry.manifest_hash) {
-                Some(prev) => rights::check_entry_rights(entry, run, run)
+                Some(prev) => run
+                    .rights(entry)
                     .and_then(|()| transition::check_transition(prev, entry, next, &ctx))
                     .map(|()| seq),
                 None => return Decision::Wait,
@@ -1040,10 +1153,31 @@ impl SpaceView {
 
     /// For each blocked entry, whether it only waits: some parent of it, or
     /// of a blocked ancestor, was never given, and nothing else blocks it.
-    fn waits_for_parents(&self, ix: &Index, blocked: &[EntryRef]) -> Vec<bool> {
+    fn waits_for_parents(
+        &self,
+        ix: &Index,
+        out: &[EntryOutcome],
+        order: &StreamOrder,
+    ) -> Vec<bool> {
+        let blocked = &order.blocked;
+        // Given: verified and not waiting itself. A placed parent counts as
+        // neither hard nor soft.
+        let mut placed = Keys::default();
+        for r in &order.placed {
+            if let Some(i) = ix.by_hash.get(&r.entry_hash) {
+                let e = &self.items[i].entry;
+                placed.insert(
+                    op_key(&OpRef {
+                        device_id: e.chain.device_id,
+                        op_id: e.op_id,
+                    }),
+                    i,
+                );
+            }
+        }
         let mut given = Keys::default();
         for (i, item) in self.items.iter().enumerate() {
-            if matches!(item.status, Status::Verified) {
+            if matches!(item.status, Status::Verified) && out[i] != EntryOutcome::Waiting {
                 given.insert(
                     op_key(&OpRef {
                         device_id: item.entry.chain.device_id,
@@ -1076,13 +1210,13 @@ impl SpaceView {
             })
             .collect();
         // Hard: a parent given but not blocked and not placed, or a hard
-        // blocked parent. Soft: a parent never given, or a soft one.
+        // blocked parent. Soft: a parent never given or waiting, or a soft one.
         let mut hard = vec![false; blocked.len()];
         let mut soft = vec![false; blocked.len()];
         for (k, list) in parents.iter().enumerate() {
             for p in *list {
                 let key = op_key(p);
-                if index.get(&key).is_some() {
+                if index.get(&key).is_some() || placed.get(&key).is_some() {
                     continue;
                 }
                 if given.get(&key).is_some() {
