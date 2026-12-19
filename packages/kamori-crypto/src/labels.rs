@@ -76,6 +76,10 @@ pub const HASH_SNAPSHOT_SET: &str = "kamori/v2/hash/snapshot-set";
 pub const HASH_MANIFEST: &str = "kamori/v2/hash/manifest";
 pub const HASH_LOG_ENTRY: &str = "kamori/v2/hash/log-entry";
 pub const HASH_CHECKPOINT: &str = "kamori/v2/hash/checkpoint";
+pub const HASH_CHAIN_GENESIS: &str = "kamori/v2/hash/chain-genesis";
+pub const HASH_MANIFEST_GENESIS: &str = "kamori/v2/hash/manifest-genesis";
+pub const HASH_CHECKPOINT_GENESIS: &str = "kamori/v2/hash/checkpoint-genesis";
+pub const HASH_DERIVED_RECORD_ID: &str = "kamori/v2/hash/derived-record-id";
 
 /// Every label of the registry, in its order.
 pub const ALL: &[&str] = &[
@@ -136,6 +140,10 @@ pub const ALL: &[&str] = &[
     HASH_MANIFEST,
     HASH_LOG_ENTRY,
     HASH_CHECKPOINT,
+    HASH_CHAIN_GENESIS,
+    HASH_MANIFEST_GENESIS,
+    HASH_CHECKPOINT_GENESIS,
+    HASH_DERIVED_RECORD_ID,
 ];
 
 /// The signature purposes: the labels that prefix a signed message.
@@ -181,6 +189,20 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn log_labels_of_document_2a_are_registered() {
+        for (label, text) in [
+            (HASH_CHAIN_GENESIS, "kamori/v2/hash/chain-genesis"),
+            (HASH_MANIFEST_GENESIS, "kamori/v2/hash/manifest-genesis"),
+            (HASH_CHECKPOINT_GENESIS, "kamori/v2/hash/checkpoint-genesis"),
+            (HASH_DERIVED_RECORD_ID, "kamori/v2/hash/derived-record-id"),
+        ] {
+            assert_eq!(label, text);
+            assert!(is_well_formed(label), "{label}");
+            assert!(is_registered(label), "{label}");
+        }
+    }
 
     #[test]
     fn labels_are_unique_and_in_alphabet() {

@@ -22,6 +22,9 @@ use kamori_crypto::v2::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "gen_vectors_parts/log.rs"]
+mod log_vectors;
+
 fn bytes(range: std::ops::Range<u8>) -> Vec<u8> {
     range.collect()
 }
@@ -1089,6 +1092,7 @@ fn main() {
         write("kdf", kdf_cases()),
         write("sig-keys", sig_keys_cases()),
         write("sig-hybrid", sig_hybrid_cases()),
+        write("log-entry", log_vectors::log_entry_cases()),
         write("transcript", transcript_cases()),
         write("tlv", tlv_cases()),
         write("account-identity", s.account_identity_cases()),

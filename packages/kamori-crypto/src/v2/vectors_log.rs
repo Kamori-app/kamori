@@ -1,0 +1,249 @@
+//! The cases of `log-entry.json` (document 2a, «Тестовые векторы»): the bytes
+//! of log entries, manifests, checkpoints and their states, the genesis hashes,
+//! the AAD and the derived record id. A child of `vectors`, so it shares the
+//! case types of the runner.
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{Case, ErrorCode, Expect, Input, compare_fields};
+use crate::v2::log::checkpoint::{self, CheckpointState, StreamView};
+use crate::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OperationPlaintext, Section};
+use crate::v2::log::manifest::{self, Closed, ManifestSection};
+use crate::v2::sig::PublicKey;
+
+fn hex_of(bytes: &[u8]) -> Value {
+    Value::String(hex::encode(bytes))
+}
+
+fn uuid_of(id: &Uuid) -> Value {
+    hex_of(id.as_bytes())
+}
+
+fn entry_ref_json(r: &EntryRef) -> Value {
+    hex_of(&r.encode())
+}
+
+fn closed_json(c: &Closed) -> Value {
+    json!({
+        "device_id": uuid_of(&c.chain.device_id),
+        "chain_segment": c.chain.chain_segment,
+        "position": c.position,
+        "entry_hash": hex_of(&c.entry_hash),
+        "fork": c.fork.map(|f| json!({
+            "fork_position": f.fork_position,
+            "hash_a": hex_of(&f.hash_a),
+            "hash_b": hex_of(&f.hash_b),
+        })),
+    })
+}
+
+fn manifest_json(m: &ManifestSection) -> Value {
+    json!({
+        "manifest_seq": m.manifest_seq,
+        "prev_manifest_hash": hex_of(&m.prev_manifest_hash),
+        "key_epoch": m.key_epoch,
+        "module_id": m.module_id,
+        "members": m.members.iter().map(|member| json!({
+            "account_identity_hash": hex_of(&member.account_identity_hash),
+            "identity_generation": member.identity_generation,
+            "sources": member.sources.iter().map(|s| json!({
+                "kind": s.kind as u8,
+                "role": s.role as u8,
+                "category_space_id": s.category_space_id.as_ref().map(uuid_of),
+            })).collect::<Vec<_>>(),
+            "devices": member.devices.iter().map(|d| json!({
+                "device_id": uuid_of(&d.device_id),
+                "chain_segment": d.chain_segment,
+                "device_certificate_hash": hex_of(&d.device_certificate_hash),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "closed_chains": m.closed_chains.iter().map(closed_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Every field of a parsed entry, as the vector file spells it.
+pub fn log_entry_json(e: &LogEntry) -> Value {
+    let section = match &e.section {
+        Section::Ordinary(s) => json!({
+            "ordinary": {
+                "stream_id": uuid_of(&s.stream_id),
+                "parents": s.parents.iter().map(|p| {
+                    let mut bytes = p.device_id.as_bytes().to_vec();
+                    bytes.extend_from_slice(p.op_id.as_bytes());
+                    hex_of(&bytes)
+                }).collect::<Vec<_>>(),
+                "aead_suite": s.aead_suite,
+                "nonce": hex_of(&s.nonce),
+                "ciphertext_len": s.ciphertext_len,
+                "ciphertext_sha256": hex_of(&s.ciphertext_sha256),
+            }
+        }),
+        Section::GenerationClose => json!({ "generation_close": {} }),
+        Section::Manifest(m) => json!({ "manifest": manifest_json(m) }),
+        Section::Checkpoint(c) => json!({
+            "checkpoint": {
+                "checkpoint_seq": c.checkpoint_seq,
+                "prev_checkpoint_hash": hex_of(&c.prev_checkpoint_hash),
+                "frontier": c.frontier.iter().map(entry_ref_json).collect::<Vec<_>>(),
+                "replaces_prefix": c.replaces_prefix,
+                "state_len": c.state_len,
+                "state_sha256": hex_of(&c.state_sha256),
+            }
+        }),
+        Section::UnknownControl(rest) => json!({ "unknown_control": hex_of(rest) }),
+    };
+    json!({
+        "content_kind": e.content_kind,
+        "space_id": uuid_of(&e.space_id),
+        "log_generation": e.log_generation,
+        "device_id": uuid_of(&e.chain.device_id),
+        "chain_segment": e.chain.chain_segment,
+        "position": e.position,
+        "prev_entry_hash": hex_of(&e.prev_entry_hash),
+        "device_certificate_hash": hex_of(&e.device_certificate_hash),
+        "op_id": uuid_of(&e.op_id),
+        "key_epoch": e.key_epoch,
+        "manifest_hash": hex_of(&e.manifest_hash),
+        "checkpoint_ref": e.checkpoint_ref.as_ref().map(|h| hex_of(h)),
+        "seen_heads": e.seen_heads.iter().map(entry_ref_json).collect::<Vec<_>>(),
+        "section": section,
+        "ext": hex_of(&e.ext.encode()),
+    })
+}
+
+pub fn log_state_json(state: &CheckpointState) -> Value {
+    Value::Array(
+        state
+            .streams
+            .iter()
+            .map(|s| match &s.view {
+                StreamView::Graph { branches, snapshot } => json!({
+                    "stream_id": uuid_of(&s.stream_id),
+                    "branches": branches.iter().map(|b| json!({
+                        "device_id": uuid_of(&b.op.device_id),
+                        "op_id": uuid_of(&b.op.op_id),
+                        "entry": entry_ref_json(&b.entry),
+                    })).collect::<Vec<_>>(),
+                    "snapshot": snapshot.as_ref().map(entry_ref_json),
+                }),
+                StreamView::VersionVector { heads } => json!({
+                    "stream_id": uuid_of(&s.stream_id),
+                    "heads": heads.iter().map(entry_ref_json).collect::<Vec<_>>(),
+                }),
+            })
+            .collect(),
+    )
+}
+
+fn uuid_input(input: &Input<'_>, name: &str) -> Result<Uuid, ErrorCode> {
+    let bytes: [u8; 16] = input
+        .hex(name)?
+        .try_into()
+        .map_err(|_| ErrorCode::VectorFileMalformed)?;
+    Ok(Uuid::from_bytes(bytes))
+}
+
+fn u64_input(input: &Input<'_>, name: &str) -> Result<u64, ErrorCode> {
+    input
+        .0
+        .get(name)
+        .and_then(Value::as_u64)
+        .ok_or(ErrorCode::VectorFileMalformed)
+}
+
+/// One case of `log-entry.json`.
+pub(super) fn log_entry_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
+    let input = &case.input;
+    let fields = |result: Result<Vec<(&str, Value)>, ErrorCode>| match (&case.expect, result) {
+        (Expect::Ok(expect), Ok(actual)) => compare_fields(expect, &actual),
+        (Expect::Ok(_), Err(_)) => Ok(false),
+        (Expect::Error(code), result) => Ok(result.err() == Some(*code)),
+    };
+    let parsed = |e: LogEntry, body: &[u8]| {
+        vec![
+            ("entry", log_entry_json(&e)),
+            ("entry_hash", hex_of(&entry::entry_hash(body))),
+            (
+                "aad",
+                entry::entry_aad(&e).map_or(Value::Null, |a| hex_of(&a)),
+            ),
+        ]
+    };
+    match input.str("fn")? {
+        "parse_entry" => {
+            let body = input.hex("body")?;
+            fields(LogEntry::parse(&body).map(|e| parsed(e, &body)))
+        }
+        "verify_entry" => {
+            let body = input.hex("body")?;
+            let key = PublicKey::from_bytes(&input.hex("public_key")?)
+                .map_err(|_| ErrorCode::VectorFileMalformed)?;
+            fields(
+                entry::verify_entry(&key, &body, &input.hex("signature")?)
+                    .map(|e| parsed(e, &body)),
+            )
+        }
+        "chain_genesis" => {
+            let chain = ChainId {
+                device_id: uuid_input(input, "device_id")?,
+                chain_segment: u64_input(input, "chain_segment")?,
+            };
+            let hash = entry::chain_genesis(
+                &uuid_input(input, "space_id")?,
+                input.counter("log_generation")?,
+                &chain,
+            );
+            fields(Ok(vec![("hash", hex_of(&hash))]))
+        }
+        "manifest_genesis" => {
+            let hash = manifest::manifest_genesis(
+                &uuid_input(input, "space_id")?,
+                input.counter("log_generation")?,
+                &input.hex32("anchor")?,
+            );
+            fields(Ok(vec![("hash", hex_of(&hash))]))
+        }
+        "checkpoint_genesis" => {
+            let hash = checkpoint::checkpoint_genesis(
+                &uuid_input(input, "space_id")?,
+                input.counter("log_generation")?,
+            );
+            fields(Ok(vec![("hash", hex_of(&hash))]))
+        }
+        "derived_stream_id" => {
+            let id = entry::derived_stream_id(
+                &uuid_input(input, "space_id")?,
+                input.str("schema_id")?,
+                &input.hex("inputs")?,
+            );
+            fields(Ok(vec![("stream_id", uuid_of(&id))]))
+        }
+        "parse_state" => {
+            let bytes = input.hex("state")?;
+            fields(CheckpointState::parse(&bytes).map(|state| {
+                vec![
+                    ("streams", log_state_json(&state)),
+                    ("state_len", Value::from(bytes.len() as u64)),
+                    ("state_sha256", hex_of(&crate::v2::kdf::sha256(&bytes))),
+                ]
+            }))
+        }
+        "parse_plaintext" => {
+            let bytes = input.hex("plaintext")?;
+            let module = input.str("module_id")?;
+            fields(OperationPlaintext::parse(&bytes).map(|p| {
+                vec![
+                    ("schema_id", Value::String(p.schema_id.clone())),
+                    ("schema_version", Value::from(p.schema_version)),
+                    ("payload", hex_of(&p.payload)),
+                    (
+                        "in_module",
+                        Value::Bool(entry::is_schema_id(p.schema_id.as_bytes(), module)),
+                    ),
+                ]
+            }))
+        }
+        _ => Err(ErrorCode::VectorFileMalformed),
+    }
+}

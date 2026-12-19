@@ -96,6 +96,50 @@ pub enum ErrorCode {
     PasswordContainsServiceName,
     /// A new password on the list of common passwords.
     PasswordTooCommon,
+    /// An entry whose position or `prev_entry_hash` does not follow its chain's head.
+    LogChainMismatch,
+    /// Two different entries at one position of one chain.
+    LogFork,
+    /// A reference to an entry, manifest, checkpoint or certificate that is not known.
+    LogReferenceUnknown,
+    /// A chain referring to an earlier position than it referred to before.
+    LogReferenceRegressed,
+    /// A (`device_id`, `op_id`) pair already used in this generation.
+    LogOpIdConflict,
+    /// An author without the right to write this entry.
+    LogAuthorNotPermitted,
+    /// An entry above the closure of its chain segment.
+    LogAfterCut,
+    /// A control kind whose format is not defined yet.
+    LogControlKindUnknown,
+    /// A content kind or checkpoint mode the server does not accept yet.
+    LogKindNotAccepted,
+    /// A `manifest_hash` that is not the current manifest.
+    ManifestStale,
+    /// A manifest change its signer may not make.
+    ManifestChangeNotPermitted,
+    /// Two manifests with the same predecessor.
+    ManifestFork,
+    /// A member's manifest over the hourly rate.
+    ManifestRateLimited,
+    /// A closure below the chain's current head.
+    CutStale,
+    /// A closure below what the history already covers.
+    CutBelowHistory,
+    /// A checkpoint whose frontier goes back on a chain.
+    CheckpointRegressed,
+    /// A checkpoint whose frontier or state differs from the computed one.
+    CheckpointMismatch,
+    /// A checkpoint set that is not causally closed.
+    CheckpointNotClosed,
+    /// A checkpoint state over 16 MiB.
+    CheckpointStateTooLarge,
+    /// Two checkpoints with the same predecessor.
+    CheckpointFork,
+    /// A write after which the next checkpoint state would exceed its limit.
+    SpaceStateFull,
+    /// A fork closure whose proof does not hold.
+    ForkProofInvalid,
 }
 
 impl ErrorCode {
@@ -144,6 +188,28 @@ impl ErrorCode {
         ErrorCode::PasswordContainsUsername,
         ErrorCode::PasswordContainsServiceName,
         ErrorCode::PasswordTooCommon,
+        ErrorCode::LogChainMismatch,
+        ErrorCode::LogFork,
+        ErrorCode::LogReferenceUnknown,
+        ErrorCode::LogReferenceRegressed,
+        ErrorCode::LogOpIdConflict,
+        ErrorCode::LogAuthorNotPermitted,
+        ErrorCode::LogAfterCut,
+        ErrorCode::LogControlKindUnknown,
+        ErrorCode::LogKindNotAccepted,
+        ErrorCode::ManifestStale,
+        ErrorCode::ManifestChangeNotPermitted,
+        ErrorCode::ManifestFork,
+        ErrorCode::ManifestRateLimited,
+        ErrorCode::CutStale,
+        ErrorCode::CutBelowHistory,
+        ErrorCode::CheckpointRegressed,
+        ErrorCode::CheckpointMismatch,
+        ErrorCode::CheckpointNotClosed,
+        ErrorCode::CheckpointStateTooLarge,
+        ErrorCode::CheckpointFork,
+        ErrorCode::SpaceStateFull,
+        ErrorCode::ForkProofInvalid,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -192,6 +258,28 @@ impl ErrorCode {
             ErrorCode::PasswordContainsUsername => "password_contains_username",
             ErrorCode::PasswordContainsServiceName => "password_contains_service_name",
             ErrorCode::PasswordTooCommon => "password_too_common",
+            ErrorCode::LogChainMismatch => "log_chain_mismatch",
+            ErrorCode::LogFork => "log_fork",
+            ErrorCode::LogReferenceUnknown => "log_reference_unknown",
+            ErrorCode::LogReferenceRegressed => "log_reference_regressed",
+            ErrorCode::LogOpIdConflict => "log_op_id_conflict",
+            ErrorCode::LogAuthorNotPermitted => "log_author_not_permitted",
+            ErrorCode::LogAfterCut => "log_after_cut",
+            ErrorCode::LogControlKindUnknown => "log_control_kind_unknown",
+            ErrorCode::LogKindNotAccepted => "log_kind_not_accepted",
+            ErrorCode::ManifestStale => "manifest_stale",
+            ErrorCode::ManifestChangeNotPermitted => "manifest_change_not_permitted",
+            ErrorCode::ManifestFork => "manifest_fork",
+            ErrorCode::ManifestRateLimited => "manifest_rate_limited",
+            ErrorCode::CutStale => "cut_stale",
+            ErrorCode::CutBelowHistory => "cut_below_history",
+            ErrorCode::CheckpointRegressed => "checkpoint_regressed",
+            ErrorCode::CheckpointMismatch => "checkpoint_mismatch",
+            ErrorCode::CheckpointNotClosed => "checkpoint_not_closed",
+            ErrorCode::CheckpointStateTooLarge => "checkpoint_state_too_large",
+            ErrorCode::CheckpointFork => "checkpoint_fork",
+            ErrorCode::SpaceStateFull => "space_state_full",
+            ErrorCode::ForkProofInvalid => "fork_proof_invalid",
         }
     }
 
@@ -230,5 +318,36 @@ mod tests {
             assert_eq!(ErrorCode::from_name(name), Some(*code));
         }
         assert_eq!(ErrorCode::from_name("any_error"), None);
+    }
+
+    #[test]
+    fn log_codes_of_document_2a_are_registered() {
+        for name in [
+            "log_chain_mismatch",
+            "log_fork",
+            "log_reference_unknown",
+            "log_reference_regressed",
+            "log_op_id_conflict",
+            "log_author_not_permitted",
+            "log_after_cut",
+            "log_control_kind_unknown",
+            "log_kind_not_accepted",
+            "manifest_stale",
+            "manifest_change_not_permitted",
+            "manifest_fork",
+            "manifest_rate_limited",
+            "cut_stale",
+            "cut_below_history",
+            "checkpoint_regressed",
+            "checkpoint_mismatch",
+            "checkpoint_not_closed",
+            "checkpoint_state_too_large",
+            "checkpoint_fork",
+            "space_state_full",
+            "fork_proof_invalid",
+        ] {
+            let code = ErrorCode::from_name(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(code.as_str(), name);
+        }
     }
 }
