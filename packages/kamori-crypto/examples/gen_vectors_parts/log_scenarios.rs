@@ -1930,6 +1930,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(space_state_full());
     cases.extend(generation_close());
     cases.extend(entry_past_generation_close_served());
+    cases.extend(p08_cases());
     cases.extend(next_generation_genesis());
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
@@ -2424,5 +2425,171 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_checkpoint_above_branch_closure());
     cases.extend(own_store_single_owner_account());
     cases.extend(own_store_generation_close());
+    cases
+}
+
+// A lost reply (2a «Повтор после потерянного ответа (P08)»): the head of the
+// own chain read from the primary, the attempts kept for one operation, and
+// the manifest, epoch and checkpoint the device knows now.
+
+struct Lost<'a> {
+    name: &'static str,
+    description: &'static str,
+    head: Option<EntryRef>,
+    attempts: Vec<&'a Signed>,
+    batch: Option<Vec<Vec<&'a Signed>>>,
+    current: ([u8; 32], u32, Option<[u8; 32]>),
+    p08: String,
+    repack: bool,
+    batch_index: Option<usize>,
+}
+
+fn bodies(list: &[&Signed]) -> Value {
+    json!(
+        list.iter()
+            .map(|s| hex::encode(&s.body))
+            .collect::<Vec<_>>()
+    )
+}
+
+impl Lost<'_> {
+    fn case(&self) -> Value {
+        let mut lost = json!({
+            "head": self.head.map(|h| hex_of(&h.encode())),
+            "attempts": bodies(&self.attempts),
+            "current": {
+                "manifest_hash": hex::encode(self.current.0),
+                "key_epoch": self.current.1,
+                "checkpoint_ref": self.current.2.map(|h| hex::encode(h)),
+            },
+        });
+        if let Some(batch) = &self.batch {
+            lost["batch"] = json!(batch.iter().map(|a| bodies(a)).collect::<Vec<_>>());
+        }
+        let mut expect = json!({ "p08": &self.p08, "repack": self.repack });
+        if let Some(i) = self.batch_index {
+            expect["batch_index"] = json!(i);
+        }
+        case(
+            format!("{}/p08", self.name),
+            "deterministic",
+            self.description,
+            json!({ "order_sensitive": false, "lost_reply": lost }),
+            json!({ "ok": expect }),
+        )
+    }
+}
+
+fn p08_cases() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let now = (mh, 1, None);
+    let mut cases = Vec::new();
+
+    // Accepted: the head is the attempt.
+    let a = w.log.sign(&w.m, 1, op_draft(mh, 0x8001));
+    w.log.advance(&a.entry_ref);
+    cases.push(
+        Lost {
+            name: "p08_accepted",
+            description: "the head of the own chain is the attempt: it was accepted",
+            head: Some(a.entry_ref),
+            attempts: vec![&a],
+            batch: None,
+            current: now,
+            p08: "accepted:0".into(),
+            repack: false,
+            batch_index: None,
+        }
+        .case(),
+    );
+
+    // Not accepted: the head is the entry before; nothing changed, the same
+    // bytes go again.
+    let b = w.log.sign(&w.m, 1, op_draft(mh, 0x8002));
+    let before = w.log.head(&chain(&w.m, 1));
+    cases.push(
+        Lost {
+            name: "p08_not_accepted_same_bytes",
+            description: "the head is the entry before the attempt, and the manifest, epoch and checkpoint are those of the attempt: the same bytes again",
+            head: Some(before),
+            attempts: vec![&b],
+            batch: None,
+            current: now,
+            p08: "not_accepted".into(),
+            repack: false,
+            batch_index: None,
+        }
+        .case(),
+    );
+
+    // The epoch changed meanwhile: a new attempt.
+    cases.push(
+        Lost {
+            name: "p08_repack_after_epoch_change",
+            description: "not accepted, and the key epoch changed since: the same op_id, parents and position, a new ciphertext",
+            head: Some(before),
+            attempts: vec![&b],
+            batch: None,
+            current: (mh, 2, None),
+            p08: "not_accepted".into(),
+            repack: true,
+            batch_index: None,
+        }
+        .case(),
+    );
+
+    // Two attempts of one operation; the second was accepted.
+    let mut d = op_draft(mh, 0x8002);
+    d.key_epoch = 2;
+    let b2 = w.log.sign(&w.m, 1, d);
+    let both = Lost {
+        name: "p08_several_attempts",
+        description: "two attempts of one op_id at one position: the head names the second",
+        head: Some(b2.entry_ref),
+        attempts: vec![&b, &b2],
+        batch: None,
+        current: (mh, 2, None),
+        p08: "accepted:1".into(),
+        repack: false,
+        batch_index: None,
+    };
+    cases.push(both.case());
+
+    // Another entry at the attempts' position: a fork or a server fault.
+    let other = w.log.sign(&w.m, 1, op_draft(mh, 0x8003));
+    let fork = Lost {
+        name: "p08_other_head_integrity_error",
+        description: "the head at the attempts' position is none of them: an integrity error",
+        head: Some(other.entry_ref),
+        attempts: vec![&b, &b2],
+        batch: None,
+        current: (mh, 2, None),
+        p08: "integrity_error".into(),
+        repack: false,
+        batch_index: None,
+    };
+    cases.push(fork.case());
+
+    // A batch of three: the server took the first, the reply was lost.
+    w.log.advance(&b2.entry_ref);
+    let c1 = w.log.append(&w.m, 1, op_draft(mh, 0x8004));
+    let c2 = w.log.append(&w.m, 1, op_draft(mh, 0x8005));
+    let c3 = w.log.append(&w.m, 1, op_draft(mh, 0x8006));
+    cases.push(
+        Lost {
+            name: "p08_batch",
+            description: "a batch of three, the first accepted: the decision is taken at the second, the first above the head; the rest is repacked behind it",
+            head: Some(c1.entry_ref),
+            attempts: vec![],
+            batch: Some(vec![vec![&c1], vec![&c2], vec![&c3]]),
+            current: now,
+            p08: "not_accepted".into(),
+            repack: false,
+            batch_index: Some(1),
+        }
+        .case(),
+    );
     cases
 }

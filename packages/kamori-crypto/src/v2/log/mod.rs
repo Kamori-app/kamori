@@ -8,6 +8,7 @@ pub mod client;
 pub mod entry;
 mod keys;
 pub mod manifest;
+pub mod p08;
 pub mod rights;
 #[cfg(feature = "log-server")]
 pub mod server;

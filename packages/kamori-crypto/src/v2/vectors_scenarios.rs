@@ -10,6 +10,9 @@ use crate::v2::identity::DeviceCertificate;
 use crate::v2::log::client::{EntryOutcome, Pins, SpaceHealth, SpaceView};
 use crate::v2::log::entry::{self, EntryRef, LogEntry, Section};
 use crate::v2::log::manifest::ManifestSection;
+use crate::v2::log::p08::{
+    Attempt, LostReply, needs_repack, resolve_lost_batch, resolve_lost_reply,
+};
 use crate::v2::log::transition::{CertificateLookup, Profile};
 
 const MALFORMED: ErrorCode = ErrorCode::VectorFileMalformed;
@@ -400,12 +403,109 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
     Ok(Value::Array(answers))
 }
 
+/// The attempts of one operation, as bodies.
+fn attempts_of(value: &Value) -> Result<Vec<Attempt>, ErrorCode> {
+    value
+        .as_array()
+        .ok_or(MALFORMED)?
+        .iter()
+        .map(|v| {
+            let body = v
+                .as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .ok_or(MALFORMED)?;
+            let e = LogEntry::parse(&body).map_err(|_| MALFORMED)?;
+            Ok(Attempt {
+                entry_hash: entry::entry_hash(&body),
+                prev_entry_hash: e.prev_entry_hash,
+                position: e.position,
+                body,
+            })
+        })
+        .collect()
+}
+
+/// A `/p08` case: what the own chain's head says after a lost reply, and
+/// whether the attempt is sent again as it is.
+fn p08_case(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
+    let lost = input
+        .get("lost_reply")
+        .and_then(Value::as_object)
+        .ok_or(MALFORMED)?;
+    let head = match lost.get("head") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| EntryRef::parse(&b).ok())
+                .ok_or(MALFORMED)?,
+        ),
+    };
+    let (index, attempts, decision) = match lost.get("batch") {
+        None | Some(Value::Null) => {
+            let attempts = attempts_of(lost.get("attempts").ok_or(MALFORMED)?)?;
+            let decision = resolve_lost_reply(head.as_ref(), &attempts);
+            (None, attempts, decision)
+        }
+        Some(batch) => {
+            let batch = batch
+                .as_array()
+                .ok_or(MALFORMED)?
+                .iter()
+                .map(attempts_of)
+                .collect::<Result<Vec<_>, _>>()?;
+            let (index, decision) = resolve_lost_batch(head.as_ref(), &batch);
+            let attempts = batch.get(index).cloned().unwrap_or_default();
+            (Some(index), attempts, decision)
+        }
+    };
+    let current = lost
+        .get("current")
+        .and_then(Value::as_object)
+        .ok_or(MALFORMED)?;
+    let key_epoch = current
+        .get("key_epoch")
+        .and_then(Value::as_u64)
+        .and_then(|e| u32::try_from(e).ok())
+        .ok_or(MALFORMED)?;
+    let checkpoint_ref = match current.get("checkpoint_ref") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(hex32(current, "checkpoint_ref")?),
+    };
+    let manifest_hash = hex32(current, "manifest_hash")?;
+    let repack = match (decision, attempts.last()) {
+        (LostReply::NotAccepted, Some(last)) => needs_repack(
+            &LogEntry::parse(&last.body).map_err(|_| MALFORMED)?,
+            &manifest_hash,
+            key_epoch,
+            checkpoint_ref.as_ref(),
+        ),
+        _ => false,
+    };
+    let mut got = json!({
+        "p08": match decision {
+            LostReply::Accepted { attempt } => format!("accepted:{attempt}"),
+            LostReply::NotAccepted => "not_accepted".into(),
+            LostReply::IntegrityError => "integrity_error".into(),
+        },
+        "repack": repack,
+    });
+    if let Some(index) = index {
+        got["batch_index"] = json!(index);
+    }
+    Ok(got)
+}
+
 /// One case of log-scenarios.json.
 pub(super) fn log_scenarios_case(case: &Case<'_>) -> Result<Option<bool>, ErrorCode> {
     let Expect::Ok(expect) = case.expect else {
         return Err(MALFORMED);
     };
     let input = case.input.0;
+    if case.id.ends_with("/p08") {
+        let got = p08_case(input)?;
+        return Ok(Some(got.as_object() == Some(expect)));
+    }
     if input
         .get("order_sensitive")
         .and_then(Value::as_bool)
