@@ -663,13 +663,13 @@ impl SpaceView {
     /// pins and the last good state of this session) that is here, and its
     /// ancestors by hash as far as they are here.
     fn confirmed(&self, ix: &Index) -> Keys {
+        self.ancestors(ix, self.pins.iter().chain(&self.last_good))
+    }
+
+    /// The pinned heads of `pins` that are here, and their ancestors by hash.
+    fn ancestors<'p>(&self, ix: &Index, pins: impl Iterator<Item = &'p Pins>) -> Keys {
         let mut set = Keys::default();
-        for head in self
-            .pins
-            .iter()
-            .chain(&self.last_good)
-            .flat_map(|p| &p.chain_heads)
-        {
+        for head in pins.flat_map(|p| &p.chain_heads) {
             let mut at = head.entry_hash;
             while let Some(i) = ix.by_hash.get(&at) {
                 let item = &self.items[i];
@@ -928,6 +928,8 @@ impl SpaceView {
         // Nothing past the frontier of the generation's last checkpoint
         // counts in this generation (2a «generation-close»).
         if let Some(at) = close {
+            // The earlier session's pins: the server served these before.
+            let pinned = self.ancestors(ix, self.pins.iter());
             let named = self.items[at].entry.checkpoint_ref;
             if let Some(p) = points
                 .iter()
@@ -944,9 +946,25 @@ impl SpaceView {
                     if matches!(out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
                         && matches!(item.status, Status::Verified)
                     {
+                        // The pins confirm it, or the server took it from the
+                        // own device: the final frontier is below what the
+                        // server holds.
+                        let held = pinned.get(&item.entry_ref.entry_hash).is_some()
+                            || self.own_device == Some(item.entry.chain.device_id);
+                        if held && self.profile == Profile::Cloud {
+                            integrity.get_or_insert(ErrorCode::CheckpointMismatch);
+                        }
                         out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
                     }
                 }
+                // What the close cut is no manifest or checkpoint of the run.
+                manifests.retain(|&m| out[m] == EntryOutcome::Applied);
+                points.retain(|p| out[p.i] == EntryOutcome::Applied);
+                manifest_index = Keys::default();
+                for &m in &manifests {
+                    manifest_index.insert(self.items[m].entry_ref.entry_hash.to_vec(), m);
+                }
+                main = self.main_branch(closing, &manifests);
             }
         }
 
@@ -1304,6 +1322,9 @@ impl SpaceView {
                 }
                 Some(_) => {}
             }
+        } else if last_point > 0 {
+            // No checkpoint named after the chain named one: seq 0.
+            return Decision::Reject(ErrorCode::LogReferenceRegressed);
         }
         let op = op_key(&OpRef {
             device_id: entry.chain.device_id,
@@ -1390,6 +1411,16 @@ impl SpaceView {
         };
         // The own store reads the manifests as its entries do, every branch's
         // closures included.
+        // Not below the manifest of the checkpoint before (the server takes
+        // a checkpoint only on the current manifest).
+        let stale = run.points.last().is_some_and(|p| {
+            let before = run.manifest(&self.items[p.i].entry.manifest_hash);
+            let now = run.manifest(&entry.manifest_hash);
+            matches!((before, now), (Some(b), Some(n)) if n.manifest_seq < b.manifest_seq)
+        });
+        if stale && self.profile == Profile::Cloud {
+            return self.served(ErrorCode::ManifestStale);
+        }
         let checked = match self.profile {
             Profile::Cloud => rights::check_checkpoint(entry, section, prev, &view, run),
             Profile::OwnStore => rights::check_checkpoint(entry, section, prev, &Main { run }, run),

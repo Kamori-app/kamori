@@ -910,3 +910,303 @@ fn first_point(w: &World) -> crate::v2::log::checkpoint::CheckpointSection {
         state_sha256: crate::v2::kdf::sha256(&state),
     }
 }
+
+use crate::v2::log::checkpoint::CheckpointSection as CpS;
+fn chain_of(s: &Signer) -> ChainId {
+    ChainId {
+        device_id: s.device_id(),
+        chain_segment: 1,
+    }
+}
+fn point_over(w: &World, seq: u64, prev: Option<[u8; 32]>, admitted: &[&Signed]) -> CpS {
+    let list: Vec<(EntryRef, &LogEntry)> =
+        admitted.iter().map(|s| (s.entry_ref, &s.entry)).collect();
+    let state = crate::v2::log::state::compute_state(&list)
+        .encode()
+        .expect("a state");
+    let mut frontier: Vec<EntryRef> = [&w.o, &w.p, &w.m, &w.r]
+        .iter()
+        .map(|s| w.log.head(&chain_of(s)))
+        .collect();
+    frontier.sort_by_key(|r| r.chain.device_id);
+    CpS {
+        checkpoint_seq: seq,
+        prev_checkpoint_hash: prev
+            .unwrap_or(crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1)),
+        frontier,
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: crate::v2::kdf::sha256(&state),
+    }
+}
+#[cfg(feature = "log-server")]
+use crate::v2::log::server::ServerSpace;
+
+#[test]
+fn an_entry_without_checkpoint_ref_after_one_named_is_regressed() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let cp = w.log.append(
+        &w.o,
+        1,
+        Draft::control(
+            entry::KIND_CHECKPOINT,
+            mh,
+            Section::Checkpoint(first_point(&w)),
+        ),
+    );
+    let mut d1 = opd(mh, 0x7001, vec![]);
+    d1.checkpoint_ref = Some(cp.entry_ref.entry_hash);
+    let m1 = w.log.append(&w.m, 1, d1);
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0x7002, vec![]));
+    let mut v = view();
+    for s in [&g, &cp, &m1, &m2] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(
+        v.outcome(&m2.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogReferenceRegressed))
+    );
+}
+
+#[test]
+fn a_close_that_cuts_a_pinned_entry_is_an_integrity_error() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0x7001, vec![]));
+    // The owner sees only m1 and closes the generation there.
+    let section = point_over(&w, 1, None, &[&m1]);
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0x7002, vec![]));
+    let cp = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut dc = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    dc.checkpoint_ref = Some(cp.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, dc);
+    for own in [None, Some(w.m.device_id())] {
+        let pins = Pins {
+            log_generation: 1,
+            generation_close: None,
+            chain_heads: vec![g.entry_ref, m2.entry_ref],
+            manifest: Some((1, mh)),
+            checkpoint: None,
+        };
+        let mut v = SpaceView::new(
+            Profile::Cloud,
+            SPACE,
+            1,
+            [0; 32],
+            None,
+            own,
+            Some(pins.clone()),
+        );
+        for e in [&g, &m1, &m2, &cp, &close] {
+            give(&mut v, &w, e);
+        }
+        assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+        // Without pins, the own device's entry is enough.
+        if own.is_some() {
+            let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, own, None);
+            for e in [&g, &m1, &m2, &cp, &close] {
+                give(&mut v, &w, e);
+            }
+            assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+        }
+    }
+}
+
+#[test]
+fn a_manifest_past_a_close_leaves_the_pins() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0x7001, vec![]));
+    let section = point_over(&w, 1, None, &[&m1]);
+    let cp = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut dc = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    dc.checkpoint_ref = Some(cp.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, dc);
+    let Section::Manifest(mut next) = g.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    let man = w.log.append(
+        &w.p,
+        1,
+        Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next)),
+    );
+    let all = [&g, &m1, &cp, &close, &man];
+    let mut v = view();
+    for s in all {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    let pins = v.pins();
+    assert_eq!(pins.manifest, Some((1, mh)));
+    let mut again = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, Some(pins));
+    for s in all {
+        give(&mut again, &w, s);
+    }
+    again.reached_server_head();
+    assert_eq!(again.health(), v.health());
+}
+
+#[test]
+fn a_checkpoint_naming_a_manifest_below_the_last_checkpoints_is_refused() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let Section::Manifest(mut next) = g.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    let m2 = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next)),
+    );
+    let mh2 = m2.entry_ref.entry_hash;
+    let s1 = point_over(&w, 1, None, &[]);
+    let cp1 = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh2, Section::Checkpoint(s1)),
+    );
+    let s2 = point_over(&w, 2, Some(cp1.entry_ref.entry_hash), &[]);
+    let mut d = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s2));
+    d.checkpoint_ref = Some(cp1.entry_ref.entry_hash);
+    let cp2 = w.log.append(&w.p, 1, d);
+    let mut v = view();
+    for s in [&g, &m2, &cp1, &cp2] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(v.outcome(&cp1.entry_ref), Some(EntryOutcome::Applied));
+    assert_ne!(v.outcome(&cp2.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[cfg(feature = "log-server")]
+#[test]
+fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.m, 1, opd(mh, 0x7001, vec![]));
+    let s1 = point_over(&w, 1, None, &[&a1]);
+    let cp1 = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s1)),
+    );
+    let mut d = opd(mh, 0x7002, vec![opref(&w.m, 0x7001)]);
+    d.checkpoint_ref = Some(cp1.entry_ref.entry_hash);
+    let a2 = w.log.append(&w.m, 1, d);
+    let s2 = point_over(&w, 2, Some(cp1.entry_ref.entry_hash), &[&a1, &a2]);
+    let mut d = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s2));
+    d.checkpoint_ref = Some(cp1.entry_ref.entry_hash);
+    let cp2 = w.log.append(&w.p, 1, d);
+    let Section::Manifest(mut next) = g.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    let mut d = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next));
+    d.checkpoint_ref = Some(cp2.entry_ref.entry_hash);
+    let m2 = w.log.append(&w.o, 1, d);
+    let mh2 = m2.entry_ref.entry_hash;
+    let mut d = opd(mh2, 0x7003, vec![opref(&w.m, 0x7002)]);
+    d.checkpoint_ref = Some(cp2.entry_ref.entry_hash);
+    let a3 = w.log.append(&w.m, 1, d);
+    let s3 = point_over(&w, 3, Some(cp2.entry_ref.entry_hash), &[&a1, &a2, &a3]);
+    let mut d = Draft::control(entry::KIND_CHECKPOINT, mh2, Section::Checkpoint(s3));
+    d.checkpoint_ref = Some(cp2.entry_ref.entry_hash);
+    let cp3 = w.log.append(&w.o, 1, d);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh2, Section::GenerationClose);
+    d.checkpoint_ref = Some(cp3.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let all = vec![g, a1, cp1, a2, cp2, m2, a3, cp3, close];
+    // the honest server takes it
+    let mut s = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24);
+    for e in &all[..7] {
+        let r = s.append(&[(&e.body[..], &e.signature[..])], &[], &w.certs, &|_| {
+            Some(64)
+        });
+        assert!(r.iter().all(|x| x.is_ok()), "{r:?}");
+    }
+    let r = s.append(
+        &[
+            (&all[7].body[..], &all[7].signature[..]),
+            (&all[8].body[..], &all[8].signature[..]),
+        ],
+        &[],
+        &w.certs,
+        &|_| Some(64),
+    );
+    assert!(r.iter().all(|x| x.is_ok()), "{r:?}");
+    let run = |order: &[usize], prefix: usize| {
+        let mut v = view();
+        for &k in &order[..prefix] {
+            give(&mut v, &w, &all[k]);
+        }
+        let mid: Vec<_> = (0..all.len())
+            .map(|k| v.outcome(&all[k].entry_ref))
+            .collect();
+        let mid_h = v.health();
+        for &k in &order[prefix..] {
+            give(&mut v, &w, &all[k]);
+        }
+        v.reached_server_head();
+        let out: Vec<_> = all.iter().map(|e| v.outcome(&e.entry_ref)).collect();
+        (v.health(), out, v.pins(), v.checkpoint_states(), mid_h, mid)
+    };
+    let base: Vec<usize> = (0..all.len()).collect();
+    let want = run(&base, all.len());
+    eprintln!("D base: {:?} {:?}", want.0, want.1);
+    assert_eq!(want.0, SpaceHealth::Ok);
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut bad = 0;
+    let mut midbad = 0;
+    for round in 0..400 {
+        let mut order = base.clone();
+        for i in (1..order.len()).rev() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            order.swap(i, (seed >> 33) as usize % (i + 1));
+        }
+        let got = run(&order, round % (all.len() + 1));
+        if (got.0, &got.1, &got.2) != (want.0, &want.1, &want.2) || {
+            let mut a = got.3.clone();
+            a.sort();
+            let mut b = want.3.clone();
+            b.sort();
+            a != b
+        } {
+            bad += 1;
+            if bad < 4 {
+                eprintln!("D differs: order {order:?}: {:?} {:?}", got.0, got.1);
+            }
+        }
+        if !matches!(got.4, SpaceHealth::Ok) {
+            midbad += 1;
+            if midbad < 4 {
+                eprintln!(
+                    "D mid health {:?} order {order:?} prefix {} {:?}",
+                    got.4,
+                    round % (all.len() + 1),
+                    got.5
+                );
+            }
+        }
+    }
+    assert_eq!((bad, midbad), (0, 0));
+}
