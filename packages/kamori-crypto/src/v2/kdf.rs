@@ -20,6 +20,12 @@ pub fn derive(ikm: &[u8], label: &str, context: &[u8]) -> Zeroizing<[u8; 32]> {
     okm
 }
 
+/// Plain SHA-256, without a label: the `ciphertext_sha256` of a log entry and
+/// the `state_sha256` of a checkpoint (document 2a).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
 /// `H(label, data) = SHA-256(u8(len(label)) ‖ label ‖ data)`.
 pub fn h(label: &str, data: &[u8]) -> [u8; 32] {
     assert!(labels::is_well_formed(label), "malformed label {label:?}");

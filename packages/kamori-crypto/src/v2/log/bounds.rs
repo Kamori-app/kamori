@@ -67,4 +67,111 @@ mod tests {
         assert_eq!(MANIFEST_MEMBER_ADD_CLOSED_LIMIT, 448);
         assert_eq!(CHECKPOINT_STATE_PAGE_BYTES * 2, CHECKPOINT_STATE_MAX_BYTES);
     }
+
+    /// The worst manifest and checkpoint, built as entries: their bodies are
+    /// exactly the constants, and they parse back.
+    #[test]
+    fn worst_entries_have_the_constant_sizes() {
+        use crate::v2::log::checkpoint::CheckpointSection;
+        use crate::v2::log::entry::{ChainId, EntryRef, LogEntry, Section};
+        use crate::v2::log::manifest::{
+            Closed, ForkProof, ManifestSection, Member, Role, Source, SourceKind,
+        };
+        use crate::v2::tlv::Tlv;
+        use uuid::Uuid;
+
+        let id = |n: u128| Uuid::from_u128(n + 1);
+        let entry_ref = |n: u128| EntryRef {
+            chain: ChainId {
+                device_id: id(n),
+                chain_segment: 1,
+            },
+            position: 1,
+            entry_hash: [7; 32],
+        };
+        let mut ext = Tlv::default();
+        ext.set(1, vec![0; crate::v2::codec::EXT_MAX_LEN - 6]);
+        let header = |kind: u8, section: Section| LogEntry {
+            content_kind: kind,
+            space_id: id(1_000_000),
+            log_generation: 1,
+            chain: ChainId {
+                device_id: id(2_000_000),
+                chain_segment: 1,
+            },
+            position: 5,
+            prev_entry_hash: [1; 32],
+            device_certificate_hash: [2; 32],
+            op_id: id(3_000_000),
+            key_epoch: 1,
+            manifest_hash: [3; 32],
+            checkpoint_ref: Some([4; 32]),
+            seen_heads: (0..SEEN_HEADS_MAX as u128).map(entry_ref).collect(),
+            section,
+            ext: ext.clone(),
+        };
+        let members = (0..2_048u32)
+            .map(|i| {
+                let mut hash = [0; 32];
+                hash[..4].copy_from_slice(&i.to_be_bytes());
+                Member {
+                    account_identity_hash: hash,
+                    identity_generation: 1,
+                    sources: vec![
+                        Source {
+                            kind: SourceKind::Direct,
+                            role: Role::Editor,
+                            category_space_id: None,
+                        },
+                        Source {
+                            kind: SourceKind::Category,
+                            role: Role::Reader,
+                            category_space_id: Some(id(5)),
+                        },
+                    ],
+                    devices: vec![],
+                }
+            })
+            .collect();
+        let closed_chains = (0..MANIFEST_CLOSED_CHAIN_MAX as u128)
+            .map(|n| Closed {
+                chain: entry_ref(n).chain,
+                position: 1,
+                entry_hash: [8; 32],
+                fork: Some(ForkProof {
+                    fork_position: 2,
+                    hash_a: [1; 32],
+                    hash_b: [2; 32],
+                }),
+            })
+            .collect();
+        let manifest = header(
+            0x81,
+            Section::Manifest(ManifestSection {
+                manifest_seq: 2,
+                prev_manifest_hash: [3; 32],
+                key_epoch: 1,
+                module_id: "m".repeat(32),
+                members,
+                closed_chains,
+            }),
+        );
+        let body = manifest.encode().unwrap();
+        assert_eq!(body.len(), MANIFEST_BODY_WORST);
+        assert_eq!(LogEntry::parse(&body), Ok(manifest));
+        let checkpoint = header(
+            0x82,
+            Section::Checkpoint(CheckpointSection {
+                checkpoint_seq: 1,
+                prev_checkpoint_hash: [4; 32],
+                frontier: (0..FRONTIER_MAX as u128).map(entry_ref).collect(),
+                replaces_prefix: 0,
+                state_len: 0,
+                state_sha256: [0; 32],
+            }),
+        );
+        let body = checkpoint.encode().unwrap();
+        assert_eq!(body.len(), CHECKPOINT_BODY_WORST);
+        assert_eq!(LogEntry::parse(&body), Ok(checkpoint));
+    }
 }

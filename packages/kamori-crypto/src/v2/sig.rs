@@ -385,8 +385,8 @@ pub fn sign(
     sign_inner(key, purpose, alg, body, &rnd)
 }
 
-/// `sign` with a given `rnd`: only for the vector generator and its tests.
-#[cfg(feature = "vectors")]
+/// `sign` with a given `rnd`: only for the vector generator and the tests.
+#[cfg(any(test, feature = "vectors"))]
 pub fn sign_with_rnd(
     key: &SigningKey,
     purpose: Purpose,

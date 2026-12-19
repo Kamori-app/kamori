@@ -5,6 +5,8 @@
 use uuid::Uuid;
 
 use super::bounds::{PARENTS_MAX, SEEN_HEADS_MAX};
+use super::checkpoint::CheckpointSection;
+use super::manifest::ManifestSection;
 use crate::labels;
 use crate::v2::codec::{self, Reader, Writer};
 use crate::v2::error::ErrorCode;
@@ -121,6 +123,10 @@ pub enum Section {
     Ordinary(OrdinarySection),
     /// `0x80`: an empty section.
     GenerationClose,
+    /// `0x81`: the membership manifest.
+    Manifest(ManifestSection),
+    /// `0x82`: the checkpoint.
+    Checkpoint(CheckpointSection),
     /// A control kind this version does not define: the rest of the body after
     /// `seen_heads`, kept as it came.
     UnknownControl(Vec<u8>),
@@ -187,6 +193,8 @@ impl LogEntry {
                     .fixed(&section.ciphertext_sha256);
             }
             Section::GenerationClose => {}
+            Section::Manifest(section) => section.write(&mut w),
+            Section::Checkpoint(section) => section.write(&mut w),
             Section::UnknownControl(rest) => {
                 // The rest already ends with the entry's `ext`.
                 w.fixed(rest);
@@ -201,6 +209,8 @@ impl LogEntry {
         let kind_matches = match &self.section {
             Section::Ordinary(_) => (0x01..=0x7F).contains(&self.content_kind),
             Section::GenerationClose => self.content_kind == KIND_GENERATION_CLOSE,
+            Section::Manifest(_) => self.content_kind == KIND_MANIFEST,
+            Section::Checkpoint(_) => self.content_kind == KIND_CHECKPOINT,
             Section::UnknownControl(_) => self.content_kind > KIND_CHECKPOINT,
         };
         if !kind_matches || self.space_id.is_nil() || self.op_id.is_nil() {
@@ -232,6 +242,14 @@ impl LogEntry {
                 return Err(ErrorCode::EncodingNonCanonical);
             }
             Section::UnknownControl(_) => {}
+            Section::Manifest(section) => {
+                section.check()?;
+                check_ext(&self.ext)?;
+            }
+            Section::Checkpoint(section) => {
+                section.check()?;
+                check_ext(&self.ext)?;
+            }
             _ => check_ext(&self.ext)?,
         }
         if let Section::Ordinary(section) = &self.section {
@@ -290,6 +308,14 @@ impl LogEntry {
                 (Section::Ordinary(section), r.ext(&[])?)
             }
             KIND_GENERATION_CLOSE => (Section::GenerationClose, r.ext(&[])?),
+            KIND_MANIFEST => (
+                Section::Manifest(ManifestSection::read(&mut r)?),
+                r.ext(&[])?,
+            ),
+            KIND_CHECKPOINT => (
+                Section::Checkpoint(CheckpointSection::read(&mut r)?),
+                r.ext(&[])?,
+            ),
             _ => {
                 // An unknown control kind: its section format is not known, so
                 // the rest is kept whole and not checked at all (an empty rest

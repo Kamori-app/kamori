@@ -3,4 +3,8 @@
 //! Nothing outside the vector runner uses it until the formats freeze.
 
 pub mod bounds;
+pub mod checkpoint;
 pub mod entry;
+pub mod manifest;
+#[cfg(any(test, feature = "vectors"))]
+pub mod testkit;
