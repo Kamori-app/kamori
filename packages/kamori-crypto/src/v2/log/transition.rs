@@ -83,17 +83,25 @@ pub fn check_genesis_manifest(
     {
         return Err(ErrorCode::ManifestChangeNotPermitted);
     }
-    match section.device(&entry.chain.device_id) {
+    let signer = match section.device(&entry.chain.device_id) {
         Some((member, slot))
             if member.role() == Role::Owner
-                && slot.device_certificate_hash == entry.device_certificate_hash => {}
+                && slot.device_certificate_hash == entry.device_certificate_hash =>
+        {
+            member
+        }
         _ => return Err(ErrorCode::LogAuthorNotPermitted),
-    }
+    };
     if ctx.log_generation > 1 {
         let last = previous_generation_last.ok_or(ErrorCode::LogReferenceUnknown)?;
-        // An open slot there: an owner's device that was not closed.
+        // An open slot there of the same account's owner, with the same
+        // certificate: a device id alone is not an identity (another account
+        // may name it in a certificate of its own).
         match last.device(&entry.chain.device_id) {
-            Some((member, _)) if member.role() == Role::Owner => {}
+            Some((member, slot))
+                if member.role() == Role::Owner
+                    && member.account_identity_hash == signer.account_identity_hash
+                    && slot.device_certificate_hash == entry.device_certificate_hash => {}
             _ => return Err(ErrorCode::LogAuthorNotPermitted),
         }
     }
@@ -219,12 +227,28 @@ fn check_member_rights(
             return Err(ErrorCode::LogAuthorNotPermitted);
         }
         for slot in &after.devices {
-            if before.devices.iter().any(|d| d.device_id == slot.device_id) {
-                continue;
-            }
-            // 64 places are the owner's.
-            if prev.closed_chains.len() >= MANIFEST_MEMBER_ADD_CLOSED_LIMIT {
-                return Err(ErrorCode::ManifestChangeNotPermitted);
+            let full = prev.closed_chains.len() >= MANIFEST_MEMBER_ADD_CLOSED_LIMIT;
+            match before
+                .devices
+                .iter()
+                .find(|d| d.device_id == slot.device_id)
+            {
+                Some(old) if old.chain_segment == slot.chain_segment => continue,
+                // A device reopened in a new segment takes a place like an
+                // added one, unless a fork closed its old segment: recovery is
+                // a security action and is never blocked.
+                Some(old) => {
+                    let forked = next
+                        .closure(&old.chain())
+                        .is_some_and(|closed| closed.fork.is_some());
+                    if full && !forked {
+                        return Err(ErrorCode::ManifestChangeNotPermitted);
+                    }
+                    continue;
+                }
+                // 64 places are the owner's.
+                None if full => return Err(ErrorCode::ManifestChangeNotPermitted),
+                None => {}
             }
             let certificate = ctx
                 .certificates
@@ -329,6 +353,12 @@ fn check_closures(
         if prev.closure(&closed.chain).is_some() {
             continue;
         }
+        // A new closure closes a segment that is open in `prev`: not one that
+        // no device holds, nor an old segment of a device.
+        match prev.device(&closed.chain.device_id) {
+            Some((_, slot)) if slot.chain_segment == closed.chain.chain_segment => {}
+            _ => return Err(ErrorCode::ManifestChangeNotPermitted),
+        }
         // Invariant 5: not below any accepted checkpoint or the history.
         let below_frontier = ctx.accepted_frontiers.iter().any(|frontier| {
             frontier
@@ -343,7 +373,17 @@ fn check_closures(
             return Err(ErrorCode::CutBelowHistory);
         }
         match &closed.fork {
-            Some(proof) => check_fork_closure(closed, proof, ctx)?,
+            Some(proof) => {
+                // The signer's own chain: the manifest entry is the last of
+                // the segment, so the closure stands right before it.
+                if closed.chain == entry.chain
+                    && (closed.position + 1 != entry.position
+                        || closed.entry_hash != entry.prev_entry_hash)
+                {
+                    return Err(ErrorCode::CutStale);
+                }
+                check_fork_closure(closed, proof, ctx)?
+            }
             None => check_plain_closure(closed, entry, ctx)?,
         }
     }

@@ -1003,3 +1003,72 @@ fn genesis_of_a_later_generation_is_signed_by_an_owner_of_the_last_manifest() {
         Err(LogAuthorNotPermitted)
     );
 }
+
+// Found by the security review of the first version.
+
+#[test]
+fn genesis_signer_must_be_the_same_owner_device_of_the_last_manifest() {
+    let w = world();
+    let anchor = [0xC5; 32];
+    let last = prev(&w);
+    // Account D issues a certificate with the owner's device id and names
+    // itself owner of the new generation.
+    let thief = Signer::new(9, ACCOUNT_D, w.o.device_id(), &["pim"]);
+    let mut certs = Certs(w.certs.0.clone());
+    certs
+        .0
+        .insert(thief.certificate_hash, thief.certificate.clone());
+    let w = World { certs, ..w };
+    let mut s = genesis_section(&w, 2, &anchor);
+    s.members[0] = member(ACCOUNT_A, Role::Reader, vec![]);
+    s.members
+        .push(member(ACCOUNT_D, Role::Owner, vec![slot(&thief, 1)]));
+    sort(&mut s);
+    assert_eq!(
+        genesis(&w, 2, &anchor, &genesis_entry(&thief, 2, &s), Some(&last)),
+        Err(LogAuthorNotPermitted)
+    );
+}
+
+#[test]
+fn a_new_closure_names_an_open_segment() {
+    let w = world();
+    let p = prev(&w);
+    // A segment no one holds.
+    let mut n = next_of(&p);
+    n.closed_chains = vec![plain_closure(chain(&w.d, 1), 1, [1; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    // An old segment of a device that holds another one now.
+    let mut n = next_of(&p);
+    n.closed_chains = vec![plain_closure(chain(&w.m, 1), 1, [1; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn member_reopening_its_device_takes_a_place_unless_a_fork_closed_it() {
+    let w = world();
+    let p = with_closures(prev(&w), 448);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices = vec![slot(&w.m, 3)];
+    n.closed_chains
+        .push(plain_closure(chain(&w.m, 2), 9, [0x99; 32]));
+    sort(&mut n);
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn a_fork_closure_of_the_signers_own_chain_is_a_self_closure() {
+    let w = world();
+    let p = prev(&w);
+    let m = chain(&w.m, 2);
+    // The fork stands at 3, far below the manifest entry at 10.
+    let (a, b, entries) = fork_pair(&w.m, 2, 3, [0x22; 32]);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices = vec![slot(&w.m, 3)];
+    n.closed_chains = vec![fork_closure(m, 2, [0x22; 32], 3, a, b)];
+    let mut c = Ctx::new();
+    c.entries = entries;
+    assert_eq!(check(&w, &c, &p, &entry_by(&w.m, &p, &n)), Err(CutStale));
+    assert_eq!(check(&w, &c, &p, &entry_by(&w.o, &p, &n)), Ok(()));
+}
