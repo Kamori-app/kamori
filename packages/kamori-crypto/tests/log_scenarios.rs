@@ -6,6 +6,7 @@
 
 use std::{fs, path::PathBuf};
 
+use kamori_crypto::v2::log::entry;
 use kamori_crypto::v2::vectors::{run_client_steps, run_server_steps};
 use serde_json::{Map, Value, json};
 
@@ -84,25 +85,54 @@ fn client_permutations() {
     }
 }
 
-/// The steps after which the client refused an entry or the space got worse.
-fn client_stops(input: &Map<String, Value>) -> Vec<bool> {
+/// What each step of the client did, entry by entry: the entries it refused
+/// (the step's own entry or an earlier one), and the entries that still waited
+/// when the space became withheld.
+fn client_blames(input: &Map<String, Value>) -> Vec<Vec<String>> {
     let n = input["steps"].as_array().expect("steps").len();
-    let mut stops = Vec::with_capacity(n);
+    let mut blames = Vec::with_capacity(n);
+    let mut before = Map::new();
     let mut health = json!("ok");
     for k in 0..n {
         let order: Vec<usize> = (0..=k).collect();
         let mut prefix = input.clone();
         prefix["steps"] = Value::Array(input["steps"].as_array().unwrap()[..=k].to_vec());
         let got = run_client_steps(&prefix, &order).expect("a scenario");
-        let refused = got["after_step"][k]
-            .as_str()
-            .is_some_and(|o| o.starts_with("rejected"));
+        let outcomes = got["final"]["outcomes"]
+            .as_object()
+            .expect("outcomes")
+            .clone();
         let now = got["final"]["health"].clone();
-        let worse = now != health && now != json!("ok");
+        let mut blamed = Vec::new();
+        for (hash, outcome) in &outcomes {
+            let o = outcome.as_str().unwrap_or("");
+            let was = before.get(hash).and_then(Value::as_str).unwrap_or("");
+            if o.starts_with("rejected") && !was.starts_with("rejected") {
+                blamed.push(hash.clone());
+            }
+            if now == json!("withheld") && health != now && o == "waiting" {
+                blamed.push(hash.clone());
+            }
+        }
+        before = outcomes;
         health = now;
-        stops.push(refused || worse);
+        blames.push(blamed);
     }
-    stops
+    blames
+}
+
+/// The entry hash of each entry step.
+fn step_hashes(input: &Map<String, Value>) -> Vec<Option<String>> {
+    input["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .map(|step| {
+            let body = step.get("entry")?["body"].as_str().expect("body");
+            let body = hex::decode(body).expect("hex");
+            Some(hex::encode(entry::entry_hash(&body)))
+        })
+        .collect()
 }
 
 #[test]
@@ -115,12 +145,16 @@ fn server_rejects_what_client_stops() {
             continue;
         }
         let answers = run_server_steps(&input).expect("a scenario");
-        let steps = input["steps"].as_array().expect("steps");
-        for (k, stops) in client_stops(&input).into_iter().enumerate() {
-            // An event is nothing the server could refuse: the entry that
-            // made it stop is.
-            if stops && steps[k].get("entry").is_some() {
-                assert_ne!(answers[k], json!("accepted"), "{name}, step {k}");
+        let hashes = step_hashes(&input);
+        for (k, blamed) in client_blames(&input).into_iter().enumerate() {
+            // Every entry the client refused, or found withheld, the server
+            // did not take.
+            for hash in blamed {
+                let step = hashes
+                    .iter()
+                    .position(|h| h.as_deref() == Some(hash.as_str()))
+                    .unwrap_or_else(|| panic!("{name}, step {k}: {hash} is no entry step"));
+                assert_ne!(answers[step], json!("accepted"), "{name}, step {k}: {hash}");
             }
         }
     }
@@ -137,10 +171,11 @@ fn client_accepts_what_server_accepts() {
         }
         let answers = run_server_steps(&input).expect("a scenario");
         let steps = input["steps"].as_array().expect("steps");
+        // What the server took, with the events and evidence kept in place.
         let kept: Vec<Value> = steps
             .iter()
             .zip(answers.as_array().expect("answers"))
-            .filter(|(_, a)| *a == "accepted")
+            .filter(|(s, a)| *a == "accepted" || s.get("entry").is_none())
             .map(|(s, _)| s.clone())
             .collect();
         let mut accepted = input.clone();
@@ -149,10 +184,7 @@ fn client_accepts_what_server_accepts() {
         let got = run_client_steps(&accepted, &order).expect("a scenario");
         assert_eq!(got["final"]["health"], json!("ok"), "{name}");
         for (hash, outcome) in got["final"]["outcomes"].as_object().expect("outcomes") {
-            assert!(
-                !outcome.as_str().unwrap_or("").starts_with("rejected"),
-                "{name}: {hash} {outcome}"
-            );
+            assert_eq!(outcome, &json!("applied"), "{name}: {hash}");
         }
     }
 }

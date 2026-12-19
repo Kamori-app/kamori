@@ -73,7 +73,8 @@ enum Status {
 #[derive(Clone)]
 struct Item {
     body: Vec<u8>,
-    signature: Vec<u8>,
+    /// Every signature given for it while none was checked.
+    signatures: Vec<Vec<u8>>,
     entry_ref: EntryRef,
     entry: LogEntry,
     status: Status,
@@ -87,6 +88,10 @@ struct Run<'a> {
     places: &'a Keys,
     manifests: &'a [usize],
     manifest_index: &'a Keys,
+    /// Manifests whose closures hold from the start of the run.
+    closing: &'a [usize],
+    /// When the space is stopped: the only entries that may apply.
+    allowed: Option<&'a Keys>,
 }
 
 impl EntryLookup for Run<'_> {
@@ -114,8 +119,9 @@ impl ManifestHistory for Run<'_> {
             .and_then(|i| manifest_section(&self.items[i].entry))
     }
     fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
-        self.manifests
+        self.closing
             .iter()
+            .chain(self.manifests.iter().filter(|i| !self.closing.contains(i)))
             .filter_map(|&i| manifest_section(&self.items[i].entry))
             .flat_map(|m| &m.closed_chains)
             .filter(|c| c.chain == *chain)
@@ -202,7 +208,7 @@ impl SpaceView {
         let entry_ref = entry.entry_ref(hash);
         let item = Item {
             body: body.to_vec(),
-            signature: signature.to_vec(),
+            signatures: vec![signature.to_vec()],
             entry_ref,
             entry,
             status: Status::Unverified,
@@ -210,9 +216,12 @@ impl SpaceView {
         match self.by_body.get(&hash) {
             // The same entry again, or a better signature for it.
             Some(i) => {
-                if !matches!(self.items[i].status, Status::Verified) {
-                    self.items[i].signature = item.signature;
-                    self.items[i].status = Status::Unverified;
+                let known = &mut self.items[i];
+                if !matches!(known.status, Status::Verified)
+                    && !known.signatures.iter().any(|s| s == signature)
+                {
+                    known.signatures.push(signature.to_vec());
+                    known.status = Status::Unverified;
                 }
             }
             None => {
@@ -250,7 +259,7 @@ impl SpaceView {
         };
         self.evidence.push(Item {
             body: body.to_vec(),
-            signature: signature.to_vec(),
+            signatures: vec![signature.to_vec()],
             entry_ref: entry.entry_ref(hash),
             entry,
             status,
@@ -287,10 +296,14 @@ impl SpaceView {
         {
             return kept.clone();
         }
-        self.current_pins()
+        // Stopped: not below the last sound state either.
+        self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
     }
 
-    fn current_pins(&self) -> Pins {
+    /// The pins of the entries the rules admit, never below those of the
+    /// earlier session; with `hold`, nor below those of the last sound state.
+    /// In a sound state they are a function of the set of entries.
+    fn current_pins(&self, hold: bool) -> Pins {
         let mut chain_heads: Vec<EntryRef> = Vec::new();
         let mut index = Keys::default();
         for (i, item) in self.items.iter().enumerate() {
@@ -307,8 +320,8 @@ impl SpaceView {
                 }
             }
         }
-        // Never below the pins of an earlier session.
-        if let Some(earlier) = &self.pins {
+        let last_good = self.last_good.iter().filter(|_| hold);
+        for earlier in self.pins.iter().chain(last_good.clone()) {
             for pinned in &earlier.chain_heads {
                 let key = chain_key(&pinned.chain);
                 match index.get(&key) {
@@ -338,6 +351,7 @@ impl SpaceView {
                 })
                 .into_iter()
                 .chain(self.pins.as_ref().and_then(|p| p.manifest))
+                .chain(last_good.filter_map(|p| p.manifest))
                 .max_by_key(|(seq, _)| *seq),
             checkpoint: None,
         }
@@ -370,55 +384,145 @@ impl SpaceView {
                 item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
                 continue;
             }
-            item.status =
-                match entry::verify_entry(&certificate.sig_public_key, &item.body, &item.signature)
-                {
-                    Ok(_) if item.entry.ext != Tlv::default() => {
-                        Status::Invalid(ErrorCode::EncodingNonCanonical)
+            let mut status = Status::Invalid(ErrorCode::SignatureInvalid);
+            for signature in &item.signatures {
+                match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
+                    Ok(_) => {
+                        status = Status::Verified;
+                        break;
                     }
-                    Ok(_) => Status::Verified,
-                    Err(code) => Status::Invalid(code),
-                };
+                    Err(code) => status = Status::Invalid(code),
+                }
+            }
+            item.status = match status {
+                Status::Verified if item.entry.ext != Tlv::default() => {
+                    Status::Invalid(ErrorCode::EncodingNonCanonical)
+                }
+                status => status,
+            };
         }
     }
 
     /// The whole generation again, from the entries given so far.
     fn evaluate(&mut self) {
-        let n = self.items.len();
-        let mut out = vec![EntryOutcome::Waiting; n];
-        let mut integrity: Option<ErrorCode> = None;
-        let mut stopped = false;
-
-        // Verified entries by hash and by place; two at one place: a fork.
-        let mut by_hash = Keys::default();
-        let mut places = Keys::default();
-        let mut chains: Vec<ChainId> = Vec::new();
-        let mut chain_index = Keys::default();
-        for (i, item) in self.items.iter().enumerate() {
-            match item.status {
-                Status::Invalid(code) => out[i] = EntryOutcome::Rejected(code),
-                Status::Unverified => {}
-                Status::Verified => {
-                    let r = &item.entry_ref;
-                    by_hash.insert(r.entry_hash.to_vec(), i);
-                    if places.insert(place_key(&r.chain, r.position), i).is_some() {
-                        integrity.get_or_insert(ErrorCode::LogFork);
+        let ix = self.index();
+        let full = self.settle(&ix, None);
+        let health = self.health_of(&ix, &full);
+        let admitted: Vec<bool> = full
+            .out
+            .iter()
+            .map(|o| *o == EntryOutcome::Applied)
+            .collect();
+        // The pins follow what the rules admit, as the heads do.
+        let admitted_manifests = full.manifests.clone();
+        let pass = if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
+            self.frozen = None;
+            full
+        } else {
+            // From the moment the space stops, nothing new is applied and
+            // nothing new acts: the run takes only what was applied then.
+            let frozen = match self.frozen.take() {
+                Some(frozen) => frozen,
+                None => {
+                    let mut applied = Keys::default();
+                    for (i, outcome) in self.outcomes.iter().enumerate() {
+                        if *outcome == EntryOutcome::Applied {
+                            applied.insert(self.items[i].entry_ref.entry_hash.to_vec(), 0);
+                        }
                     }
-                    if chain_index.get(&chain_key(&r.chain)).is_none() {
-                        chain_index.insert(chain_key(&r.chain), chains.len());
-                        chains.push(r.chain);
+                    applied
+                }
+            };
+            let pass = self.settle(&ix, Some(&frozen));
+            self.frozen = Some(frozen);
+            pass
+        };
+        self.record_changes(&pass.out, &pass.orders);
+        self.outcomes = pass.out;
+        self.admitted = admitted;
+        self.health = health;
+        self.manifests = admitted_manifests;
+        self.orders = pass.orders;
+        // After every field above: the pins read them.
+        if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
+            self.last_good = Some(self.current_pins(false));
+        }
+        let _ = self.own_device;
+    }
+
+    /// The entries by hash and by place, once per evaluation.
+    fn index(&self) -> Index {
+        let mut ix = Index {
+            out: vec![EntryOutcome::Waiting; self.items.len()],
+            by_hash: Keys::default(),
+            places: Keys::default(),
+            bad: Keys::default(),
+            chains: Vec::new(),
+            chain_index: Keys::default(),
+            integrity: None,
+        };
+        for (i, item) in self.items.iter().enumerate() {
+            let r = &item.entry_ref;
+            let place = place_key(&r.chain, r.position);
+            match item.status {
+                Status::Unverified => continue,
+                Status::Invalid(code) => {
+                    ix.out[i] = EntryOutcome::Rejected(code);
+                    // Signed by its author and refused for its content: it
+                    // takes its place, and the rest of the chain goes with it
+                    // (rule 1). A bad signature speaks for no one.
+                    if code != ErrorCode::EncodingNonCanonical {
+                        continue;
+                    }
+                    ix.bad.insert(place, i);
+                }
+                Status::Verified
+                    if item.entry.space_id != self.space_id
+                        || item.entry.log_generation != self.log_generation =>
+                {
+                    ix.out[i] = EntryOutcome::Rejected(ErrorCode::LogChainMismatch);
+                    ix.integrity.get_or_insert(ErrorCode::LogChainMismatch);
+                    continue;
+                }
+                Status::Verified => {
+                    ix.by_hash.insert(r.entry_hash.to_vec(), i);
+                    // Two entries at one place: a fork.
+                    if ix.places.insert(place, i).is_some() {
+                        ix.integrity.get_or_insert(ErrorCode::LogFork);
                     }
                 }
             }
+            if ix.chain_index.get(&chain_key(&r.chain)).is_none() {
+                ix.chain_index.insert(chain_key(&r.chain), ix.chains.len());
+                ix.chains.push(r.chain);
+            }
         }
-        if self.items.iter().any(|item| {
-            matches!(item.status, Status::Verified)
-                && (item.entry.space_id != self.space_id
-                    || item.entry.log_generation != self.log_generation)
-        }) {
-            integrity.get_or_insert(ErrorCode::LogChainMismatch);
+        ix
+    }
+
+    /// The rules to their fixed point, with the closures of the accepted
+    /// manifests known from the start, so an entry past a cut never counts
+    /// (its `op_id` included).
+    fn settle(&self, ix: &Index, allowed: Option<&Keys>) -> Pass {
+        let mut closing: Vec<usize> = Vec::new();
+        let mut pass = self.walk(ix, &closing, allowed);
+        // A few rounds at most; the check after the walk takes what is left.
+        for _ in 0..4 {
+            if pass.manifests == closing {
+                break;
+            }
+            closing = pass.manifests.clone();
+            pass = self.walk(ix, &closing, allowed);
         }
-        let chain_order: Vec<usize> = chain_index.values();
+        pass
+    }
+
+    /// One run over the chains, given the closures already known.
+    fn walk(&self, ix: &Index, closing: &[usize], allowed: Option<&Keys>) -> Pass {
+        let mut out = ix.out.clone();
+        let mut integrity: Option<ErrorCode> = None;
+        let chains = &ix.chains;
+        let chain_order = ix.chain_index.values();
 
         // Every chain from its first position, again and again until nothing
         // moves: a manifest accepted in one chain lets others go on.
@@ -426,6 +530,8 @@ impl SpaceView {
         let mut refused: Vec<Option<ErrorCode>> = vec![None; chains.len()];
         // A discarded manifest holds its author's chain where it is.
         let mut halted = vec![false; chains.len()];
+        // Where an unknown control kind stopped the chain.
+        let mut stop_at: Vec<Option<u64>> = vec![None; chains.len()];
         let mut last_seq = vec![0u64; chains.len()];
         let mut manifests: Vec<usize> = Vec::new();
         let mut manifest_index = Keys::default();
@@ -434,8 +540,18 @@ impl SpaceView {
         while moved {
             moved = false;
             for &c in &chain_order {
-                while !halted[c] {
-                    let Some(i) = places.get(&place_key(&chains[c], next[c])) else {
+                while !halted[c] && stop_at[c].is_none() {
+                    let place = place_key(&chains[c], next[c]);
+                    let Some(i) = ix.places.get(&place) else {
+                        // An entry of its author refused on its own.
+                        if let Some(i) = ix.bad.get(&place) {
+                            if let EntryOutcome::Rejected(code) = ix.out[i] {
+                                refused[c].get_or_insert(code);
+                            }
+                            next[c] += 1;
+                            moved = true;
+                            continue;
+                        }
                         break;
                     };
                     let decision = match refused[c] {
@@ -444,10 +560,12 @@ impl SpaceView {
                         None => {
                             let run = Run {
                                 items: &self.items,
-                                by_hash: &by_hash,
-                                places: &places,
+                                by_hash: &ix.by_hash,
+                                places: &ix.places,
                                 manifests: &manifests,
                                 manifest_index: &manifest_index,
+                                closing,
+                                allowed,
                             };
                             self.decide(&run, i, last_seq[c], &ops)
                         }
@@ -455,7 +573,7 @@ impl SpaceView {
                     match decision {
                         Decision::Wait => break,
                         Decision::Stop => {
-                            stopped = true;
+                            stop_at[c] = Some(next[c]);
                             break;
                         }
                         Decision::Hold { seq } => {
@@ -504,10 +622,12 @@ impl SpaceView {
         {
             let run = Run {
                 items: &self.items,
-                by_hash: &by_hash,
-                places: &places,
+                by_hash: &ix.by_hash,
+                places: &ix.places,
                 manifests: &manifests,
                 manifest_index: &manifest_index,
+                closing,
+                allowed,
             };
             for (i, outcome) in out.iter_mut().enumerate() {
                 let entry = &self.items[i].entry;
@@ -520,6 +640,18 @@ impl SpaceView {
                         code => EntryOutcome::Rejected(code),
                     };
                 }
+            }
+        }
+
+        // Entries a stop holds back wait for an update, not for the server.
+        let mut held = vec![false; out.len()];
+        for (i, item) in self.items.iter().enumerate() {
+            let r = &item.entry_ref;
+            if let Some(c) = ix.chain_index.get(&chain_key(&r.chain))
+                && stop_at[c].is_some_and(|at| r.position >= at)
+                && out[i] == EntryOutcome::Waiting
+            {
+                held[i] = true;
             }
         }
 
@@ -551,7 +683,7 @@ impl SpaceView {
                 .collect();
             let order = order_stream(&entries);
             for blocked in &order.blocked {
-                if let Some(i) = by_hash.get(&blocked.entry_hash) {
+                if let Some(i) = ix.by_hash.get(&blocked.entry_hash) {
                     // A missing parent waits; in the cloud, past the server's
                     // head, the entry is blocked until the parent comes.
                     out[i] = if self.reached_head && self.profile == Profile::Cloud {
@@ -574,18 +706,33 @@ impl SpaceView {
                 continue;
             }
             for seen in &item.entry.seen_heads {
-                let known = by_hash
+                let known = ix
+                    .by_hash
                     .get(&seen.entry_hash)
                     .is_some_and(|j| self.items[j].entry_ref == *seen);
                 dangling |= !known;
             }
         }
 
+        Pass {
+            out,
+            integrity,
+            stopped: stop_at.iter().any(Option::is_some),
+            held,
+            manifests,
+            orders,
+            dangling,
+        }
+    }
+
+    /// The state of the space after a run.
+    fn health_of(&self, ix: &Index, pass: &Pass) -> SpaceHealth {
+        let mut integrity = ix.integrity.or(pass.integrity);
         // Pins of an earlier session: the same content at every pinned place,
         // nothing below a pin once the head is read.
         if let Some(pins) = &self.pins {
             for pinned in &pins.chain_heads {
-                match places.get(&place_key(&pinned.chain, pinned.position)) {
+                match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
                     Some(i) if self.items[i].entry_ref.entry_hash != pinned.entry_hash => {
                         integrity.get_or_insert(ErrorCode::LogFork);
                     }
@@ -596,64 +743,36 @@ impl SpaceView {
                 }
             }
         }
-
-        let waiting = out.contains(&EntryOutcome::Waiting);
-        let health = match integrity {
+        let waiting = pass
+            .out
+            .iter()
+            .zip(&pass.held)
+            .any(|(o, held)| *o == EntryOutcome::Waiting && !held);
+        match integrity {
             Some(code) => SpaceHealth::IntegrityError(code),
             None if self.profile == Profile::Cloud
                 && self.reached_head
-                && (waiting || dangling) =>
+                && (waiting || pass.dangling) =>
             {
                 SpaceHealth::Withheld
             }
-            None if stopped => SpaceHealth::StoppedUntilUpdate,
-            None if self.profile == Profile::OwnStore && (waiting || dangling) => {
+            None if pass.stopped => SpaceHealth::StoppedUntilUpdate,
+            None if self.profile == Profile::OwnStore && (waiting || pass.dangling) => {
                 SpaceHealth::Syncing
             }
             None => SpaceHealth::Ok,
-        };
-
-        let admitted: Vec<bool> = out.iter().map(|o| *o == EntryOutcome::Applied).collect();
-        // From the moment the space stops, nothing new is applied.
-        let stops = !matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing);
-        if stops {
-            let frozen = self.frozen.get_or_insert_with(|| {
-                let mut applied = Keys::default();
-                for (i, outcome) in self.outcomes.iter().enumerate() {
-                    if *outcome == EntryOutcome::Applied {
-                        applied.insert(self.items[i].entry_ref.entry_hash.to_vec(), 0);
-                    }
-                }
-                applied
-            });
-            for (i, outcome) in out.iter_mut().enumerate() {
-                if *outcome == EntryOutcome::Applied
-                    && frozen.get(&self.items[i].entry_ref.entry_hash).is_none()
-                {
-                    *outcome = EntryOutcome::Waiting;
-                }
-            }
-        } else {
-            self.frozen = None;
         }
-
-        self.record_changes(&out, &orders);
-        self.outcomes = out;
-        self.admitted = admitted;
-        self.health = health;
-        self.manifests = manifests;
-        self.orders = orders;
-        // After every field above: the pins read them.
-        if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
-            self.last_good = Some(self.current_pins());
-        }
-        let _ = self.own_device;
     }
 
     /// Whether the entry `i`, whose chain is applied up to the position before
     /// it, can be applied now.
     fn decide(&self, run: &Run<'_>, i: usize, last_seq: u64, ops: &Keys) -> Decision {
         let entry = &self.items[i].entry;
+        if let Some(allowed) = run.allowed
+            && allowed.get(&self.items[i].entry_ref.entry_hash).is_none()
+        {
+            return Decision::Wait;
+        }
         // The manifest it names, known and not below the chain's last.
         let named = run.manifest(&entry.manifest_hash);
         let genesis = manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
@@ -686,17 +805,12 @@ impl SpaceView {
             other => other,
         };
         match checked {
-            // A checkpoint and a generation close are not applied before the
-            // client checks them (task 9); until then they wait, and the chain
-            // goes on past them, so a later manifest still takes effect.
-            Ok(())
-                if matches!(
-                    entry.section,
-                    Section::Checkpoint(_) | Section::GenerationClose
-                ) =>
-            {
-                Decision::Hold { seq }
-            }
+            // A checkpoint is not applied before the client checks it (task
+            // 9); until then it waits, and the chain goes on past it, so a
+            // later manifest still takes effect.
+            Ok(()) if matches!(entry.section, Section::Checkpoint(_)) => Decision::Hold { seq },
+            // Nothing goes past a generation close.
+            Ok(()) if matches!(entry.section, Section::GenerationClose) => Decision::Wait,
             Ok(()) => Decision::Apply {
                 seq,
                 manifest: false,
@@ -783,7 +897,14 @@ impl SpaceView {
             let Some((_, before)) = self.orders.iter().find(|(id, _)| id == stream_id) else {
                 continue;
             };
-            let kept: Vec<&[u8; 32]> = order.iter().filter(|h| before.contains(h)).collect();
+            let mut earlier = Keys::default();
+            for hash in before {
+                earlier.insert(hash.to_vec(), 0);
+            }
+            let kept: Vec<&[u8; 32]> = order
+                .iter()
+                .filter(|h| earlier.get(h.as_slice()).is_some())
+                .collect();
             let reordered = kept.len() != before.len()
                 || kept.iter().zip(before).any(|(a, b)| *a != b)
                 || order.iter().take(before.len()).ne(before.iter());
@@ -792,6 +913,30 @@ impl SpaceView {
             }
         }
     }
+}
+
+/// The entries by hash and by place, for every run of one evaluation.
+struct Index {
+    /// Before any rule: refused by verification, else waiting.
+    out: Vec<EntryOutcome>,
+    by_hash: Keys,
+    places: Keys,
+    /// Places held by an entry of its author refused on its own.
+    bad: Keys,
+    chains: Vec<ChainId>,
+    chain_index: Keys,
+    integrity: Option<ErrorCode>,
+}
+
+/// What one run of the rules gave.
+struct Pass {
+    out: Vec<EntryOutcome>,
+    integrity: Option<ErrorCode>,
+    stopped: bool,
+    held: Vec<bool>,
+    manifests: Vec<usize>,
+    orders: Vec<(Uuid, Vec<[u8; 32]>)>,
+    dangling: bool,
 }
 
 enum Decision {

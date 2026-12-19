@@ -308,6 +308,8 @@ fn waits_for_parent_then_applies() -> Vec<Value> {
     s.entry(&child, WAITING, ACCEPTED);
     s.entry(&parent, APPLIED, ACCEPTED);
     s.settle(&child, APPLIED);
+    // Nothing waits at the server's head: the space stays sound.
+    s.reached_server_head();
     s.cases("ok")
 }
 
@@ -566,6 +568,7 @@ fn server_kind(
     s.order_sensitive = health != "ok";
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&e, client, server);
+    s.reached_server_head();
     s.cases(health)
 }
 
@@ -621,6 +624,8 @@ fn unknown_control_kind_stops_space() -> Vec<Value> {
     s.entry(&control, WAITING, "log_control_kind_unknown");
     s.entry(&after, WAITING, ACCEPTED);
     s.held.push(after.entry_ref);
+    // A stop waits for an update, not for the server: the head changes nothing.
+    s.reached_server_head();
     s.cases("stopped_until_update")
 }
 

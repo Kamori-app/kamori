@@ -84,7 +84,20 @@ pub fn check_entry_rights(
         // What a manifest may change is `check_transition`'s to decide.
         entry::KIND_MANIFEST => true,
         entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE => member.role() == Role::Owner,
-        _ => return Err(ErrorCode::LogControlKindUnknown),
+        // Unknown: decided after rule 3, so one past a cut is after the cut.
+        _ => true,
+    };
+    let known = || {
+        if entry.content_kind >= 0x80
+            && !matches!(
+                entry.content_kind,
+                entry::KIND_MANIFEST | entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE
+            )
+        {
+            Err(ErrorCode::LogControlKindUnknown)
+        } else {
+            Ok(())
+        }
     };
     if !allowed {
         return Err(ErrorCode::LogAuthorNotPermitted);
@@ -92,7 +105,7 @@ pub fn check_entry_rights(
     // Rule 3: closures in accepted manifests.
     let closures = manifests.closures(&entry.chain);
     if closures.is_empty() {
-        return Ok(());
+        return known();
     }
     let hash = entry::entry_hash(&entry.encode()?);
     for closed in closures {
@@ -110,7 +123,7 @@ pub fn check_entry_rights(
             return Err(ErrorCode::LogAfterCut);
         }
     }
-    Ok(())
+    known()
 }
 
 /// The manifest entry that closes its own segment right before itself: the

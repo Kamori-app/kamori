@@ -35,6 +35,8 @@ fn member(account: [u8; 32], role: Role, signer: &Signer) -> Member {
 
 struct World {
     o: Signer,
+    /// A second owner, whose chain comes after `m`'s.
+    p: Signer,
     m: Signer,
     r: Signer,
     log: LogBuilder,
@@ -46,6 +48,7 @@ fn world() -> World {
     let o = Signer::new(1, [0xA1; 32], Uuid::from_u128(0x10), &["pim"]);
     let m = Signer::new(2, [0xB2; 32], Uuid::from_u128(0x20), &["pim"]);
     let r = Signer::new(4, [0xC3; 32], Uuid::from_u128(0x30), &["pim"]);
+    let p = Signer::new(5, [0xD4; 32], Uuid::from_u128(0x40), &["pim"]);
     let section = ManifestSection {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
@@ -55,6 +58,7 @@ fn world() -> World {
             member([0xA1; 32], Role::Owner, &o),
             member([0xB2; 32], Role::Editor, &m),
             member([0xC3; 32], Role::Reader, &r),
+            member([0xD4; 32], Role::Owner, &p),
         ],
         closed_chains: vec![],
     };
@@ -72,9 +76,11 @@ fn world() -> World {
         o.certificate.clone(),
         m.certificate.clone(),
         r.certificate.clone(),
+        p.certificate.clone(),
     ]);
     World {
         o,
+        p,
         m,
         r,
         log,
@@ -256,4 +262,165 @@ fn pins_hold_the_last_good_heads_through_an_error() {
     give(&mut v, &w, &rival);
     assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
     assert!(v.pins().chain_heads.contains(&op.entry_ref));
+}
+
+fn closing_m(w: &mut World, at: &Signed) -> Signed {
+    closing_m_by(w, at, false)
+}
+
+fn closing_m_by(w: &mut World, at: &Signed, by_p: bool) -> Signed {
+    let mh = w.genesis.entry_ref.entry_hash;
+    let Section::Manifest(mut next) = w.genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    next.members[1].devices[0].chain_segment = 2;
+    next.closed_chains = vec![crate::v2::log::manifest::Closed {
+        chain: at.entry_ref.chain,
+        position: at.entry_ref.position,
+        entry_hash: at.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next));
+    if by_p {
+        w.log.append(&w.p, 1, draft)
+    } else {
+        w.log.append(&w.o, 1, draft)
+    }
+}
+
+#[test]
+fn an_unknown_control_kind_stays_stopped_at_the_servers_head() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let unknown = w.log.append(
+        &w.o,
+        1,
+        Draft::control(0x83, mh, Section::UnknownControl(vec![])),
+    );
+    let after = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &unknown, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+}
+
+#[test]
+fn an_operation_resent_in_the_new_segment_applies_whatever_the_ids() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(0x777));
+    let cut = w.log.append(&w.m, 1, d);
+    let m2 = closing_m_by(&mut w, &first, true);
+    let mh2 = m2.entry_ref.entry_hash;
+    let mut d = Draft::ordinary(mh2, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(0x777));
+    let resent = w.log.append(&w.m, 2, d);
+    let next = w.log.append(&w.m, 2, Draft::ordinary(mh2, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &cut, &m2, &resent, &next] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(
+        v.outcome(&cut.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    assert_eq!(v.outcome(&resent.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&next.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn a_stopped_space_lets_nothing_new_act() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let second = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let lost = w
+        .log
+        .append(&w.r, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &second, &lost] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+    let _ = v.take_changes();
+    let m2 = closing_m(&mut w, &first);
+    give(&mut v, &w, &m2);
+    assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
+    assert!(v.take_changes().rolled_back.is_empty());
+    assert_eq!(v.pins().manifest.map(|(seq, _)| seq), Some(1));
+}
+
+#[test]
+fn an_unknown_control_kind_past_a_cut_is_after_the_cut() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let unknown = w.log.append(
+        &w.m,
+        1,
+        Draft::control(0x85, mh, Section::UnknownControl(vec![])),
+    );
+    let m2 = closing_m(&mut w, &first);
+    let mut v = view();
+    for s in [&w.genesis.clone(), &first, &unknown, &m2] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(
+        v.outcome(&unknown.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn a_good_signature_is_not_lost_to_a_bad_copy() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    let none = Certs(vec![]);
+    v.ingest(&op.body, &op.signature, &none).unwrap();
+    v.ingest(&op.body, &[0u8; 8], &none).unwrap();
+    give(&mut v, &w, &w.genesis.clone());
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn an_entry_of_another_space_is_rejected() {
+    let mut w = world();
+    let mut other = LogBuilder::new(Uuid::from_u128(2), 1);
+    let mh = w.genesis.entry_ref.entry_hash;
+    let foreign = other.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &foreign);
+    assert!(matches!(
+        v.outcome(&foreign.entry_ref),
+        Some(EntryOutcome::Rejected(_))
+    ));
+    let _ = &mut w;
+}
+
+#[test]
+fn nothing_applies_after_a_generation_close_in_its_chain() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let close = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose),
+    );
+    let after = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut v = view();
+    for s in [&w.genesis.clone(), &close, &after] {
+        give(&mut v, &w, s);
+    }
+    assert_ne!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
 }
