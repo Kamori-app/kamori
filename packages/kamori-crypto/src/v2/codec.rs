@@ -126,7 +126,7 @@ impl Writer {
         items: &[T],
         write: impl Fn(&mut Writer, &T),
     ) -> &mut Writer {
-        let mut encoded: Vec<Vec<u8>> = items
+        let encoded = items
             .iter()
             .map(|item| {
                 let mut element = Writer::new();
@@ -134,6 +134,13 @@ impl Writer {
                 element.finish()
             })
             .collect();
+        self.put_sorted(key_len, encoded)
+    }
+
+    /// The part of [`Writer::sorted_list`] that does not depend on the element
+    /// type, kept out of the generic function so that each list type does not
+    /// carry its own copy (stage 4 gate В2).
+    fn put_sorted(&mut self, key_len: Option<usize>, mut encoded: Vec<Vec<u8>>) -> &mut Writer {
         encoded.sort();
         assert!(
             encoded.windows(2).all(|pair| pair[0] != pair[1]),
@@ -307,6 +314,25 @@ impl<'a> Reader<'a> {
         key_len: Option<usize>,
         mut read: impl FnMut(&mut Reader<'a>) -> Result<T, ErrorCode>,
     ) -> Result<Vec<T>, ErrorCode> {
+        // The capacity grows with what is read: an element may be far larger in
+        // memory than its one-byte minimum on the wire.
+        let mut items = Vec::new();
+        self.read_sorted(max_count, key_len, &mut |r| {
+            items.push(read(r)?);
+            Ok(())
+        })?;
+        Ok(items)
+    }
+
+    /// The part of [`Reader::sorted_list`] that does not depend on the element
+    /// type: the count, its bounds and the order of the encoded elements, with
+    /// `each` reading one element (stage 4 gate В2).
+    fn read_sorted(
+        &mut self,
+        max_count: usize,
+        key_len: Option<usize>,
+        each: &mut dyn FnMut(&mut Reader<'a>) -> Result<(), ErrorCode>,
+    ) -> Result<(), ErrorCode> {
         let count = usize::try_from(self.u32()?).map_err(|_| ErrorCode::EncodingLengthExceeded)?;
         if count > max_count {
             return Err(ErrorCode::EncodingLengthExceeded);
@@ -315,13 +341,10 @@ impl<'a> Reader<'a> {
         if count > self.remaining() {
             return Err(ErrorCode::EncodingTruncated);
         }
-        // The capacity grows with what is read: an element may be far larger in
-        // memory than its one-byte minimum on the wire.
-        let mut items = Vec::new();
         let mut previous: Option<&'a [u8]> = None;
         for _ in 0..count {
             let start = self.pos;
-            items.push(read(self)?);
+            each(self)?;
             let encoded = &self.data[start..self.pos];
             if let Some(key_len) = key_len {
                 // The key is the element's first field; a shorter element has none.
@@ -337,7 +360,7 @@ impl<'a> Reader<'a> {
             }
             previous = Some(encoded);
         }
-        Ok(items)
+        Ok(())
     }
 
     /// The `ext` block of a signed structure: `u32(len) ‖ entry*`, at most
