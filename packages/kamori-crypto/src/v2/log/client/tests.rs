@@ -204,3 +204,56 @@ fn pins_never_fall_below_the_earlier_ones() {
     assert!(now.chain_heads.contains(&second.entry_ref));
     assert!(!now.chain_heads.contains(&first.entry_ref));
 }
+
+#[test]
+fn a_manifest_after_an_unchecked_checkpoint_still_applies() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let section = crate::v2::log::checkpoint::CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier: vec![w.log.head(&ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        })],
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: 30,
+        state_sha256: [0x5A; 32],
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let Section::Manifest(mut next) = w.genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = mh;
+    let mut draft = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next));
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let second = w.log.append(&w.o, 1, draft);
+    let mut v = view();
+    for s in [&w.genesis.clone(), &point, &second] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn pins_hold_the_last_good_heads_through_an_error() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.sign(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let rival = {
+        let mut d = Draft::ordinary(mh, STREAM, vec![]);
+        d.op_id = Some(Uuid::from_u128(0x998));
+        w.log.sign(&w.m, 1, d)
+    };
+    let mut v = view();
+    give(&mut v, &w, &w.genesis.clone());
+    give(&mut v, &w, &op);
+    give(&mut v, &w, &rival);
+    assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+    assert!(v.pins().chain_heads.contains(&op.entry_ref));
+}

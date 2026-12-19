@@ -143,6 +143,8 @@ pub struct SpaceView {
     /// Which entries the rules admit, before a stop holds them back: what the
     /// pins record, whatever the order of arrival.
     admitted: Vec<bool>,
+    /// The pins of the last sound state.
+    last_good: Option<Pins>,
     health: SpaceHealth,
     /// The hashes applied when the space stopped; nothing else is applied
     /// while it stays stopped.
@@ -178,6 +180,7 @@ impl SpaceView {
             reached_head: false,
             outcomes: Vec::new(),
             admitted: Vec::new(),
+            last_good: None,
             health: SpaceHealth::Ok,
             frozen: None,
             manifests: Vec::new(),
@@ -274,7 +277,20 @@ impl SpaceView {
         self.health
     }
 
+    /// The pins to keep: in an integrity error or withheld, the last ones of
+    /// a sound state (or those of the earlier session), never lower.
     pub fn pins(&self) -> Pins {
+        if matches!(
+            self.health,
+            SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
+        ) && let Some(kept) = self.last_good.as_ref().or(self.pins.as_ref())
+        {
+            return kept.clone();
+        }
+        self.current_pins()
+    }
+
+    fn current_pins(&self) -> Pins {
         let mut chain_heads: Vec<EntryRef> = Vec::new();
         let mut index = Keys::default();
         for (i, item) in self.items.iter().enumerate() {
@@ -291,15 +307,8 @@ impl SpaceView {
                 }
             }
         }
-        // Never below the pins of an earlier session; while the space is in
-        // error or withheld, those pins stay as they were.
+        // Never below the pins of an earlier session.
         if let Some(earlier) = &self.pins {
-            if matches!(
-                self.health,
-                SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
-            ) {
-                return earlier.clone();
-            }
             for pinned in &earlier.chain_heads {
                 let key = chain_key(&pinned.chain);
                 match index.get(&key) {
@@ -448,6 +457,10 @@ impl SpaceView {
                         Decision::Stop => {
                             stopped = true;
                             break;
+                        }
+                        Decision::Hold { seq } => {
+                            out[i] = EntryOutcome::Waiting;
+                            last_seq[c] = seq;
                         }
                         Decision::Discard => {
                             out[i] = EntryOutcome::Discarded;
@@ -628,6 +641,9 @@ impl SpaceView {
         self.outcomes = out;
         self.admitted = admitted;
         self.health = health;
+        if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
+            self.last_good = Some(self.current_pins());
+        }
         self.manifests = manifests;
         self.orders = orders;
         let _ = self.own_device;
@@ -670,14 +686,15 @@ impl SpaceView {
         };
         match checked {
             // A checkpoint and a generation close are not applied before the
-            // client checks them (task 9); until then they wait.
+            // client checks them (task 9); until then they wait, and the chain
+            // goes on past them, so a later manifest still takes effect.
             Ok(())
                 if matches!(
                     entry.section,
                     Section::Checkpoint(_) | Section::GenerationClose
                 ) =>
             {
-                Decision::Wait
+                Decision::Hold { seq }
             }
             Ok(()) => Decision::Apply {
                 seq,
@@ -753,7 +770,8 @@ impl SpaceView {
         for (i, before) in self.outcomes.iter().enumerate() {
             let now = out[i];
             let entry_ref = self.items[i].entry_ref;
-            if *before == EntryOutcome::Applied && matches!(now, EntryOutcome::Rejected(_)) {
+            // Whatever leaves the applied: the engine undoes it.
+            if *before == EntryOutcome::Applied && now != EntryOutcome::Applied {
                 self.changes.rolled_back.push(entry_ref);
             }
             if now == EntryOutcome::BlockedCausalHistory && *before != now {
@@ -781,7 +799,14 @@ enum Decision {
     Reject(ErrorCode),
     Integrity(ErrorCode),
     Discard,
-    Apply { seq: u64, manifest: bool },
+    /// Not applied yet, but no stop for the chain.
+    Hold {
+        seq: u64,
+    },
+    Apply {
+        seq: u64,
+        manifest: bool,
+    },
 }
 
 /// Entries of the graph of a stream (2a «Граф потока»).
