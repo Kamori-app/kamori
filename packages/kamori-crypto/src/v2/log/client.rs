@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
-use super::manifest::{self, Closed, ManifestSection};
+use super::manifest::{self, Closed, ManifestSection, Role};
 use super::rights::{self, ManifestHistory};
 use super::state::{StreamOrder, order_stream};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
@@ -103,6 +103,10 @@ struct Run<'a> {
     confirmed: &'a Keys,
     /// The checkpoints accepted so far, in order.
     points: &'a [Point],
+    /// The own store's main branch of manifests, by level; empty in the cloud.
+    main: &'a [usize],
+    /// The outcomes decided so far in this run.
+    decided: &'a [EntryOutcome],
 }
 
 impl Run<'_> {
@@ -117,8 +121,65 @@ impl Run<'_> {
             };
             rights::check_entry_rights(entry, &view, self)
         } else {
-            rights::check_entry_rights(entry, self, self)
+            rights::check_entry_rights(entry, &Main { run: self }, self)
         }
+    }
+
+    /// The manifest an entry names, as the rules read it: in the own store a
+    /// manifest of another branch counts as the main one of its seq, or the
+    /// last main one below it (2a «Развилка составов»).
+    fn named(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        let m = self.manifest(manifest_hash)?;
+        if self.main.is_empty() {
+            return Some(m);
+        }
+        self.main
+            .iter()
+            .rev()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .find(|x| x.manifest_seq <= m.manifest_seq)
+    }
+
+    /// The closures of the manifests of a run below level `seq`.
+    fn closures_below(&self, chain: &ChainId, seq: u64) -> Vec<&Closed> {
+        self.closing
+            .iter()
+            .chain(self.manifests.iter().filter(|i| !self.closing.contains(i)))
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .filter(|m| m.manifest_seq < seq)
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.chain == *chain)
+            .collect()
+    }
+}
+
+/// The manifests of a run as entries name them (`Run::named`).
+struct Main<'r, 'a> {
+    run: &'r Run<'a>,
+}
+
+impl ManifestHistory for Main<'_, '_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.run.named(manifest_hash)
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.run.closures(chain)
+    }
+}
+
+/// The manifests of a run for a manifest of level `seq` in the own store:
+/// only the closures of the levels below count for its signer.
+struct Below<'r, 'a> {
+    run: &'r Run<'a>,
+    seq: u64,
+}
+
+impl ManifestHistory for Below<'_, '_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.run.manifest(manifest_hash)
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.run.closures_below(chain, self.seq)
     }
 }
 
@@ -154,7 +215,7 @@ struct Confirmed<'r, 'a> {
 
 impl ManifestHistory for Confirmed<'_, '_> {
     fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
-        self.run.manifest(manifest_hash)
+        self.run.named(manifest_hash)
     }
     fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
         self.run
@@ -229,6 +290,10 @@ pub struct SpaceView {
     /// while it stays stopped.
     frozen: Option<Keys>,
     manifests: Vec<usize>,
+    /// The own store's manifests that were candidates in a sound state: one
+    /// that stops being one is an integrity error (2a «Пересчёт против
+    /// закреплений»).
+    candidates: Keys,
     /// The placed order of each stream, for `reordered_streams`.
     orders: Vec<(Uuid, Vec<[u8; 32]>)>,
     changes: Changes,
@@ -260,6 +325,7 @@ impl SpaceView {
             outcomes: Vec::new(),
             admitted: Vec::new(),
             last_good: None,
+            candidates: Keys::default(),
             health: SpaceHealth::Ok,
             frozen: None,
             manifests: Vec::new(),
@@ -453,8 +519,12 @@ impl SpaceView {
             generation_close: generation_close.or(earlier.iter().find_map(|p| p.generation_close)),
             chain_heads: order.values().into_iter().map(|i| chain_heads[i]).collect(),
             manifest: self
-                .manifests
+                .main_branch(&self.manifests, &[])
                 .last()
+                .or(self
+                    .manifests
+                    .last()
+                    .filter(|_| self.profile == Profile::Cloud))
                 .and_then(|&i| {
                     manifest_section(&self.items[i].entry)
                         .map(|m| (m.manifest_seq, self.items[i].entry_ref.entry_hash))
@@ -579,6 +649,12 @@ impl SpaceView {
         // After every field above: the pins read them.
         if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
             self.last_good = Some(self.current_pins(false));
+            if self.profile == Profile::OwnStore {
+                for &i in &self.manifests {
+                    self.candidates
+                        .insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
+                }
+            }
         }
         let _ = self.own_device;
     }
@@ -745,6 +821,9 @@ impl SpaceView {
         let mut ops = Keys::default();
         let mut points: Vec<Point> = Vec::new();
         let mut last_point = vec![0u64; chains.len()];
+        // The own store's main branch, over the closing manifests and those
+        // accepted so far.
+        let mut main = self.main_branch(closing, &[]);
         let mut close: Option<usize> = None;
         let mut moved = true;
         while moved {
@@ -781,6 +860,8 @@ impl SpaceView {
                                 allowed,
                                 confirmed: &confirmed,
                                 points: &points,
+                                main: &main,
+                                decided: &out,
                             };
                             self.decide(&run, i, (last_seq[c], last_point[c]), &ops)
                         }
@@ -796,6 +877,7 @@ impl SpaceView {
                             halted[c] = true;
                             break;
                         }
+                        Decision::Skip(outcome) => out[i] = outcome,
                         Decision::Reject(code) => {
                             out[i] = EntryOutcome::Rejected(code);
                             refused[c] = Some(code);
@@ -830,6 +912,7 @@ impl SpaceView {
                                     manifest_index
                                         .insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
                                     manifests.push(i);
+                                    main = self.main_branch(closing, &manifests);
                                 }
                                 Applied::Point(set) => points.push(Point { i, set }),
                                 Applied::Close => close = Some(i),
@@ -879,6 +962,8 @@ impl SpaceView {
                 allowed,
                 confirmed: &confirmed,
                 points: &points,
+                main: &main,
+                decided: &[],
             };
             for (i, outcome) in out.iter_mut().enumerate() {
                 let entry = &self.items[i].entry;
@@ -936,10 +1021,21 @@ impl SpaceView {
                         slot.chain() == item.entry.chain
                             && slot.device_certificate_hash == item.entry.device_certificate_hash
                     });
-                if item.entry.chain.device_id != own
-                    || !certified
-                    || out[i] != EntryOutcome::Rejected(ErrorCode::LogAfterCut)
+                if item.entry.chain.device_id != own || !certified {
+                    continue;
+                }
+                // Admitted only by a manifest off the main branch: back to the
+                // queue, to go again in the segment the main branch opens.
+                if self.profile == Profile::OwnStore
+                    && out[i] == EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted)
+                    && manifest_index
+                        .get(&item.entry.manifest_hash)
+                        .is_some_and(|m| !main.contains(&m))
                 {
+                    out[i] = EntryOutcome::ReturnedToQueue;
+                    continue;
+                }
+                if out[i] != EntryOutcome::Rejected(ErrorCode::LogAfterCut) {
                     continue;
                 }
                 match self.cut_of(&manifests, closing, &item.entry_ref) {
@@ -948,6 +1044,11 @@ impl SpaceView {
                     }
                     Some(_) => {
                         integrity.get_or_insert(ErrorCode::CutStale);
+                    }
+                    // Past the frontier of a generation close: in the own
+                    // store nobody refused it, so it goes back to the queue.
+                    None if self.profile == Profile::OwnStore => {
+                        out[i] = EntryOutcome::ReturnedToQueue;
                     }
                     None => {}
                 }
@@ -1119,6 +1220,14 @@ impl SpaceView {
                 }
             }
         }
+        // A candidate of a sound state that a later manifest undid: a device
+        // may be compromised.
+        for i in self.candidates.values() {
+            let r = &self.items[i].entry_ref;
+            if ix.by_hash.get(&r.entry_hash) == Some(i) && pass.out[i] != EntryOutcome::Applied {
+                integrity.get_or_insert(ErrorCode::ManifestFork);
+            }
+        }
         let waiting = pass
             .out
             .iter()
@@ -1161,7 +1270,7 @@ impl SpaceView {
         let (last_seq, last_point) = last;
         let entry = &self.items[i].entry;
         // The manifest it names, known and not below the chain's last.
-        let named = run.manifest(&entry.manifest_hash);
+        let named = run.named(&entry.manifest_hash);
         let genesis = manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
         let is_genesis = entry.content_kind == entry::KIND_MANIFEST
             && run.manifests.is_empty()
@@ -1181,7 +1290,14 @@ impl SpaceView {
                 .iter()
                 .find(|p| self.items[p.i].entry_ref.entry_hash == *named)
                 .and_then(|p| point_section(&self.items[p.i].entry));
+            // In the own store a checkpoint that is not used does not count.
+            let unused = self.profile == Profile::OwnStore
+                && self.items.iter().enumerate().any(|(j, item)| {
+                    item.entry_ref.entry_hash == *named
+                        && run.decided.get(j) == Some(&EntryOutcome::Discarded)
+                });
             match found {
+                None if unused => {}
                 None => return Decision::Wait,
                 Some(c) if c.checkpoint_seq < last_point => {
                     return Decision::Reject(ErrorCode::LogReferenceRegressed);
@@ -1209,7 +1325,7 @@ impl SpaceView {
         };
         match checked {
             Ok(()) => match &entry.section {
-                Section::Checkpoint(section) => self.decide_point(run, entry, section, seq),
+                Section::Checkpoint(section) => self.decide_point(run, i, section, seq),
                 // Right after the checkpoint it names, the last accepted.
                 Section::GenerationClose => {
                     let last = run
@@ -1246,10 +1362,16 @@ impl SpaceView {
     fn decide_point(
         &self,
         run: &Run<'_>,
-        entry: &LogEntry,
+        i: usize,
         section: &CheckpointSection,
         seq: u64,
     ) -> Decision {
+        let entry = &self.items[i].entry;
+        if self.profile == Profile::OwnStore
+            && let Some(decision) = self.own_point_fork(run, i, section)
+        {
+            return decision;
+        }
         let prev = run.points.last().and_then(|p| {
             point_section(&self.items[p.i].entry).map(|c| rights::PrevCheckpoint {
                 entry_hash: self.items[p.i].entry_ref.entry_hash,
@@ -1266,7 +1388,13 @@ impl SpaceView {
             run,
             manifests: &run.manifests[..upto],
         };
-        match rights::check_checkpoint(entry, section, prev, &view, run) {
+        // The own store reads the manifests as its entries do, every branch's
+        // closures included.
+        let checked = match self.profile {
+            Profile::Cloud => rights::check_checkpoint(entry, section, prev, &view, run),
+            Profile::OwnStore => rights::check_checkpoint(entry, section, prev, &Main { run }, run),
+        };
+        match checked {
             Ok(set) => Decision::Apply {
                 seq,
                 kind: Applied::Point(set),
@@ -1275,8 +1403,69 @@ impl SpaceView {
             Err(code @ (ErrorCode::LogAuthorNotPermitted | ErrorCode::LogKindNotAccepted)) => {
                 Decision::Reject(code)
             }
+            // The same person signed it: not used, no integrity error.
+            Err(_) if self.profile == Profile::OwnStore => Decision::Skip(EntryOutcome::Discarded),
             Err(code) => self.served(code),
         }
+    }
+
+    /// A fork of checkpoints in the own store (2a «Развилка контрольных
+    /// точек»): the smaller hash holds, a checkpoint on top of one not used is
+    /// not used, nor one whose frontier stands past a closure of any branch.
+    /// `None` when the checkpoint is to be checked as usual.
+    fn own_point_fork(
+        &self,
+        run: &Run<'_>,
+        i: usize,
+        section: &CheckpointSection,
+    ) -> Option<Decision> {
+        let hash = self.items[i].entry_ref.entry_hash;
+        let unused = || Some(Decision::Skip(EntryOutcome::Discarded));
+        for (j, item) in self.items.iter().enumerate() {
+            let Some(other) = point_section(&item.entry) else {
+                continue;
+            };
+            if j == i
+                || !matches!(item.status, Status::Verified)
+                || other.checkpoint_seq != section.checkpoint_seq
+                || other.prev_checkpoint_hash != section.prev_checkpoint_hash
+                || item.entry_ref.entry_hash >= hash
+            {
+                continue;
+            }
+            match run.decided.get(j) {
+                Some(EntryOutcome::Applied) => return unused(),
+                Some(EntryOutcome::Discarded | EntryOutcome::Rejected(_)) => {}
+                // Not decided yet: the smaller one goes first.
+                _ => return Some(Decision::Wait),
+            }
+        }
+        // On top of a checkpoint that is not used.
+        let last = run
+            .points
+            .last()
+            .map(|p| self.items[p.i].entry_ref.entry_hash);
+        if section.checkpoint_seq > 1 && last != Some(section.prev_checkpoint_hash) {
+            let below_unused = self.items.iter().enumerate().any(|(j, item)| {
+                item.entry_ref.entry_hash == section.prev_checkpoint_hash
+                    && run.decided.get(j) == Some(&EntryOutcome::Discarded)
+            });
+            return Some(if below_unused {
+                Decision::Skip(EntryOutcome::Discarded)
+            } else {
+                Decision::Wait
+            });
+        }
+        // Past a closure some branch accepted.
+        let past = section.frontier.iter().any(|head| {
+            run.closures(&head.chain)
+                .iter()
+                .any(|c| c.position < head.position)
+        });
+        if past {
+            return unused();
+        }
+        None
     }
 
     /// An entry the server never takes, served anyway: in the cloud an
@@ -1297,7 +1486,7 @@ impl SpaceView {
         is_genesis: bool,
         seq: u64,
     ) -> Decision {
-        let history = self.history_positions(run);
+        let history = self.history_positions(run, &entry.manifest_hash);
         let seen = self.signer_seen(run, entry);
         let frontiers: Vec<&[EntryRef]> = run
             .points
@@ -1320,6 +1509,9 @@ impl SpaceView {
             signer_seen: &seen,
             server_heads: None,
         };
+        if self.profile == Profile::OwnStore {
+            return self.decide_own_manifest(run, entry, next, is_genesis, seq, &ctx);
+        }
         let checked = if is_genesis {
             transition::check_genesis_manifest(
                 entry,
@@ -1358,6 +1550,62 @@ impl SpaceView {
             // The server had to refuse it: in the cloud an invalid manifest it
             // served is an integrity error.
             Err(code) if self.profile == Profile::Cloud => Decision::Integrity(code),
+            Err(_) => Decision::Discard,
+        }
+    }
+
+    /// A manifest in the own store (2a «Развилка составов»): a candidate of
+    /// its level when it is valid after a candidate of the level below, and
+    /// its signer is not closed at its place by the levels below. One account
+    /// owns the store; an invalid manifest is discarded.
+    fn decide_own_manifest(
+        &self,
+        run: &Run<'_>,
+        entry: &LogEntry,
+        next: &ManifestSection,
+        is_genesis: bool,
+        seq: u64,
+        ctx: &TransitionContext<'_>,
+    ) -> Decision {
+        let single_owner = next.members.len() == 1 && next.members[0].role() == Role::Owner;
+        if !single_owner {
+            return Decision::Discard;
+        }
+        let checked = if is_genesis {
+            transition::check_genesis_manifest(
+                entry,
+                next,
+                &self.anchor,
+                self.previous_generation_last.as_ref(),
+                ctx,
+            )
+        } else if next.prev_manifest_hash != entry.manifest_hash {
+            Err(ErrorCode::ManifestChangeNotPermitted)
+        } else {
+            match run.manifest(&entry.manifest_hash) {
+                None => return Decision::Wait,
+                Some(prev) => {
+                    let below = Below {
+                        run,
+                        seq: next.manifest_seq,
+                    };
+                    match rights::check_entry_rights(entry, &below, run) {
+                        Err(code @ ErrorCode::LogAfterCut) => return Decision::Reject(code),
+                        Err(ErrorCode::LogFork) => {
+                            return Decision::Integrity(ErrorCode::LogFork);
+                        }
+                        other => other,
+                    }
+                    .and_then(|()| transition::check_transition(prev, entry, next, ctx))
+                }
+            }
+        };
+        match checked {
+            Ok(()) => Decision::Apply {
+                seq,
+                kind: Applied::Manifest,
+            },
+            Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
             Err(_) => Decision::Discard,
         }
     }
@@ -1474,17 +1722,69 @@ impl SpaceView {
             .find(|c| c.chain == r.chain && c.position < r.position)
     }
 
+    /// The own store's main branch (2a «Развилка составов»): at each level the
+    /// manifest with the smaller hash among those after the main one below.
+    /// Empty in the cloud.
+    fn main_branch(&self, closing: &[usize], accepted: &[usize]) -> Vec<usize> {
+        let mut main: Vec<usize> = Vec::new();
+        if self.profile != Profile::OwnStore {
+            return main;
+        }
+        let candidates: Vec<usize> = closing
+            .iter()
+            .chain(accepted.iter().filter(|i| !closing.contains(i)))
+            .copied()
+            .collect();
+        let mut seq = 1;
+        loop {
+            let below = main.last().map(|&i| self.items[i].entry_ref.entry_hash);
+            let best = candidates
+                .iter()
+                .filter(|&&i| {
+                    manifest_section(&self.items[i].entry).is_some_and(|m| {
+                        m.manifest_seq == seq && below.is_none_or(|h| m.prev_manifest_hash == h)
+                    })
+                })
+                .min_by_key(|&&i| self.items[i].entry_ref.entry_hash);
+            match best {
+                Some(&i) => main.push(i),
+                None => return main,
+            }
+            seq += 1;
+        }
+    }
+
     /// Invariant 5, second condition: the highest position of each chain
     /// the linear history of manifests names (their own places and their
     /// closures; checkpoints come with task 9).
-    fn history_positions(&self, run: &Run<'_>) -> Vec<(ChainId, u64)> {
+    fn history_positions(&self, run: &Run<'_>, named: &[u8; 32]) -> Vec<(ChainId, u64)> {
+        // In the own store only the branch the manifest builds on: the
+        // manifest it names and those before it.
+        let mut lineage: Vec<usize> = Vec::new();
+        if self.profile == Profile::OwnStore {
+            let mut at = *named;
+            while let Some(i) = run.manifest_index.get(&at) {
+                if lineage.contains(&i) {
+                    break;
+                }
+                lineage.push(i);
+                match manifest_section(&self.items[i].entry) {
+                    Some(m) => at = m.prev_manifest_hash,
+                    None => break,
+                }
+            }
+        }
+        let history: &[usize] = match self.profile {
+            Profile::Cloud => run.manifests,
+            Profile::OwnStore => &lineage,
+        };
         let mut list: Vec<(ChainId, u64)> = Vec::new();
         let mut note =
             |chain: ChainId, position: u64| match list.iter_mut().find(|(c, _)| *c == chain) {
                 Some((_, p)) => *p = (*p).max(position),
                 None => list.push((chain, position)),
             };
-        for &i in run.manifests {
+        for &i in history {
             let item = &self.items[i];
             note(item.entry_ref.chain, item.entry_ref.position);
             if let Some(m) = manifest_section(&item.entry) {
@@ -1623,7 +1923,12 @@ enum Decision {
     Reject(ErrorCode),
     Integrity(ErrorCode),
     Discard,
-    Apply { seq: u64, kind: Applied },
+    /// Not applied, and the chain goes on past it.
+    Skip(EntryOutcome),
+    Apply {
+        seq: u64,
+        kind: Applied,
+    },
 }
 
 /// What an applied entry adds to the run.

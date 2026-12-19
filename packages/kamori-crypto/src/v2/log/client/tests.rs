@@ -766,10 +766,8 @@ fn a_manifest_below_a_closure_with_an_unknown_anchor_waits() {
         w.log.append(&w.p, 1, d)
     };
     for order in [[&g, &m2, &m3], [&g, &m3, &m2]] {
-        for (profile, at_head) in [
-            (Profile::Cloud, SpaceHealth::Withheld),
-            (Profile::OwnStore, SpaceHealth::Syncing),
-        ] {
+        // The own store takes one account only; this world has several.
+        for (profile, at_head) in [(Profile::Cloud, SpaceHealth::Withheld)] {
             let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None);
             for s in order {
                 give(&mut v, &w, s);
@@ -799,7 +797,7 @@ fn a_pin_on_either_entry_of_a_closed_fork_holds() {
     });
     let m2 = w.log.append(&w.o, 1, d);
     for order in [[&g, &a, &b, &m2], [&g, &b, &a, &m2]] {
-        for profile in [Profile::Cloud, Profile::OwnStore] {
+        for profile in [Profile::Cloud] {
             let pins = Pins {
                 log_generation: 1,
                 generation_close: None,

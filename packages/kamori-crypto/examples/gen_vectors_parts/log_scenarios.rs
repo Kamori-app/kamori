@@ -741,6 +741,7 @@ pub fn log_scenario_cases() -> Vec<Value> {
     cases.extend(checkpoint_replaces_prefix_1());
     cases.extend(closure_scenario_cases());
     cases.extend(point_scenario_cases());
+    cases.extend(own_store_scenario_cases());
     cases
 }
 
@@ -1914,5 +1915,495 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
     cases.extend(unknown_certificate_waits_then_withheld());
+    cases
+}
+
+// The own store (2a «Профиль „своё хранилище“»): one account, every device
+// an owner; no server, so every answer of the server is `not_sent`.
+
+const NOT_SENT: &str = "not_sent";
+const DISCARDED: &str = "discarded";
+
+/// Devices `a` (the world's `o`), `b` and `c` of one owner account.
+fn own_world() -> (World, Signer, Signer) {
+    let mut w = World::new();
+    let b = Signer::new(0x45, [0xA1; 32], id(0x12), &["pim"]);
+    let c = Signer::new(0x46, [0xA1; 32], id(0x13), &["pim"]);
+    w.genesis_section.members = vec![member(
+        [0xA1; 32],
+        Role::Owner,
+        vec![slot(&w.o, 1), slot(&b, 1), slot(&c, 1)],
+    )];
+    (w, b, c)
+}
+
+fn own_scenario(
+    name: &'static str,
+    description: &'static str,
+    w: &World,
+    devices: &[&Signer],
+) -> Scenario {
+    let mut s = Scenario::new(name, description, w);
+    s.world_certificates
+        .extend(devices.iter().map(|d| hex_of(&d.certificate.encode_body())));
+    s.input.insert("profile".into(), json!("own_store"));
+    s
+}
+
+/// Moves `device` (slot `k` of the one member) to the segment of `seq` and
+/// closes its old segment at `at`.
+fn move_device(next: &mut ManifestSection, k: usize, at: &EntryRef) {
+    let old = next.members[0].devices[k].chain();
+    next.members[0].devices[k].chain_segment = next.manifest_seq;
+    next.closed_chains.push(plain_closure(old, at));
+}
+
+/// A checkpoint by `signer` (segment 1) after `prev`, naming `manifest_hash`.
+fn point_by(
+    log: &mut LogBuilder,
+    signer: &Signer,
+    seq: u64,
+    prev: Option<[u8; 32]>,
+    manifest_hash: [u8; 32],
+    frontier: Vec<EntryRef>,
+    set: &[&Signed],
+) -> Signed {
+    let state = state_of(set);
+    let mut frontier = frontier;
+    frontier.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+    let section = CheckpointSection {
+        checkpoint_seq: seq,
+        prev_checkpoint_hash: prev.unwrap_or(checkpoint::checkpoint_genesis(&id(SPACE), 1)),
+        frontier,
+        replaces_prefix: checkpoint::REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: kdf::sha256(&state),
+    };
+    let mut d = Draft::control(
+        entry::KIND_CHECKPOINT,
+        manifest_hash,
+        Section::Checkpoint(section),
+    );
+    d.checkpoint_ref = prev;
+    log.append(signer, 1, d)
+}
+
+fn own_chains(w: &World, b: &Signer, c: &Signer) -> Vec<ChainId> {
+    vec![chain(&w.o, 1), chain(b, 1), chain(c, 1)]
+}
+
+fn own_store_dangling_reference() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x901));
+    let mut d = op_draft(g, 0x902);
+    d.seen_heads = vec![c1.entry_ref];
+    let b1 = w.log.append(&b, 1, d);
+    let mut s = own_scenario(
+        "own_store_dangling_reference",
+        "an entry names an entry no device has written to the store yet: as in the cloud the entry applies, and the space is syncing until the named one comes, not an error",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&b1, APPLIED, NOT_SENT);
+    s.cases("syncing")
+}
+
+fn own_store_syncing_health() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x911));
+    let c2 = w.log.append(&c, 1, op_draft(g, 0x912));
+    let b1 = w.log.append(&b, 1, op_draft(g, 0x913));
+    let mut s = own_scenario(
+        "own_store_syncing_health",
+        "a gap in a chain: what follows it waits until the file comes, and the space is syncing",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&b1, APPLIED, NOT_SENT);
+    s.entry(&c2, WAITING, NOT_SENT);
+    let _ = c1;
+    s.cases("syncing")
+}
+
+fn own_store_manifest_fork_union_closures() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x921));
+    let c2 = w.log.append(&c, 1, op_draft(g, 0x922));
+    // Two devices replace `c`'s segment at once, at different places.
+    let low = after(&w, &genesis, |next| move_device(next, 2, &c1.entry_ref));
+    let mut low = low;
+    low.seen_heads = vec![c1.entry_ref];
+    let by_a = w.log.append(&w.o, 1, low);
+    let mut high = after(&w, &genesis, |next| move_device(next, 2, &c2.entry_ref));
+    high.seen_heads = vec![c2.entry_ref];
+    let by_b = w.log.append(&b, 1, high);
+    let (main, other) = if by_a.entry_ref.entry_hash < by_b.entry_ref.entry_hash {
+        (&by_a, &by_b)
+    } else {
+        (&by_b, &by_a)
+    };
+    // `c` in its new segment, naming the manifest that is not the main one.
+    let next = w
+        .log
+        .append(&c, 2, op_draft(other.entry_ref.entry_hash, 0x923));
+    let mut s = own_scenario(
+        "own_store_manifest_fork_union_closures",
+        "two manifests of seq 2 close the same segment at different places: both count, the lower closure holds whichever branch wins, and an entry naming the other branch is checked by the main one",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&c2, APPLIED, NOT_SENT);
+    s.entry(&by_a, APPLIED, NOT_SENT);
+    s.entry(&by_b, APPLIED, NOT_SENT);
+    s.settle(&c2, AFTER_CUT);
+    s.entry(&next, APPLIED, NOT_SENT);
+    // `c2` applied before the closures came; the stream lost it.
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&c2]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.pins_from = Some(vec![
+        genesis.clone(),
+        c1.clone(),
+        main.clone(),
+        other.clone(),
+        next.clone(),
+    ]);
+    s.cases("ok")
+}
+
+fn own_store_revoked_device_reopens_history() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let b1 = w.log.append(&b, 1, op_draft(g, 0x931));
+    let mut d = after(&w, &genesis, |next| {
+        next.members[0].devices.remove(1);
+        next.closed_chains = vec![plain_closure(chain(&b, 1), &b1.entry_ref)];
+    });
+    d.seen_heads = vec![b1.entry_ref];
+    let revoke = w.log.append(&w.o, 1, d);
+    // The revoked device writes a manifest of its own past its closure.
+    let back = after(&w, &revoke, |next| next.closed_chains.clear());
+    let back = w.log.append(&b, 1, back);
+    // An owner lets it in again, in a new segment.
+    let readmit = after(&w, &revoke, |next| {
+        next.members[0].devices.insert(1, slot(&b, 3));
+    });
+    let readmit = w.log.append(&w.o, 1, readmit);
+    let fresh = w
+        .log
+        .append(&b, 3, op_draft(readmit.entry_ref.entry_hash, 0x932));
+    let mut s = own_scenario(
+        "own_store_revoked_device_reopens_history",
+        "a revoked device's own manifest past its closure is no candidate: it no longer may write, so the manifest is invalid and discarded; an owner lets the device in again, and it writes in the new segment",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&b1, APPLIED, NOT_SENT);
+    s.entry(&revoke, APPLIED, NOT_SENT);
+    s.entry(&back, DISCARDED, NOT_SENT);
+    s.entry(&readmit, APPLIED, NOT_SENT);
+    s.entry(&fresh, APPLIED, NOT_SENT);
+    s.changes = Some(reordered_stream());
+    let _ = c;
+    s.cases("ok")
+}
+
+fn own_store_recount_cancels_candidate() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x941));
+    let level2 = after(&w, &genesis, |_| {});
+    let level2 = w.log.append(&b, 1, level2);
+    // `c` builds on `b`'s manifest at its position 2.
+    let level3 = after(&w, &level2, |_| {});
+    let level3 = w.log.append(&c, 1, level3);
+    // Late: `a`'s manifest of seq 2 closes `c` at its position 1.
+    let mut late = after(&w, &genesis, |next| move_device(next, 2, &c1.entry_ref));
+    late.seen_heads = vec![c1.entry_ref];
+    let late = w.log.append(&w.o, 1, late);
+    let mut s = own_scenario(
+        "own_store_recount_cancels_candidate",
+        "a manifest that comes later closes the signer of a candidate already taken below its place: the candidate stops being one, an integrity error (a device may be compromised)",
+        &w,
+        &[&b, &c],
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&level2, APPLIED, NOT_SENT);
+    s.entry(&level3, APPLIED, NOT_SENT);
+    // The space stops at the error: what it applied stays, the rest waits.
+    s.entry(&late, WAITING, NOT_SENT);
+    s.pins_from = Some(vec![genesis, c1, level2, level3]);
+    s.cases("integrity_error:manifest_fork")
+}
+
+fn own_store_branch_race_monotonic() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let by_a = w.log.append(&w.o, 1, after(&w, &genesis, |_| {}));
+    let by_b = w.log.append(&b, 1, after(&w, &genesis, |_| {}));
+    let (main, other) = if by_a.entry_ref.entry_hash < by_b.entry_ref.entry_hash {
+        (&by_a, &by_b)
+    } else {
+        (&by_b, &by_a)
+    };
+    let first = w
+        .log
+        .append(&c, 1, op_draft(main.entry_ref.entry_hash, 0x951));
+    let second = w
+        .log
+        .append(&c, 1, op_draft(other.entry_ref.entry_hash, 0x952));
+    let back = w.log.append(&c, 1, op_draft(g, 0x953));
+    let mut s = own_scenario(
+        "own_store_branch_race_monotonic",
+        "monotonicity counts the main branch: after the main manifest of seq 2, naming the other one of seq 2 is no step back, naming seq 1 is",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&by_a, APPLIED, NOT_SENT);
+    s.entry(&by_b, APPLIED, NOT_SENT);
+    s.entry(&first, APPLIED, NOT_SENT);
+    s.entry(&second, APPLIED, NOT_SENT);
+    s.entry(&back, "rejected:log_reference_regressed", NOT_SENT);
+    s.pins_from = Some(vec![
+        genesis.clone(),
+        main.clone(),
+        other.clone(),
+        first.clone(),
+        second.clone(),
+    ]);
+    s.cases("ok")
+}
+
+fn own_store_invalid_manifest_discarded() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    // Seq 3 after seq 1: not a manifest after its previous one.
+    let mut d = after(&w, &genesis, |_| {});
+    if let Section::Manifest(m) = &mut d.section {
+        m.manifest_seq = 3;
+    }
+    let bad = w.log.append(&b, 1, d);
+    let stuck = w.log.append(&b, 1, op_draft(g, 0x961));
+    let other = w.log.append(&c, 1, op_draft(g, 0x962));
+    let mut s = own_scenario(
+        "own_store_invalid_manifest_discarded",
+        "an invalid manifest in the store is discarded, with no integrity error; its author's chain does not go past it",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&bad, DISCARDED, NOT_SENT);
+    s.entry(&stuck, WAITING, NOT_SENT);
+    s.entry(&other, APPLIED, NOT_SENT);
+    s.cases("syncing")
+}
+
+fn own_store_checkpoint_fork_smaller_hash() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let below = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x971));
+    let above = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    let pa = point_by(&mut w.log, &w.o, 1, None, g, below, &[&genesis]);
+    let pb = point_by(&mut w.log, &b, 1, None, g, above, &[&genesis, &c1]);
+    let (win, lose) = if pa.entry_ref.entry_hash < pb.entry_ref.entry_hash {
+        (&pa, &pb)
+    } else {
+        (&pb, &pa)
+    };
+    let lose_signer: &Signer = if lose.entry_ref.chain.device_id == w.o.device_id() {
+        &w.o
+    } else {
+        &b
+    };
+    let lose_set: Vec<&Signed> = if lose.entry_ref == pb.entry_ref {
+        vec![&genesis, &c1]
+    } else {
+        vec![&genesis]
+    };
+    let heads = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    // A checkpoint on top of the losing one.
+    let mut on_lose = lose_set.clone();
+    on_lose.push(lose);
+    let on_top = point_by(
+        &mut w.log,
+        lose_signer,
+        2,
+        Some(lose.entry_ref.entry_hash),
+        g,
+        heads,
+        &on_lose,
+    );
+    let mut s = own_scenario(
+        "own_store_checkpoint_fork_smaller_hash",
+        "two checkpoints of seq 1: the smaller hash holds; the other and those built on it are not used, with no integrity error",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    // `pa` comes first: applied until a smaller `pb` comes.
+    s.entry(&pa, APPLIED, NOT_SENT);
+    let pb_outcome = if pb.entry_ref == win.entry_ref {
+        APPLIED
+    } else {
+        DISCARDED
+    };
+    s.entry(&pb, pb_outcome, NOT_SENT);
+    if pa.entry_ref != win.entry_ref {
+        s.settle(&pa, DISCARDED);
+        s.changes = Some(json!({
+            "rolled_back": refs(&[&pa]),
+            "blocked": [],
+            "reordered_streams": [],
+        }));
+    }
+    s.entry(&on_top, DISCARDED, NOT_SENT);
+    s.states.insert("1".into(), state_hash(win));
+    s.pins_from = Some(vec![genesis.clone(), c1.clone(), win.clone()]);
+    s.cases("ok")
+}
+
+fn own_store_checkpoint_above_branch_closure() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x981));
+    let c2 = w.log.append(&c, 1, op_draft(g, 0x982));
+    let mut d = after(&w, &genesis, |next| move_device(next, 2, &c1.entry_ref));
+    d.seen_heads = vec![c1.entry_ref];
+    let close = w.log.append(&w.o, 1, d);
+    // `b` saw `c2` and puts it in its checkpoint's frontier.
+    let frontier = vec![
+        w.log.head(&chain(&w.o, 1)),
+        w.log.head(&chain(&b, 1)),
+        c2.entry_ref,
+    ];
+    let point = point_by(
+        &mut w.log,
+        &b,
+        1,
+        None,
+        g,
+        frontier,
+        &[&genesis, &c1, &c2, &close],
+    );
+    let mut s = own_scenario(
+        "own_store_checkpoint_above_branch_closure",
+        "a checkpoint whose frontier stands past a closure some branch accepted is not used, with no integrity error",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&c2, APPLIED, NOT_SENT);
+    s.entry(&close, APPLIED, NOT_SENT);
+    s.settle(&c2, AFTER_CUT);
+    s.entry(&point, DISCARDED, NOT_SENT);
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&c2]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.pins_from = Some(vec![genesis, c1, close]);
+    s.cases("ok")
+}
+
+fn own_store_single_owner_account() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    // A second account in the store's genesis: the store is not shared.
+    w.genesis_section
+        .members
+        .push(member([0xB2; 32], Role::Editor, vec![slot(&w.m, 1)]));
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let op = w.log.append(&c, 1, op_draft(g, 0x991));
+    let mut s = own_scenario(
+        "own_store_single_owner_account",
+        "a manifest of the store with a second account is invalid and discarded; nothing names a manifest the store accepted",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, DISCARDED, NOT_SENT);
+    s.entry(&op, WAITING, NOT_SENT);
+    s.pins_from = Some(vec![]);
+    s.cases("syncing")
+}
+
+fn own_store_generation_close() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9A1));
+    let frontier = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    let point = point_by(&mut w.log, &w.o, 1, None, g, frontier, &[&genesis, &c1]);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let own_late = w.log.append(&c, 1, op_draft(g, 0x9A2));
+    let other_late = w.log.append(&b, 1, op_draft(g, 0x9A3));
+    let mut s = own_scenario(
+        "own_store_generation_close",
+        "after the close nothing past the last checkpoint's frontier applies: the own device's entries go back to its queue, another device's are cut",
+        &w,
+        &[&b, &c],
+    );
+    s.own_device = Some(c.device_id());
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&point, APPLIED, NOT_SENT);
+    s.entry(&close, APPLIED, NOT_SENT);
+    s.entry(&own_late, REQUEUED, NOT_SENT);
+    s.entry(&other_late, AFTER_CUT, NOT_SENT);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+fn own_store_scenario_cases() -> Vec<Value> {
+    let mut cases = Vec::new();
+    cases.extend(own_store_dangling_reference());
+    cases.extend(own_store_syncing_health());
+    cases.extend(own_store_manifest_fork_union_closures());
+    cases.extend(own_store_revoked_device_reopens_history());
+    cases.extend(own_store_recount_cancels_candidate());
+    cases.extend(own_store_branch_race_monotonic());
+    cases.extend(own_store_invalid_manifest_discarded());
+    cases.extend(own_store_checkpoint_fork_smaller_hash());
+    cases.extend(own_store_checkpoint_above_branch_closure());
+    cases.extend(own_store_single_owner_account());
+    cases.extend(own_store_generation_close());
     cases
 }

@@ -75,7 +75,11 @@ fn client_permutations() {
             let got = run_client_steps(&input, &order).expect("a scenario");
             let got = &got["final"];
             let what = format!("{name}, order {k}: {order:?}");
-            assert_eq!(got["health"], want["health"], "{what}");
+            // A recount error depends on arrival by definition: only a
+            // manifest that comes after a candidate was taken undoes it.
+            if want["health"] != "integrity_error:manifest_fork" {
+                assert_eq!(got["health"], want["health"], "{what}");
+            }
             // A stop keeps what it had from that place on: the outcomes, the
             // pins of the last sound state and the checkpoints applied before
             // a fork depend on the order then.
