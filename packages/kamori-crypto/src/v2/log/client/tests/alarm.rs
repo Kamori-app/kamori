@@ -4,7 +4,7 @@
 
 use super::own::{
     Ow, applied, ch, created, gen0, grind, gv, main_switch_under_a_dropped_closure, nm, outcomes,
-    ov, ow, revoking, sound,
+    ov, ow, revoking, sound, untrusted,
 };
 use super::*;
 use crate::v2::log::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX};
@@ -816,4 +816,161 @@ fn an_honest_self_closure_that_reopens_is_no_late_manifest() {
     assert_eq!(v.alarm(), None);
     assert!(applied(&v, &m2), "{:?}", v.outcome(&m2.entry_ref));
     assert_eq!(v.pins(), Some(pins));
+}
+
+// 2b «Запоздавший отзыв»: who may write.
+
+#[test]
+fn a_device_that_sees_its_own_revocation_stops_writing() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    // `b`'s edit, not sent before it read the revocation.
+    let b1 = w
+        .log
+        .append(&w.b, 1, opd(g.entry_ref.entry_hash, 0x7d01, vec![]));
+    let mut vb = ov(Some(w.b.device_id()), None);
+    read(&mut vb, &w, &[&g]);
+    assert_eq!(vb.write_gate(), WriteGate::Open);
+    read(&mut vb, &w, &[&m2, &b1]);
+    assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
+    assert_eq!(
+        vb.outcome(&b1.entry_ref),
+        Some(EntryOutcome::ReturnedToQueue)
+    );
+    let mut va = ov(Some(w.a.device_id()), None);
+    read(&mut va, &w, &[&g, &m2, &b1]);
+    assert_eq!(va.write_gate(), WriteGate::Open);
+}
+
+#[test]
+fn write_gate_follows_trust_and_alarm() {
+    assert_eq!(
+        untrusted(Profile::OwnStore).write_gate(),
+        WriteGate::GenesisUntrusted
+    );
+    let o = offline();
+    let mut v = ov(Some(o.w.a.device_id()), None);
+    read(&mut v, &o.w, &o.first.iter().collect::<Vec<_>>());
+    assert_eq!(v.write_gate(), WriteGate::Open);
+    read(&mut v, &o.w, &o.late.iter().collect::<Vec<_>>());
+    assert!(v.alarm().is_some());
+    assert_eq!(v.write_gate(), WriteGate::Alarm);
+    v.continue_after_alarm().unwrap();
+    assert_eq!(v.write_gate(), WriteGate::Open);
+}
+
+/// 2b «Запоздавший отзыв», rule 3: `b`, offline, signed manifests past its
+/// revocation; `a` pinned the revocation first, `c` reads it all at once.
+#[test]
+fn a_late_revocation_alarms_the_revoker_and_not_a_third_device() {
+    let o = offline();
+    let all = o.all();
+    let mut va = ov(Some(o.w.a.device_id()), None);
+    read(&mut va, &o.w, &o.first.iter().collect::<Vec<_>>());
+    read(&mut va, &o.w, &o.late.iter().collect::<Vec<_>>());
+    assert_eq!(
+        va.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+    va.continue_after_alarm().unwrap();
+    assert_eq!(va.health(), SpaceHealth::Ok);
+    assert_eq!(
+        va.pins().unwrap().acknowledged,
+        vec![o.late[2].entry_ref.entry_hash]
+    );
+    let mut vc = ov(Some(o.w.c.device_id()), None);
+    read(&mut vc, &o.w, &all);
+    assert_eq!(vc.alarm(), None);
+    assert_eq!(outcomes(&va, &all), outcomes(&vc, &all));
+    assert_eq!(va.write_gate(), WriteGate::Open);
+    assert_eq!(vc.write_gate(), WriteGate::Open);
+}
+
+/// `a` revokes `b` (level 2), then signs a manifest of level 3; the pins
+/// hold two candidates here.
+fn past_the_limit() -> (Ow, Vec<Signed>) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.a, 1, revoking(&m2, bc, gen0(&bc)));
+    (w, vec![g, m2, m3])
+}
+
+#[test]
+fn a_revocation_past_the_candidate_limit_closes_the_write_gate() {
+    let (w, e) = past_the_limit();
+    let mut v = ov(Some(w.c.device_id()), None);
+    v.limit_candidates(2);
+    read(&mut v, &w, &e.iter().collect::<Vec<_>>());
+    assert_eq!(
+        v.outcome(&e[2].entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
+    );
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
+}
+
+#[test]
+fn pins_that_do_not_fit_close_the_write_gate() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(g.entry_ref.entry_hash, 0x7d11, vec![]));
+    let b1 = w
+        .log
+        .append(&w.b, 1, opd(g.entry_ref.entry_hash, 0x7d12, vec![]));
+    let mut v = ov(None, None);
+    read(&mut v, &w, &[&g, &a1]);
+    assert_eq!(v.write_gate(), WriteGate::Open);
+    v.limit_heads(1);
+    read(&mut v, &w, &[&b1]);
+    assert!(v.pins_frozen());
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
+}
+
+/// Two gates at once: the alarm before the full pins before the own
+/// segment's closure.
+#[test]
+fn the_write_gates_go_in_their_order() {
+    // The alarm and the own segment's closure: `b` pinned its revocation,
+    // then its own late answer comes.
+    let r = reply();
+    let mut vb = ov(Some(r.w.b.device_id()), None);
+    read(&mut vb, &r.w, &r.first.iter().collect::<Vec<_>>());
+    assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
+    read(&mut vb, &r.w, &r.late.iter().collect::<Vec<_>>());
+    assert!(vb.alarm().is_some());
+    assert_eq!(vb.write_gate(), WriteGate::Alarm);
+    vb.continue_after_alarm().unwrap();
+    assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
+    // The full pins and the own segment's closure.
+    let mut w = ow();
+    let g = w.g.clone();
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    let mut vb = ov(Some(w.b.device_id()), None);
+    vb.limit_candidates(2);
+    read(&mut vb, &w, &[&g, &m2, &m3]);
+    assert_eq!(
+        vb.outcome(&m3.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
+    );
+    assert_eq!(vb.write_gate(), WriteGate::PinsFull);
+    // The alarm and the full pins.
+    let o = offline();
+    let pins = pinned(&o.w, &o.first.iter().collect::<Vec<_>>());
+    let mut v = ov(Some(o.w.a.device_id()), Some(pins));
+    v.limit_candidates(4);
+    read(&mut v, &o.w, &o.all());
+    assert!(v.alarm().is_some());
+    assert_eq!(v.write_gate(), WriteGate::Alarm);
+    v.continue_after_alarm().unwrap();
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
 }

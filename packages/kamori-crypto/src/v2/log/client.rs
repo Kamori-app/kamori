@@ -77,6 +77,27 @@ pub struct Alarm {
     pub can_continue: bool,
 }
 
+/// Whether the device may write to the space. When several gates hold,
+/// `write_gate` names the first of: `GenesisUntrusted`, `Alarm`, `PinsFull`,
+/// `OwnSegmentClosed`. The other stops (an integrity error, withheld, an
+/// update needed) the engine reads from `health()`, as in 2a.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteGate {
+    Open,
+    /// No pins: no trusted genesis (2b «Доверие к составу `seq 1`»).
+    GenesisUntrusted,
+    /// The own store's alarm: nothing but the files `missing_pinned` names
+    /// goes back to the store (2b «Пересчёт против закреплений»).
+    Alarm,
+    /// The own device's open segment is closed by a candidate of the set:
+    /// its unsent entries stay unsent (2b «Запоздавший отзыв», rule 2).
+    OwnSegmentClosed,
+    /// A manifest of the set is past the limit of candidates, or the pins
+    /// no longer fit their bytes (`pins_frozen`): the device writes nothing
+    /// but a generation close.
+    PinsFull,
+}
+
 /// What changed for the engine since the last `take_changes`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
@@ -436,6 +457,8 @@ pub struct SpaceView {
     alarm: Option<Alarm>,
     /// The own store's candidates the pins may hold.
     candidate_limit: usize,
+    /// Over the whole set, a manifest is past the limit of candidates.
+    pins_full: bool,
     /// The heads the pins may hold: `FRONTIER_MAX`, less in the tests.
     head_limit: usize,
 }
@@ -485,6 +508,7 @@ impl SpaceView {
             changes: Changes::default(),
             alarm: None,
             candidate_limit: PINS_MANIFEST_MAX,
+            pins_full: false,
             head_limit: FRONTIER_MAX,
         })
     }
@@ -622,6 +646,51 @@ impl SpaceView {
     /// The own store's alarm of the last whole read, while it stands.
     pub fn alarm(&self) -> Option<Alarm> {
         self.alarm
+    }
+
+    /// Whether the device may write, by the first gate that holds in the
+    /// order of [`WriteGate`].
+    pub fn write_gate(&self) -> WriteGate {
+        if self.pins.is_none() {
+            WriteGate::GenesisUntrusted
+        } else if self.alarm.is_some() {
+            WriteGate::Alarm
+        } else if self.pins_full || self.pins_frozen() {
+            WriteGate::PinsFull
+        } else if self.own_segment_closed() {
+            WriteGate::OwnSegmentClosed
+        } else {
+            WriteGate::Open
+        }
+    }
+
+    /// The own store: the own device's open segment, the highest one a
+    /// candidate gives it, is closed by a candidate of the set (2b
+    /// «Запоздавший отзыв», rule 2).
+    fn own_segment_closed(&self) -> bool {
+        let Some(own) = self
+            .own_device
+            .filter(|_| self.profile == Profile::OwnStore)
+        else {
+            return false;
+        };
+        let candidates: Vec<&ManifestSection> = self
+            .level_candidates
+            .iter()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .collect();
+        let Some(open) = candidates
+            .iter()
+            .filter_map(|m| m.device(&own))
+            .map(|(_, slot)| slot.chain_segment)
+            .max()
+        else {
+            return false;
+        };
+        candidates
+            .iter()
+            .flat_map(|m| &m.closed_chains)
+            .any(|c| c.chain.device_id == own && c.chain.chain_segment == open)
     }
 
     /// What to write back to the store from the device's own copy: each
@@ -1057,12 +1126,22 @@ impl SpaceView {
         // The pins follow what the rules admit, as the heads do.
         let admitted_manifests = full.manifests.clone();
         let level_candidates = full.candidates.clone();
+        let pins_full = self.items.iter().zip(&full.out).any(|(item, o)| {
+            *o == EntryOutcome::Rejected(ErrorCode::PinsFull)
+                && manifest_section(&item.entry).is_some()
+        });
         let pass = if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
             self.frozen = None;
             full
-        } else if self.alarm.is_some() {
-            // Under the own store's alarm only what the pinned heads cover
-            // is applied, not what was applied when it rose (2b).
+        } else if self.alarm.is_some()
+            || (self.profile == Profile::OwnStore
+                && health == SpaceHealth::IntegrityError(ErrorCode::LogFork))
+        {
+            // Under the own store's alarm, and under its fork, only what the
+            // pinned heads cover is applied, not what was applied when it
+            // rose: whatever the order of arrival, a fork does not roll back
+            // a pinned candidate, its closures and what stands on it (2b
+            // «Пересчёт против закреплений», «Развилка на месте состава»).
             let covered = self.ancestors(&ix, self.pins.iter());
             self.settle(&ix, Some(&covered))
         } else {
@@ -1090,6 +1169,7 @@ impl SpaceView {
         self.health = health;
         self.manifests = admitted_manifests;
         self.level_candidates = level_candidates;
+        self.pins_full = pins_full;
         self.orders = pass.orders;
         // After every field above: the pins read them. In the own store,
         // remembered only from a read that has the earlier session's
@@ -1238,6 +1318,29 @@ impl SpaceView {
         set
     }
 
+    /// The verified entries the view's pinned heads cover, by hash: each
+    /// head that is here and the entries under it in its chain, as far as
+    /// they are here. Read before any place is given.
+    fn pinned_chains(&self) -> Keys {
+        let mut set = Keys::default();
+        for head in self.pins.iter().flat_map(|p| &p.chain_heads) {
+            let (mut at, mut position) = (head.entry_hash, head.position);
+            while let Some(i) = self.by_body.get(&at) {
+                let item = &self.items[i];
+                if item.entry_ref.chain != head.chain
+                    || item.entry_ref.position != position
+                    || !matches!(item.status, Status::Verified)
+                    || set.insert(at.to_vec(), i).is_some()
+                {
+                    break;
+                }
+                position = position.saturating_sub(1);
+                at = item.entry.prev_entry_hash;
+            }
+        }
+        set
+    }
+
     /// Where the chain of manifests each verified entry names leads (2b
     /// «Доверие к составу `seq 1`»): to the trusted genesis, to another
     /// manifest of seq 1, or to a manifest not given yet. By item; the
@@ -1305,6 +1408,7 @@ impl SpaceView {
     /// `seq 1`»).
     fn index(&self, trusted: &[u8; 32]) -> Index {
         let lineages = self.lineages(trusted);
+        let pinned = self.pinned_chains();
         let mut ix = Index {
             out: vec![EntryOutcome::Waiting; self.items.len()],
             by_hash: Keys::default(),
@@ -1368,12 +1472,29 @@ impl SpaceView {
                 Status::Verified => {
                     ix.by_hash.insert(r.entry_hash.to_vec(), i);
                     // Two entries at one place: a fork, unless a closure
-                    // below it ends up cutting both. The first given keeps
-                    // the place.
-                    if ix.places.get(&place).is_some() {
-                        ix.forks.push(i);
-                    } else {
-                        ix.places.insert(place, i);
+                    // below it ends up cutting both. In the own store,
+                    // whatever the order of arrival, the place goes to the
+                    // entry the pinned heads cover, else to a manifest, else
+                    // to the smaller hash (2b «Развилка на месте состава»);
+                    // in the cloud the first given keeps it, as the server
+                    // served it (2a).
+                    let rank = |j: usize| {
+                        let item = &self.items[j];
+                        (
+                            pinned.get(&item.entry_ref.entry_hash).is_none(),
+                            manifest_section(&item.entry).is_none(),
+                            item.entry_ref.entry_hash,
+                        )
+                    };
+                    match ix.places.get(&place) {
+                        Some(h) if self.profile == Profile::OwnStore && rank(i) < rank(h) => {
+                            ix.forks.push(h);
+                            ix.places.insert(place, i);
+                        }
+                        Some(_) => ix.forks.push(i),
+                        None => {
+                            ix.places.insert(place, i);
+                        }
                     }
                 }
             }
@@ -2547,16 +2668,10 @@ impl SpaceView {
     ) -> Verdict {
         let entry = &self.items[i].entry;
         let hash = &self.items[i].entry_ref.entry_hash;
-        // Another entry at its place: a fork of its author's chain. Whichever
-        // came first, the manifest does not act; the fork itself is judged
-        // with the others, after the walk (2a «Развилка»). A cut by a lower
-        // level is read first: it is what the recount looks at.
-        let r = &self.items[i].entry_ref;
-        let place = place_key(&r.chain, r.position);
-        let forked = ix.forks.iter().any(|&j| {
-            let o = &self.items[j].entry_ref;
-            j == i || place_key(&o.chain, o.position) == place
-        });
+        // Another entry at its place does not take its candidacy: two valid
+        // manifests at one place are both candidates of their level, and the
+        // fork itself is judged with the others, after the walk (2b
+        // «Развилка на месте состава»).
         let Section::Manifest(next) = &entry.section else {
             return Verdict::Waits;
         };
@@ -2676,7 +2791,6 @@ impl SpaceView {
             server_heads: None,
         };
         let checked = match prev {
-            None if forked => return Verdict::Refused(ErrorCode::LogFork),
             None => transition::check_genesis_manifest(
                 entry,
                 next,
@@ -2696,7 +2810,6 @@ impl SpaceView {
                 match rights::check_entry_rights(entry, &below, run) {
                     Err(code @ ErrorCode::LogAfterCut) => return Verdict::Refused(code),
                     Err(ErrorCode::LogFork) => return Verdict::Forked,
-                    _ if forked => return Verdict::Refused(ErrorCode::LogFork),
                     other => other,
                 }
                 .and_then(|()| transition::check_transition(prev, entry, next, &ctx))

@@ -9,7 +9,7 @@ use super::{Case, ErrorCode, Expect};
 use crate::v2::identity::DeviceCertificate;
 use crate::v2::log::client::{
     ALARM_CANDIDATE_LOST, ALARM_CLOSURE_LOST, ALARM_LATE_MANIFEST, EntryOutcome, OwnIdentity, Pins,
-    SpaceHealth, SpaceView,
+    SpaceHealth, SpaceView, WriteGate,
 };
 use crate::v2::log::entry::{self, EntryRef, LogEntry, Section};
 use crate::v2::log::manifest::ManifestSection;
@@ -63,6 +63,17 @@ pub fn health_name(health: SpaceHealth) -> String {
         SpaceHealth::StoppedUntilUpdate => "stopped_until_update".into(),
         SpaceHealth::Syncing => "syncing".into(),
         SpaceHealth::GenesisUntrusted => "genesis_untrusted".into(),
+    }
+}
+
+/// The name of a write gate in the files.
+fn write_name(gate: WriteGate) -> &'static str {
+    match gate {
+        WriteGate::Open => "open",
+        WriteGate::GenesisUntrusted => "genesis_untrusted",
+        WriteGate::Alarm => "alarm",
+        WriteGate::OwnSegmentClosed => "own_segment_closed",
+        WriteGate::PinsFull => "pins_full",
     }
 }
 
@@ -339,6 +350,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             "second_genesis": second_genesis,
             "alarm": alarm,
             "restore": refs(&view.missing_pinned()),
+            "write": write_name(view.write_gate()),
         },
     }))
 }
