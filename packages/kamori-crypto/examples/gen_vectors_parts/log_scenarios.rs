@@ -2591,5 +2591,47 @@ fn p08_cases() -> Vec<Value> {
         }
         .case(),
     );
+
+    // A batch of two, its reply lost and repacked after an epoch change:
+    // the attempts of the second stand on different attempts of the first.
+    let base = w.log.clone();
+    let e0 = w.log.append(&w.m, 1, op_draft(mh, 0x8007));
+    let e1 = w.log.append(&w.m, 1, op_draft(mh, 0x8008));
+    w.log = base;
+    let mut d = op_draft(mh, 0x8007);
+    d.key_epoch = 2;
+    let r0 = w.log.append(&w.m, 1, d);
+    let mut d = op_draft(mh, 0x8008);
+    d.key_epoch = 2;
+    let r1 = w.log.append(&w.m, 1, d);
+    let kept = vec![vec![&e0, &r0], vec![&e1, &r1]];
+    cases.push(
+        Lost {
+            name: "p08_batch_repacked",
+            description: "a batch of two repacked after its reply was lost, the repack accepted whole: the head is the second attempt of the second entry",
+            head: Some(r1.entry_ref),
+            attempts: vec![],
+            batch: Some(kept.clone()),
+            current: (mh, 2, None),
+            p08: "accepted:1".into(),
+            repack: false,
+            batch_index: Some(1),
+        }
+        .case(),
+    );
+    cases.push(
+        Lost {
+            name: "p08_batch_delayed_original",
+            description: "the delayed original of a repacked batch landed with its first entry only: the second was not accepted, and its attempt on that head is of the old epoch, so it is repacked",
+            head: Some(e0.entry_ref),
+            attempts: vec![],
+            batch: Some(kept),
+            current: (mh, 2, None),
+            p08: "not_accepted".into(),
+            repack: true,
+            batch_index: Some(1),
+        }
+        .case(),
+    );
     cases
 }

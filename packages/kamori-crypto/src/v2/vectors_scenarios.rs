@@ -11,7 +11,7 @@ use crate::v2::log::client::{EntryOutcome, Pins, SpaceHealth, SpaceView};
 use crate::v2::log::entry::{self, EntryRef, LogEntry, Section};
 use crate::v2::log::manifest::ManifestSection;
 use crate::v2::log::p08::{
-    Attempt, LostReply, needs_repack, resolve_lost_batch, resolve_lost_reply,
+    Attempt, LostReply, attempt_to_resend, needs_repack, resolve_lost_batch, resolve_lost_reply,
 };
 use crate::v2::log::transition::{CertificateLookup, Profile};
 
@@ -473,13 +473,16 @@ fn p08_case(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
         Some(_) => Some(hex32(current, "checkpoint_ref")?),
     };
     let manifest_hash = hex32(current, "manifest_hash")?;
-    let repack = match (decision, attempts.last()) {
-        (LostReply::NotAccepted, Some(last)) => needs_repack(
-            &LogEntry::parse(&last.body).map_err(|_| MALFORMED)?,
-            &manifest_hash,
-            key_epoch,
-            checkpoint_ref.as_ref(),
-        ),
+    let repack = match decision {
+        LostReply::NotAccepted => match attempt_to_resend(head.as_ref(), &attempts) {
+            Some(i) => needs_repack(
+                &LogEntry::parse(&attempts[i].body).map_err(|_| MALFORMED)?,
+                &manifest_hash,
+                key_epoch,
+                checkpoint_ref.as_ref(),
+            ),
+            None => true,
+        },
         _ => false,
     };
     let mut got = json!({

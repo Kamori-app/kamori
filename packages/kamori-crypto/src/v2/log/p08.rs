@@ -25,16 +25,14 @@ pub enum LostReply {
 }
 
 /// Steps 2–4: the attempts of one operation agree on their place, and the
-/// head (`None`: the chain is empty) is one of them, the entry before them,
-/// or neither.
+/// head (`None`: the chain is empty) is one of them, the entry before one of
+/// them, or neither. In a repacked batch the attempts of a later entry stand
+/// on different attempts of the one before: any of them may be the head.
 pub fn resolve_lost_reply(head: Option<&EntryRef>, attempts: &[Attempt]) -> LostReply {
     let Some(first) = attempts.first() else {
         return LostReply::IntegrityError;
     };
-    if attempts
-        .iter()
-        .any(|a| a.position != first.position || a.prev_entry_hash != first.prev_entry_hash)
-    {
+    if attempts.iter().any(|a| a.position != first.position) {
         return LostReply::IntegrityError;
     }
     match head {
@@ -48,12 +46,22 @@ pub fn resolve_lost_reply(head: Option<&EntryRef>, attempts: &[Attempt]) -> Lost
             }),
         Some(h)
             if h.position.checked_add(1) == Some(first.position)
-                && h.entry_hash == first.prev_entry_hash =>
+                && attempts.iter().any(|a| a.prev_entry_hash == h.entry_hash) =>
         {
             LostReply::NotAccepted
         }
         Some(_) => LostReply::IntegrityError,
     }
+}
+
+/// Step 3 for an operation not taken: the latest attempt that stands on the
+/// head (on the chain's start when it is empty), whose bytes may go again;
+/// `None`: none does, the operation is repacked on the head.
+pub fn attempt_to_resend(head: Option<&EntryRef>, attempts: &[Attempt]) -> Option<usize> {
+    attempts.iter().rposition(|a| match head {
+        Some(h) => a.prev_entry_hash == h.entry_hash,
+        None => a.position == 1,
+    })
 }
 
 /// Step 3: the same bytes again when the manifest, the epoch and the
@@ -136,7 +144,7 @@ mod tests {
 
     #[test]
     fn attempts_that_disagree_are_an_integrity_error() {
-        let attempts = [attempt(5, 4, 3), attempt(6, 7, 3)];
+        let attempts = [attempt(5, 4, 3), attempt(6, 4, 4)];
         assert_eq!(
             resolve_lost_reply(Some(&head(4, 2)), &attempts),
             LostReply::IntegrityError
@@ -175,5 +183,53 @@ mod tests {
             resolve_lost_batch(Some(&head(4, 2)), &batch),
             (0, LostReply::NotAccepted)
         );
+    }
+
+    #[test]
+    fn a_repacked_batch_is_read_whichever_attempt_was_taken() {
+        // Batch [op0, op1] at positions 3 and 4 above the head 4@2. First
+        // send: 5 and 6 (prev 5); reply lost, repacked: 7 and 8 (prev 7).
+        let kept = [
+            vec![attempt(5, 4, 3), attempt(7, 4, 3)],
+            vec![attempt(6, 5, 4), attempt(8, 7, 4)],
+        ];
+        // The repack taken whole.
+        assert_eq!(
+            resolve_lost_batch(Some(&head(8, 4)), &kept),
+            (1, LostReply::Accepted { attempt: 1 })
+        );
+        // Only op0 of the repack taken: op1 was not.
+        assert_eq!(
+            resolve_lost_batch(Some(&head(7, 3)), &kept),
+            (1, LostReply::NotAccepted)
+        );
+        // The delayed original taken whole, or only its op0.
+        assert_eq!(
+            resolve_lost_batch(Some(&head(6, 4)), &kept),
+            (1, LostReply::Accepted { attempt: 0 })
+        );
+        assert_eq!(
+            resolve_lost_batch(Some(&head(5, 3)), &kept),
+            (1, LostReply::NotAccepted)
+        );
+        // A head that is no attempt and no entry before one: a fork.
+        assert_eq!(
+            resolve_lost_batch(Some(&head(9, 3)), &kept),
+            (1, LostReply::IntegrityError)
+        );
+        // Attempts at two places are no one operation.
+        assert_eq!(
+            resolve_lost_reply(Some(&head(4, 2)), &[attempt(5, 4, 3), attempt(6, 5, 4)]),
+            LostReply::IntegrityError
+        );
+    }
+
+    #[test]
+    fn only_an_attempt_on_the_head_goes_again() {
+        let kept = [attempt(6, 5, 4), attempt(8, 7, 4)];
+        assert_eq!(attempt_to_resend(Some(&head(7, 3)), &kept), Some(1));
+        assert_eq!(attempt_to_resend(Some(&head(5, 3)), &kept), Some(0));
+        assert_eq!(attempt_to_resend(Some(&head(9, 3)), &kept), None);
+        assert_eq!(attempt_to_resend(None, &[attempt(5, 0, 1)]), Some(0));
     }
 }
