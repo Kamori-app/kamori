@@ -776,6 +776,90 @@ fn unknown_control_kind_stops_space() -> Vec<Value> {
     s.cases("stopped_until_update")
 }
 
+// A newer writer (2b M-4, «Совместимость вперёд»): the client keeps the
+// entry and its author's chain goes on; the server of version 2 refuses it.
+
+/// `draft` with `tag` in its `ext`.
+fn with_tag(mut draft: Draft, tag: u16) -> Draft {
+    draft.ext.set(tag, b"newer".to_vec());
+    draft
+}
+
+fn ext_noncritical_tag_applies() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let tagged = w.log.append(&w.m, 1, with_tag(op_draft(mh, 0x701), 0x0007));
+    // A child of the tagged operation: the entry stays a node of its graph.
+    let mut child = Draft::ordinary(
+        mh,
+        id(STREAM),
+        vec![OpRef {
+            device_id: w.m.device_id(),
+            op_id: id(0x701),
+        }],
+    );
+    child.op_id = Some(id(0x702));
+    let next = w.log.append(&w.m, 1, child);
+    let mut s = Scenario::new(
+        "ext_noncritical_tag_applies",
+        "an unknown non-critical ext tag is kept and the entry applies as usual, and so does the next one of its chain; the server requires an empty ext",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&tagged, APPLIED, "encoding_non_canonical");
+    s.entry(&next, APPLIED, "log_chain_mismatch");
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+fn ordinary_needs_newer_version_is_kept() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let tagged = w.log.append(&w.m, 1, with_tag(op_draft(mh, 0x701), 0x8007));
+    let mut suite = op_draft(mh, 0x702);
+    let Section::Ordinary(section) = &mut suite.section else {
+        unreachable!("an ordinary section")
+    };
+    section.aead_suite = 0x02;
+    let suite = w.log.append(&w.m, 1, suite);
+    let next = w.log.append(&w.m, 1, op_draft(mh, 0x703));
+    let mut s = Scenario::new(
+        "ordinary_needs_newer_version_is_kept",
+        "an ordinary entry with an unknown critical ext tag or an unknown aead_suite is kept and applied without its content, outside the stream graph; its chain goes on; the server refuses both",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&tagged, APPLIED, "encoding_non_canonical");
+    s.entry(&suite, APPLIED, "encoding_unknown_enum");
+    s.entry(&next, APPLIED, "log_chain_mismatch");
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+fn control_unknown_critical_tag_stops_space() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let manifest = w
+        .log
+        .append(&w.o, 1, with_tag(after(&w, &genesis, |_| {}), 0x8007));
+    let next = w.log.append(&w.m, 1, op_draft(mh, 0x701));
+    let mut s = Scenario::new(
+        "control_unknown_critical_tag_stops_space",
+        "a manifest with an unknown critical ext tag stops the space until an update, as an unknown control kind; the server requires an empty ext",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&manifest, WAITING, "encoding_non_canonical");
+    s.entry(&next, WAITING, ACCEPTED);
+    s.held.push(next.entry_ref);
+    s.reached_server_head();
+    s.cases("stopped_until_update")
+}
+
 pub fn log_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(waits_for_unknown_manifest_then_applies());
@@ -839,6 +923,9 @@ pub fn log_scenario_cases() -> Vec<Value> {
         ));
     }
     cases.extend(checkpoint_replaces_prefix_1());
+    cases.extend(ext_noncritical_tag_applies());
+    cases.extend(ordinary_needs_newer_version_is_kept());
+    cases.extend(control_unknown_critical_tag_stops_space());
     cases.extend(closure_scenario_cases());
     cases.extend(point_scenario_cases());
     cases.extend(own_store_scenario_cases());

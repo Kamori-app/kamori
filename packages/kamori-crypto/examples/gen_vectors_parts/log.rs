@@ -475,6 +475,30 @@ pub fn log_entry_cases() -> Vec<Value> {
         &owner,
     ));
 
+    // A newer writer's entry (2b M-4): it parses and is kept; what it means
+    // is the reader's to say, and the server refuses it.
+    let suite_at = section_at(&typical.entry) + 16 + 4 + 32;
+    cases.push(parse_case(
+        "log-entry-015",
+        "an ordinary entry with aead_suite 0x02: it parses; the client applies it without its content",
+        &patch(&typical.body, suite_at, &[0x02]),
+    ));
+    let mut tagged = typical.entry.clone();
+    tagged.ext.set(0x8007, b"newer".to_vec());
+    cases.push(parse_case(
+        "log-entry-016",
+        "an ordinary entry with the unknown critical ext tag 0x8007: it parses; the client applies it without its content",
+        &tagged.encode().expect("a body"),
+    ));
+    let mut tagged = second.entry.clone();
+    tagged.ext.set(0x0007, b"kept".to_vec());
+    tagged.ext.set(0x8007, b"newer".to_vec());
+    cases.push(parse_case(
+        "log-entry-017",
+        "a manifest with the tags 0x0007 and 0x8007 in its ext: it parses; the client stops the space until an update",
+        &tagged.encode().expect("a body"),
+    ));
+
     cases.extend(negative_entry_cases(&first, &typical, &second, &point));
     cases.extend(hash_cases());
     cases.extend(state_cases(&state_bytes));
@@ -573,12 +597,6 @@ fn negative_entry_cases(
         "position 0",
         patch(&body, 45, &[0; 8]),
         EncodingNonCanonical,
-    );
-    let suite_at = section_at(&typical.entry) + 16 + 4 + 32;
-    push(
-        "aead_suite 0x02",
-        patch(&body, suite_at, &[0x02]),
-        EncodingUnknownEnum,
     );
     let mut longer = body.clone();
     longer.push(0);

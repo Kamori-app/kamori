@@ -707,6 +707,7 @@ fn checkpoint_cases() -> Vec<Value> {
                 checkpoint_ref: s.entry.checkpoint_ref,
                 seen_heads: s.entry.seen_heads.clone(),
                 section: s.entry.section.clone(),
+                ext: s.entry.ext.clone(),
             },
         );
         assert_eq!(again.body, s.body);

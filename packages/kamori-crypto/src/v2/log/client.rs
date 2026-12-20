@@ -18,7 +18,6 @@ use super::rights::{self, ManifestHistory};
 use super::state::{StreamOrder, order_stream};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
 use crate::v2::error::ErrorCode;
-use crate::v2::tlv::Tlv;
 
 /// What became of one entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,9 +320,11 @@ impl EntryLookup for Run<'_> {
     }
 }
 
+/// The manifest of `entry`; a newer writer's manifest is none: it stops
+/// the space as an unknown control kind (2b M-4).
 fn manifest_section(entry: &LogEntry) -> Option<&ManifestSection> {
     match &entry.section {
-        Section::Manifest(m) => Some(m),
+        Section::Manifest(m) if !entry.needs_newer_version() => Some(m),
         _ => None,
     }
 }
@@ -500,9 +501,6 @@ impl SpaceView {
                 Status::Invalid(ErrorCode::LogAuthorNotPermitted)
             }
             Some(c) => match entry::verify_entry(&c.sig_public_key, body, signature) {
-                Ok(_) if entry.ext != Tlv::default() => {
-                    Status::Invalid(ErrorCode::EncodingNonCanonical)
-                }
                 Ok(_) => Status::Verified,
                 Err(code) => Status::Invalid(code),
             },
@@ -818,12 +816,7 @@ impl SpaceView {
                     continue;
                 }
             }
-            item.status = match status {
-                Status::Verified if item.entry.ext != Tlv::default() => {
-                    Status::Invalid(ErrorCode::EncodingNonCanonical)
-                }
-                status => status,
-            };
+            item.status = status;
         }
     }
 
@@ -1873,9 +1866,13 @@ impl SpaceView {
         if ops.get(&op).is_some() {
             return Decision::Reject(ErrorCode::LogOpIdConflict);
         }
-        if let Section::Manifest(next) = &entry.section {
+        if let Some(next) = manifest_section(entry) {
             let hash = &self.items[i].entry_ref.entry_hash;
             return self.decide_manifest(run, entry, hash, next, is_genesis, seq);
+        }
+        // A newer writer's genesis names no manifest the rules could check.
+        if is_genesis {
+            return Decision::Stop;
         }
         // Only a set from the start of the generation, until 4Б.
         let replaces = matches!(&entry.section,
@@ -2262,12 +2259,16 @@ impl SpaceView {
                 Some(Verdict::Refused(code)) => return Verdict::Refused(code),
                 Some(_) => return Verdict::Waits,
             }
-            // An unknown control kind stops its chain until an update.
+            // An unknown control kind, or a newer writer's control entry,
+            // stops its chain until an update.
             if earlier.content_kind >= 0x80
-                && !matches!(
-                    earlier.content_kind,
-                    entry::KIND_MANIFEST | entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE
-                )
+                && (earlier.needs_newer_version()
+                    || !matches!(
+                        earlier.content_kind,
+                        entry::KIND_MANIFEST
+                            | entry::KIND_CHECKPOINT
+                            | entry::KIND_GENERATION_CLOSE
+                    ))
             {
                 return Verdict::Waits;
             }
@@ -3006,12 +3007,13 @@ fn point_section(entry: &LogEntry) -> Option<&CheckpointSection> {
     }
 }
 
-/// Entries of the graph of a stream (2a «Граф потока»).
+/// Entries of the graph of a stream (2a «Граф потока»); a newer writer's
+/// entry is not one (2b M-4).
 fn in_graph(entry: &LogEntry) -> bool {
     matches!(
         entry.content_kind,
         entry::KIND_OPERATION | entry::KIND_SNAPSHOT
-    )
+    ) && !entry.needs_newer_version()
 }
 
 /// Certificates kept by hash.

@@ -87,6 +87,7 @@ pub struct Draft {
     pub checkpoint_ref: Option<[u8; 32]>,
     pub seen_heads: Vec<EntryRef>,
     pub section: Section,
+    pub ext: Tlv,
 }
 
 impl Draft {
@@ -107,6 +108,7 @@ impl Draft {
                 ciphertext_len: 64,
                 ciphertext_sha256: crate::v2::kdf::sha256(stream_id.as_bytes()),
             }),
+            ext: Tlv::default(),
         }
     }
 
@@ -120,6 +122,7 @@ impl Draft {
             checkpoint_ref: None,
             seen_heads: Vec::new(),
             section,
+            ext: Tlv::default(),
         }
     }
 }
@@ -200,7 +203,7 @@ impl LogBuilder {
             checkpoint_ref: draft.checkpoint_ref,
             seen_heads: draft.seen_heads,
             section: draft.section,
-            ext: Tlv::default(),
+            ext: draft.ext,
         };
         let body = entry.encode().expect("a well-formed draft");
         let signature = sign_body(&signer.key, &body);

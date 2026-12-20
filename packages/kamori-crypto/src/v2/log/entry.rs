@@ -166,6 +166,17 @@ impl LogEntry {
         }
     }
 
+    /// Whether a newer writer made this entry (2b M-4): its `ext` holds a
+    /// critical tag, or an ordinary entry has an `aead_suite` this version
+    /// does not know. Such an entry is kept and its chain goes on; an
+    /// ordinary one is applied without its content, a control one stops the
+    /// space until an update.
+    pub fn needs_newer_version(&self) -> bool {
+        self.ext.has_critical()
+            || matches!(&self.section,
+                Section::Ordinary(s) if s.aead_suite != AEAD_SUITE_XCHACHA20_POLY1305)
+    }
+
     /// The body of this entry. Refuses, with the code a parser would give, what
     /// no body may hold: zero counters, a repeated or out-of-range reference, a
     /// section that does not match the kind.
@@ -247,15 +258,13 @@ impl LogEntry {
                 return Err(ErrorCode::EncodingNonCanonical);
             }
             Section::UnknownControl(_) => {}
-            Section::Manifest(section) => {
-                section.check()?;
-                check_ext(&self.ext)?;
-            }
-            Section::Checkpoint(section) => {
-                section.check()?;
-                check_ext(&self.ext)?;
-            }
-            _ => check_ext(&self.ext)?,
+            Section::Manifest(section) => section.check()?,
+            Section::Checkpoint(section) => section.check()?,
+            _ => {}
+        }
+        // Any tag, a critical one too: what it means is the reader's to say.
+        if self.ext.encode().len() > codec::EXT_MAX_LEN {
+            return Err(ErrorCode::EncodingLengthExceeded);
         }
         if let Section::Ordinary(section) = &self.section {
             if section.parents.len() > PARENTS_MAX {
@@ -269,9 +278,6 @@ impl LogEntry {
                     .any(|parent| parent.device_id.is_nil() || parent.op_id.is_nil())
             {
                 return Err(ErrorCode::EncodingNonCanonical);
-            }
-            if section.aead_suite != AEAD_SUITE_XCHACHA20_POLY1305 {
-                return Err(ErrorCode::EncodingUnknownEnum);
             }
         }
         Ok(())
@@ -305,21 +311,23 @@ impl LogEntry {
                             op_id: r.uuid()?,
                         })
                     })?,
-                    aead_suite: r.enumeration(&[AEAD_SUITE_XCHACHA20_POLY1305])?,
+                    // Any suite: one this version does not know is a newer
+                    // writer's (2b M-4); the server refuses it.
+                    aead_suite: r.u8()?,
                     nonce: r.fixed(24)?.try_into().expect("24 bytes"),
                     ciphertext_len: r.u64()?,
                     ciphertext_sha256: read_hash(&mut r)?,
                 };
-                (Section::Ordinary(section), r.ext(&[])?)
+                (Section::Ordinary(section), r.ext_keeping_critical()?)
             }
-            KIND_GENERATION_CLOSE => (Section::GenerationClose, r.ext(&[])?),
+            KIND_GENERATION_CLOSE => (Section::GenerationClose, r.ext_keeping_critical()?),
             KIND_MANIFEST => (
                 Section::Manifest(ManifestSection::read(&mut r)?),
-                r.ext(&[])?,
+                r.ext_keeping_critical()?,
             ),
             KIND_CHECKPOINT => (
                 Section::Checkpoint(CheckpointSection::read(&mut r)?),
-                r.ext(&[])?,
+                r.ext_keeping_critical()?,
             ),
             _ => {
                 // An unknown control kind: its section format is not known, so
@@ -760,19 +768,39 @@ mod tests {
             LogEntry::parse(&body),
             Err(ErrorCode::EncodingLengthExceeded)
         );
+    }
+
+    #[test]
+    fn an_unknown_aead_suite_parses() {
         // The suite byte follows the parents.
         let e = entry(false, 0, 0);
-        let suite_at = at;
-        assert_eq!(
-            LogEntry::parse(&patched(&e, suite_at, &[0x02])),
-            Err(ErrorCode::EncodingUnknownEnum)
-        );
-        let mut bad = e.clone();
-        let Section::Ordinary(section) = &mut bad.section else {
+        let suite_at = AT_SEEN_HEADS_NONE + 4 + 16 + 4;
+        let mut newer = e.clone();
+        let Section::Ordinary(section) = &mut newer.section else {
             unreachable!()
         };
         section.aead_suite = 0x02;
-        assert_eq!(bad.encode(), Err(ErrorCode::EncodingUnknownEnum));
+        let body = patched(&e, suite_at, &[0x02]);
+        assert_eq!(newer.encode().as_deref(), Ok(&body[..]));
+        assert_eq!(LogEntry::parse(&body), Ok(newer.clone()));
+        assert!(newer.needs_newer_version());
+        assert!(!e.needs_newer_version());
+    }
+
+    #[test]
+    fn an_unknown_critical_ext_tag_parses_and_round_trips() {
+        for mut e in [entry(false, 0, 0), generation_close()] {
+            e.ext.set(0x0007, vec![9]);
+            assert!(!e.needs_newer_version());
+            e.ext.set(0x8007, vec![9]);
+            let body = e.encode().unwrap();
+            assert_eq!(LogEntry::parse(&body), Ok(e.clone()));
+            assert!(e.needs_newer_version());
+        }
+        // The limit of 16 384 bytes stays.
+        let mut e = entry(false, 0, 0);
+        e.ext.set(0x8007, vec![0; codec::EXT_MAX_LEN]);
+        assert_eq!(e.encode(), Err(ErrorCode::EncodingLengthExceeded));
     }
 
     #[test]
@@ -807,9 +835,6 @@ mod tests {
         section.parents.reverse();
         assert_eq!(e.encode(), Err(ErrorCode::EncodingNonCanonical));
         // An `ext` the parser would refuse.
-        let mut e = entry(false, 0, 0);
-        e.ext.set(0x8001, vec![1]);
-        assert_eq!(e.encode(), Err(ErrorCode::TlvUnknownCritical));
         let mut e = entry(false, 0, 0);
         e.ext.set(1, vec![0; codec::EXT_MAX_LEN]);
         assert_eq!(e.encode(), Err(ErrorCode::EncodingLengthExceeded));
@@ -851,18 +876,19 @@ mod tests {
             LogEntry::parse(&patched(&e, stream_at + 16 + 4, &[0; 32])),
             Err(ErrorCode::EncodingNonCanonical)
         );
-        // A non-critical ext entry is kept; a critical one refuses the entry.
+        // A non-critical ext entry is kept, and so is a critical one: the
+        // entry is stored and not applied (2b M-4).
         let mut with_ext = entry(false, 0, 0);
         with_ext.ext.set(7, vec![9]);
         let body = with_ext.encode().unwrap();
-        assert_eq!(LogEntry::parse(&body), Ok(with_ext));
+        assert_eq!(LogEntry::parse(&body), Ok(with_ext.clone()));
         let mut critical = body.clone();
         let tag_at = body.len() - 7;
         critical[tag_at..tag_at + 2].copy_from_slice(&0x8007u16.to_be_bytes());
-        assert_eq!(
-            LogEntry::parse(&critical),
-            Err(ErrorCode::TlvUnknownCritical)
-        );
+        let mut newer = with_ext;
+        newer.ext = Tlv::default();
+        newer.ext.set(0x8007, vec![9]);
+        assert_eq!(LogEntry::parse(&critical), Ok(newer));
     }
 
     #[test]

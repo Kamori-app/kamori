@@ -18,12 +18,13 @@ pub struct StreamOrder {
     pub blocked: Vec<EntryRef>,
 }
 
-/// Whether an entry is a node of the stream graph: kinds `0x01` and `0x03`.
+/// Whether an entry is a node of the stream graph: kinds `0x01` and `0x03`,
+/// unless a newer writer made it (2b M-4: as an unknown ordinary kind).
 fn in_graph(entry: &LogEntry) -> bool {
     matches!(
         entry.content_kind,
         entry::KIND_OPERATION | entry::KIND_SNAPSHOT
-    )
+    ) && !entry.needs_newer_version()
 }
 
 fn op_of(entry: &LogEntry) -> OpRef {

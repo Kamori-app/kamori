@@ -11,6 +11,7 @@ use crate::v2::log::entry::{self, ChainId, Section};
 use crate::v2::log::manifest::{self, DeviceSlot, Member, Role, Source, SourceKind};
 use crate::v2::log::state::compute_state;
 use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+use crate::v2::tlv::Tlv;
 
 const SPACE: Uuid = Uuid::from_u128(1);
 const STREAM: Uuid = Uuid::from_u128(0x50);
@@ -666,6 +667,7 @@ fn first_point(w: &mut World) -> (Point, [u8; 32]) {
         checkpoint_ref: None,
         seen_heads: vec![],
         section: Section::Checkpoint(p.section.clone()),
+        ext: Tlv::default(),
     };
     let signed = w.append(Who::O, draft);
     assert_eq!(signed.entry, p.entry);

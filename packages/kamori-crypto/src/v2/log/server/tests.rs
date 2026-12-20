@@ -347,6 +347,18 @@ fn check_1_ext_is_empty() {
     assert_eq!(w.send(&signed), Err(EncodingNonCanonical));
 }
 
+#[test]
+fn an_unknown_aead_suite_is_refused() {
+    let mut w = world();
+    let mut entry = w.op(Who::M).entry;
+    let Section::Ordinary(section) = &mut entry.section else {
+        unreachable!()
+    };
+    section.aead_suite = 0x02;
+    let signed = resign(&w.m, &entry);
+    assert_eq!(w.send(&signed), Err(EncodingUnknownEnum));
+}
+
 // 2. Space, open generation, epoch.
 
 #[test]
