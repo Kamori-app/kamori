@@ -1,7 +1,8 @@
 //! The cases of `log-entry.json` (document 2a, «Тестовые векторы»): the bytes
 //! of log entries, manifests, checkpoints and their states, the genesis hashes,
-//! the AAD and the derived record id. A child of `vectors`, so it shares the
-//! case types of the runner.
+//! the AAD and the derived record id; and the cases of `pins.json` (document
+//! 2b, «Закрепления»). A child of `vectors`, so it shares the case types of
+//! the runner.
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -11,6 +12,7 @@ use crate::v2::identity::DeviceCertificate;
 use crate::v2::log::checkpoint::{self, CheckpointSection, CheckpointState, StreamView};
 use crate::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OperationPlaintext, Section};
 use crate::v2::log::manifest::{self, Closed, ManifestSection};
+use crate::v2::log::pins::Pins;
 use crate::v2::log::rights;
 use crate::v2::log::state::{StateSize, compute_state};
 use crate::v2::log::transition::{
@@ -140,6 +142,32 @@ pub fn log_state_json(state: &CheckpointState) -> Value {
             })
             .collect(),
     )
+}
+
+/// Every field of parsed pins, as `pins.json` spells it.
+pub fn pins_json(p: &Pins) -> Value {
+    json!({
+        "space_id": uuid_of(&p.space_id),
+        "log_generation": p.log_generation,
+        "anchor": hex_of(&p.anchor),
+        "genesis_source": p.genesis_source as u8,
+        "trusted_genesis": hex_of(&p.trusted_genesis),
+        "manifests": p.manifests.iter().map(|(seq, hash)| json!({
+            "manifest_seq": seq,
+            "manifest_hash": hex_of(hash),
+        })).collect::<Vec<_>>(),
+        "acknowledged": p.acknowledged.iter().map(|h| hex_of(h)).collect::<Vec<_>>(),
+        "chain_heads": p.chain_heads.iter().map(entry_ref_json).collect::<Vec<_>>(),
+        "checkpoint": p.checkpoint.map(|(seq, hash)| json!({
+            "checkpoint_seq": seq,
+            "checkpoint_hash": hex_of(&hash),
+        })),
+        "generation_close": p.generation_close.map(|(hash, finality)| json!({
+            "entry_hash": hex_of(&hash),
+            "finality": finality as u8,
+        })),
+        "ext": hex_of(&p.ext.encode()),
+    })
 }
 
 fn uuid_input(input: &Input<'_>, name: &str) -> Result<Uuid, ErrorCode> {
@@ -443,6 +471,35 @@ pub(super) fn log_entry_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
         "check_transition" => fields(transition_case(input)?),
         "compute_state" => fields(Ok(state_case(input)?)),
         "check_checkpoint" => fields(checkpoint_case(input)?),
+        _ => Err(ErrorCode::VectorFileMalformed),
+    }
+}
+
+/// One case of `pins.json`: the parse of the bytes, or their check on load.
+pub(super) fn pins_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
+    let input = &case.input;
+    let bytes = input.hex("bytes")?;
+    match input.str("operation")? {
+        "parse_pins" => Ok(match (&case.expect, Pins::parse(&bytes)) {
+            (Expect::Ok(expect), Ok(pins)) => {
+                compare_fields(expect, &[("pins", pins_json(&pins))])?
+            }
+            (Expect::Ok(_), Err(_)) => false,
+            (Expect::Error(code), result) => result.err() == Some(*code),
+        }),
+        "check_pins" => {
+            let profile = match input.str("profile")? {
+                "cloud" => Profile::Cloud,
+                "own_store" => Profile::OwnStore,
+                _ => return Err(ErrorCode::VectorFileMalformed),
+            };
+            let space_id = uuid_input(input, "space_id")?;
+            let log_generation = input.counter("log_generation")?;
+            let anchor = input.hex32("anchor")?;
+            let result = Pins::parse(&bytes)
+                .and_then(|pins| pins.check_for(profile, &space_id, log_generation, &anchor));
+            super::outcome(&case.expect, result)
+        }
         _ => Err(ErrorCode::VectorFileMalformed),
     }
 }

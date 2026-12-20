@@ -345,6 +345,35 @@ fn owner_may_close_its_last_device_while_another_owner_keeps_one() {
 }
 
 #[test]
+fn an_owner_closes_its_device_and_reopens_it_in_a_new_segment() {
+    // The only owner, with one device, closes its segment right before the
+    // manifest and opens the device again in the segment `seq`.
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_A).devices = vec![slot(&w.o, 3)];
+    n.closed_chains = vec![plain_closure(chain(&w.o, 1), 9, [0x99; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+}
+
+#[test]
+fn the_last_owner_check_comes_before_the_closures() {
+    // The manifest takes the last device of the owners and its closure stands
+    // below the history: the owner's refusal, not the closure's.
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_A).devices.clear();
+    n.closed_chains = vec![plain_closure(chain(&w.o, 1), 9, [0x99; 32])];
+    let mut c = Ctx::new();
+    c.history = [(chain(&w.o, 1), 10)].into();
+    assert_eq!(
+        check(&w, &c, &p, &entry_by(&w.o, &p, &n)),
+        Err(ManifestChangeNotPermitted)
+    );
+}
+
+#[test]
 fn member_may_add_its_own_device() {
     let w = world();
     let p = prev(&w);

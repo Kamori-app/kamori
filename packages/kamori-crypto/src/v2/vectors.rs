@@ -42,7 +42,7 @@ mod log_cases;
 mod log_scenarios;
 /// The field spelling of the log vector files, for the vector generator.
 #[cfg(feature = "vectors")]
-pub use log_cases::{log_entry_json, log_state_json};
+pub use log_cases::{log_entry_json, log_state_json, pins_json};
 /// The client and server runs of a log scenario, for the permutation tests.
 #[cfg(feature = "vectors")]
 pub use log_scenarios::run_client_steps;
@@ -162,6 +162,11 @@ const FILES: &[FileKind] = &[
         name: "log-entry",
         classes: &[Class::Deterministic],
         run_case: |case| log_cases::log_entry_case(case).map(Verdict::from),
+    },
+    FileKind {
+        name: "pins",
+        classes: &[Class::Deterministic],
+        run_case: |case| log_cases::pins_case(case).map(Verdict::from),
     },
     FileKind {
         name: "log-scenarios",

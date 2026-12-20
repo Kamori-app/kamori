@@ -287,10 +287,20 @@ impl ServerSpace {
             .ok_or(ErrorCode::LogReferenceUnknown)?;
         let entry = entry::verify_entry(&certificate.sig_public_key, body, signature)?;
         // The same bytes again: the answer they got. The signature is
-        // checked first, so only the bytes that were accepted get it.
+        // checked first, so only the bytes that were accepted get it. An
+        // entry a later closure cut off is no longer in the log: its author
+        // hears so, as for any entry past the cut (2b M-1).
         let hash = entry::entry_hash(body);
         if let Some(i) = self.by_hash.get(&hash) {
-            return Ok(self.entries[i].0);
+            let (accepted, e) = &self.entries[i];
+            if self
+                .closures(&e.chain)
+                .iter()
+                .any(|closed| e.position > closed.position && !rights::self_closing(e, closed))
+            {
+                return Err(ErrorCode::LogAfterCut);
+            }
+            return Ok(*accepted);
         }
         let entry_ref = entry.entry_ref(hash);
         // 2. This space, an open generation, the current key epoch.
@@ -300,7 +310,7 @@ impl ServerSpace {
             return Err(ErrorCode::OuterFieldMismatch);
         }
         if self.closed {
-            return Err(ErrorCode::LogAfterCut);
+            return Err(ErrorCode::GenerationClosed);
         }
         let current = self.current();
         if current.is_some_and(|(_, m)| entry.key_epoch != m.key_epoch) {
@@ -348,7 +358,14 @@ impl ServerSpace {
         // 4. Rules 2 and 3 by the current manifest, the certificate's member
         // and module.
         if let Some((_, manifest)) = current {
-            rights::check_entry_rights(&entry, self, self)?;
+            match rights::check_entry_rights(&entry, self, self) {
+                // A control kind 2b defines but this server does not take
+                // (`0x85`, `0x86`) gets check 8's answer.
+                Err(ErrorCode::LogControlKindUnknown) => {
+                    entry::server_accepts_kind(entry.content_kind)?
+                }
+                checked => checked?,
+            }
             let member = manifest
                 .device(&entry.chain.device_id)
                 .map(|(member, _)| member)
@@ -712,8 +729,19 @@ impl ServerSpace {
 
     /// The entries past a new closure no longer count: their authors send
     /// them again in a new segment with the same `op_id` (2a «Отменённые
-    /// записи не теряются»). The self-closing manifest keeps its own.
+    /// записи не теряются»). The self-closing manifest keeps its own. The
+    /// chain's head goes back to the closure, for P08 (2b M-1).
     fn free_ops_after(&mut self, closed: &Closed, manifest: &EntryRef) {
+        if let Some(at) = self.chain_index.get(&chain_key(&closed.chain)) {
+            let head = &mut self.chains[at].head;
+            if head.position > closed.position && head != manifest {
+                *head = EntryRef {
+                    chain: closed.chain,
+                    position: closed.position,
+                    entry_hash: closed.entry_hash,
+                };
+            }
+        }
         let mut position = closed.position + 1;
         while let Some(i) = self.by_place.get(&place_key(&closed.chain, position)) {
             // The manifest itself is not in `entries` yet.

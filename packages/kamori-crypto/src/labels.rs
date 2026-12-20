@@ -80,6 +80,9 @@ pub const HASH_CHAIN_GENESIS: &str = "kamori/v2/hash/chain-genesis";
 pub const HASH_MANIFEST_GENESIS: &str = "kamori/v2/hash/manifest-genesis";
 pub const HASH_CHECKPOINT_GENESIS: &str = "kamori/v2/hash/checkpoint-genesis";
 pub const HASH_DERIVED_RECORD_ID: &str = "kamori/v2/hash/derived-record-id";
+/// The `op_id` of a stream carried into the next generation (2b «Открытие
+/// следующего поколения»).
+pub const HASH_GENERATION_CARRY: &str = "kamori/v2/hash/generation-carry";
 
 /// Every label of the registry, in its order.
 pub const ALL: &[&str] = &[
@@ -144,6 +147,7 @@ pub const ALL: &[&str] = &[
     HASH_MANIFEST_GENESIS,
     HASH_CHECKPOINT_GENESIS,
     HASH_DERIVED_RECORD_ID,
+    HASH_GENERATION_CARRY,
 ];
 
 /// The signature purposes: the labels that prefix a signed message.
@@ -202,6 +206,13 @@ mod tests {
             assert!(is_well_formed(label), "{label}");
             assert!(is_registered(label), "{label}");
         }
+    }
+
+    #[test]
+    fn log_labels_of_document_2b_are_registered() {
+        assert_eq!(HASH_GENERATION_CARRY, "kamori/v2/hash/generation-carry");
+        assert!(is_well_formed(HASH_GENERATION_CARRY));
+        assert!(is_registered(HASH_GENERATION_CARRY));
     }
 
     #[test]

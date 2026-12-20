@@ -342,8 +342,8 @@ test("the engine module passes the stage 4 crypto vectors", async ({ page }) => 
   // and refused by their own code. A new file fails here until it is put in one list.
   const inModule = [
     "account-identity.json", "device-certificate.json", "hpke-psk.json", "kdf.json",
-    "key-package.json", "log-entry.json", "log-scenarios.json", "routing-binding.json",
-    "sig-hybrid.json", "sig-keys.json", "tlv.json", "transcript.json",
+    "key-package.json", "log-entry.json", "log-scenarios.json", "pins.json",
+    "routing-binding.json", "sig-hybrid.json", "sig-keys.json", "tlv.json", "transcript.json",
   ];
   const notInModule = ["invite-secret.json", "kit-invite.json", "master-key-wrap.json", "password-policy.json"];
   const directory = new URL("packages/kamori-crypto/vectors/v2/", repository);

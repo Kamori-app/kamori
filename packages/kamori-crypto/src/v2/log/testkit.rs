@@ -214,6 +214,12 @@ impl LogBuilder {
     }
 }
 
+/// The bytes of `pins` as they stand, without the checks of
+/// [`Pins::encode`](super::pins::Pins::encode): for the refusals of the parser.
+pub fn pins_bytes(pins: &super::pins::Pins) -> Vec<u8> {
+    pins.write()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,11 @@ const AAD_VERSION: u8 = 0x02;
 pub const KIND_GENERATION_CLOSE: u8 = 0x80;
 pub const KIND_MANIFEST: u8 = 0x81;
 pub const KIND_CHECKPOINT: u8 = 0x82;
+/// The control kinds 2b adds: the own store's chain seal, and the object
+/// release whose format document 2c gives. The server of version 2 takes
+/// neither.
+pub const KIND_CHAIN_SEAL: u8 = 0x85;
+pub const KIND_OBJECT_RELEASE: u8 = 0x86;
 /// The ordinary kinds the server accepts now.
 pub const KIND_OPERATION: u8 = 0x01;
 pub const KIND_SNAPSHOT: u8 = 0x03;
@@ -424,13 +429,14 @@ pub fn entry_aad(entry: &LogEntry) -> Option<Vec<u8>> {
 }
 
 /// Whether the server of this version accepts an entry of `content_kind`:
-/// ordinary `0x01` and `0x03`, control `0x80…0x82`.
+/// ordinary `0x01` and `0x03`, control `0x80…0x82`. The known control kinds
+/// `0x85` and `0x86` are not taken, the rest are unknown.
 pub fn server_accepts_kind(content_kind: u8) -> Result<(), ErrorCode> {
     log_kind::purpose_for_kind(content_kind)?;
     match content_kind {
         KIND_OPERATION | KIND_SNAPSHOT => Ok(()),
         KIND_GENERATION_CLOSE | KIND_MANIFEST | KIND_CHECKPOINT => Ok(()),
-        0x01..=0x7F => Err(ErrorCode::LogKindNotAccepted),
+        0x01..=0x7F | KIND_CHAIN_SEAL | KIND_OBJECT_RELEASE => Err(ErrorCode::LogKindNotAccepted),
         _ => Err(ErrorCode::LogControlKindUnknown),
     }
 }
@@ -1044,14 +1050,17 @@ mod tests {
         for kind in [0x01, 0x03, 0x80, 0x81, 0x82] {
             assert_eq!(server_accepts_kind(kind), Ok(()), "{kind}");
         }
-        for kind in [0x02, 0x04, 0x7F] {
+        assert_eq!((KIND_CHAIN_SEAL, KIND_OBJECT_RELEASE), (0x85, 0x86));
+        // 0x85 is the own store's chain seal, 0x86 is reserved for 2c: known
+        // control kinds the server of version 2 does not take.
+        for kind in [0x02, 0x04, 0x7F, 0x85, 0x86] {
             assert_eq!(
                 server_accepts_kind(kind),
                 Err(ErrorCode::LogKindNotAccepted),
                 "{kind}"
             );
         }
-        for kind in [0x83, 0x84, 0x85, 0xFF] {
+        for kind in [0x83, 0x84, 0x87, 0xFF] {
             assert_eq!(
                 server_accepts_kind(kind),
                 Err(ErrorCode::LogControlKindUnknown),

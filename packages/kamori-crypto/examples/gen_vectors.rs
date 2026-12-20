@@ -28,6 +28,8 @@ mod log_rules;
 mod log_scenarios;
 #[path = "gen_vectors_parts/log.rs"]
 mod log_vectors;
+#[path = "gen_vectors_parts/pins.rs"]
+mod pins_vectors;
 
 fn bytes(range: std::ops::Range<u8>) -> Vec<u8> {
     range.collect()
@@ -1102,6 +1104,7 @@ fn main() {
             cases
         }),
         write("log-scenarios", log_scenarios::log_scenario_cases()),
+        write("pins", pins_vectors::pins_cases()),
         write("transcript", transcript_cases()),
         write("tlv", tlv_cases()),
         write("account-identity", s.account_identity_cases()),

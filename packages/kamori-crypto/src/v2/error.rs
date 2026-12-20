@@ -140,6 +140,12 @@ pub enum ErrorCode {
     SpaceStateFull,
     /// A fork closure whose proof does not hold.
     ForkProofInvalid,
+    /// An entry of a generation whose close the server took: the client goes
+    /// on in the next generation instead of mending its chain.
+    GenerationClosed,
+    /// The own store's pins hold as many candidate manifests as they may: a
+    /// new manifest is not applied, the way out is the next generation.
+    PinsFull,
 }
 
 impl ErrorCode {
@@ -210,6 +216,8 @@ impl ErrorCode {
         ErrorCode::CheckpointFork,
         ErrorCode::SpaceStateFull,
         ErrorCode::ForkProofInvalid,
+        ErrorCode::GenerationClosed,
+        ErrorCode::PinsFull,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -280,6 +288,8 @@ impl ErrorCode {
             ErrorCode::CheckpointFork => "checkpoint_fork",
             ErrorCode::SpaceStateFull => "space_state_full",
             ErrorCode::ForkProofInvalid => "fork_proof_invalid",
+            ErrorCode::GenerationClosed => "generation_closed",
+            ErrorCode::PinsFull => "pins_full",
         }
     }
 
@@ -347,6 +357,17 @@ mod tests {
             "fork_proof_invalid",
         ] {
             let code = ErrorCode::from_name(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(code.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn log_codes_of_document_2b_part_a_are_registered() {
+        for (name, code) in [
+            ("generation_closed", ErrorCode::GenerationClosed),
+            ("pins_full", ErrorCode::PinsFull),
+        ] {
+            assert_eq!(ErrorCode::from_name(name), Some(code));
             assert_eq!(code.as_str(), name);
         }
     }

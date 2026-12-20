@@ -13,6 +13,7 @@ use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
 use super::manifest::{self, Closed, ManifestSection, Role};
+pub use super::pins::{Finality, GenesisSource, Pins};
 use super::rights::{self, ManifestHistory};
 use super::state::{StreamOrder, order_stream};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
@@ -40,18 +41,24 @@ pub enum SpaceHealth {
     Withheld,
     StoppedUntilUpdate,
     Syncing,
+    /// No pins: no trusted genesis, nothing applies (2b «Доверие к составу
+    /// `seq 1`»).
+    GenesisUntrusted,
 }
 
-/// What the client keeps between sessions (2a «Закрепления клиента»).
-/// `chain_heads` is ordered by chain, one per chain: a list, not a map, as
-/// every map type costs the WASM engine module kilobytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pins {
-    pub log_generation: u32,
-    pub generation_close: Option<[u8; 32]>,
-    pub chain_heads: Vec<EntryRef>,
-    pub manifest: Option<(u64, [u8; 32])>,
-    pub checkpoint: Option<(u64, [u8; 32])>,
+/// The device reading the space: its own chains and its account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnIdentity {
+    pub device_id: Uuid,
+    pub account_identity_hash: [u8; 32],
+}
+
+/// A manifest of seq 1 of this generation other than the trusted one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecondGenesis {
+    pub manifest_hash: [u8; 32],
+    /// Its only member is the own account: the device warns.
+    pub own_account: bool,
 }
 
 /// What changed for the engine since the last `take_changes`.
@@ -92,6 +99,10 @@ struct Run<'a> {
     items: &'a [Item],
     by_hash: &'a Keys,
     places: &'a Keys,
+    /// Verified entries with no place: their manifests are not all here, or
+    /// they stand on another genesis. They take no place, but a signed
+    /// equivocation still proves a fork whatever manifest it names.
+    proof_only: &'a Keys,
     manifests: &'a [usize],
     manifest_index: &'a Keys,
     /// Manifests whose closures hold from the start of the run.
@@ -342,6 +353,8 @@ pub struct SpaceView {
     anchor: [u8; 32],
     previous_generation_last: Option<ManifestSection>,
     own_device: Option<Uuid>,
+    own_account: Option<[u8; 32]>,
+    /// The pins of the earlier session; without them nothing applies.
     pins: Option<Pins>,
     items: Vec<Item>,
     by_body: Keys,
@@ -361,32 +374,42 @@ pub struct SpaceView {
     /// while it stays stopped.
     frozen: Option<Keys>,
     manifests: Vec<usize>,
-    /// The own store's manifests that were candidates in a sound state,
-    /// before any generation close: one that a manifest of a lower level then
-    /// cuts is an integrity error (2a «Пересчёт против закреплений»).
-    candidates: Keys,
+    /// The own store's candidates of every level, before any generation
+    /// close: what the pins hold.
+    level_candidates: Vec<usize>,
     /// The placed order of each stream, for `reordered_streams`.
     orders: Vec<(Uuid, Vec<[u8; 32]>)>,
     changes: Changes,
 }
 
 impl SpaceView {
+    /// The view of `space_id` in `log_generation` after `anchor`. `Err` for
+    /// pins of another space, generation or profile.
     pub fn new(
         profile: Profile,
         space_id: Uuid,
         log_generation: u32,
         anchor: [u8; 32],
         previous_generation_last: Option<ManifestSection>,
-        own_device: Option<Uuid>,
+        own: Option<OwnIdentity>,
         pins: Option<Pins>,
-    ) -> SpaceView {
-        SpaceView {
+    ) -> Result<SpaceView, ErrorCode> {
+        if let Some(p) = &pins {
+            p.check_for(profile, &space_id, log_generation, &anchor)?;
+        }
+        let health = if pins.is_some() {
+            SpaceHealth::Ok
+        } else {
+            SpaceHealth::GenesisUntrusted
+        };
+        Ok(SpaceView {
             profile,
             space_id,
             log_generation,
             anchor,
             previous_generation_last,
-            own_device,
+            own_device: own.map(|o| o.device_id),
+            own_account: own.map(|o| o.account_identity_hash),
             pins,
             items: Vec::new(),
             by_body: Keys::default(),
@@ -396,13 +419,13 @@ impl SpaceView {
             outcomes: Vec::new(),
             admitted: Vec::new(),
             last_good: None,
-            candidates: Keys::default(),
-            health: SpaceHealth::Ok,
+            health,
             frozen: None,
             manifests: Vec::new(),
+            level_candidates: Vec::new(),
             orders: Vec::new(),
             changes: Changes::default(),
-        }
+        })
     }
 
     /// Takes an entry, in any order. `Err` only for bytes that are not an
@@ -515,23 +538,80 @@ impl SpaceView {
         self.health
     }
 
+    /// The applied entry of this `device_id ‖ op_id` pair. An entry returned
+    /// to the queue counts as sent once an entry with its `op_id` applies, in
+    /// a new segment or generation (2b M-2); its own outcome stays
+    /// `ReturnedToQueue`.
+    pub fn applied_op(&self, device_id: &Uuid, op_id: &Uuid) -> Option<EntryRef> {
+        self.items
+            .iter()
+            .zip(&self.outcomes)
+            .find(|(item, outcome)| {
+                **outcome == EntryOutcome::Applied
+                    && item.entry.chain.device_id == *device_id
+                    && item.entry.op_id == *op_id
+            })
+            .map(|(item, _)| item.entry_ref)
+    }
+
     /// The pins to keep: in an integrity error or withheld, the last ones of
-    /// a sound state (or those of the earlier session), never lower.
-    pub fn pins(&self) -> Pins {
+    /// a sound state (or those of the earlier session), never lower. `None`
+    /// without a trusted genesis.
+    pub fn pins(&self) -> Option<Pins> {
+        let earlier = self.pins.as_ref()?;
         // While the earlier session's heads are not all back, what is read
         // is a part of the files: the pins do not move, whatever its health.
-        if let Some(earlier) = self.pins.as_ref().filter(|_| !self.pins_back()) {
-            return earlier.clone();
+        if !self.pins_back() {
+            return Some(earlier.clone());
         }
         if matches!(
             self.health,
             SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
-        ) && let Some(kept) = self.last_good.as_ref().or(self.pins.as_ref())
-        {
-            return kept.clone();
+        ) {
+            return Some(self.last_good.as_ref().unwrap_or(earlier).clone());
         }
         // Stopped: not below the last sound state either.
         self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
+    }
+
+    /// Every verified manifest of seq 1 of this generation other than the
+    /// trusted one, by hash. The device warns of those of the own account
+    /// alone; it never takes one for the trusted genesis.
+    pub fn second_geneses(&self) -> Vec<SecondGenesis> {
+        let Some(trusted) = self.pins.as_ref().map(|p| p.trusted_genesis) else {
+            return Vec::new();
+        };
+        let mut by_hash = Keys::default();
+        for (i, item) in self.items.iter().enumerate() {
+            if matches!(item.status, Status::Verified)
+                && self.is_seq_one(&item.entry)
+                && item.entry_ref.entry_hash != trusted
+            {
+                by_hash.insert(item.entry_ref.entry_hash.to_vec(), i);
+            }
+        }
+        by_hash
+            .values()
+            .into_iter()
+            .map(|i| SecondGenesis {
+                manifest_hash: self.items[i].entry_ref.entry_hash,
+                own_account: manifest_section(&self.items[i].entry).is_some_and(|m| {
+                    matches!(m.members.as_slice(),
+                        [only] if Some(only.account_identity_hash) == self.own_account)
+                }),
+            })
+            .collect()
+    }
+
+    /// Whether `entry` is a manifest of seq 1 of this generation: one that
+    /// names the generation's start (2a «Проверка `seq 1`»). The one place
+    /// that tells a genesis.
+    fn is_seq_one(&self, entry: &LogEntry) -> bool {
+        entry.content_kind == entry::KIND_MANIFEST
+            && entry.space_id == self.space_id
+            && entry.log_generation == self.log_generation
+            && entry.manifest_hash
+                == manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor)
     }
 
     /// Every head the earlier session pinned is read and verified, with its
@@ -564,8 +644,10 @@ impl SpaceView {
 
     /// The pins of the entries the rules admit, never below those of the
     /// earlier session; with `hold`, nor below those of the last sound state.
-    /// In a sound state they are a function of the set of entries.
-    fn current_pins(&self, hold: bool) -> Pins {
+    /// In a sound state they are a function of the set of entries. `None`
+    /// without the earlier session's pins: no trusted genesis.
+    fn current_pins(&self, hold: bool) -> Option<Pins> {
+        let first = self.pins.as_ref()?;
         let mut chain_heads: Vec<EntryRef> = Vec::new();
         let mut index = Keys::default();
         for (i, item) in self.items.iter().enumerate() {
@@ -583,16 +665,15 @@ impl SpaceView {
             }
         }
         let last_good = self.last_good.iter().filter(|_| hold);
-        for earlier in self.pins.iter().chain(last_good.clone()) {
-            for pinned in &earlier.chain_heads {
-                let key = chain_key(&pinned.chain);
-                match index.get(&key) {
-                    Some(at) if chain_heads[at].position >= pinned.position => {}
-                    Some(at) => chain_heads[at] = *pinned,
-                    None => {
-                        index.insert(key, chain_heads.len());
-                        chain_heads.push(*pinned);
-                    }
+        let earlier: Vec<&Pins> = self.pins.iter().chain(last_good).collect();
+        for pinned in earlier.iter().flat_map(|p| &p.chain_heads) {
+            let key = chain_key(&pinned.chain);
+            match index.get(&key) {
+                Some(at) if chain_heads[at].position >= pinned.position => {}
+                Some(at) => chain_heads[at] = *pinned,
+                None => {
+                    index.insert(key, chain_heads.len());
+                    chain_heads.push(*pinned);
                 }
             }
         }
@@ -617,31 +698,67 @@ impl SpaceView {
                 _ => {}
             }
         }
-        let earlier: Vec<&Pins> = self.pins.iter().chain(last_good.clone()).collect();
-        Pins {
-            log_generation: self.log_generation,
-            generation_close: generation_close.or(earlier.iter().find_map(|p| p.generation_close)),
-            chain_heads: order.values().into_iter().map(|i| chain_heads[i]).collect(),
-            manifest: self
-                .main_branch(&self.manifests)
-                .last()
-                .or(self
+        // The cloud's close is final when the server takes it; the own
+        // store's stays preliminary until the seals (2b «Печать цепочки»).
+        let finality = match self.profile {
+            Profile::Cloud => Finality::Final,
+            Profile::OwnStore => Finality::Preliminary,
+        };
+        let seq_hash = |i: usize| {
+            manifest_section(&self.items[i].entry)
+                .map(|m| (m.manifest_seq, self.items[i].entry_ref.entry_hash))
+        };
+        // The cloud: the genesis and the last accepted manifest. The own
+        // store: every candidate of every level.
+        let manifests = match self.profile {
+            Profile::Cloud => {
+                let last = self
                     .manifests
-                    .last()
-                    .filter(|_| self.profile == Profile::Cloud))
-                .and_then(|&i| {
-                    manifest_section(&self.items[i].entry)
-                        .map(|m| (m.manifest_seq, self.items[i].entry_ref.entry_hash))
-                })
-                .into_iter()
-                .chain(self.pins.as_ref().and_then(|p| p.manifest))
-                .chain(last_good.filter_map(|p| p.manifest))
-                .max_by_key(|(seq, _)| *seq),
+                    .iter()
+                    .filter_map(|&i| seq_hash(i))
+                    .chain(earlier.iter().flat_map(|p| p.manifests.iter().copied()))
+                    .filter(|(seq, _)| *seq > 1)
+                    .max_by_key(|(seq, _)| *seq);
+                Some((1, first.trusted_genesis))
+                    .into_iter()
+                    .chain(last)
+                    .collect()
+            }
+            Profile::OwnStore => {
+                let list: Vec<(u64, [u8; 32])> = self
+                    .level_candidates
+                    .iter()
+                    .filter_map(|&i| seq_hash(i))
+                    .chain(earlier.iter().flat_map(|p| p.manifests.iter().copied()))
+                    .collect();
+                // In the order of the encoded element: seq, then hash.
+                let mut sorted = Keys::default();
+                for (k, (seq, hash)) in list.iter().enumerate() {
+                    let mut key = seq.to_be_bytes().to_vec();
+                    key.extend_from_slice(hash);
+                    sorted.insert(key, k);
+                }
+                sorted.values().into_iter().map(|k| list[k]).collect()
+            }
+        };
+        Some(Pins {
+            space_id: first.space_id,
+            log_generation: first.log_generation,
+            anchor: first.anchor,
+            genesis_source: first.genesis_source,
+            trusted_genesis: first.trusted_genesis,
+            manifests,
+            acknowledged: first.acknowledged.clone(),
+            chain_heads: order.values().into_iter().map(|i| chain_heads[i]).collect(),
             checkpoint: checkpoint
                 .into_iter()
                 .chain(earlier.iter().filter_map(|p| p.checkpoint))
                 .max_by_key(|(seq, _)| *seq),
-        }
+            generation_close: generation_close
+                .map(|h| (h, finality))
+                .or(earlier.iter().find_map(|p| p.generation_close)),
+            ext: first.ext.clone(),
+        })
     }
 
     /// The applied checkpoints: their seq and the hash of their state.
@@ -712,7 +829,14 @@ impl SpaceView {
 
     /// The whole generation again, from the entries given so far.
     fn evaluate(&mut self) {
-        let ix = self.index();
+        // No trusted genesis: nothing is applied, nothing starts the
+        // generation (2b «Доверие к составу `seq 1`»).
+        let Some(trusted) = self.pins.as_ref().map(|p| p.trusted_genesis) else {
+            self.outcomes = vec![EntryOutcome::Waiting; self.items.len()];
+            self.admitted = vec![false; self.items.len()];
+            return;
+        };
+        let ix = self.index(&trusted);
         let full = self.settle(&ix, None);
         let health = self.health_of(&ix, &full);
         let admitted: Vec<bool> = full
@@ -722,7 +846,7 @@ impl SpaceView {
             .collect();
         // The pins follow what the rules admit, as the heads do.
         let admitted_manifests = full.manifests.clone();
-        let candidates = full.candidates.clone();
+        let level_candidates = full.candidates.clone();
         let pass = if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
             self.frozen = None;
             full
@@ -750,6 +874,7 @@ impl SpaceView {
         self.admitted = admitted;
         self.health = health;
         self.manifests = admitted_manifests;
+        self.level_candidates = level_candidates;
         self.orders = pass.orders;
         // After every field above: the pins read them. In the own store,
         // remembered only from a read that has the earlier session's
@@ -758,11 +883,7 @@ impl SpaceView {
         if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing)
             && (self.profile == Profile::Cloud || self.pins_back())
         {
-            self.last_good = Some(self.current_pins(false));
-            for i in candidates {
-                self.candidates
-                    .insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
-            }
+            self.last_good = self.current_pins(false);
         }
     }
 
@@ -793,12 +914,78 @@ impl SpaceView {
         set
     }
 
-    /// The entries by hash and by place, once per evaluation.
-    fn index(&self) -> Index {
+    /// Where the chain of manifests each verified entry names leads (2b
+    /// «Доверие к составу `seq 1`»): to the trusted genesis, to another
+    /// manifest of seq 1, or to a manifest not given yet. By item; the
+    /// lineage of each manifest is followed once.
+    fn lineages(&self, trusted: &[u8; 32]) -> Vec<Lineage> {
+        let mut manifests = Keys::default();
+        for (i, item) in self.items.iter().enumerate() {
+            if matches!(item.status, Status::Verified)
+                && item.entry.space_id == self.space_id
+                && item.entry.log_generation == self.log_generation
+                && manifest_section(&item.entry).is_some()
+            {
+                manifests.insert(item.entry_ref.entry_hash.to_vec(), i);
+            }
+        }
+        // By manifest item: its lineage, once known.
+        let mut known: Vec<Option<Lineage>> = vec![None; self.items.len()];
+        let lineage_of = |start: usize, known: &mut Vec<Option<Lineage>>| {
+            let mut path: Vec<usize> = Vec::new();
+            let mut at = Some(start);
+            let found = loop {
+                let Some(i) = at else {
+                    break Lineage::Unknown;
+                };
+                if let Some(l) = known[i] {
+                    break l;
+                }
+                if path.contains(&i) {
+                    break Lineage::Unknown;
+                }
+                path.push(i);
+                let item = &self.items[i];
+                if self.is_seq_one(&item.entry) {
+                    break if item.entry_ref.entry_hash == *trusted {
+                        Lineage::Trusted
+                    } else {
+                        Lineage::Foreign
+                    };
+                }
+                at = manifest_section(&item.entry)
+                    .and_then(|m| manifests.get(&m.prev_manifest_hash));
+            };
+            for i in path {
+                known[i] = Some(found);
+            }
+            found
+        };
+        (0..self.items.len())
+            .map(|i| {
+                let entry = &self.items[i].entry;
+                if manifests.get(&self.items[i].entry_ref.entry_hash).is_some() {
+                    lineage_of(i, &mut known)
+                } else {
+                    match manifests.get(&entry.manifest_hash) {
+                        Some(m) => lineage_of(m, &mut known),
+                        None => Lineage::Unknown,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// The entries by hash and by place, once per evaluation. Only an entry
+    /// under the trusted genesis takes a place (2b «Доверие к составу
+    /// `seq 1`»).
+    fn index(&self, trusted: &[u8; 32]) -> Index {
+        let lineages = self.lineages(trusted);
         let mut ix = Index {
             out: vec![EntryOutcome::Waiting; self.items.len()],
             by_hash: Keys::default(),
             places: Keys::default(),
+            proof_only: Keys::default(),
             bad: Keys::default(),
             chains: Vec::new(),
             chain_index: Keys::default(),
@@ -829,6 +1016,29 @@ impl SpaceView {
                 {
                     ix.out[i] = EntryOutcome::Rejected(ErrorCode::LogChainMismatch);
                     ix.integrity.get_or_insert(ErrorCode::LogChainMismatch);
+                    continue;
+                }
+                // Another genesis, or what stands on one: in the cloud the
+                // server served another start, an integrity error; in the
+                // own store it is discarded. It takes no place, but a signed
+                // equivocation of a segment key proves a fork whatever
+                // manifest its entries name (2a), so it stays a proof.
+                Status::Verified if lineages[i] == Lineage::Foreign => {
+                    match self.profile {
+                        Profile::Cloud if self.is_seq_one(&item.entry) => {
+                            ix.out[i] = EntryOutcome::Rejected(ErrorCode::ManifestFork);
+                            ix.integrity.get_or_insert(ErrorCode::ManifestFork);
+                        }
+                        Profile::Cloud => {}
+                        Profile::OwnStore => ix.out[i] = EntryOutcome::Discarded,
+                    }
+                    ix.proof_only.insert(r.entry_hash.to_vec(), i);
+                    continue;
+                }
+                // Its manifests are not all here: it waits, with no place,
+                // but it can prove a fork.
+                Status::Verified if lineages[i] == Lineage::Unknown => {
+                    ix.proof_only.insert(r.entry_hash.to_vec(), i);
                     continue;
                 }
                 Status::Verified => {
@@ -1091,6 +1301,7 @@ impl SpaceView {
                         items: &self.items,
                         by_hash: &ix.by_hash,
                         places: &ix.places,
+                        proof_only: &ix.proof_only,
                         manifests: &manifests,
                         manifest_index: &manifest_index,
                         closing,
@@ -1248,6 +1459,7 @@ impl SpaceView {
                 items: &self.items,
                 by_hash: &ix.by_hash,
                 places: &ix.places,
+                proof_only: &ix.proof_only,
                 manifests: &manifests,
                 manifest_index: &manifest_index,
                 closing,
@@ -1509,8 +1721,12 @@ impl SpaceView {
             };
             let manifests = applied(&|e| manifest_section(e).map(|m| m.manifest_seq));
             let points = applied(&|e| point_section(e).map(|c| c.checkpoint_seq));
-            for (pinned, list) in [(pins.manifest, &manifests), (pins.checkpoint, &points)] {
-                let Some((seq, hash)) = pinned else { continue };
+            let pinned = pins
+                .manifests
+                .iter()
+                .map(|m| (*m, &manifests))
+                .chain(pins.checkpoint.map(|c| (c, &points)));
+            for ((seq, hash), list) in pinned {
                 let reached = list.iter().any(|(s, _)| *s >= seq);
                 match self.profile {
                     Profile::Cloud if list.iter().any(|(s, h)| *s == seq && *h != hash) => {
@@ -1541,7 +1757,7 @@ impl SpaceView {
         // change.
         // Judged once every pinned head is back: while the files are read
         // again, what is missing may still take away what cuts the close.
-        if let Some(close) = self.pins.as_ref().and_then(|p| p.generation_close)
+        if let Some((close, _)) = self.pins.as_ref().and_then(|p| p.generation_close)
             && self.pins_back()
             && ix.by_hash.get(&close).is_some_and(|i| {
                 !matches!(pass.out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
@@ -1550,38 +1766,27 @@ impl SpaceView {
             integrity.get_or_insert(ErrorCode::CheckpointMismatch);
         }
         // The recount (2a «Пересчёт против закреплений»): a candidate of a
-        // sound state (this session's, or one under a pinned head) that a
-        // manifest of a lower level, not known then, now cuts: a device may
-        // be compromised. Nothing else takes a candidate away, so nothing
-        // else is asked: not the choice of the main branch, not a race of
-        // checkpoints, not a generation close.
+        // sound state (the pins of the earlier session, or of the last sound
+        // state of this one) that a manifest of a lower level, not known
+        // then, now cuts: a device may be compromised. Nothing else takes a
+        // candidate away, so nothing else is asked: not the choice of the
+        // main branch, not a race of checkpoints, not a generation close,
+        // not another genesis (entries on one take no place, but a signed
+        // equivocation among them still proves a fork whatever manifest it
+        // names).
         if self.profile == Profile::OwnStore && !pass.cut.is_empty() {
-            let pinned = self.ancestors(ix, self.pins.iter());
-            let hash_of = |i: usize| &self.items[i].entry_ref.entry_hash;
-            for &i in &pass.cut {
-                // A candidate of this session: whatever cuts it came later.
-                if self.candidates.get(hash_of(i)).is_some() {
-                    integrity.get_or_insert(ErrorCode::ManifestFork);
-                    continue;
-                }
-                if pinned.get(hash_of(i)).is_none() {
-                    continue;
-                }
-                // Under a pinned head: a candidate of the earlier session,
-                // unless a manifest known then cut it already.
-                let r = &self.items[i].entry_ref;
-                let level = manifest_section(&self.items[i].entry).map_or(0, |m| m.manifest_seq);
-                let known = pass
-                    .candidates
+            let pinned = |hash: &[u8; 32]| {
+                self.pins
                     .iter()
-                    .filter(|&&m| pinned.get(hash_of(m)).is_some())
-                    .filter_map(|&m| manifest_section(&self.items[m].entry))
-                    .filter(|m| m.manifest_seq < level)
-                    .flat_map(|m| &m.closed_chains)
-                    .any(|c| c.chain == r.chain && c.position < r.position);
-                if !known {
-                    integrity.get_or_insert(ErrorCode::ManifestFork);
-                }
+                    .chain(&self.last_good)
+                    .any(|p| p.manifests.iter().any(|(_, h)| h == hash))
+            };
+            if pass
+                .cut
+                .iter()
+                .any(|&i| pinned(&self.items[i].entry_ref.entry_hash))
+            {
+                integrity.get_or_insert(ErrorCode::ManifestFork);
             }
         }
         let waiting = pass
@@ -1627,10 +1832,7 @@ impl SpaceView {
         let entry = &self.items[i].entry;
         // The manifest it names, known and not below the chain's last.
         let named = run.named(&entry.manifest_hash);
-        let genesis = manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
-        let is_genesis = entry.content_kind == entry::KIND_MANIFEST
-            && run.manifests.is_empty()
-            && entry.manifest_hash == genesis;
+        let is_genesis = run.manifests.is_empty() && self.is_seq_one(entry);
         let seq = match named {
             Some(m) => m.manifest_seq,
             None if is_genesis => 0,
@@ -1954,39 +2156,6 @@ impl SpaceView {
         }
     }
 
-    /// The genesis of this generation the device already trusts: one it
-    /// held as a candidate in this session, or one under the earlier
-    /// session's pinned heads. Trust in `seq 1` comes from outside the log
-    /// (2a «Проверка `seq 1`»); a device without either takes the first valid
-    /// one by chain order until an invitation names it (2b).
-    fn trusted_genesis(&self, ix: &Index) -> Trust {
-        let pinned = self.ancestors(ix, self.pins.iter());
-        let geneses = || {
-            self.items
-                .iter()
-                .filter(|item| manifest_section(&item.entry).is_some_and(|m| m.manifest_seq == 1))
-                .map(|item| item.entry_ref.entry_hash)
-        };
-        // The pins first: what came before the pinned history in this
-        // session does not outweigh it.
-        if let Some(h) = geneses().filter(|h| pinned.get(h).is_some()).min() {
-            return Trust::Only(h);
-        }
-        // Pinned heads, and no genesis under them yet: none starts the
-        // generation before the pinned history is back.
-        if self
-            .pins
-            .as_ref()
-            .is_some_and(|p| !p.chain_heads.is_empty())
-        {
-            return Trust::Waits;
-        }
-        geneses()
-            .filter(|h| self.candidates.get(h).is_some())
-            .min()
-            .map_or(Trust::Any, Trust::Only)
-    }
-
     /// The own store's manifests, level by level and without iterations (2a
     /// «Развилка составов»). A manifest is a candidate of its level when the
     /// manifest before it is a candidate of the level below, it is valid in
@@ -2022,12 +2191,12 @@ impl SpaceView {
             candidates: Vec::new(),
         };
         let mut index = Keys::default();
-        let trusted = self.trusted_genesis(ix);
         for (_, _, _, i) in pool {
             let run = Run {
                 items: &self.items,
                 by_hash: &ix.by_hash,
                 places: &ix.places,
+                proof_only: &ix.proof_only,
                 manifests: &levels.candidates,
                 manifest_index: &index,
                 closing: &[],
@@ -2040,7 +2209,7 @@ impl SpaceView {
                 prefer: &none,
                 close: CloseRule::Unsealed,
             };
-            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts, trusted);
+            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts);
             if verdict == Verdict::Candidate {
                 index.insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
                 levels.candidates.push(i);
@@ -2058,7 +2227,6 @@ impl SpaceView {
         ix: &Index,
         i: usize,
         verdicts: &[Option<Verdict>],
-        trusted: Trust,
     ) -> Verdict {
         let entry = &self.items[i].entry;
         let hash = &self.items[i].entry_ref.entry_hash;
@@ -2104,15 +2272,9 @@ impl SpaceView {
                 return Verdict::Waits;
             }
         }
-        let genesis = manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
-        let is_genesis = entry.manifest_hash == genesis;
-        // The genesis this device trusts (2a «Проверка `seq 1`»): no other
-        // starts the generation.
-        match trusted {
-            Trust::Only(t) if is_genesis && t != *hash => return Verdict::Discarded,
-            Trust::Waits if is_genesis => return Verdict::Waits,
-            _ => {}
-        }
+        // Only the trusted genesis is here of all the manifests of seq 1:
+        // the index left out every other (2b «Доверие к составу `seq 1`»).
+        let is_genesis = self.is_seq_one(entry);
         let prev = run.manifest(&entry.manifest_hash);
         // One manifest starts the generation; any other names a candidate.
         if (is_genesis && !run.manifests.is_empty()) || (!is_genesis && prev.is_none()) {
@@ -2683,12 +2845,22 @@ impl EntryLookup for Proofs<'_> {
         self.run.at(chain, position)
     }
     fn by_hash(&self, hash: &[u8; 32]) -> Option<&LogEntry> {
-        self.run.by_hash(hash).or_else(|| {
-            self.evidence
-                .iter()
-                .find(|e| matches!(e.status, Status::Verified) && e.entry_ref.entry_hash == *hash)
-                .map(|e| &e.entry)
-        })
+        self.run
+            .by_hash(hash)
+            .or_else(|| {
+                self.evidence
+                    .iter()
+                    .find(|e| {
+                        matches!(e.status, Status::Verified) && e.entry_ref.entry_hash == *hash
+                    })
+                    .map(|e| &e.entry)
+            })
+            .or_else(|| {
+                self.run
+                    .proof_only
+                    .get(hash)
+                    .map(|i| &self.run.items[i].entry)
+            })
     }
 }
 
@@ -2698,6 +2870,10 @@ struct Index {
     out: Vec<EntryOutcome>,
     by_hash: Keys,
     places: Keys,
+    /// Verified entries with no place (manifests not all here yet, or
+    /// another genesis): no place, but a signed equivocation among them
+    /// still proves a fork whatever manifest it names.
+    proof_only: Keys,
     /// Places held by an entry of its author refused on its own.
     bad: Keys,
     chains: Vec<ChainId>,
@@ -2711,12 +2887,15 @@ struct Index {
 /// or why it is not valid there.
 type Judged = Vec<(usize, Result<Vec<EntryRef>, ErrorCode>)>;
 
-/// Which genesis may start the generation in the own store.
-#[derive(Clone, Copy)]
-enum Trust {
-    Any,
-    Only([u8; 32]),
-    Waits,
+/// Where the manifests an entry names lead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lineage {
+    /// To the trusted genesis: the entry is of the generation's set.
+    Trusted,
+    /// To another manifest of seq 1.
+    Foreign,
+    /// To a manifest not given yet.
+    Unknown,
 }
 
 /// What the own store's levels make of a manifest, before any other entry

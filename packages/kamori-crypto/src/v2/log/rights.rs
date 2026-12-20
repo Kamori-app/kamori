@@ -128,7 +128,7 @@ pub fn check_entry_rights(
 
 /// The manifest entry that closes its own segment right before itself: the
 /// last entry the segment admits.
-fn self_closing(entry: &LogEntry, closed: &Closed) -> bool {
+pub(super) fn self_closing(entry: &LogEntry, closed: &Closed) -> bool {
     let Section::Manifest(section) = &entry.section else {
         return false;
     };

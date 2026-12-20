@@ -89,8 +89,48 @@ fn world() -> World {
     }
 }
 
-fn view() -> SpaceView {
-    SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, None)
+/// The pins of the device that signed the world's genesis: the trusted
+/// genesis and nothing else.
+fn trusting(w: &World) -> Pins {
+    let g = &w.genesis;
+    Pins::created(
+        Profile::Cloud,
+        &g.entry,
+        g.entry_ref.entry_hash,
+        &[0xA1; 32],
+    )
+    .unwrap()
+}
+
+/// The pins of an earlier session that read up to `heads`.
+fn earlier(w: &World, heads: Vec<EntryRef>) -> Pins {
+    let mut pins = trusting(w);
+    let mut heads = heads;
+    heads.sort_by_key(|r| r.chain);
+    pins.chain_heads = heads;
+    pins
+}
+
+/// The device `own` of the world, with its account.
+fn me(w: &World, own: Option<Uuid>) -> Option<OwnIdentity> {
+    let own = own?;
+    let signer = [&w.o, &w.p, &w.m, &w.r]
+        .into_iter()
+        .find(|s| s.device_id() == own)?;
+    Some(OwnIdentity {
+        device_id: own,
+        account_identity_hash: signer.certificate.account_identity_hash,
+    })
+}
+
+/// A view of the world's space; without `pins`, those of the genesis.
+fn sv(w: &World, profile: Profile, own: Option<Uuid>, pins: Option<Pins>) -> SpaceView {
+    let pins = pins.unwrap_or_else(|| trusting(w));
+    SpaceView::new(profile, SPACE, 1, [0; 32], None, me(w, own), Some(pins)).unwrap()
+}
+
+fn view(w: &World) -> SpaceView {
+    sv(w, Profile::Cloud, None, None)
 }
 
 fn give(v: &mut SpaceView, w: &World, s: &Signed) {
@@ -102,7 +142,7 @@ fn an_entry_waits_for_its_manifest_then_applies() {
     let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;
     let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     give(&mut v, &w, &op);
     assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Waiting));
     give(&mut v, &w, &w.genesis.clone());
@@ -116,7 +156,7 @@ fn a_reader_entry_is_rejected_and_so_is_its_chain() {
     let mh = w.genesis.entry_ref.entry_hash;
     let first = w.log.append(&w.r, 1, Draft::ordinary(mh, STREAM, vec![]));
     let second = w.log.append(&w.r, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&second, &w.genesis.clone(), &first] {
         give(&mut v, &w, s);
     }
@@ -131,7 +171,7 @@ fn what_still_waits_at_the_servers_head_is_withheld() {
     let op = w
         .log
         .append(&w.m, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     give(&mut v, &w, &w.genesis.clone());
     give(&mut v, &w, &op);
     assert_eq!(v.health(), SpaceHealth::Ok);
@@ -152,7 +192,7 @@ fn an_entry_under_another_devices_certificate_is_refused_alone() {
     let body = forged.encode().unwrap();
     let signature = crate::v2::log::testkit::sign_body(&w.r.key, &body);
     let forged_ref = forged.entry_ref(entry::entry_hash(&body));
-    let mut v = view();
+    let mut v = view(&w);
     give(&mut v, &w, &w.genesis.clone());
     v.ingest(&body, &signature, &w.certs).unwrap();
     give(&mut v, &w, &real);
@@ -184,7 +224,7 @@ fn a_checkpoint_is_not_applied_before_it_is_checked() {
         1,
         Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
     );
-    let mut v = view();
+    let mut v = view(&w);
     give(&mut v, &w, &w.genesis.clone());
     give(&mut v, &w, &point);
     assert_ne!(v.outcome(&point.entry_ref), Some(EntryOutcome::Applied));
@@ -196,17 +236,11 @@ fn pins_never_fall_below_the_earlier_ones() {
     let mh = w.genesis.entry_ref.entry_hash;
     let first = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
     let second = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let pins = Pins {
-        log_generation: 1,
-        generation_close: None,
-        chain_heads: vec![second.entry_ref],
-        manifest: Some((1, mh)),
-        checkpoint: None,
-    };
-    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, Some(pins));
+    let pins = earlier(&w, vec![second.entry_ref]);
+    let mut v = sv(&w, Profile::Cloud, None, Some(pins));
     give(&mut v, &w, &w.genesis.clone());
     give(&mut v, &w, &first);
-    let now = v.pins();
+    let now = v.pins().unwrap();
     assert!(now.chain_heads.contains(&second.entry_ref));
     assert!(!now.chain_heads.contains(&first.entry_ref));
 }
@@ -229,7 +263,7 @@ fn a_manifest_after_a_checkpoint_applies() {
     let mut draft = Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next));
     draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
     let second = w.log.append(&w.o, 1, draft);
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &point, &second] {
         give(&mut v, &w, s);
     }
@@ -246,12 +280,12 @@ fn pins_hold_the_last_good_heads_through_an_error() {
         d.op_id = Some(Uuid::from_u128(0x998));
         w.log.sign(&w.m, 1, d)
     };
-    let mut v = view();
+    let mut v = view(&w);
     give(&mut v, &w, &w.genesis.clone());
     give(&mut v, &w, &op);
     give(&mut v, &w, &rival);
     assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
-    assert!(v.pins().chain_heads.contains(&op.entry_ref));
+    assert!(v.pins().unwrap().chain_heads.contains(&op.entry_ref));
 }
 
 fn closing_m(w: &mut World, at: &Signed) -> Signed {
@@ -290,7 +324,7 @@ fn an_unknown_control_kind_stays_stopped_at_the_servers_head() {
         Draft::control(0x83, mh, Section::UnknownControl(vec![])),
     );
     let after = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &unknown, &after] {
         give(&mut v, &w, s);
     }
@@ -312,7 +346,7 @@ fn an_operation_resent_in_the_new_segment_applies_whatever_the_ids() {
     d.op_id = Some(Uuid::from_u128(0x777));
     let resent = w.log.append(&w.m, 2, d);
     let next = w.log.append(&w.m, 2, Draft::ordinary(mh2, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &first, &cut, &m2, &resent, &next] {
         give(&mut v, &w, s);
     }
@@ -333,7 +367,7 @@ fn a_stopped_space_lets_nothing_new_act() {
     let lost = w
         .log
         .append(&w.r, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &first, &second, &lost] {
         give(&mut v, &w, s);
     }
@@ -344,7 +378,15 @@ fn a_stopped_space_lets_nothing_new_act() {
     give(&mut v, &w, &m2);
     assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
     assert!(v.take_changes().rolled_back.is_empty());
-    assert_eq!(v.pins().manifest.map(|(seq, _)| seq), Some(1));
+    assert_eq!(
+        v.pins()
+            .unwrap()
+            .manifests
+            .iter()
+            .map(|(seq, _)| *seq)
+            .max(),
+        Some(1)
+    );
 }
 
 #[test]
@@ -358,7 +400,7 @@ fn an_unknown_control_kind_past_a_cut_is_after_the_cut() {
         Draft::control(0x85, mh, Section::UnknownControl(vec![])),
     );
     let m2 = closing_m(&mut w, &first);
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &first, &unknown, &m2] {
         give(&mut v, &w, s);
     }
@@ -374,7 +416,7 @@ fn a_good_signature_is_not_lost_to_a_bad_copy() {
     let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;
     let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     let none = Certs(vec![]);
     v.ingest(&op.body, &op.signature, &none).unwrap();
     v.ingest(&op.body, &[0u8; 8], &none).unwrap();
@@ -388,7 +430,7 @@ fn an_entry_of_another_space_is_rejected() {
     let mut other = LogBuilder::new(Uuid::from_u128(2), 1);
     let mh = w.genesis.entry_ref.entry_hash;
     let foreign = other.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     give(&mut v, &w, &w.genesis.clone());
     give(&mut v, &w, &foreign);
     assert!(matches!(
@@ -408,7 +450,7 @@ fn nothing_applies_after_a_generation_close_in_its_chain() {
         Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose),
     );
     let after = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &close, &after] {
         give(&mut v, &w, s);
     }
@@ -429,7 +471,7 @@ fn a_checkpoint_does_not_roll_back_what_follows_when_the_space_stops() {
     let lost = w
         .log
         .append(&w.r, 1, Draft::ordinary([0x99; 32], STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &point, &op, &lost] {
         give(&mut v, &w, s);
     }
@@ -451,7 +493,7 @@ fn a_gap_behind_a_stop_is_still_withheld() {
     );
     let _missing = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
     let beyond = w.log.append(&w.o, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &unknown, &beyond] {
         give(&mut v, &w, s);
     }
@@ -464,7 +506,7 @@ fn signatures_kept_for_an_entry_are_bounded() {
     let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;
     let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     let none = Certs(vec![]);
     for n in 0..100u8 {
         v.ingest(&op.body, &[n; 8], &none).unwrap();
@@ -503,7 +545,7 @@ fn two_entries_with_ext_in_a_row_refuse_the_rest_of_the_chain() {
     let mut b = w.log.clone();
     b.advance(&second.entry_ref);
     let third = b.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&w.genesis.clone(), &first, &second, &third] {
         give(&mut v, &w, s);
     }
@@ -525,7 +567,7 @@ fn signatures_pushed_out_leave_the_entry_waiting() {
     let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;
     let op = w.log.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     let none = Certs(vec![]);
     v.ingest(&op.body, &op.signature, &none).unwrap();
     for n in 0..8u8 {
@@ -564,7 +606,7 @@ fn two_self_closing_manifests_at_one_place_are_a_fork() {
     let a = w.log.sign(&w.m, 1, a);
     let b = w.log.sign(&w.m, 1, b);
     for order in [[&a, &b], [&b, &a]] {
-        let mut v = view();
+        let mut v = view(&w);
         for s in [&w.genesis.clone(), &first, order[0], order[1]] {
             give(&mut v, &w, s);
         }
@@ -610,7 +652,7 @@ fn a_fork_whose_first_entry_waits_is_still_closed() {
         Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next)),
     );
     for order in [[&a, &b], [&b, &a]] {
-        let mut v = view();
+        let mut v = view(&w);
         for s in [&w.genesis.clone(), order[0], order[1], &close] {
             give(&mut v, &w, s);
         }
@@ -686,7 +728,7 @@ fn a_placed_parent_does_not_block_an_entry_that_waits_for_another() {
         opd(mh, 0xA02, vec![opref(&w.o, 0xA01), opref(&w.p, 0xA99)]),
     );
     for profile in [Profile::Cloud, Profile::OwnStore] {
-        let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None);
+        let mut v = sv(&w, profile, None, None);
         for s in [&w.genesis.clone(), &p1, &child] {
             give(&mut v, &w, s);
         }
@@ -704,7 +746,7 @@ fn a_parent_that_waits_makes_its_child_wait() {
         .log
         .append(&w.m, 1, opd(mh, 0xB02, vec![opref(&w.p, 0xB01)]));
     for profile in [Profile::Cloud, Profile::OwnStore] {
-        let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None);
+        let mut v = sv(&w, profile, None, None);
         for s in [&w.genesis.clone(), &parent, &child] {
             give(&mut v, &w, s);
         }
@@ -723,7 +765,7 @@ fn a_closure_with_an_unknown_anchor_keeps_what_was_applied() {
     let _m3 = w.log.append(&w.m, 1, opd(mh, 0x3003, vec![]));
     let m4 = w.log.append(&w.m, 1, opd(mh, 0x3004, vec![]));
     let man = closing_m(&mut w, &m4);
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&g, &m1, &m2] {
         give(&mut v, &w, s);
     }
@@ -733,7 +775,7 @@ fn a_closure_with_an_unknown_anchor_keeps_what_was_applied() {
     assert!(v.take_changes().rolled_back.is_empty());
     v.reached_server_head();
     assert_eq!(v.health(), SpaceHealth::Withheld);
-    assert!(v.pins().chain_heads.contains(&m2.entry_ref));
+    assert!(v.pins().unwrap().chain_heads.contains(&m2.entry_ref));
 }
 
 #[test]
@@ -768,7 +810,7 @@ fn a_manifest_below_a_closure_with_an_unknown_anchor_waits() {
     for order in [[&g, &m2, &m3], [&g, &m3, &m2]] {
         // The own store takes one account only; this world has several.
         for (profile, at_head) in [(Profile::Cloud, SpaceHealth::Withheld)] {
-            let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None);
+            let mut v = sv(&w, profile, None, None);
             for s in order {
                 give(&mut v, &w, s);
             }
@@ -798,14 +840,8 @@ fn a_pin_on_either_entry_of_a_closed_fork_holds() {
     let m2 = w.log.append(&w.o, 1, d);
     for order in [[&g, &a, &b, &m2], [&g, &b, &a, &m2]] {
         for profile in [Profile::Cloud] {
-            let pins = Pins {
-                log_generation: 1,
-                generation_close: None,
-                chain_heads: vec![a.entry_ref],
-                manifest: Some((1, mh)),
-                checkpoint: None,
-            };
-            let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, Some(pins));
+            let pins = earlier(&w, vec![a.entry_ref]);
+            let mut v = sv(&w, profile, None, Some(pins));
             for s in order {
                 give(&mut v, &w, s);
             }
@@ -837,15 +873,7 @@ fn only_the_own_certificate_goes_back_to_the_queue() {
         n.closed_chains = vec![fork_closed(chain, 0, start, &a, &b)];
     });
     let m2 = w.log.append(&w.o, 1, d);
-    let mut v = SpaceView::new(
-        Profile::Cloud,
-        SPACE,
-        1,
-        [0; 32],
-        None,
-        Some(w.m.device_id()),
-        None,
-    );
+    let mut v = sv(&w, Profile::Cloud, Some(w.m.device_id()), None);
     for s in [&g, &a, &forged] {
         give(&mut v, &w, s);
     }
@@ -871,14 +899,8 @@ fn only_ancestors_of_a_pinned_head_pass_an_unknown_anchor() {
     let man = closing_m(&mut w, &m4);
     // Not an ancestor of the pinned head, at a position below it.
     let forged = other.append(&w.m, 1, opd(mh, 0x6999, vec![]));
-    let pins = Pins {
-        log_generation: 1,
-        generation_close: None,
-        chain_heads: vec![g.entry_ref, m2.entry_ref],
-        manifest: Some((1, mh)),
-        checkpoint: None,
-    };
-    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, Some(pins));
+    let pins = earlier(&w, vec![g.entry_ref, m2.entry_ref]);
+    let mut v = sv(&w, Profile::Cloud, None, Some(pins));
     for s in [&g, &forged, &man] {
         give(&mut v, &w, s);
     }
@@ -960,7 +982,7 @@ fn an_entry_without_checkpoint_ref_after_one_named_is_regressed() {
     d1.checkpoint_ref = Some(cp.entry_ref.entry_hash);
     let m1 = w.log.append(&w.m, 1, d1);
     let m2 = w.log.append(&w.m, 1, opd(mh, 0x7002, vec![]));
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&g, &cp, &m1, &m2] {
         give(&mut v, &w, s);
     }
@@ -988,29 +1010,15 @@ fn a_close_that_cuts_a_pinned_entry_is_an_integrity_error() {
     dc.checkpoint_ref = Some(cp.entry_ref.entry_hash);
     let close = w.log.append(&w.o, 1, dc);
     for own in [None, Some(w.m.device_id())] {
-        let pins = Pins {
-            log_generation: 1,
-            generation_close: None,
-            chain_heads: vec![g.entry_ref, m2.entry_ref],
-            manifest: Some((1, mh)),
-            checkpoint: None,
-        };
-        let mut v = SpaceView::new(
-            Profile::Cloud,
-            SPACE,
-            1,
-            [0; 32],
-            None,
-            own,
-            Some(pins.clone()),
-        );
+        let pins = earlier(&w, vec![g.entry_ref, m2.entry_ref]);
+        let mut v = sv(&w, Profile::Cloud, own, Some(pins.clone()));
         for e in [&g, &m1, &m2, &cp, &close] {
             give(&mut v, &w, e);
         }
         assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
         // Without pins, the own device's entry is enough.
         if own.is_some() {
-            let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, own, None);
+            let mut v = sv(&w, Profile::Cloud, own, None);
             for e in [&g, &m1, &m2, &cp, &close] {
                 give(&mut v, &w, e);
             }
@@ -1045,14 +1053,14 @@ fn a_manifest_past_a_close_leaves_the_pins() {
         Draft::control(entry::KIND_MANIFEST, mh, Section::Manifest(next)),
     );
     let all = [&g, &m1, &cp, &close, &man];
-    let mut v = view();
+    let mut v = view(&w);
     for s in all {
         give(&mut v, &w, s);
     }
     v.reached_server_head();
-    let pins = v.pins();
-    assert_eq!(pins.manifest, Some((1, mh)));
-    let mut again = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, Some(pins));
+    let pins = v.pins().unwrap();
+    assert_eq!(pins.manifests, vec![(1, mh)]);
+    let mut again = sv(&w, Profile::Cloud, None, Some(pins));
     for s in all {
         give(&mut again, &w, s);
     }
@@ -1086,7 +1094,7 @@ fn a_checkpoint_naming_a_manifest_below_the_last_checkpoints_is_refused() {
     let mut d = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s2));
     d.checkpoint_ref = Some(cp1.entry_ref.entry_hash);
     let cp2 = w.log.append(&w.p, 1, d);
-    let mut v = view();
+    let mut v = view(&w);
     for s in [&g, &m2, &cp1, &cp2] {
         give(&mut v, &w, s);
     }
@@ -1153,7 +1161,7 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
     );
     assert!(r.iter().all(|x| x.is_ok()), "{r:?}");
     let run = |order: &[usize], prefix: usize| {
-        let mut v = view();
+        let mut v = view(&w);
         for &k in &order[..prefix] {
             give(&mut v, &w, &all[k]);
         }
@@ -1223,22 +1231,14 @@ fn a_closure_with_an_unknown_anchor_before_the_pinned_heads_are_back_keeps_what_
     let _m3 = w.log.append(&w.m, 1, opd(mh, 0x3003, vec![]));
     let m4 = w.log.append(&w.m, 1, opd(mh, 0x3004, vec![]));
     let man = closing_m(&mut w, &m4);
-    let mut first = view();
+    let mut first = view(&w);
     for s in [&g, &m1, &p1] {
         give(&mut first, &w, s);
     }
     first.reached_server_head();
-    let pins = first.pins();
+    let pins = first.pins().unwrap();
     for order in [[&g, &m1, &p1, &m2, &man], [&g, &m1, &m2, &man, &p1]] {
-        let mut v = SpaceView::new(
-            Profile::Cloud,
-            SPACE,
-            1,
-            [0; 32],
-            None,
-            None,
-            Some(pins.clone()),
-        );
+        let mut v = sv(&w, Profile::Cloud, None, Some(pins.clone()));
         let mut rolled = 0;
         for s in order {
             give(&mut v, &w, s);
@@ -1247,4 +1247,173 @@ fn a_closure_with_an_unknown_anchor_before_the_pinned_heads_are_back_keeps_what_
         assert_eq!(rolled, 0);
         assert_eq!(v.outcome(&m2.entry_ref), Some(EntryOutcome::Applied));
     }
+}
+
+#[test]
+fn an_owner_reopening_its_device_is_applied() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    // `p` leaves first: `o` is the only device of the only owner.
+    let pchain = chain_of(&w.p);
+    let start = entry::chain_genesis(&SPACE, 1, &pchain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members.retain(|m| m.account_identity_hash != [0xD4; 32]);
+        n.closed_chains = vec![Closed {
+            chain: pchain,
+            position: 0,
+            entry_hash: start,
+            fork: None,
+        }];
+    });
+    let m2 = w.log.append(&w.o, 1, d);
+    // `o` closes its segment right before the manifest and opens the device
+    // again in the segment `seq`.
+    let ochain = chain_of(&w.o);
+    let head = w.log.head(&ochain);
+    let d = next_manifest(&w, &m2, |n| {
+        n.members[0].devices[0].chain_segment = 3;
+        n.closed_chains.push(Closed {
+            chain: ochain,
+            position: head.position,
+            entry_hash: head.entry_hash,
+            fork: None,
+        });
+        n.closed_chains.sort_by_key(|c| c.chain);
+    });
+    let m3 = w.log.append(&w.o, 1, d);
+    let op = w.log.append(
+        &w.o,
+        3,
+        Draft::ordinary(m3.entry_ref.entry_hash, STREAM, vec![]),
+    );
+    let mut v = view(&w);
+    for s in [&g, &m2, &m3, &op] {
+        give(&mut v, &w, s);
+    }
+    for s in [&m2, &m3, &op] {
+        assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
+    }
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn a_returned_entry_is_found_resent_by_its_op_id() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a = w.log.sign(&w.m, 1, opd(mh, 0x4002, vec![]));
+    let b = w.log.sign(&w.m, 1, opd(mh, 0x4003, vec![]));
+    w.log.advance(&a.entry_ref);
+    let chain = mchain(&w);
+    let start = entry::chain_genesis(&SPACE, 1, &chain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members[1].devices[0].chain_segment = 2;
+        n.closed_chains = vec![fork_closed(chain, 0, start, &a, &b)];
+    });
+    let m2 = w.log.append(&w.o, 1, d);
+    let resent = w
+        .log
+        .append(&w.m, 2, opd(m2.entry_ref.entry_hash, 0x4002, vec![]));
+    let mut v = sv(&w, Profile::Cloud, Some(w.m.device_id()), None);
+    for s in [&g, &a] {
+        give(&mut v, &w, s);
+    }
+    v.ingest_evidence(&b.body, &b.signature, &w.certs).unwrap();
+    give(&mut v, &w, &m2);
+    let op = Uuid::from_u128(0x4002);
+    assert_eq!(v.outcome(&a.entry_ref), Some(EntryOutcome::ReturnedToQueue));
+    assert_eq!(v.applied_op(&w.m.device_id(), &op), None);
+    give(&mut v, &w, &resent);
+    assert_eq!(v.applied_op(&w.m.device_id(), &op), Some(resent.entry_ref));
+    // The returned entry keeps its outcome: the pair is the contract.
+    assert_eq!(v.outcome(&a.entry_ref), Some(EntryOutcome::ReturnedToQueue));
+}
+
+#[test]
+fn a_cloud_server_serving_another_genesis_is_an_integrity_error() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0x7001, vec![]));
+    let Section::Manifest(mut section) = g.entry.section.clone() else {
+        unreachable!()
+    };
+    section.members.truncate(1);
+    section.members[0] = member([0xD4; 32], Role::Owner, &w.p);
+    let other = w.log.append(
+        &w.p,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    );
+    for order in [[&g, &m1, &other], [&other, &g, &m1]] {
+        let mut v = view(&w);
+        for s in order {
+            give(&mut v, &w, s);
+        }
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+        );
+        assert_eq!(v.second_geneses().len(), 1);
+    }
+}
+
+/// A served second genesis does not take the proof of an
+/// applied fork closure: the stopped space keeps the closure.
+#[test]
+fn a_served_second_genesis_does_not_roll_back_an_applied_fork_closure() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let Section::Manifest(mut section) = g.entry.section.clone() else {
+        unreachable!()
+    };
+    section.members.truncate(1);
+    section.members[0] = member([0xD4; 32], Role::Owner, &w.p);
+    let mut side = w.log.clone();
+    let other = side.append(
+        &w.p,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    );
+    let a = w
+        .log
+        .sign(&w.m, 1, opd(other.entry_ref.entry_hash, 0xC01, vec![]));
+    let b = w.log.sign(&w.m, 1, opd(mh, 0xC02, vec![]));
+    let chain = mchain(&w);
+    let start = entry::chain_genesis(&SPACE, 1, &chain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members[1].devices[0].chain_segment = 2;
+        n.closed_chains = vec![fork_closed(chain, 0, start, &a, &b)];
+    });
+    let close = w.log.append(&w.o, 1, d);
+    let after = w
+        .log
+        .append(&w.o, 1, opd(close.entry_ref.entry_hash, 0xC03, vec![]));
+    let mut v = view(&w);
+    for s in [&g, &a, &b, &close, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
+    v.take_changes();
+    give(&mut v, &w, &other);
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    // A stopped space keeps what it applied.
+    assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
+    assert!(v.take_changes().rolled_back.is_empty());
 }
