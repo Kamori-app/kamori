@@ -3550,6 +3550,106 @@ fn own_store_fork_after_sound_prefix_keeps_pins() -> Vec<Value> {
     s.cases("integrity_error:log_fork")
 }
 
+/// The active device `a` signs an entry, then a newer writer's manifest; `c`
+/// writes on the genesis, `b` on the newer writer's manifest. The device
+/// pinned `a`'s entry in an earlier read.
+fn own_store_stopped_applies_the_same_in_any_order() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.o, 1, op_draft(g, 0xA03));
+    let newer = w
+        .log
+        .append(&w.o, 1, with_tag(after(&w, &genesis, |_| {}), 0x8007));
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xA04));
+    let b1 = w
+        .log
+        .append(&b, 1, op_draft(newer.entry_ref.entry_hash, 0xA05));
+    let mut s = own_scenario(
+        "own_store_stopped_applies_the_same_in_any_order",
+        "a newer writer's manifest stops the own store until an update: under the stop only what the pins cover applies, as under an alarm and a fork; the whole read pins what the rules admit beside the stop, never what stands on the newer writer's manifest, so the outcomes and the pins are the same in any order of the files",
+        &w,
+        &[&b, &c],
+    );
+    s.input
+        .insert("pins".into(), own_pins(&genesis, &[], &[&genesis, &a1]));
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&a1, APPLIED, NOT_SENT);
+    s.entry(&newer, WAITING, NOT_SENT);
+    s.entry(&c1, WAITING, NOT_SENT);
+    s.entry(&b1, WAITING, NOT_SENT);
+    // The whole read pins what the rules admit and the stop holds back
+    // (`c`'s entry, not the entry under the newer writer's manifest), and
+    // what the pins cover applies.
+    s.reached_server_head();
+    s.settle(&c1, APPLIED);
+    s.changes = Some(json!({
+        "rolled_back": [],
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.cases("stopped_until_update")
+}
+
+/// `a` revokes `b` at its start; the revoked `b` answers twice at one place,
+/// at the level of the revocation: one manifest of its own and, in another
+/// copy of the store, one that revokes `a`. The device pinned both as
+/// candidates in an earlier read; the pinned head of `b`'s chain is the one
+/// with the smaller hash.
+fn own_store_missing_pinned_candidate_no_head_covers() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let (ac, bc) = (chain(&w.o, 1), chain(&b, 1));
+    let (aid, bid) = (w.o.device_id(), b.device_id());
+    let m2 = w.log.append(
+        &w.o,
+        1,
+        after(&w, &genesis, |next| revoke(next, bid, bc, &chain_start(bc))),
+    );
+    let mut other = w.log.clone();
+    let p = w.log.append(&b, 1, after(&w, &genesis, |_| {}));
+    let q = other.append(
+        &b,
+        1,
+        after(&w, &genesis, |next| {
+            revoke(next, aid, ac, &genesis.entry_ref)
+        }),
+    );
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xA06));
+    let (kept, lost) = if p.entry_ref.entry_hash < q.entry_ref.entry_hash {
+        (&p, &q)
+    } else {
+        (&q, &p)
+    };
+    let mut s = own_scenario(
+        "own_store_missing_pinned_candidate_no_head_covers",
+        "the file of a pinned candidate no pinned head covers is gone (a second manifest at the place of a pinned head): an alarm without «continue»; its place cannot be known from the set, so the device names it by a reference with a nil device, segment 0, position 0 and its real hash, and looks for the file by the hash",
+        &w,
+        &[&b, &c],
+    );
+    s.input.insert(
+        "pins".into(),
+        own_pins(&genesis, &[&m2, &p, &q], &[&genesis, &m2, kept, &c1]),
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&m2, APPLIED, NOT_SENT);
+    s.entry(kept, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.alarm = alarm(&[1], false);
+    s.restore = vec![EntryRef {
+        chain: ChainId {
+            device_id: Uuid::nil(),
+            chain_segment: 0,
+        },
+        position: 0,
+        entry_hash: lost.entry_ref.entry_hash,
+    }];
+    s.pins_held = true;
+    s.cases("integrity_error:manifest_fork")
+}
+
 fn own_store_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(own_store_dangling_reference());
@@ -3586,6 +3686,8 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_fork_at_manifest_place_closed());
     cases.extend(own_store_two_manifests_at_one_place_fork_closed());
     cases.extend(own_store_fork_after_sound_prefix_keeps_pins());
+    cases.extend(own_store_stopped_applies_the_same_in_any_order());
+    cases.extend(own_store_missing_pinned_candidate_no_head_covers());
     cases
 }
 

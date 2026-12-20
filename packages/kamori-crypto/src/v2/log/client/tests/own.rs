@@ -3131,11 +3131,105 @@ fn a_pinned_candidate_no_head_covers_is_kept_and_returned() {
         gv(&mut v, &w, x);
     }
     v.reached_server_head();
+    // Its place cannot be known from the set: a reference with a nil
+    // device, segment 0 and position 0, and the real hash.
+    let nameless = EntryRef {
+        chain: ChainId {
+            device_id: Uuid::nil(),
+            chain_segment: 0,
+        },
+        position: 0,
+        entry_hash: lost.entry_ref.entry_hash,
+    };
     assert!(
+        v.missing_pinned().contains(&nameless),
+        "the device cannot return the pinned candidate: {:?}",
         v.missing_pinned()
-            .iter()
-            .any(|r| r.entry_hash == lost.entry_ref.entry_hash),
-        "the device cannot return the pinned candidate"
     );
     assert!(fork_ok, "a fork elsewhere rolls back a pinned candidate");
+}
+
+fn newer_writers_manifest(g: &Signed, prev: [u8; 32]) -> Draft {
+    let mut d = nm(g, |m| m.prev_manifest_hash = prev);
+    d.manifest_hash = prev;
+    d.ext.set(0x8007, vec![1]);
+    d
+}
+
+#[test]
+fn a_revoked_devices_newer_manifest_at_the_level_of_its_revocation_stops_nothing() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let n = w.log.append(&w.b, 1, newer_writers_manifest(&g, gh));
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7e02, vec![]));
+    for order in [[&g, &m2, &n, &a1], [&a1, &n, &m2, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert!(sound(&v), "{:?}", v.health());
+        assert!(applied(&v, &a1));
+    }
+}
+
+#[test]
+fn a_revoked_device_does_not_stop_the_space_through_a_second_newer_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    // Cut by the closure of `m2`, a newer writer's manifest all the same.
+    let n = w.log.append(&w.b, 1, newer_writers_manifest(&g, gh));
+    // On top of it, in segments nobody opened.
+    let n2 = w
+        .log
+        .append(&w.b, 2, newer_writers_manifest(&g, n.entry_ref.entry_hash));
+    let e = w
+        .log
+        .append(&w.b, 3, opd(n2.entry_ref.entry_hash, 0x7e01, vec![]));
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7e02, vec![]));
+    for order in [[&g, &m2, &n, &n2, &e, &a1], [&a1, &e, &n2, &n, &m2, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert!(sound(&v), "{:?}", v.health());
+        assert!(applied(&v, &a1));
+    }
+}
+
+#[test]
+fn a_stopped_own_store_applies_the_same_in_any_order() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(gh, 0x7f01, vec![]));
+    let n = w.log.append(&w.a, 1, newer_writers_manifest(&g, gh));
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f02, vec![]));
+    let mut seen = Vec::new();
+    for order in [[&g, &a1, &n, &c1], [&g, &c1, &a1, &n], [&n, &c1, &a1, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        seen.push((
+            v.health(),
+            v.outcome(&a1.entry_ref),
+            v.outcome(&c1.entry_ref),
+            v.outcome(&n.entry_ref),
+            v.pins(),
+        ));
+    }
+    assert!(seen.windows(2).all(|p| p[0] == p[1]), "{seen:?}");
 }

@@ -1194,18 +1194,24 @@ impl SpaceView {
             full
         } else if self.alarm.is_some()
             || (self.profile == Profile::OwnStore
-                && health == SpaceHealth::IntegrityError(ErrorCode::LogFork))
+                && matches!(
+                    health,
+                    SpaceHealth::IntegrityError(ErrorCode::LogFork)
+                        | SpaceHealth::StoppedUntilUpdate
+                ))
         {
-            // Under the own store's alarm, and under its fork, only what the
-            // pinned heads cover is applied, not what was applied when it
+            // Under the own store's alarm, its fork and its stop, only what
+            // the pinned heads cover is applied, not what was applied when it
             // rose: whatever the order of arrival, a fork does not roll back
-            // a pinned candidate, its closures and what stands on it (2b
-            // «Пересчёт против закреплений», «Развилка на месте состава»).
+            // a pinned candidate, its closures and what stands on it, and a
+            // stop applies the same whatever came first (2b «Пересчёт против
+            // закреплений», «Развилка на месте состава»).
             let covered = self.pinned_cover(&ix);
             self.settle(&ix, Some(&covered))
         } else {
-            // From the moment the space stops, nothing new is applied and
-            // nothing new acts: the run takes only what was applied then.
+            // From the moment the space stops (in the cloud, or in the own
+            // store by any other error), nothing new is applied and nothing
+            // new acts: the run takes only what was applied then.
             let frozen = match self.frozen.take() {
                 Some(frozen) => frozen,
                 None => {
