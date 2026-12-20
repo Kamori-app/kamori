@@ -151,7 +151,13 @@ pub fn check_transition(
     }
     check_devices(prev, next)?;
     check_closures(prev, entry, next, ctx)?;
-    if !next.members.iter().any(|m| m.role() == Role::Owner) {
+    // An owner keeps an open device: without one nobody signs a checkpoint,
+    // a generation close or a manifest again (2a «Кто меняет состав»).
+    if !next
+        .members
+        .iter()
+        .any(|m| m.role() == Role::Owner && !m.devices.is_empty())
+    {
         return Err(ErrorCode::ManifestChangeNotPermitted);
     }
     // Last: an unknown certificate makes the check wait, so every refusal

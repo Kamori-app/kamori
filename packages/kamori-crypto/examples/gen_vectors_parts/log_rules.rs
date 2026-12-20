@@ -393,6 +393,33 @@ fn transition_cases() -> Vec<Value> {
             },
             Some(ErrorCode::ManifestChangeNotPermitted),
         ),
+        transition_case(
+            16,
+            "the owner closes its own last device: no owner keeps an open device",
+            TransitionCase {
+                prev: &first,
+                entry: sign(
+                    &owner,
+                    next(&|m| {
+                        m.members
+                            .iter_mut()
+                            .find(|x| x.account_identity_hash == OWNER_ACCOUNT)
+                            .expect("the owner")
+                            .devices
+                            .clear();
+                        m.closed_chains = vec![Closed {
+                            chain: chain_of(&owner),
+                            position: first.entry.position,
+                            entry_hash: current,
+                            fork: None,
+                        }];
+                    }),
+                ),
+                certificates: all(),
+                server_heads: None,
+            },
+            Some(ErrorCode::ManifestChangeNotPermitted),
+        ),
     ]
 }
 
