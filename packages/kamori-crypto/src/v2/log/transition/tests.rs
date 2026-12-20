@@ -313,6 +313,38 @@ fn owner_may_not_remove_the_last_owner() {
 }
 
 #[test]
+fn owner_may_not_close_the_last_device_of_the_owners() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_A).devices.clear();
+    n.closed_chains = vec![plain_closure(chain(&w.o, 1), 9, [0x99; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    // Another owner without an open device does not help.
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_A).devices.clear();
+    member_of(&mut n, ACCOUNT_B).sources = vec![direct(Role::Owner)];
+    member_of(&mut n, ACCOUNT_B).devices.clear();
+    n.closed_chains = vec![
+        plain_closure(chain(&w.o, 1), 9, [0x99; 32]),
+        plain_closure(chain(&w.m, 2), 4, [0x44; 32]),
+    ];
+    sort(&mut n);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn owner_may_close_its_last_device_while_another_owner_keeps_one() {
+    let w = world();
+    let mut p = prev(&w);
+    member_of(&mut p, ACCOUNT_B).sources = vec![direct(Role::Owner)];
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_A).devices.clear();
+    n.closed_chains = vec![plain_closure(chain(&w.o, 1), 9, [0x99; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+}
+
+#[test]
 fn member_may_add_its_own_device() {
     let w = world();
     let p = prev(&w);
