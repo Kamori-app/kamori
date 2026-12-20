@@ -75,10 +75,17 @@ fn client_permutations() {
             let got = run_client_steps(&input, &order).expect("a scenario");
             let got = &got["final"];
             let what = format!("{name}, order {k}: {order:?}");
-            assert_eq!(got["health"], want["health"], "{what}");
-            assert_eq!(got["pins"], want["pins"], "{what}");
-            assert_eq!(got["states"], want["states"], "{what}");
+            // A recount error depends on arrival by definition: only a
+            // manifest that comes after a candidate was taken undoes it.
+            if want["health"] != "integrity_error:manifest_fork" {
+                assert_eq!(got["health"], want["health"], "{what}");
+            }
+            // A stop keeps what it had from that place on: the outcomes, the
+            // pins of the last sound state and the checkpoints applied before
+            // a fork depend on the order then.
             if !sensitive {
+                assert_eq!(got["states"], want["states"], "{what}");
+                assert_eq!(got["pins"], want["pins"], "{what}");
                 assert_eq!(got["outcomes"], want["outcomes"], "{what}");
             }
         }
@@ -121,6 +128,19 @@ fn client_blames(input: &Map<String, Value>) -> Vec<Vec<String>> {
     blames
 }
 
+/// Whether step `k` is a manifest with a fork closure. Such a closure may cut
+/// entries the server took before: honestly, without `cut_stale` (2a «Состав
+/// участников»).
+fn closes_a_fork(input: &Map<String, Value>, k: usize) -> bool {
+    let Some(body) = input["steps"][k].get("entry").map(|e| &e["body"]) else {
+        return false;
+    };
+    let body = hex::decode(body.as_str().expect("body")).expect("hex");
+    let entry = entry::LogEntry::parse(&body).expect("an entry");
+    matches!(&entry.section, entry::Section::Manifest(m)
+        if m.closed_chains.iter().any(|c| c.fork.is_some()))
+}
+
 /// The entry hash of each entry step.
 fn step_hashes(input: &Map<String, Value>) -> Vec<Option<String>> {
     input["steps"]
@@ -148,13 +168,19 @@ fn server_rejects_what_client_stops() {
         let hashes = step_hashes(&input);
         for (k, blamed) in client_blames(&input).into_iter().enumerate() {
             // Every entry the client refused, or found withheld, the server
-            // did not take.
+            // did not take; or the step that made the client refuse it the
+            // server did not take, unless it is a fork closure, which cuts
+            // what the server took before.
             for hash in blamed {
                 let step = hashes
                     .iter()
                     .position(|h| h.as_deref() == Some(hash.as_str()))
                     .unwrap_or_else(|| panic!("{name}, step {k}: {hash} is no entry step"));
-                assert_ne!(answers[step], json!("accepted"), "{name}, step {k}: {hash}");
+                if step == k || answers[step] != json!("accepted") {
+                    assert_ne!(answers[step], json!("accepted"), "{name}, step {k}: {hash}");
+                } else if !(answers[k] == json!("accepted") && closes_a_fork(&input, k)) {
+                    assert_ne!(answers[k], json!("accepted"), "{name}, step {k}: {hash}");
+                }
             }
         }
     }
@@ -166,7 +192,8 @@ fn client_accepts_what_server_accepts() {
         let Some(name) = id.strip_suffix("/server") else {
             continue;
         };
-        if input["profile"] != "cloud" {
+        // Pins of an earlier session are what the client saw, not the server.
+        if input["profile"] != "cloud" || !input.get("pins").is_none_or(Value::is_null) {
             continue;
         }
         let answers = run_server_steps(&input).expect("a scenario");
@@ -183,8 +210,17 @@ fn client_accepts_what_server_accepts() {
         let order: Vec<usize> = (0..kept.len()).collect();
         let got = run_client_steps(&accepted, &order).expect("a scenario");
         assert_eq!(got["final"]["health"], json!("ok"), "{name}");
+        // Only a fork closure the server took cuts entries it took.
+        let fork_closed = (0..kept.len()).any(|k| closes_a_fork(&accepted, k));
         for (hash, outcome) in got["final"]["outcomes"].as_object().expect("outcomes") {
-            assert_eq!(outcome, &json!("applied"), "{name}: {hash}");
+            let cut = outcome == "rejected:log_after_cut" || outcome == "returned_to_queue";
+            // The server does not read the graph of a stream: an entry the
+            // graph cannot place is the client's to hold.
+            let unplaced = outcome == "blocked_causal_history" || outcome == "waiting";
+            assert!(
+                outcome == "applied" || unplaced || (fork_closed && cut),
+                "{name}: {hash} {outcome}"
+            );
         }
     }
 }

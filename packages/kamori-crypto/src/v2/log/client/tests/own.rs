@@ -1,0 +1,2348 @@
+use super::*;
+
+pub(super) struct Ow {
+    pub a: Signer,
+    pub b: Signer,
+    pub c: Signer,
+    pub log: LogBuilder,
+    pub certs: Certs,
+    pub g: Signed,
+}
+const ACC: [u8; 32] = [0xA1; 32];
+pub(super) fn ow() -> Ow {
+    let a = Signer::new(1, ACC, Uuid::from_u128(0x10), &["pim"]);
+    let b = Signer::new(2, ACC, Uuid::from_u128(0x20), &["pim"]);
+    let c = Signer::new(4, ACC, Uuid::from_u128(0x30), &["pim"]);
+    let mut me = member(ACC, Role::Owner, &a);
+    for s in [&b, &c] {
+        me.devices.push(DeviceSlot {
+            device_id: s.device_id(),
+            chain_segment: 1,
+            device_certificate_hash: s.certificate_hash,
+        });
+    }
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![me],
+        closed_chains: vec![],
+    };
+    let mut log = LogBuilder::new(SPACE, 1);
+    let g = log.append(
+        &a,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    );
+    let certs = Certs(vec![
+        a.certificate.clone(),
+        b.certificate.clone(),
+        c.certificate.clone(),
+    ]);
+    Ow {
+        a,
+        b,
+        c,
+        log,
+        certs,
+        g,
+    }
+}
+pub(super) fn ov(own: Option<Uuid>, pins: Option<Pins>) -> SpaceView {
+    SpaceView::new(Profile::OwnStore, SPACE, 1, [0; 32], None, own, pins)
+}
+pub(super) fn gv(v: &mut SpaceView, w: &Ow, s: &Signed) {
+    v.ingest(&s.body, &s.signature, &w.certs).unwrap();
+}
+pub(super) fn nm(prev: &Signed, edit: impl FnOnce(&mut ManifestSection)) -> Draft {
+    let Section::Manifest(before) = &prev.entry.section else {
+        unreachable!()
+    };
+    let mut next = before.clone();
+    next.manifest_seq = before.manifest_seq + 1;
+    next.prev_manifest_hash = prev.entry_ref.entry_hash;
+    edit(&mut next);
+    Draft::control(
+        entry::KIND_MANIFEST,
+        prev.entry_ref.entry_hash,
+        Section::Manifest(next),
+    )
+}
+/// Appends with op ids tried until `pred` holds.
+pub(super) fn grind(
+    log: &mut LogBuilder,
+    s: &Signer,
+    seg: u64,
+    d: &Draft,
+    pred: impl Fn(&Signed) -> bool,
+) -> Signed {
+    for k in 0..10_000u128 {
+        let mut d = d.clone();
+        d.op_id = Some(Uuid::from_u128(
+            0xF000_0000
+                + k
+                + (log
+                    .head(&ChainId {
+                        device_id: s.device_id(),
+                        chain_segment: seg,
+                    })
+                    .position as u128)
+                    * 0x10000
+                + (s.device_id().as_u128() << 40),
+        ));
+        let e = log.sign(s, seg, d);
+        if pred(&e) {
+            log.advance(&e.entry_ref);
+            return e;
+        }
+    }
+    panic!("no hash");
+}
+pub(super) fn ch(s: &Signer, seg: u64) -> ChainId {
+    ChainId {
+        device_id: s.device_id(),
+        chain_segment: seg,
+    }
+}
+pub(super) fn pt(
+    log: &LogBuilder,
+    chains: &[ChainId],
+    seq: u64,
+    prev: Option<[u8; 32]>,
+    admitted: &[&Signed],
+) -> CpS {
+    let list: Vec<(EntryRef, &LogEntry)> =
+        admitted.iter().map(|s| (s.entry_ref, &s.entry)).collect();
+    let state = crate::v2::log::state::compute_state(&list)
+        .encode()
+        .expect("a state");
+    let mut frontier: Vec<EntryRef> = chains.iter().map(|c| log.head(c)).collect();
+    frontier.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+    CpS {
+        checkpoint_seq: seq,
+        prev_checkpoint_hash: prev
+            .unwrap_or(crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1)),
+        frontier,
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: crate::v2::kdf::sha256(&state),
+    }
+}
+fn all3(w: &Ow) -> Vec<ChainId> {
+    vec![ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)]
+}
+fn history(variant: u32) -> (Ow, Vec<(String, Signed)>, Signer) {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let mut all: Vec<(String, Signed)> = vec![("g".into(), g.clone())];
+    let a1 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+    // The race of manifests: a touches nothing, b admits d.
+    let slot = |seg: u64| DeviceSlot {
+        device_id: d.device_id(),
+        chain_segment: seg,
+        device_certificate_hash: d.certificate_hash,
+    };
+    let m2b = w
+        .log
+        .append(&w.b, 1, nm(&g, |m| m.members[0].devices.push(slot(2))));
+    let hb = m2b.entry_ref.entry_hash;
+    let a_wins = variant & 1 == 0;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        (s.entry_ref.entry_hash < hb) == a_wins
+    });
+    let d1 = w.log.append(&d, 2, opd(hb, 0x7003, vec![]));
+    let c1 = w.log.append(
+        &w.c,
+        1,
+        opd(m2a.entry_ref.entry_hash, 0x7004, vec![opref(&w.a, 0x7001)]),
+    );
+    let b2 = w
+        .log
+        .append(&w.b, 1, opd(hb, 0x7005, vec![opref(&w.b, 0x7002)]));
+    // The race of checkpoints, each on its author's manifest.
+    let base3 = all3(&w);
+    let mut with_d = base3.clone();
+    with_d.push(ch(&d, 2));
+    let (ma, mb) = (m2a.entry_ref.entry_hash, hb);
+    let adm_main: Vec<&Signed> = if a_wins {
+        vec![&a1, &b1, &c1, &b2]
+    } else {
+        vec![&a1, &b1, &c1, &b2, &d1]
+    };
+    let sb = pt(&w.log, &with_d, 1, None, &[&a1, &b1, &c1, &b2, &d1]);
+    let cpb = w.log.append(
+        &w.b,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mb, Section::Checkpoint(sb)),
+    );
+    let hcb = cpb.entry_ref.entry_hash;
+    let chains_a = if a_wins { &base3 } else { &with_d };
+    let mut sa = pt(&w.log, chains_a, 1, None, &adm_main);
+    // b's chain as a saw it: before b's checkpoint
+    for f in sa.frontier.iter_mut() {
+        if f.chain == ch(&w.b, 1) {
+            *f = b2.entry_ref;
+        }
+    }
+    let cpa_small = variant & 2 == 0;
+    let cpa = grind(
+        &mut w.log,
+        &w.a,
+        1,
+        &Draft::control(entry::KIND_CHECKPOINT, ma, Section::Checkpoint(sa)),
+        |s| (s.entry_ref.entry_hash < hcb) == cpa_small,
+    );
+    let mut dd = opd(ma, 0x7006, vec![opref(&w.c, 0x7004)]);
+    dd.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let c2 = w.log.append(&w.c, 1, dd);
+    let mut dd = opd(mb, 0x7007, vec![]);
+    dd.checkpoint_ref = Some(hcb);
+    let b3 = w.log.append(&w.b, 1, dd);
+    // a goes on: a manifest on its own, that admits d if a's branch has none.
+    let mut dd = nm(&m2a, |m| {
+        if a_wins {
+            m.members[0].devices.push(slot(3))
+        }
+    });
+    dd.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let m3a = w.log.append(&w.a, 1, dd);
+    let mut dd = opd(m3a.entry_ref.entry_hash, 0x7003, vec![]);
+    dd.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let d2 = if a_wins {
+        Some(w.log.append(&d, 3, dd))
+    } else {
+        None
+    };
+    for (n, s) in [
+        ("a1", &a1),
+        ("b1", &b1),
+        ("m2a", &m2a),
+        ("m2b", &m2b),
+        ("d1", &d1),
+        ("c1", &c1),
+        ("b2", &b2),
+        ("cpa", &cpa),
+        ("cpb", &cpb),
+        ("c2", &c2),
+        ("b3", &b3),
+        ("m3a", &m3a),
+    ] {
+        all.push((n.into(), s.clone()));
+    }
+    if let Some(s) = d2 {
+        all.push(("d2".into(), s));
+    }
+    (w, all, d)
+}
+
+fn applied(v: &SpaceView, s: &Signed) -> bool {
+    v.outcome(&s.entry_ref) == Some(EntryOutcome::Applied)
+}
+
+fn sound(v: &SpaceView) -> bool {
+    matches!(v.health(), SpaceHealth::Ok | SpaceHealth::Syncing)
+}
+
+#[test]
+fn an_honest_manifest_race_holds_across_a_restart() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let m2a = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m2b = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let mut v = ov(None, None);
+    for s in [&g, &m2a, &m2b] {
+        gv(&mut v, &w, s);
+    }
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    let mut again = ov(None, Some(v.pins()));
+    for s in [&g, &m2a, &m2b] {
+        gv(&mut again, &w, s);
+    }
+    assert_eq!(again.health(), SpaceHealth::Ok);
+    assert!(applied(&again, &m2a) && applied(&again, &m2b));
+    // The sibling first comes after the restart.
+    for first in [&m2a, &m2b] {
+        let mut v = ov(None, None);
+        gv(&mut v, &w, &g);
+        gv(&mut v, &w, first);
+        let mut again = ov(None, Some(v.pins()));
+        for s in [&g, &m2a, &m2b] {
+            gv(&mut again, &w, s);
+        }
+        assert_eq!(again.health(), SpaceHealth::Ok);
+    }
+}
+
+#[test]
+fn an_honest_checkpoint_race_holds_across_a_restart() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let sa = pt(&w.log, &chains, 1, None, &[]);
+    let cpa = w.log.sign(
+        &w.a,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sa)),
+    );
+    let sb = pt(&w.log, &chains, 1, None, &[]);
+    let cpb = w.log.sign(
+        &w.b,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sb)),
+    );
+    let (small, large) = if cpa.entry_ref.entry_hash < cpb.entry_ref.entry_hash {
+        (&cpa, &cpb)
+    } else {
+        (&cpb, &cpa)
+    };
+    let mut v = ov(None, None);
+    gv(&mut v, &w, &g);
+    gv(&mut v, &w, large);
+    assert!(applied(&v, large));
+    let mut again = ov(None, Some(v.pins()));
+    for s in [&g, large, small] {
+        gv(&mut again, &w, s);
+    }
+    assert_eq!(again.health(), SpaceHealth::Ok);
+    assert!(applied(&again, small));
+    assert_eq!(
+        again.outcome(&large.entry_ref),
+        Some(EntryOutcome::Discarded)
+    );
+}
+
+#[test]
+fn a_same_level_closure_leaves_the_other_manifest_a_candidate() {
+    for between in [0usize, 1] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let e1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+        let bchain = ch(&w.b, 1);
+        let bid = w.b.device_id();
+        let m2a = w.log.append(
+            &w.a,
+            1,
+            nm(&g, |m| {
+                m.members[0].devices.retain(|d| d.device_id != bid);
+                m.closed_chains.push(Closed {
+                    chain: bchain,
+                    position: 1,
+                    entry_hash: e1.entry_ref.entry_hash,
+                    fork: None,
+                });
+            }),
+        );
+        let mut all: Vec<&Signed> = vec![&g, &e1];
+        let mids: Vec<Signed> = (0..between)
+            .map(|k| w.log.append(&w.b, 1, opd(mh, 0x7002 + k as u128, vec![])))
+            .collect();
+        all.extend(mids.iter());
+        let m2b = w.log.append(&w.b, 1, nm(&g, |_| {}));
+        for order in [[&m2a, &m2b], [&m2b, &m2a]] {
+            let mut v = ov(None, None);
+            for s in all.iter().copied().chain(order) {
+                gv(&mut v, &w, s);
+            }
+            assert!(sound(&v), "between {between}: {:?}", v.health());
+            assert!(applied(&v, &m2a) && applied(&v, &m2b), "between {between}");
+        }
+    }
+}
+
+#[test]
+fn a_mutual_closure_closes_both_in_any_order() {
+    for between in [0usize, 1] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let a1 = w.log.append(&w.a, 1, opd(mh, 0x7101, vec![]));
+        let b1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+        let mut mids = vec![];
+        for k in 0..between {
+            mids.push(w.log.append(&w.a, 1, opd(mh, 0x7200 + k as u128, vec![])));
+            mids.push(w.log.append(&w.b, 1, opd(mh, 0x7300 + k as u128, vec![])));
+        }
+        let (aid, bid) = (w.a.device_id(), w.b.device_id());
+        let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+        let m2a = w.log.append(
+            &w.a,
+            1,
+            nm(&g, |m| {
+                m.members[0].devices.retain(|d| d.device_id != bid);
+                m.closed_chains.push(Closed {
+                    chain: bc,
+                    position: 1,
+                    entry_hash: b1.entry_ref.entry_hash,
+                    fork: None,
+                });
+            }),
+        );
+        let m2b = w.log.append(
+            &w.b,
+            1,
+            nm(&g, |m| {
+                m.members[0].devices.retain(|d| d.device_id != aid);
+                m.closed_chains.push(Closed {
+                    chain: ac,
+                    position: a1.entry_ref.position,
+                    entry_hash: a1.entry_ref.entry_hash,
+                    fork: None,
+                });
+            }),
+        );
+        let mut all: Vec<&Signed> = vec![&g, &a1, &b1];
+        all.extend(mids.iter());
+        let mut seen = Vec::new();
+        for order in [[&m2a, &m2b], [&m2b, &m2a]] {
+            let mut v = ov(None, None);
+            for s in all.iter().copied().chain(order) {
+                gv(&mut v, &w, s);
+            }
+            assert!(sound(&v), "between {between}: {:?}", v.health());
+            assert!(applied(&v, &m2a) && applied(&v, &m2b), "between {between}");
+            for m in &mids {
+                assert_eq!(
+                    v.outcome(&m.entry_ref),
+                    Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+                );
+            }
+            seen.push(v.pins());
+        }
+        assert_eq!(seen[0], seen[1]);
+    }
+}
+
+#[test]
+fn a_generation_close_that_cuts_a_candidate_is_no_compromise() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let s1 = pt(&w.log, &chains, 1, None, &[]);
+    let cp = w.log.append(
+        &w.a,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s1)),
+    );
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(cp.entry_ref.entry_hash);
+    let close = w.log.append(&w.a, 1, d);
+    let m2b = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let op = w.log.append(&w.c, 1, opd(mh, 0x7001, vec![]));
+    let mut seen = Vec::new();
+    for order in [[&g, &m2b, &op, &cp, &close], [&g, &cp, &close, &m2b, &op]] {
+        let mut v = ov(Some(w.b.device_id()), None);
+        for s in order {
+            gv(&mut v, &w, s);
+        }
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert!(applied(&v, &close));
+        assert_eq!(
+            v.outcome(&m2b.entry_ref),
+            Some(EntryOutcome::ReturnedToQueue)
+        );
+        seen.push(v.pins());
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+#[test]
+fn a_reference_to_another_branch_does_not_count_for_monotonicity() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let m2b = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let m3b = w.log.append(&w.b, 1, nm(&m2b, |_| {}));
+    let h = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < h
+    });
+    let m3a = w.log.append(&w.a, 1, nm(&m2a, |_| {}));
+    let e1 = w
+        .log
+        .append(&w.c, 1, opd(m3b.entry_ref.entry_hash, 0x7001, vec![]));
+    let e2 = w
+        .log
+        .append(&w.c, 1, opd(m2a.entry_ref.entry_hash, 0x7002, vec![]));
+    let mut v = ov(Some(w.c.device_id()), None);
+    for s in [&g, &m2b, &m3b, &e1, &m2a, &e2, &m3a] {
+        gv(&mut v, &w, s);
+    }
+    assert!(sound(&v));
+    assert!(applied(&v, &e2), "{:?}", v.outcome(&e2.entry_ref));
+}
+
+#[test]
+fn a_smaller_checkpoint_that_cannot_come_does_not_hold_the_honest_one() {
+    for revoked in [false, true] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = all3(&w);
+        let mut side = w.log.clone();
+        let _h1 = side.append(&w.b, 1, opd(mh, 0x7801, vec![]));
+        let _h2 = side.append(&w.b, 1, opd(mh, 0x7802, vec![]));
+        let sa = pt(&w.log, &chains, 1, None, &[]);
+        let cpa = w.log.append(
+            &w.a,
+            1,
+            Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sa)),
+        );
+        let ha = cpa.entry_ref.entry_hash;
+        let sb = pt(&side, &chains, 1, None, &[]);
+        let cpb = grind(
+            &mut side,
+            &w.b,
+            1,
+            &Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sb)),
+            |s| s.entry_ref.entry_hash < ha,
+        );
+        let mut v = ov(None, None);
+        gv(&mut v, &w, &g);
+        if revoked {
+            let bid = w.b.device_id();
+            let bc = ch(&w.b, 1);
+            let genesis = entry::chain_genesis(&SPACE, 1, &bc);
+            let m = w.log.append(
+                &w.c,
+                1,
+                nm(&g, |m| {
+                    m.members[0].devices.retain(|d| d.device_id != bid);
+                    m.closed_chains.push(Closed {
+                        chain: bc,
+                        position: 0,
+                        entry_hash: genesis,
+                        fork: None,
+                    });
+                }),
+            );
+            gv(&mut v, &w, &m);
+        }
+        gv(&mut v, &w, &cpa);
+        gv(&mut v, &w, &cpb);
+        assert!(
+            applied(&v, &cpa),
+            "revoked {revoked}: {:?}",
+            v.outcome(&cpa.entry_ref)
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_sealed_by_a_generation_close_holds_its_level() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let sa = pt(&w.log, &chains, 1, None, &[]);
+    let sb = sa.clone();
+    let cpa = w.log.append(
+        &w.a,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sa)),
+    );
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let close = w.log.append(&w.a, 1, d);
+    let ha = cpa.entry_ref.entry_hash;
+    let cpb = grind(
+        &mut w.log,
+        &w.b,
+        1,
+        &Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sb)),
+        |s| s.entry_ref.entry_hash < ha,
+    );
+    let op = w.log.append(&w.c, 1, opd(mh, 0x7001, vec![]));
+    let mut v = ov(Some(w.c.device_id()), None);
+    for s in [&g, &cpa, &close, &op] {
+        gv(&mut v, &w, s);
+    }
+    let pins = v.pins();
+    assert!(pins.generation_close.is_some());
+    gv(&mut v, &w, &cpb);
+    assert!(applied(&v, &cpa) && applied(&v, &close));
+    assert_eq!(v.pins(), pins);
+    let mut again = ov(Some(w.c.device_id()), Some(pins.clone()));
+    for s in [&g, &cpa, &close, &op, &cpb] {
+        gv(&mut again, &w, s);
+    }
+    assert_eq!(again.health(), SpaceHealth::Ok);
+    assert_eq!(again.pins(), pins);
+}
+
+#[test]
+fn a_checkpoint_set_may_hold_an_entry_that_saw_one_past_a_closure() {
+    for seen in [false, true] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let b1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+        let b2 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+        let mut d = opd(mh, 0x7003, vec![]);
+        if seen {
+            d.seen_heads = vec![b2.entry_ref];
+        }
+        let c1 = w.log.append(&w.c, 1, d);
+        let bid = w.b.device_id();
+        let bc = ch(&w.b, 1);
+        let m2 = w.log.append(
+            &w.a,
+            1,
+            nm(&g, |m| {
+                m.members[0].devices.retain(|x| x.device_id != bid);
+                m.closed_chains.push(Closed {
+                    chain: bc,
+                    position: 1,
+                    entry_hash: b1.entry_ref.entry_hash,
+                    fork: None,
+                });
+            }),
+        );
+        let mut s = pt(&w.log, &all3(&w), 1, None, &[&b1, &c1]);
+        for f in s.frontier.iter_mut() {
+            if f.chain == bc {
+                *f = b1.entry_ref;
+            }
+        }
+        let cp = w.log.append(
+            &w.a,
+            1,
+            Draft::control(
+                entry::KIND_CHECKPOINT,
+                m2.entry_ref.entry_hash,
+                Section::Checkpoint(s),
+            ),
+        );
+        let mut v = ov(Some(bid), None);
+        for e in [&g, &b1, &b2, &c1, &m2, &cp] {
+            gv(&mut v, &w, e);
+        }
+        assert!(
+            applied(&v, &cp),
+            "seen {seen}: {:?}",
+            v.outcome(&cp.entry_ref)
+        );
+    }
+}
+
+/// Every order of an honest history, and every prefix of it, is sound and
+/// ends the same.
+fn same_in_every_order(w: &Ow, all: &[(String, Signed)], owns: &[Option<Uuid>]) {
+    for &own in owns {
+        let run = |order: &[usize]| {
+            let mut v = ov(own, None);
+            for &k in order {
+                gv(&mut v, w, &all[k].1);
+                assert!(
+                    sound(&v),
+                    "{:?} after {:?}",
+                    v.health(),
+                    order.iter().map(|&k| &all[k].0).collect::<Vec<_>>()
+                );
+            }
+            let out: Vec<_> = all.iter().map(|e| v.outcome(&e.1.entry_ref)).collect();
+            let mut st = v.checkpoint_states();
+            st.sort();
+            (v.health(), out, v.pins(), st)
+        };
+        let base: Vec<usize> = (0..all.len()).collect();
+        let want = run(&base);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..60 {
+            let mut order = base.clone();
+            for i in (1..order.len()).rev() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                order.swap(i, (seed >> 33) as usize % (i + 1));
+            }
+            assert_eq!(run(&order), want);
+        }
+    }
+}
+
+#[test]
+fn an_honest_checkpoint_race_with_a_manifest_on_it_is_sound_in_every_order() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+    let chains = all3(&w);
+    let sb = pt(&w.log, &chains, 1, None, &[&b1]);
+    let cpb = w.log.append(
+        &w.b,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sb)),
+    );
+    let mut sa = pt(&w.log, &chains, 1, None, &[]);
+    for f in sa.frontier.iter_mut() {
+        if f.chain == ch(&w.b, 1) {
+            *f = EntryRef {
+                chain: f.chain,
+                position: 0,
+                entry_hash: entry::chain_genesis(&SPACE, 1, &f.chain),
+            };
+        }
+    }
+    let hb = cpb.entry_ref.entry_hash;
+    let cpa = grind(
+        &mut w.log,
+        &w.a,
+        1,
+        &Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(sa)),
+        |s| s.entry_ref.entry_hash > hb,
+    );
+    let mut d = nm(&g, |_| {});
+    d.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let m2a = w.log.append(&w.a, 1, d);
+    let all: Vec<(String, Signed)> = [
+        ("g", &g),
+        ("b1", &b1),
+        ("cpb", &cpb),
+        ("cpa", &cpa),
+        ("m2a", &m2a),
+    ]
+    .into_iter()
+    .map(|(n, s)| (n.to_string(), s.clone()))
+    .collect();
+    same_in_every_order(&w, &all, &[None]);
+}
+
+#[test]
+fn a_closure_removed_over_a_checkpoint_a_main_switch_drops_is_sound_in_every_order() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let cid = w.c.device_id();
+    let cc = ch(&w.c, 1);
+    let cgen = entry::chain_genesis(&SPACE, 1, &cc);
+    let m2 = w.log.append(
+        &w.a,
+        1,
+        nm(&g, |m| {
+            m.members[0].devices.retain(|x| x.device_id != cid);
+            m.closed_chains.push(Closed {
+                chain: cc,
+                position: 0,
+                entry_hash: cgen,
+                fork: None,
+            });
+        }),
+    );
+    let m3a = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    let ha = m3a.entry_ref.entry_hash;
+    let slot = DeviceSlot {
+        device_id: d.device_id(),
+        chain_segment: 3,
+        device_certificate_hash: d.certificate_hash,
+    };
+    let m3b = grind(
+        &mut w.log,
+        &w.b,
+        1,
+        &nm(&m2, |m| m.members[0].devices.push(slot)),
+        |s| s.entry_ref.entry_hash < ha,
+    );
+    let mut sa = pt(&w.log, &all3(&w), 1, None, &[]);
+    for f in sa.frontier.iter_mut() {
+        if f.chain == ch(&w.b, 1) {
+            *f = EntryRef {
+                chain: f.chain,
+                position: 0,
+                entry_hash: entry::chain_genesis(&SPACE, 1, &f.chain),
+            };
+        }
+    }
+    let cpa = w.log.append(
+        &w.a,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, ha, Section::Checkpoint(sa)),
+    );
+    let mut dd = nm(&m3a, |m| m.closed_chains.clear());
+    dd.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let m4a = w.log.append(&w.a, 1, dd);
+    let all: Vec<(String, Signed)> = [
+        ("g", &g),
+        ("m2", &m2),
+        ("m3a", &m3a),
+        ("cpa", &cpa),
+        ("m4a", &m4a),
+        ("m3b", &m3b),
+    ]
+    .into_iter()
+    .map(|(n, s)| (n.to_string(), s.clone()))
+    .collect();
+    same_in_every_order(&w, &all, &[None]);
+}
+
+#[test]
+fn an_honest_own_store_history_with_races_is_the_same_in_every_order() {
+    for variant in [0, 1, 2, 3] {
+        let (w, all, d) = history(variant);
+        same_in_every_order(
+            &w,
+            &all,
+            &[None, Some(d.device_id()), Some(w.c.device_id())],
+        );
+    }
+}
+
+fn cpd(mh: [u8; 32], s: CpS, cref: Option<[u8; 32]>) -> Draft {
+    let mut d = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s));
+    d.checkpoint_ref = cref;
+    d
+}
+
+fn closed(mh: [u8; 32], cp: &Signed) -> Draft {
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(cp.entry_ref.entry_hash);
+    d
+}
+
+#[test]
+fn a_checkpoint_waiting_behind_a_stuck_sibling_still_beats_a_larger_one() {
+    for x_first in [true, false] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = all3(&w);
+        let mut side = w.log.clone();
+        side.append(&w.c, 1, opd(mh, 0x7801, vec![]));
+        side.append(&w.c, 1, opd(mh, 0x7802, vec![]));
+        let s = pt(&w.log, &chains, 1, None, &[]);
+        let (xs, ss) = if x_first { (&w.a, &w.b) } else { (&w.b, &w.a) };
+        let x = w.log.sign(xs, 1, cpd(mh, s.clone(), None));
+        let hx = x.entry_ref.entry_hash;
+        let mut l2 = w.log.clone();
+        let sm = grind(&mut l2, ss, 1, &cpd(mh, s.clone(), None), |e| {
+            e.entry_ref.entry_hash < hx
+        });
+        let hs = sm.entry_ref.entry_hash;
+        let st = pt(&side, &chains, 1, None, &[]);
+        let t = grind(&mut side, &w.c, 1, &cpd(mh, st, None), |e| {
+            e.entry_ref.entry_hash < hs
+        });
+        let mut v = ov(None, None);
+        for e in [&g, &x, &sm, &t] {
+            gv(&mut v, &w, e);
+        }
+        assert!(
+            applied(&v, &sm),
+            "x_first {x_first}: {:?}",
+            v.outcome(&sm.entry_ref)
+        );
+        assert_eq!(v.outcome(&x.entry_ref), Some(EntryOutcome::Discarded));
+    }
+}
+
+#[test]
+fn a_generation_close_holds_the_checkpoints_under_it() {
+    for with_close in [false, true] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = all3(&w);
+        let s1 = pt(&w.log, &chains, 1, None, &[]);
+        let cpa1 = w.log.append(&w.a, 1, cpd(mh, s1.clone(), None));
+        let h1 = cpa1.entry_ref.entry_hash;
+        let s2 = pt(&w.log, &chains, 2, Some(h1), &[]);
+        let cpa2 = w.log.append(&w.a, 1, cpd(mh, s2, Some(h1)));
+        let close = w.log.append(&w.a, 1, closed(mh, &cpa2));
+        let cpb1 = grind(&mut w.log, &w.b, 1, &cpd(mh, s1, None), |e| {
+            e.entry_ref.entry_hash < h1
+        });
+        let mut first: Vec<&Signed> = vec![&g, &cpa1, &cpa2];
+        if with_close {
+            first.push(&close);
+        }
+        let mut v = ov(Some(w.c.device_id()), None);
+        for e in &first {
+            gv(&mut v, &w, e);
+        }
+        let pins = v.pins();
+        gv(&mut v, &w, &cpb1);
+        let mut again = ov(Some(w.c.device_id()), Some(pins.clone()));
+        for e in first.iter().copied().chain([&cpb1]) {
+            gv(&mut again, &w, e);
+        }
+        for v in [&v, &again] {
+            assert!(sound(v), "close {with_close}: {:?}", v.health());
+            if with_close {
+                assert!(applied(v, &cpa1) && applied(v, &cpa2) && applied(v, &close));
+                assert_eq!(v.pins(), pins);
+            } else {
+                assert!(applied(v, &cpb1));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pinned_close_that_comes_first_only_waits() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+    let s1 = pt(&w.log, &chains, 1, None, &[&b1]);
+    let cp = w.log.append(&w.a, 1, cpd(mh, s1, None));
+    let close = w.log.append(&w.a, 1, closed(mh, &cp));
+    let mut v = ov(None, None);
+    for e in [&g, &b1, &cp, &close] {
+        gv(&mut v, &w, e);
+    }
+    let pins = v.pins();
+    for order in [
+        [&g, &b1, &cp, &close],
+        [&close, &cp, &g, &b1],
+        [&g, &cp, &close, &b1],
+    ] {
+        let mut again = ov(None, Some(pins.clone()));
+        for e in order {
+            gv(&mut again, &w, e);
+            assert!(sound(&again), "{:?}", again.health());
+        }
+    }
+}
+
+#[test]
+fn a_checkpoint_past_a_lagging_cut_loses_to_the_cut() {
+    for revoker_first in [false, true] {
+        let w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = all3(&w);
+        let (victim, revoker) = if revoker_first {
+            (&w.c, &w.b)
+        } else {
+            (&w.b, &w.c)
+        };
+        let (vid, vc) = (victim.device_id(), ch(victim, 1));
+        let vgen = entry::chain_genesis(&SPACE, 1, &vc);
+        let mut l = w.log.clone();
+        let v1 = l.append(victim, 1, opd(mh, 0x7001, vec![]));
+        let s = pt(&l, &chains, 1, None, &[&v1]);
+        let cpv = l.append(victim, 1, cpd(mh, s, None));
+        let m2 = l.append(
+            revoker,
+            1,
+            nm(&g, |m| {
+                m.members[0].devices.retain(|x| x.device_id != vid);
+                m.closed_chains.push(Closed {
+                    chain: vc,
+                    position: 0,
+                    entry_hash: vgen,
+                    fork: None,
+                });
+            }),
+        );
+        let r1 = l.append(revoker, 1, opd(m2.entry_ref.entry_hash, 0x7002, vec![]));
+        let mut ends = Vec::new();
+        for order in [vec![&g, &m2, &r1, &v1, &cpv], vec![&g, &v1, &cpv, &m2, &r1]] {
+            let mut v = ov(None, None);
+            for e in &order {
+                gv(&mut v, &w, e);
+            }
+            assert!(sound(&v), "revoker_first {revoker_first}: {:?}", v.health());
+            assert!(
+                applied(&v, &m2) && applied(&v, &r1),
+                "revoker_first {revoker_first}"
+            );
+            assert!(!applied(&v, &cpv));
+            ends.push(v.pins());
+        }
+        assert_eq!(ends[0], ends[1]);
+        let mut v = ov(None, None);
+        for e in [&g, &m2, &r1] {
+            gv(&mut v, &w, e);
+        }
+        let mut again = ov(None, Some(v.pins()));
+        for e in [&g, &m2, &r1, &v1, &cpv] {
+            gv(&mut again, &w, e);
+        }
+        assert!(sound(&again) && applied(&again, &m2) && !applied(&again, &cpv));
+    }
+}
+
+#[test]
+fn a_close_that_does_not_apply_seals_nothing() {
+    for against_close in [false, true] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = all3(&w);
+        let b0 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+        let s = pt(&w.log, &chains, 1, None, &[&b0]);
+        let cpa = w.log.append(&w.a, 1, cpd(mh, s.clone(), None));
+        let ha = cpa.entry_ref.entry_hash;
+        let close_a = w.log.append(&w.a, 1, closed(mh, &cpa));
+        let cpb = grind(&mut w.log, &w.b, 1, &cpd(mh, s, None), |e| {
+            (e.entry_ref.entry_hash < ha) == against_close
+        });
+        // Its "close" repeats b's own op id: refused.
+        let mut bad = closed(mh, &cpb);
+        bad.op_id = Some(Uuid::from_u128(0x7001));
+        let close_b = w.log.append(&w.b, 1, bad);
+        let mut first: Vec<&Signed> = vec![&g, &b0, &cpa];
+        if against_close {
+            first.push(&close_a);
+        }
+        let mut v = ov(None, None);
+        for e in &first {
+            gv(&mut v, &w, e);
+        }
+        let pins = v.pins();
+        for e in [&cpb, &close_b] {
+            gv(&mut v, &w, e);
+        }
+        assert!(applied(&v, &cpa), "against_close {against_close}");
+        assert!(!applied(&v, &close_b));
+        if against_close {
+            assert!(applied(&v, &close_a));
+        }
+        let mut again = ov(None, Some(pins));
+        for e in first.iter().copied().chain([&cpb, &close_b]) {
+            gv(&mut again, &w, e);
+        }
+        assert!(
+            sound(&again),
+            "against_close {against_close}: {:?}",
+            again.health()
+        );
+    }
+}
+
+#[test]
+fn a_lower_manifest_that_cuts_a_remembered_candidate_is_a_compromise() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let (aid, bid) = (w.a.device_id(), w.b.device_id());
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let bgen = entry::chain_genesis(&SPACE, 1, &bc);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(
+        &w.a,
+        1,
+        nm(&m2, |m| {
+            m.members[0].devices.retain(|x| x.device_id != bid);
+            m.closed_chains.push(Closed {
+                chain: bc,
+                position: 0,
+                entry_hash: bgen,
+                fork: None,
+            });
+        }),
+    );
+    let bcert = w.b.certificate_hash;
+    // b, closed at level 3, writes a level-2 manifest that closes a below m3.
+    let m2t = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| {
+            m.members[0]
+                .devices
+                .retain(|x| x.device_id != aid && x.device_id != bid);
+            m.members[0].devices.insert(
+                0,
+                DeviceSlot {
+                    device_id: bid,
+                    chain_segment: 2,
+                    device_certificate_hash: bcert,
+                },
+            );
+            m.members[0].devices.sort_by_key(|x| x.device_id);
+            m.closed_chains.push(Closed {
+                chain: ac,
+                position: 2,
+                entry_hash: m2.entry_ref.entry_hash,
+                fork: None,
+            });
+            m.closed_chains.push(Closed {
+                chain: bc,
+                position: 0,
+                entry_hash: bgen,
+                fork: None,
+            });
+        }),
+    );
+    let mut v = ov(Some(aid), None);
+    for e in [&g, &m2, &m3] {
+        gv(&mut v, &w, e);
+    }
+    let pins = v.pins();
+    gv(&mut v, &w, &m2t);
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    let mut again = ov(Some(aid), Some(pins));
+    for e in [&m2t, &g, &m2, &m3] {
+        gv(&mut again, &w, e);
+    }
+    assert_eq!(
+        again.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+}
+
+fn gen0(chain: &ChainId) -> EntryRef {
+    EntryRef {
+        chain: *chain,
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, chain),
+    }
+}
+
+/// A manifest after `prev` that takes the device of `chain` out and closes
+/// its chain at `at`.
+fn revoking(prev: &Signed, chain: ChainId, at: EntryRef) -> Draft {
+    nm(prev, |m| {
+        m.members[0]
+            .devices
+            .retain(|x| x.device_id != chain.device_id);
+        m.closed_chains.push(Closed {
+            chain,
+            position: at.position,
+            entry_hash: at.entry_hash,
+            fork: None,
+        });
+        m.closed_chains
+            .sort_by_key(|c| (c.chain.device_id, c.chain.chain_segment));
+    })
+}
+
+fn outcomes(v: &SpaceView, all: &[&Signed]) -> Vec<Option<EntryOutcome>> {
+    all.iter().map(|s| v.outcome(&s.entry_ref)).collect()
+}
+
+#[test]
+fn a_revoked_device_cannot_close_the_generation_past_its_revocation() {
+    // Whichever chain is read first, and with or without an honest
+    // checkpoint beside the revoked device's one.
+    for (vi, ri) in [(1, 2), (2, 1), (1, 0)] {
+        for honest_point in [false, true] {
+            let w = ow();
+            let g = w.g.clone();
+            let mh = g.entry_ref.entry_hash;
+            let chains = all3(&w);
+            let signers = [&w.a, &w.b, &w.c];
+            let (victim, revoker) = (signers[vi], signers[ri]);
+            let third = signers[3 - vi - ri];
+            let vc = ch(victim, 1);
+            let mut l = w.log.clone();
+            let mut sh = pt(&l, &chains, 1, None, &[]);
+            let v1 = l.append(victim, 1, opd(mh, 0x7001, vec![]));
+            let mut s = pt(&l, &chains, 1, None, &[&v1]);
+            let cph = honest_point.then(|| {
+                for f in sh.frontier.iter_mut() {
+                    if f.chain == vc {
+                        *f = gen0(&vc);
+                    }
+                }
+                l.append(third, 1, cpd(mh, sh, None))
+            });
+            let floor = cph.as_ref().map(|h| h.entry_ref.entry_hash);
+            for f in s.frontier.iter_mut() {
+                if f.chain == vc {
+                    *f = v1.entry_ref;
+                }
+            }
+            let cpv = grind(&mut l, victim, 1, &cpd(mh, s, None), |e| {
+                floor.is_none_or(|h| e.entry_ref.entry_hash > h)
+            });
+            let close = l.append(victim, 1, closed(mh, &cpv));
+            let m2 = l.append(revoker, 1, revoking(&g, vc, gen0(&vc)));
+            let r1 = l.append(revoker, 1, opd(m2.entry_ref.entry_hash, 0x7002, vec![]));
+            let mut honest: Vec<&Signed> = vec![&g, &m2, &r1];
+            honest.extend(cph.iter());
+            let stolen = [&v1, &cpv, &close];
+            let tag = format!("victim {vi}, revoker {ri}, honest point {honest_point}");
+            let mut ends = Vec::new();
+            let orders: [Vec<&Signed>; 2] = [
+                honest.iter().chain(&stolen).copied().collect(),
+                [&g].into_iter()
+                    .chain(stolen)
+                    .chain(honest[1..].iter().copied())
+                    .collect(),
+            ];
+            for order in &orders {
+                let mut v = ov(None, None);
+                for e in order {
+                    gv(&mut v, &w, e);
+                }
+                assert!(sound(&v), "{tag}: {:?}", v.health());
+                assert!(applied(&v, &m2) && applied(&v, &r1), "{tag}");
+                assert!(!applied(&v, &cpv) && !applied(&v, &close), "{tag}");
+                assert_eq!(v.pins().generation_close, None, "{tag}");
+                ends.push((outcomes(&v, order), v.pins()));
+            }
+            assert_eq!(ends[0].1, ends[1].1, "{tag}");
+            // The revocation remembered, the rest after a restart.
+            let mut v = ov(None, None);
+            for e in &honest {
+                gv(&mut v, &w, e);
+            }
+            let mut again = ov(None, Some(v.pins()));
+            for e in stolen.iter().rev().chain(&honest) {
+                gv(&mut again, &w, e);
+            }
+            again.reached_server_head();
+            assert!(sound(&again), "{tag}: {:?}", again.health());
+            assert!(applied(&again, &m2) && !applied(&again, &close), "{tag}");
+        }
+    }
+}
+
+#[test]
+fn a_closure_with_an_unknown_anchor_does_not_undo_a_revocation() {
+    // With and without an ordinary entry before the revocation in its chain.
+    for with_op in [false, true] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let aid = w.a.device_id();
+        let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+        let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+        let a3 = with_op.then(|| {
+            w.log
+                .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7100, vec![]))
+        });
+        let m3 = w.log.append(&w.a, 1, revoking(&m2, bc, gen0(&bc)));
+        let a4 = w
+            .log
+            .append(&w.a, 1, opd(m3.entry_ref.entry_hash, 0x7101, vec![]));
+        // The revoked device answers a level below: it closes the revoker's
+        // chain far above anything that will ever come.
+        let far = EntryRef {
+            chain: ac,
+            position: 100,
+            entry_hash: [0x77; 32],
+        };
+        let m2t = w.log.append(&w.b, 1, revoking(&g, ac, far));
+        let b2 = w
+            .log
+            .append(&w.b, 1, opd(m2t.entry_ref.entry_hash, 0x7102, vec![]));
+        let a5 = w
+            .log
+            .append(&w.a, 1, opd(m3.entry_ref.entry_hash, 0x7103, vec![]));
+        let mut first: Vec<&Signed> = vec![&g, &m2];
+        first.extend(a3.iter());
+        first.extend([&m3, &a4]);
+        let late = [&m2t, &b2, &a5];
+        let holds = |v: &SpaceView, tag: &str| {
+            assert!(sound(v), "{tag}, op {with_op}: {:?}", v.health());
+            assert_eq!(
+                v.outcome(&b2.entry_ref),
+                Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut)),
+                "{tag}, op {with_op}"
+            );
+        };
+        // The device that applied the revocation, in the same session.
+        let mut v = ov(Some(aid), None);
+        for e in &first {
+            gv(&mut v, &w, e);
+        }
+        let pins = v.pins();
+        let _ = v.take_changes();
+        for e in late {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        holds(&v, "same session");
+        assert!(applied(&v, &m3) && applied(&v, &a4));
+        assert!(v.take_changes().rolled_back.is_empty());
+        // The same device after a restart, in another order.
+        let mut again = ov(Some(aid), Some(pins));
+        for e in late.iter().chain(&first) {
+            gv(&mut again, &w, e);
+        }
+        again.reached_server_head();
+        holds(&again, "restart");
+        assert!(applied(&again, &m3) && applied(&again, &a4));
+        // A device that never saw the revocation applied.
+        for order in [
+            first.iter().chain(&late).copied().collect::<Vec<_>>(),
+            late.iter().chain(&first).copied().collect::<Vec<_>>(),
+        ] {
+            let mut fresh = ov(None, None);
+            for e in order {
+                gv(&mut fresh, &w, e);
+            }
+            holds(&fresh, "fresh");
+        }
+        // Read after the closure, the revocation's entry waits behind the
+        // ordinary one before it, and holds all the same.
+        let mut fresh = ov(None, None);
+        for e in late.iter().chain(&first) {
+            gv(&mut fresh, &w, e);
+        }
+        assert_eq!(applied(&fresh, &m3), !with_op);
+        assert_eq!(fresh.health(), SpaceHealth::Syncing);
+    }
+}
+
+/// The branch of `a` drops a covered closure over its own checkpoint and
+/// revokes `b`, while `b`'s smaller manifest takes the main branch.
+fn main_switch_under_a_dropped_closure() -> (Ow, [Signed; 6]) {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let (bc, cc) = (ch(&w.b, 1), ch(&w.c, 1));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, cc, gen0(&cc)));
+    let m3a = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    let ha = m3a.entry_ref.entry_hash;
+    let slot = DeviceSlot {
+        device_id: d.device_id(),
+        chain_segment: 3,
+        device_certificate_hash: d.certificate_hash,
+    };
+    let m3b = grind(
+        &mut w.log,
+        &w.b,
+        1,
+        &nm(&m2, |m| m.members[0].devices.push(slot)),
+        |s| s.entry_ref.entry_hash < ha,
+    );
+    let mut sa = pt(&w.log, &all3(&w), 1, None, &[]);
+    for f in sa.frontier.iter_mut() {
+        if f.chain == bc {
+            *f = gen0(&bc);
+        }
+    }
+    let cpa = w.log.append(&w.a, 1, cpd(ha, sa, None));
+    let mut dd = revoking(&m3a, bc, gen0(&bc));
+    if let Section::Manifest(m) = &mut dd.section {
+        m.closed_chains.retain(|c| c.chain != cc);
+    }
+    dd.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let m4a = w.log.append(&w.a, 1, dd);
+    (w, [g, m2, m3a, cpa, m4a, m3b])
+}
+
+#[test]
+fn an_honest_main_switch_leaves_every_candidate_and_no_alarm() {
+    let (w, [g, m2, m3a, cpa, m4a, m3b]) = main_switch_under_a_dropped_closure();
+    let all = [&g, &m2, &m3a, &cpa, &m4a, &m3b];
+    // The device that held a's branch as the main one.
+    let mut v = ov(None, None);
+    for s in &all[..5] {
+        gv(&mut v, &w, s);
+    }
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(applied(&v, &m4a) && applied(&v, &cpa));
+    let pins = v.pins();
+    gv(&mut v, &w, &m3b);
+    // The same device after a restart.
+    let mut again = ov(None, Some(pins));
+    for s in [&m3b, &g, &m2, &m3a, &cpa, &m4a] {
+        gv(&mut again, &w, s);
+    }
+    again.reached_server_head();
+    // A device that saw b's manifest first.
+    let mut other = ov(None, None);
+    for s in [&g, &m2, &m3b, &m3a, &cpa, &m4a] {
+        gv(&mut other, &w, s);
+    }
+    for (tag, v) in [("session", &v), ("restart", &again), ("other", &other)] {
+        assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
+        // Every manifest stays a candidate, the revocation of a's branch
+        // included, whichever branch is the main one.
+        for m in [&m2, &m3a, &m3b, &m4a] {
+            assert!(applied(v, m), "{tag}: {:?}", v.outcome(&m.entry_ref));
+        }
+        assert_eq!(outcomes(v, &all), outcomes(&other, &all), "{tag}");
+    }
+    assert_eq!(v.pins().manifest, other.pins().manifest);
+}
+
+#[test]
+fn a_manifest_after_an_entry_the_main_branch_refuses_is_still_a_candidate() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let cc = ch(&w.c, 1);
+    let slot = DeviceSlot {
+        device_id: d.device_id(),
+        chain_segment: 2,
+        device_certificate_hash: d.certificate_hash,
+    };
+    // b admits d; d writes, then revokes c. a's smaller manifest knows no d.
+    let m2b = w
+        .log
+        .append(&w.b, 1, nm(&g, |m| m.members[0].devices.push(slot)));
+    let hb = m2b.entry_ref.entry_hash;
+    let d1 = w.log.append(&d, 2, opd(hb, 0x7001, vec![]));
+    let m3d = w.log.append(&d, 2, revoking(&m2b, cc, gen0(&cc)));
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let c1 = w.log.append(&w.c, 1, opd(hb, 0x7002, vec![]));
+    let all = [&g, &m2b, &d1, &m3d, &m2a, &c1];
+    let mut v = ov(None, None);
+    for s in &all[..4] {
+        gv(&mut v, &w, s);
+    }
+    assert!(applied(&v, &d1) && applied(&v, &m3d));
+    let pins = v.pins();
+    for s in &all[4..] {
+        gv(&mut v, &w, s);
+    }
+    let mut again = ov(None, Some(pins));
+    for s in all.iter().rev() {
+        gv(&mut again, &w, s);
+    }
+    let mut other = ov(None, None);
+    for s in [&g, &m2a, &m2b, &c1, &m3d, &d1] {
+        gv(&mut other, &w, s);
+    }
+    for (tag, v) in [("session", &v), ("restart", &again), ("other", &other)] {
+        assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
+        // d's entry is not the main branch's to admit; its revocation of c
+        // holds all the same.
+        assert_eq!(
+            v.outcome(&d1.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted)),
+            "{tag}"
+        );
+        assert!(applied(v, &m3d), "{tag}: {:?}", v.outcome(&m3d.entry_ref));
+        assert_eq!(
+            v.outcome(&c1.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut)),
+            "{tag}"
+        );
+    }
+}
+
+/// Two checkpoints of one level, each sealed by its author's generation
+/// close; `a`'s checkpoint has the smaller hash.
+fn two_closes(close_a_smaller: bool) -> (Ow, [Signed; 5]) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let s = pt(&w.log, &all3(&w), 1, None, &[]);
+    let cpa = w.log.append(&w.a, 1, cpd(mh, s.clone(), None));
+    let ha = cpa.entry_ref.entry_hash;
+    let cpb = grind(&mut w.log, &w.b, 1, &cpd(mh, s, None), |e| {
+        e.entry_ref.entry_hash > ha
+    });
+    let close_b = w.log.append(&w.b, 1, closed(mh, &cpb));
+    let hb = close_b.entry_ref.entry_hash;
+    let close_a = grind(&mut w.log, &w.a, 1, &closed(mh, &cpa), |e| {
+        (e.entry_ref.entry_hash < hb) == close_a_smaller
+    });
+    (w, [g, cpa, cpb, close_b, close_a])
+}
+
+#[test]
+fn a_later_generation_close_with_a_larger_hash_changes_nothing() {
+    let (w, [g, cpa, cpb, close_b, close_a]) = two_closes(false);
+    let mut v = ov(None, None);
+    for e in [&g, &cpa, &cpb, &close_b] {
+        gv(&mut v, &w, e);
+    }
+    assert!(applied(&v, &close_b) && applied(&v, &cpb));
+    let pins = v.pins();
+    assert_eq!(pins.generation_close, Some(close_b.entry_ref.entry_hash));
+    let _ = v.take_changes();
+    gv(&mut v, &w, &close_a);
+    let mut again = ov(None, Some(pins.clone()));
+    let mut fresh = ov(None, None);
+    for e in [&close_a, &cpa, &g, &cpb, &close_b] {
+        gv(&mut again, &w, e);
+        gv(&mut fresh, &w, e);
+    }
+    for (tag, v) in [
+        ("session", &mut v),
+        ("restart", &mut again),
+        ("fresh", &mut fresh),
+    ] {
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
+        assert!(applied(v, &close_b) && applied(v, &cpb), "{tag}");
+        assert!(!applied(v, &close_a) && !applied(v, &cpa), "{tag}");
+        assert_eq!(v.pins(), pins, "{tag}");
+    }
+    assert!(v.take_changes().rolled_back.is_empty());
+}
+
+#[test]
+fn a_generation_close_with_a_smaller_hash_wins_and_stops_who_held_the_other() {
+    let (w, [g, cpa, cpb, close_b, close_a]) = two_closes(true);
+    // Whoever reads both from the start agrees on the smaller close.
+    let mut ends = Vec::new();
+    for order in [
+        [&g, &cpa, &cpb, &close_b, &close_a],
+        [&close_a, &close_b, &cpb, &cpa, &g],
+    ] {
+        let mut fresh = ov(None, None);
+        for e in order {
+            gv(&mut fresh, &w, e);
+        }
+        assert_eq!(fresh.health(), SpaceHealth::Ok);
+        assert!(applied(&fresh, &close_a) && !applied(&fresh, &close_b));
+        ends.push(fresh.pins());
+    }
+    assert_eq!(ends[0], ends[1]);
+    // The device that went on with b's close in its pins does not change it
+    // silently.
+    let mut v = ov(None, None);
+    for e in [&g, &cpa, &cpb, &close_b] {
+        gv(&mut v, &w, e);
+    }
+    let pins = v.pins();
+    assert_eq!(pins.generation_close, Some(close_b.entry_ref.entry_hash));
+    let mut again = ov(None, Some(pins.clone()));
+    for e in [&g, &cpa, &cpb, &close_b] {
+        gv(&mut again, &w, e);
+    }
+    assert_eq!(again.health(), SpaceHealth::Ok);
+    let _ = again.take_changes();
+    gv(&mut again, &w, &close_a);
+    assert_eq!(
+        again.health(),
+        SpaceHealth::IntegrityError(ErrorCode::CheckpointMismatch)
+    );
+    assert_eq!(again.pins(), pins);
+    // What it applied stays applied.
+    assert!(applied(&again, &close_b) && applied(&again, &cpb));
+    assert!(again.take_changes().rolled_back.is_empty());
+}
+
+#[test]
+fn a_held_close_whose_checkpoint_still_waits_is_no_error() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let sb = pt(&w.log, &chains, 1, None, &[]);
+    let c0 = w.log.append(&w.c, 1, opd(mh, 0x7001, vec![]));
+    let sa = pt(&w.log, &chains, 1, None, &[&c0]);
+    let cpa = w.log.append(&w.a, 1, cpd(mh, sa, None));
+    let ha = cpa.entry_ref.entry_hash;
+    let close = w.log.append(&w.a, 1, closed(mh, &cpa));
+    let cpb = grind(&mut w.log, &w.b, 1, &cpd(mh, sb, None), |e| {
+        e.entry_ref.entry_hash < ha
+    });
+    let mut v = ov(None, None);
+    for e in [&g, &c0, &cpa, &close, &cpb] {
+        gv(&mut v, &w, e);
+    }
+    assert!(applied(&v, &close) && applied(&v, &cpa));
+    // After a restart the entry under the close's checkpoint comes last:
+    // until then the smaller sibling is the only checkpoint that is whole.
+    for pins in [Some(v.pins()), None] {
+        let mut again = ov(None, pins);
+        for e in [&g, &cpa, &close, &cpb] {
+            gv(&mut again, &w, e);
+            assert!(sound(&again), "{:?}", again.health());
+        }
+        assert_eq!(again.outcome(&close.entry_ref), Some(EntryOutcome::Waiting));
+        assert!(applied(&again, &cpb));
+        gv(&mut again, &w, &c0);
+        assert_eq!(again.health(), SpaceHealth::Ok);
+        assert!(applied(&again, &close) && applied(&again, &cpa));
+        assert_eq!(again.pins(), v.pins());
+    }
+}
+
+#[test]
+fn a_pinned_checkpoint_that_loses_a_race_is_no_regression() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let s1 = pt(&w.log, &chains, 1, None, &[]);
+    let cpa1 = w.log.append(&w.a, 1, cpd(mh, s1.clone(), None));
+    let h1 = cpa1.entry_ref.entry_hash;
+    let s2 = pt(&w.log, &chains, 2, Some(h1), &[]);
+    let cpa2 = w.log.append(&w.a, 1, cpd(mh, s2, Some(h1)));
+    let cpb1 = grind(&mut w.log, &w.b, 1, &cpd(mh, s1, None), |e| {
+        e.entry_ref.entry_hash < h1
+    });
+    let mut v = ov(None, None);
+    for e in [&g, &cpa1, &cpa2] {
+        gv(&mut v, &w, e);
+    }
+    let pins = v.pins();
+    assert_eq!(pins.checkpoint, Some((2, cpa2.entry_ref.entry_hash)));
+    gv(&mut v, &w, &cpb1);
+    let mut again = ov(None, Some(pins.clone()));
+    for e in [&g, &cpa1, &cpa2, &cpb1] {
+        gv(&mut again, &w, e);
+    }
+    for (tag, v) in [("session", &mut v), ("restart", &mut again)] {
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
+        assert!(applied(v, &cpb1) && !applied(v, &cpa2), "{tag}");
+    }
+    // A pinned checkpoint that is not there at all is still missed.
+    let mut short = ov(None, Some(pins));
+    for e in [&g, &cpa1, &cpb1] {
+        gv(&mut short, &w, e);
+    }
+    short.reached_server_head();
+    assert_eq!(
+        short.health(),
+        SpaceHealth::IntegrityError(ErrorCode::LogReferenceRegressed)
+    );
+}
+
+#[test]
+fn a_checkpoint_that_waits_for_more_than_a_sibling_holds_no_larger_one() {
+    // X asks the smaller S to go first; S is not used; X then waits for an
+    // entry that never comes. The larger Y is the honest one.
+    for with_s in [true, false] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = all3(&w);
+        let good = pt(&w.log, &chains, 1, None, &[]);
+        let mut bad = good.clone();
+        bad.state_sha256 = [9; 32];
+        let mut side = w.log.clone();
+        let s = side.append(&w.b, 1, cpd(mh, bad, None));
+        let hs = s.entry_ref.entry_hash;
+        side.append(&w.b, 1, opd(mh, 0x7801, vec![]));
+        let sx = pt(&side, &chains, 1, None, &[]);
+        let x = grind(&mut side, &w.a, 1, &cpd(mh, sx, None), |e| {
+            e.entry_ref.entry_hash > hs
+        });
+        let hx = x.entry_ref.entry_hash;
+        let y = grind(&mut w.log, &w.c, 1, &cpd(mh, good, None), |e| {
+            e.entry_ref.entry_hash > hx
+        });
+        let mut v = ov(None, None);
+        gv(&mut v, &w, &g);
+        if with_s {
+            gv(&mut v, &w, &s);
+        }
+        for e in [&x, &y] {
+            gv(&mut v, &w, e);
+        }
+        assert!(sound(&v), "S given {with_s}: {:?}", v.health());
+        assert!(
+            applied(&v, &y),
+            "S given {with_s}: {:?}",
+            v.outcome(&y.entry_ref)
+        );
+        assert_eq!(v.outcome(&x.entry_ref), Some(EntryOutcome::Waiting));
+    }
+}
+
+#[test]
+fn a_manifest_cannot_cut_below_a_checkpoint_its_signer_knew() {
+    // The signer names the checkpoint, signed it, or neither: only what it
+    // knew binds it (invariant 5).
+    for (names, signs) in [(true, false), (false, true), (false, false)] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let bc = ch(&w.b, 1);
+        let b1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+        let b2 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+        let s = pt(&w.log, &all3(&w), 1, None, &[&b1, &b2]);
+        let (by, cutter) = if signs { (&w.a, &w.a) } else { (&w.c, &w.a) };
+        let cp = w.log.append(by, 1, cpd(mh, s, None));
+        let mut d = revoking(&g, bc, gen0(&bc));
+        if names {
+            d.checkpoint_ref = Some(cp.entry_ref.entry_hash);
+        }
+        let m2 = w.log.append(cutter, 1, d);
+        let tag = format!("names {names}, signs {signs}");
+        let mut ends = Vec::new();
+        for order in [[&g, &b1, &b2, &cp, &m2], [&m2, &cp, &b2, &b1, &g]] {
+            let mut v = ov(None, None);
+            for e in order {
+                gv(&mut v, &w, e);
+            }
+            assert!(sound(&v), "{tag}: {:?}", v.health());
+            if names || signs {
+                assert_eq!(
+                    v.outcome(&m2.entry_ref),
+                    Some(EntryOutcome::Discarded),
+                    "{tag}"
+                );
+                assert!(applied(&v, &cp) && applied(&v, &b2), "{tag}");
+            } else {
+                // A cut that lagged behind a checkpoint it never saw wins.
+                assert!(applied(&v, &m2), "{tag}");
+                assert_eq!(
+                    v.outcome(&cp.entry_ref),
+                    Some(EntryOutcome::Discarded),
+                    "{tag}"
+                );
+                assert!(!applied(&v, &b1), "{tag}");
+            }
+            ends.push(v.pins());
+        }
+        assert_eq!(ends[0], ends[1], "{tag}");
+    }
+}
+
+#[test]
+fn closes_that_do_not_follow_their_checkpoint_are_never_tried() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let s = pt(&w.log, &all3(&w), 1, None, &[]);
+    let cp = w.log.append(&w.b, 1, cpd(mh, s, None));
+    let mut d = opd(mh, 0x7300, vec![]);
+    d.checkpoint_ref = Some(cp.entry_ref.entry_hash);
+    let mut all = vec![g.clone(), cp.clone(), w.log.append(&w.b, 1, d)];
+    for _ in 0..20 {
+        all.push(w.log.append(&w.b, 1, closed(mh, &cp)));
+    }
+    let mut v = ov(None, None);
+    for e in &all {
+        gv(&mut v, &w, e);
+    }
+    assert!(v.sealing_closes(&v.index()).is_empty());
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    for e in &all[3..] {
+        assert_eq!(
+            v.outcome(&e.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::CheckpointMismatch))
+        );
+    }
+}
+
+/// A revocation that lags behind its victim's chain, a race of checkpoints
+/// on both sides of it, and a generation close on the checkpoint that does
+/// not know the revocation: the checkpoint is signed by an honest device or
+/// by the revoked one, with the smaller or the larger hash.
+fn revocation_race(variant: u32) -> (Ow, Vec<(String, Signed)>) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let bc = ch(&w.b, 1);
+    let a1 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+    let c1 = w.log.append(&w.c, 1, opd(mh, 0x7003, vec![]));
+    let by_revoked = variant & 4 != 0;
+    let old = pt(&w.log, &chains, 1, None, &[&a1, &b1, &c1]);
+    let m2 = w.log.append(&w.c, 1, revoking(&g, bc, gen0(&bc)));
+    let m2h = m2.entry_ref.entry_hash;
+    let mut new = pt(&w.log, &chains, 1, None, &[&a1, &c1]);
+    for f in new.frontier.iter_mut() {
+        if f.chain == bc {
+            *f = gen0(&bc);
+        }
+    }
+    let cpc = w.log.append(&w.c, 1, cpd(m2h, new, None));
+    let hc = cpc.entry_ref.entry_hash;
+    let old_small = variant & 1 == 0;
+    let signer = if by_revoked { &w.b } else { &w.a };
+    let cpo = grind(&mut w.log, signer, 1, &cpd(mh, old, None), |e| {
+        (e.entry_ref.entry_hash < hc) == old_small
+    });
+    // The old checkpoint's author closes the generation on it, or writes on.
+    let after = if variant & 2 != 0 {
+        w.log.append(signer, 1, closed(mh, &cpo))
+    } else {
+        let mut d = opd(mh, 0x7004, vec![]);
+        d.checkpoint_ref = Some(cpo.entry_ref.entry_hash);
+        w.log.append(signer, 1, d)
+    };
+    let mut d = opd(m2h, 0x7005, vec![]);
+    d.checkpoint_ref = Some(hc);
+    let c2 = w.log.append(&w.c, 1, d);
+    let other = if by_revoked { &w.a } else { &w.b };
+    let o2 = w.log.append(other, 1, opd(mh, 0x7006, vec![]));
+    let all = [
+        ("g", &g),
+        ("a1", &a1),
+        ("b1", &b1),
+        ("c1", &c1),
+        ("m2", &m2),
+        ("cpc", &cpc),
+        ("cpo", &cpo),
+        ("after", &after),
+        ("c2", &c2),
+        ("o2", &o2),
+    ]
+    .into_iter()
+    .map(|(n, s)| (n.to_string(), s.clone()))
+    .collect();
+    (w, all)
+}
+
+#[test]
+fn a_revocation_with_an_honest_checkpoint_over_it_ends_the_same_in_every_order() {
+    revocation_race_in_every_order(0..4);
+}
+
+#[test]
+fn a_revocation_with_the_revoked_devices_checkpoint_ends_the_same_in_every_order() {
+    revocation_race_in_every_order(4..8);
+}
+
+/// Every order of the entries of `revocation_race`, in one session and
+/// across a restart, for a device with no chain, the revoked one and an
+/// honest one.
+fn revocation_race_in_every_order(variants: std::ops::Range<u32>) {
+    for variant in variants {
+        let (w, all) = revocation_race(variant);
+        let with_close = variant & 2 != 0;
+        let at = |name: &str| all.iter().position(|e| e.0 == name).expect("an entry");
+        let (m2, cpc, cpo, after, b1) = (at("m2"), at("cpc"), at("cpo"), at("after"), at("b1"));
+        for own in [None, Some(w.b.device_id()), Some(w.a.device_id())] {
+            // One session; or a restart after `restart` entries, with the
+            // pins of that moment and everything given again backwards.
+            let run = |order: &[usize], restart: Option<usize>| {
+                let mut v = ov(own, None);
+                let mut pins = None;
+                for (n, &k) in order.iter().enumerate() {
+                    gv(&mut v, &w, &all[k].1);
+                    assert!(sound(&v), "variant {variant}: {:?}", v.health());
+                    if restart == Some(n) {
+                        pins = Some(v.pins());
+                    }
+                }
+                let held_close = pins.as_ref().is_some_and(|p| p.generation_close.is_some());
+                if let Some(pins) = pins {
+                    v = ov(own, Some(pins));
+                    for &k in order.iter().rev() {
+                        gv(&mut v, &w, &all[k].1);
+                        assert!(
+                            held_close || sound(&v),
+                            "variant {variant}: {:?}",
+                            v.health()
+                        );
+                    }
+                }
+                let out: Vec<_> = all.iter().map(|e| v.outcome(&e.1.entry_ref)).collect();
+                (v.health(), out, v.pins(), held_close)
+            };
+            let base: Vec<usize> = (0..all.len()).collect();
+            let want = run(&base, None);
+            // The revocation holds whatever is signed over it: the closure
+            // beats the checkpoint and the generation close.
+            assert_eq!(want.0, SpaceHealth::Ok, "variant {variant}");
+            for k in [m2, cpc] {
+                assert_eq!(want.1[k], Some(EntryOutcome::Applied), "variant {variant}");
+            }
+            for k in [cpo, b1] {
+                assert_ne!(want.1[k], Some(EntryOutcome::Applied), "variant {variant}");
+            }
+            assert_eq!(
+                want.1[after] == Some(EntryOutcome::Applied),
+                !with_close && variant & 4 == 0,
+                "variant {variant}"
+            );
+            assert_eq!(want.2.generation_close, None);
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(variant);
+            for round in 0..10 {
+                let mut order = base.clone();
+                for i in (1..order.len()).rev() {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    order.swap(i, (seed >> 33) as usize % (i + 1));
+                }
+                assert_eq!(run(&order, None), want, "variant {variant}");
+                let got = run(&order, Some(round % all.len()));
+                if got.3 {
+                    // It went on with a close in its pins that the whole set
+                    // does not keep: an error, never a silent change.
+                    assert_eq!(
+                        got.0,
+                        SpaceHealth::IntegrityError(ErrorCode::CheckpointMismatch),
+                        "variant {variant}"
+                    );
+                } else {
+                    // The pins keep the earlier session's heads; the rest
+                    // is the same.
+                    assert_eq!((got.0, &got.1), (want.0, &want.1), "variant {variant}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_closure_is_dropped_only_over_a_checkpoint_valid_in_the_branch() {
+    // No checkpoint; one whose state does not match; a valid one; and a
+    // valid one that loses its level to a smaller sibling.
+    for case in ["none", "invalid", "valid", "loser"] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let cc = ch(&w.c, 1);
+        let m2 = w.log.append(&w.a, 1, revoking(&g, cc, gen0(&cc)));
+        let m2h = m2.entry_ref.entry_hash;
+        let mut s = pt(&w.log, &all3(&w), 1, None, &[]);
+        let sibling = s.clone();
+        if case == "invalid" {
+            s.state_sha256 = [9; 32];
+        }
+        let cp = (case != "none").then(|| w.log.append(&w.a, 1, cpd(m2h, s, None)));
+        let mut d = nm(&m2, |m| m.closed_chains.clear());
+        d.checkpoint_ref = cp.as_ref().map(|c| c.entry_ref.entry_hash);
+        let m3 = w.log.append(&w.a, 1, d);
+        let smaller = (case == "loser").then(|| {
+            let h = cp.as_ref().map(|c| c.entry_ref.entry_hash);
+            grind(&mut w.log, &w.b, 1, &cpd(m2h, sibling, None), |e| {
+                Some(e.entry_ref.entry_hash) < h
+            })
+        });
+        let mut all: Vec<&Signed> = vec![&g, &m2, &m3];
+        all.extend(cp.iter());
+        all.extend(smaller.iter());
+        let mut ends = Vec::new();
+        for backwards in [false, true] {
+            let mut order = all.clone();
+            if backwards {
+                order.reverse();
+            }
+            let mut v = ov(None, None);
+            for (n, e) in order.iter().enumerate() {
+                gv(&mut v, &w, e);
+                assert!(sound(&v), "{case}: {:?}", v.health());
+                // Until the checkpoint it names is here, the manifest waits.
+                if !backwards && n == 2 && case != "none" {
+                    assert_eq!(v.outcome(&m3.entry_ref), Some(EntryOutcome::Waiting));
+                }
+            }
+            let want = match case {
+                "valid" | "loser" => EntryOutcome::Applied,
+                _ => EntryOutcome::Discarded,
+            };
+            assert_eq!(v.outcome(&m3.entry_ref), Some(want), "{case}");
+            if let Some(s) = &smaller {
+                assert!(applied(&v, s), "{case}");
+            }
+            ends.push((outcomes(&v, &all), v.pins()));
+        }
+        assert_eq!(ends[0], ends[1], "{case}");
+    }
+}
+
+#[test]
+fn a_second_genesis_does_not_replace_the_trusted_one() {
+    for tid in [0x05u128, 0x50] {
+        let mut w = ow();
+        let t = Signer::new(9, ACC, Uuid::from_u128(tid), &["pim"]);
+        w.certs.0.push(t.certificate.clone());
+        let g = w.g.clone();
+        let slot = DeviceSlot {
+            device_id: t.device_id(),
+            chain_segment: 2,
+            device_certificate_hash: t.certificate_hash,
+        };
+        let m2 = w.log.append(
+            &w.a,
+            1,
+            nm(&g, |m| {
+                m.members[0].devices.push(slot);
+                m.members[0].devices.sort_by_key(|x| x.device_id);
+            }),
+        );
+        let tc = ch(&t, 2);
+        let t1 = w
+            .log
+            .append(&t, 2, opd(m2.entry_ref.entry_hash, 0x7001, vec![]));
+        let m3 = w.log.append(&w.a, 1, revoking(&m2, tc, t1.entry_ref));
+        let a1 = w
+            .log
+            .append(&w.a, 1, opd(m3.entry_ref.entry_hash, 0x7002, vec![]));
+        let b1 = w
+            .log
+            .append(&w.b, 1, opd(m3.entry_ref.entry_hash, 0x7003, vec![]));
+        // The revoked device: a genesis of its own, in its segment 1.
+        let section = ManifestSection {
+            manifest_seq: 1,
+            prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+            key_epoch: 1,
+            module_id: "pim".into(),
+            members: vec![member(ACC, Role::Owner, &t)],
+            closed_chains: vec![],
+        };
+        let g2 = w.log.append(
+            &t,
+            1,
+            Draft::control(
+                entry::KIND_MANIFEST,
+                section.prev_manifest_hash,
+                Section::Manifest(section),
+            ),
+        );
+        let x1 = w
+            .log
+            .append(&t, 1, opd(g2.entry_ref.entry_hash, 0x7009, vec![]));
+        let honest = [&g, &m2, &t1, &m3, &a1, &b1];
+        let mut v = ov(Some(w.a.device_id()), None);
+        for e in honest {
+            gv(&mut v, &w, e);
+        }
+        let pins = v.pins();
+        gv(&mut v, &w, &g2);
+        gv(&mut v, &w, &x1);
+        let mut again = ov(Some(w.a.device_id()), Some(pins.clone()));
+        for e in [&x1, &g2].into_iter().chain(honest) {
+            gv(&mut again, &w, e);
+        }
+        for v in [&v, &again] {
+            assert!(
+                sound(v),
+                "tid {tid:#x}: {:?} g={:?} m2={:?} m3={:?} g2={:?}",
+                v.health(),
+                v.outcome(&g.entry_ref),
+                v.outcome(&m2.entry_ref),
+                v.outcome(&m3.entry_ref),
+                v.outcome(&g2.entry_ref)
+            );
+            assert!(
+                applied(v, &a1) && applied(v, &b1),
+                "tid {tid:#x}: a1={:?} b1={:?} x1={:?}",
+                v.outcome(&a1.entry_ref),
+                v.outcome(&b1.entry_ref),
+                v.outcome(&x1.entry_ref)
+            );
+            assert!(!applied(v, &g2) && !applied(v, &x1), "tid {tid:#x}");
+            assert_eq!(v.pins().manifest, pins.manifest);
+        }
+    }
+}
+
+#[test]
+fn a_manifest_at_a_forked_place_is_judged_the_same_in_any_order() {
+    for selfclose in [false, true] {
+        let w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+        let mut l = w.log.clone();
+        let m2 = l.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+        let a2 = l.append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7002, vec![]));
+        let mut l1 = l.clone();
+        let b1 = l1.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+        let mut l2 = l.clone();
+        let bid = w.b.device_id();
+        let m2f = if selfclose {
+            l2.append(
+                &w.b,
+                1,
+                nm(&g, |m| {
+                    m.members[0].devices.retain(|x| x.device_id != bid);
+                    m.closed_chains.push(Closed {
+                        chain: bc,
+                        position: 0,
+                        entry_hash: gen0(&bc).entry_hash,
+                        fork: None,
+                    });
+                }),
+            )
+        } else {
+            l2.append(&w.b, 1, revoking(&g, ac, g.entry_ref))
+        };
+        let sets: Vec<Vec<&Signed>> = if selfclose {
+            vec![vec![&g, &b1, &m2f], vec![&g, &m2f, &b1]]
+        } else {
+            vec![
+                vec![&g, &m2, &a2, &b1, &m2f],
+                vec![&g, &m2, &a2, &m2f, &b1],
+                vec![&g, &b1, &m2f, &m2, &a2],
+                vec![&g, &m2f, &b1, &m2, &a2],
+            ]
+        };
+        let mut seen = Vec::new();
+        for order in sets {
+            let mut v = ov(None, None);
+            for e in &order {
+                gv(&mut v, &w, e);
+            }
+            assert!(!applied(&v, &m2f));
+            let pins = sound(&v).then(|| v.pins());
+            seen.push((v.health(), v.outcome(&a2.entry_ref), pins));
+        }
+        assert!(
+            seen.windows(2).all(|p| p[0] == p[1]),
+            "selfclose {selfclose}: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn invariant_5_binds_by_a_checkpoint_an_earlier_entry_of_the_signer_named() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+    let b2 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+    let s = pt(&w.log, &all3(&w), 1, None, &[&b1, &b2]);
+    let cpa = w.log.append(&w.a, 1, cpd(mh, s, None));
+    let close = w.log.append(&w.a, 1, closed(mh, &cpa));
+    let mut d = opd(mh, 0x7003, vec![]);
+    d.checkpoint_ref = Some(cpa.entry_ref.entry_hash);
+    let c1 = w.log.append(&w.c, 1, d);
+    // c saw the checkpoint, then cuts b below its frontier without naming it.
+    let m2 = w.log.append(&w.c, 1, revoking(&g, bc, b1.entry_ref));
+    let mut v = ov(None, None);
+    for e in [&g, &b1, &b2, &cpa, &close] {
+        gv(&mut v, &w, e);
+    }
+    let pins = v.pins();
+    for e in [&c1, &m2] {
+        gv(&mut v, &w, e);
+    }
+    assert!(!applied(&v, &m2));
+    assert!(applied(&v, &cpa) && applied(&v, &close));
+    let mut again = ov(None, Some(pins));
+    for e in [&m2, &c1, &close, &cpa, &b2, &b1, &g] {
+        gv(&mut again, &w, e);
+    }
+    assert!(sound(&again), "{:?}", again.health());
+}
+
+#[test]
+fn a_pinned_close_is_judged_only_once_the_pinned_heads_are_back() {
+    let w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let (victim, revoker) = (&w.b, &w.c);
+    let vc = ch(victim, 1);
+    let mut l = w.log.clone();
+    // The honest checkpoint and close, before anything of b or c.
+    let sh = pt(&l, &chains, 1, None, &[]);
+    let cph = l.append(&w.a, 1, cpd(mh, sh, None));
+    let close_h = l.append(&w.a, 1, closed(mh, &cph));
+    let hh = cph.entry_ref.entry_hash;
+    // c revokes b; b, revoked, checkpoints over its own entry and closes.
+    let m2 = l.append(revoker, 1, revoking(&g, vc, gen0(&vc)));
+    let v1 = l.append(victim, 1, opd(mh, 0x7001, vec![]));
+    let mut s = pt(&l, &chains, 1, None, &[&v1]);
+    for f in s.frontier.iter_mut() {
+        if f.chain == ch(revoker, 1) {
+            *f = gen0(&f.chain);
+        }
+        if f.chain == ch(&w.a, 1) {
+            *f = g.entry_ref;
+        }
+    }
+    let cpv = grind(&mut l, victim, 1, &cpd(mh, s, None), |e| {
+        e.entry_ref.entry_hash < hh
+    });
+    let close_v = l.append(victim, 1, closed(mh, &cpv));
+    let all = [&g, &cph, &close_h, &m2, &v1, &cpv, &close_v];
+    let mut v = ov(None, None);
+    for e in all {
+        gv(&mut v, &w, e);
+    }
+    assert!(sound(&v), "{:?}", v.health());
+    let pins = v.pins();
+    assert_eq!(pins.generation_close, Some(close_h.entry_ref.entry_hash));
+    let mut again = ov(None, Some(pins));
+    for e in [&g, &v1, &cpv, &close_v, &cph, &close_h, &m2] {
+        gv(&mut again, &w, e);
+        assert!(sound(&again), "{:?}", again.health());
+    }
+}
+
+fn second_genesis(w: &mut Ow, s: &Signer, seg: u64, smaller: bool) -> Signed {
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![member(ACC, Role::Owner, s)],
+        closed_chains: vec![],
+    };
+    let gh = w.g.entry_ref.entry_hash;
+    let d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    grind(&mut w.log, s, seg, &d, |x| {
+        (x.entry_ref.entry_hash < gh) == smaller
+    })
+}
+
+#[test]
+fn a_genesis_read_before_the_pinned_heads_waits_and_moves_no_pins() {
+    for smaller in [true, false] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let a1 = w
+            .log
+            .append(&w.a, 1, opd(g.entry_ref.entry_hash, 0x7001, vec![]));
+        let c1 = w
+            .log
+            .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7002, vec![]));
+        let b = Signer::new(2, ACC, Uuid::from_u128(0x20), &["pim"]);
+        let g2 = second_genesis(&mut w, &b, 1, smaller);
+        let x1 = w
+            .log
+            .append(&w.b, 1, opd(g2.entry_ref.entry_hash, 0x7009, vec![]));
+        let mut v = ov(Some(w.c.device_id()), None);
+        for e in [&g, &a1, &c1] {
+            gv(&mut v, &w, e);
+        }
+        let first = v.pins();
+        // The second genesis comes first; the pins are saved before the rest.
+        let mut next = ov(Some(w.c.device_id()), Some(first.clone()));
+        for e in [&g2, &x1] {
+            gv(&mut next, &w, e);
+        }
+        assert!(
+            !applied(&next, &g2) && !applied(&next, &x1),
+            "smaller {smaller}"
+        );
+        let early = next.pins();
+        assert_eq!(early, first, "smaller {smaller}");
+        let mut last = ov(Some(w.c.device_id()), Some(early));
+        for e in [&g, &a1, &c1, &g2, &x1] {
+            gv(&mut last, &w, e);
+        }
+        last.reached_server_head();
+        assert!(sound(&last), "smaller {smaller}: {:?}", last.health());
+        assert!(
+            applied(&last, &a1) && applied(&last, &c1) && !applied(&last, &g2),
+            "smaller {smaller}"
+        );
+    }
+}
+
+#[test]
+fn an_integrity_error_before_the_pinned_heads_are_back_keeps_the_earlier_pins() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    let c1 = w.log.append(&w.c, 1, opd(mh, 0x7002, vec![]));
+    let a2 = w.log.append(&w.a, 1, opd(mh, 0x7003, vec![]));
+    let mut other = w.log.clone();
+    let a3 = w.log.append(&w.a, 1, opd(mh, 0x7004, vec![]));
+    let a3f = other.append(&w.a, 1, opd(mh, 0x7005, vec![]));
+    let mut v = ov(Some(w.c.device_id()), None);
+    for e in [&g, &a1, &c1] {
+        gv(&mut v, &w, e);
+    }
+    let earlier = v.pins();
+    // c1 is not back yet: what is read is a part of the files.
+    let mut next = ov(Some(w.c.device_id()), Some(earlier.clone()));
+    for e in [&g, &a1, &a2, &a3, &a3f] {
+        gv(&mut next, &w, e);
+    }
+    assert!(
+        matches!(next.health(), SpaceHealth::IntegrityError(_)),
+        "{:?}",
+        next.health()
+    );
+    assert_eq!(next.pins(), earlier);
+}
+
+#[test]
+fn heads_back_with_a_hole_below_them_are_not_a_complete_read() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let ac = ch(&w.a, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    // c, at level 2, takes a out and closes its chain at m2.
+    let m2c = w.log.append(&w.c, 1, revoking(&g, ac, m2.entry_ref));
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(m2c.entry_ref.entry_hash, 0x7101, vec![]));
+    let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    let mut v = ov(Some(w.b.device_id()), None);
+    for e in [&g, &m2, &m2c, &c1, &m3] {
+        gv(&mut v, &w, e);
+    }
+    v.reached_server_head();
+    assert!(sound(&v), "{:?}", v.health());
+    let pins = v.pins();
+    for order in [
+        [&g, &m2, &m2c, &c1, &m3],
+        [&g, &m2, &m3, &m2c, &c1],
+        [&g, &m2, &m3, &c1, &m2c],
+        [&c1, &g, &m2, &m3, &m2c],
+    ] {
+        let mut again = ov(Some(w.b.device_id()), Some(pins.clone()));
+        for e in order {
+            gv(&mut again, &w, e);
+        }
+        again.reached_server_head();
+        assert!(sound(&again), "{:?}", again.health());
+        assert_eq!(again.pins(), pins);
+    }
+}
+
+#[test]
+fn a_fork_at_a_cut_candidate_does_not_take_away_the_recount() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let (aid, bid) = (w.a.device_id(), w.b.device_id());
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let bgen = entry::chain_genesis(&SPACE, 1, &bc);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let mut other = w.log.clone();
+    let m3 = w.log.append(
+        &w.a,
+        1,
+        nm(&m2, |m| {
+            m.members[0].devices.retain(|x| x.device_id != bid);
+            m.closed_chains.push(Closed {
+                chain: bc,
+                position: 0,
+                entry_hash: bgen,
+                fork: None,
+            });
+        }),
+    );
+    let m3f = other.append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7777, vec![]));
+    let bcert = w.b.certificate_hash;
+    let m2t = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| {
+            m.members[0]
+                .devices
+                .retain(|x| x.device_id != aid && x.device_id != bid);
+            m.members[0].devices.insert(
+                0,
+                DeviceSlot {
+                    device_id: bid,
+                    chain_segment: 2,
+                    device_certificate_hash: bcert,
+                },
+            );
+            m.members[0].devices.sort_by_key(|x| x.device_id);
+            m.closed_chains.push(Closed {
+                chain: ac,
+                position: 2,
+                entry_hash: m2.entry_ref.entry_hash,
+                fork: None,
+            });
+            m.closed_chains.push(Closed {
+                chain: bc,
+                position: 0,
+                entry_hash: bgen,
+                fork: None,
+            });
+        }),
+    );
+    for order in [[&g, &m2, &m3, &m2t, &m3f], [&g, &m2, &m3, &m3f, &m2t]] {
+        let mut v = ov(Some(w.c.device_id()), None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+        );
+    }
+}

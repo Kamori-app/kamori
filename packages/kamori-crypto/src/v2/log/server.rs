@@ -486,6 +486,10 @@ impl ServerSpace {
                 .ok_or(ErrorCode::ForkProofInvalid)?;
             let e = entry::verify_entry(&certificate.sig_public_key, body, signature)
                 .map_err(|_| ErrorCode::ForkProofInvalid)?;
+            // The same check as for the log's own entries: an empty `ext`.
+            if e.ext != Tlv::default() {
+                return Err(ErrorCode::ForkProofInvalid);
+            }
             proofs.push((e.entry_ref(hash), e));
         }
         for closed in &added {
@@ -668,13 +672,20 @@ impl ServerSpace {
                 self.manifests.push((entry_ref.entry_hash, m.clone()));
                 for closed in &m.closed_chains {
                     let key = chain_key(&closed.chain);
-                    match self.closure_index.get(&key) {
-                        Some(i) if self.closure_lists[i].contains(closed) => {}
-                        Some(i) => self.closure_lists[i].push(*closed),
+                    let new = match self.closure_index.get(&key) {
+                        Some(i) if self.closure_lists[i].contains(closed) => false,
+                        Some(i) => {
+                            self.closure_lists[i].push(*closed);
+                            true
+                        }
                         None => {
                             self.closure_index.insert(key, self.closure_lists.len());
                             self.closure_lists.push(vec![*closed]);
+                            true
                         }
+                    };
+                    if new {
+                        self.free_ops_after(closed, &entry_ref);
                     }
                     self.note_history(closed.chain, closed.position);
                 }
@@ -697,6 +708,29 @@ impl ServerSpace {
             _ => {}
         }
         self.entries.push((entry_ref, entry));
+    }
+
+    /// The entries past a new closure no longer count: their authors send
+    /// them again in a new segment with the same `op_id` (2a «Отменённые
+    /// записи не теряются»). The self-closing manifest keeps its own.
+    fn free_ops_after(&mut self, closed: &Closed, manifest: &EntryRef) {
+        let mut position = closed.position + 1;
+        while let Some(i) = self.by_place.get(&place_key(&closed.chain, position)) {
+            // The manifest itself is not in `entries` yet.
+            let Some((r, e)) = self.entries.get(i) else {
+                break;
+            };
+            if r != manifest {
+                let op = op_key(&OpRef {
+                    device_id: e.chain.device_id,
+                    op_id: e.op_id,
+                });
+                if self.by_op.get(&op) == Some(i) {
+                    self.by_op.remove(&op);
+                }
+            }
+            position += 1;
+        }
     }
 
     fn mark(&self) -> Mark {
