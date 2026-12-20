@@ -7,7 +7,10 @@ use uuid::Uuid;
 
 use super::{Case, ErrorCode, Expect};
 use crate::v2::identity::DeviceCertificate;
-use crate::v2::log::client::{EntryOutcome, OwnIdentity, Pins, SpaceHealth, SpaceView};
+use crate::v2::log::client::{
+    ALARM_CANDIDATE_LOST, ALARM_CLOSURE_LOST, ALARM_LATE_MANIFEST, EntryOutcome, OwnIdentity, Pins,
+    SpaceHealth, SpaceView,
+};
 use crate::v2::log::entry::{self, EntryRef, LogEntry, Section};
 use crate::v2::log::manifest::ManifestSection;
 use crate::v2::log::p08::{
@@ -88,6 +91,8 @@ enum Step {
         signature: Vec<u8>,
     },
     ReachedServerHead,
+    /// «It is my device, continue» (2b).
+    Continue,
 }
 
 /// The input of one scenario.
@@ -99,6 +104,8 @@ struct Scenario {
     previous_generation_last: Option<ManifestSection>,
     own: Option<OwnIdentity>,
     pins: Option<Pins>,
+    /// The own store's limit of candidates, below `PINS_MANIFEST_MAX`.
+    candidate_limit: Option<usize>,
     #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
     state_limit: Option<u64>,
     certificates: Certificates,
@@ -175,6 +182,8 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
             Step::Evidence { body, signature }
         } else if map.get("event").and_then(Value::as_str) == Some("reached_server_head") {
             Step::ReachedServerHead
+        } else if map.get("event").and_then(Value::as_str) == Some("continue") {
+            Step::Continue
         } else {
             return Err(MALFORMED);
         };
@@ -204,6 +213,14 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
             None | Some(Value::Null) => None,
             Some(_) => Some(Pins::parse(&hex_field(input, "pins")?).map_err(|_| MALFORMED)?),
         },
+        candidate_limit: match input.get("candidate_limit") {
+            None => None,
+            Some(l) => Some(
+                l.as_u64()
+                    .and_then(|l| usize::try_from(l).ok())
+                    .ok_or(MALFORMED)?,
+            ),
+        },
         state_limit: match input.get("state_limit") {
             None => None,
             Some(l) => Some(l.as_u64().ok_or(MALFORMED)?),
@@ -231,6 +248,9 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
         s.pins.clone(),
     )
     .map_err(|_| MALFORMED)?;
+    if let Some(limit) = s.candidate_limit {
+        view.limit_candidates(limit);
+    }
     let mut after = Vec::with_capacity(order.len());
     let mut entries: Vec<EntryRef> = Vec::new();
     for &k in order {
@@ -257,6 +277,11 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
                 view.reached_server_head();
                 Value::Null
             }
+            // Refused when not offered: its code.
+            Step::Continue => match view.continue_after_alarm() {
+                Ok(()) => Value::Null,
+                Err(code) => Value::String(code.as_str().into()),
+            },
         });
     }
     let mut outcomes = Map::new();
@@ -273,6 +298,22 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
     let pins = match view.pins() {
         Some(p) => hex_of(&p.encode().map_err(|_| MALFORMED)?),
         None => Value::Null,
+    };
+    // The conditions by their numbers in 2b: 1, 2, 3.
+    let alarm = match view.alarm() {
+        None => Value::Null,
+        Some(a) => {
+            let conditions: Vec<Value> = [
+                (ALARM_CANDIDATE_LOST, 1),
+                (ALARM_CLOSURE_LOST, 2),
+                (ALARM_LATE_MANIFEST, 3),
+            ]
+            .iter()
+            .filter(|(bit, _)| a.conditions & bit != 0)
+            .map(|(_, n)| json!(n))
+            .collect();
+            json!({ "conditions": conditions, "continue": a.can_continue })
+        }
     };
     let second_genesis: Vec<Value> = view
         .second_geneses()
@@ -296,6 +337,8 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             "states": states,
             "pins": pins,
             "second_genesis": second_genesis,
+            "alarm": alarm,
+            "restore": refs(&view.missing_pinned()),
         },
     }))
 }
@@ -334,7 +377,7 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                 evidence.push((body, signature));
                 k += 1;
             }
-            Step::ReachedServerHead => k += 1,
+            Step::ReachedServerHead | Step::Continue => k += 1,
             Step::Entry { batch, .. } => {
                 // The steps of one request: the same batch, one after another.
                 let mut end = k + 1;

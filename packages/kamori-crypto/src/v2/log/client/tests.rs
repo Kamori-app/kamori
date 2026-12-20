@@ -1253,6 +1253,7 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
     }
     assert_eq!((bad, midbad), (0, 0));
 }
+mod alarm;
 mod own;
 
 #[test]

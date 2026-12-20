@@ -71,14 +71,18 @@ fn client_permutations() {
             continue;
         };
         let sensitive = input["order_sensitive"].as_bool().expect("order_sensitive");
+        // The own store judges its alarm only at the end of a whole read,
+        // from the pins and the whole set (2b «Пересчёт против закреплений»):
+        // it does not depend on arrival.
+        let own = input["profile"] == "own_store";
         let want = &expect["final"];
         for (k, order) in orders(&input, n as u64).into_iter().enumerate() {
             let got = run_client_steps(&input, &order).expect("a scenario");
             let got = &got["final"];
             let what = format!("{name}, order {k}: {order:?}");
-            // A recount error depends on arrival by definition: only a
-            // manifest that comes after a candidate was taken undoes it.
-            if want["health"] != "integrity_error:manifest_fork" {
+            // In the cloud a recount error depends on arrival by definition:
+            // only a manifest that comes after a candidate was taken undoes it.
+            if (own && !sensitive) || want["health"] != "integrity_error:manifest_fork" {
                 assert_eq!(got["health"], want["health"], "{what}");
             }
             // A stop keeps what it had from that place on: the outcomes, the
@@ -88,6 +92,7 @@ fn client_permutations() {
                 assert_eq!(got["states"], want["states"], "{what}");
                 assert_eq!(got["pins"], want["pins"], "{what}");
                 assert_eq!(got["outcomes"], want["outcomes"], "{what}");
+                assert_eq!(got["alarm"], want["alarm"], "{what}");
             }
         }
     }

@@ -257,11 +257,11 @@ fn history(variant: u32) -> (Ow, Vec<(String, Signed)>, Signer) {
     (w, all, d)
 }
 
-fn applied(v: &SpaceView, s: &Signed) -> bool {
+pub(super) fn applied(v: &SpaceView, s: &Signed) -> bool {
     v.outcome(&s.entry_ref) == Some(EntryOutcome::Applied)
 }
 
-fn sound(v: &SpaceView) -> bool {
+pub(super) fn sound(v: &SpaceView) -> bool {
     matches!(v.health(), SpaceHealth::Ok | SpaceHealth::Syncing)
 }
 
@@ -811,7 +811,7 @@ fn an_honest_own_store_history_with_races_is_the_same_in_every_order() {
     }
 }
 
-fn cpd(mh: [u8; 32], s: CpS, cref: Option<[u8; 32]>) -> Draft {
+pub(super) fn cpd(mh: [u8; 32], s: CpS, cref: Option<[u8; 32]>) -> Draft {
     let mut d = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s));
     d.checkpoint_ref = cref;
     d
@@ -1089,12 +1089,15 @@ fn a_lower_manifest_that_cuts_a_remembered_candidate_is_a_compromise() {
             });
         }),
     );
+    // The candidate is remembered by the pins of a whole read (2b).
     let mut v = ov(Some(aid), None);
     for e in [&g, &m2, &m3] {
         gv(&mut v, &w, e);
     }
+    v.reached_server_head();
     let pins = v.pins().unwrap();
     gv(&mut v, &w, &m2t);
+    v.reached_server_head();
     assert_eq!(
         v.health(),
         SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
@@ -1103,13 +1106,14 @@ fn a_lower_manifest_that_cuts_a_remembered_candidate_is_a_compromise() {
     for e in [&m2t, &g, &m2, &m3] {
         gv(&mut again, &w, e);
     }
+    again.reached_server_head();
     assert_eq!(
         again.health(),
         SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
     );
 }
 
-fn gen0(chain: &ChainId) -> EntryRef {
+pub(super) fn gen0(chain: &ChainId) -> EntryRef {
     EntryRef {
         chain: *chain,
         position: 0,
@@ -1119,7 +1123,7 @@ fn gen0(chain: &ChainId) -> EntryRef {
 
 /// A manifest after `prev` that takes the device of `chain` out and closes
 /// its chain at `at`.
-fn revoking(prev: &Signed, chain: ChainId, at: EntryRef) -> Draft {
+pub(super) fn revoking(prev: &Signed, chain: ChainId, at: EntryRef) -> Draft {
     nm(prev, |m| {
         m.members[0]
             .devices
@@ -1135,7 +1139,7 @@ fn revoking(prev: &Signed, chain: ChainId, at: EntryRef) -> Draft {
     })
 }
 
-fn outcomes(v: &SpaceView, all: &[&Signed]) -> Vec<Option<EntryOutcome>> {
+pub(super) fn outcomes(v: &SpaceView, all: &[&Signed]) -> Vec<Option<EntryOutcome>> {
     all.iter().map(|s| v.outcome(&s.entry_ref)).collect()
 }
 
@@ -1260,26 +1264,44 @@ fn a_closure_with_an_unknown_anchor_does_not_undo_a_revocation() {
                 "{tag}, op {with_op}"
             );
         };
-        // The device that applied the revocation, in the same session.
+        // The device that pinned the revocation, in the same session: the
+        // revoked device's reply is an alarm (2b, C-2), and «continue»
+        // undoes nothing.
         let mut v = ov(Some(aid), None);
         for e in &first {
             gv(&mut v, &w, e);
         }
+        v.reached_server_head();
         let pins = v.pins().unwrap();
-        let _ = v.take_changes();
         for e in late {
             gv(&mut v, &w, e);
         }
         v.reached_server_head();
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+        );
+        assert!(applied(&v, &m3) && applied(&v, &a4));
+        v.continue_after_alarm().unwrap();
         holds(&v, "same session");
         assert!(applied(&v, &m3) && applied(&v, &a4));
-        assert!(v.take_changes().rolled_back.is_empty());
+        assert!(
+            v.take_changes()
+                .rolled_back
+                .iter()
+                .all(|r| *r != m3.entry_ref && *r != a4.entry_ref)
+        );
         // The same device after a restart, in another order.
         let mut again = ov(Some(aid), Some(pins));
         for e in late.iter().chain(&first) {
             gv(&mut again, &w, e);
         }
         again.reached_server_head();
+        assert_eq!(
+            again.health(),
+            SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+        );
+        again.continue_after_alarm().unwrap();
         holds(&again, "restart");
         assert!(applied(&again, &m3) && applied(&again, &a4));
         // A device that never saw the revocation applied.
@@ -1306,7 +1328,7 @@ fn a_closure_with_an_unknown_anchor_does_not_undo_a_revocation() {
 
 /// The branch of `a` drops a covered closure over its own checkpoint and
 /// revokes `b`, while `b`'s smaller manifest takes the main branch.
-fn main_switch_under_a_dropped_closure() -> (Ow, [Signed; 6]) {
+pub(super) fn main_switch_under_a_dropped_closure() -> (Ow, [Signed; 6]) {
     let mut w = ow();
     let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
     w.certs.0.push(d.certificate.clone());
@@ -1347,21 +1369,35 @@ fn main_switch_under_a_dropped_closure() -> (Ow, [Signed; 6]) {
 fn an_honest_main_switch_leaves_every_candidate_and_no_alarm() {
     let (w, [g, m2, m3a, cpa, m4a, m3b]) = main_switch_under_a_dropped_closure();
     let all = [&g, &m2, &m3a, &cpa, &m4a, &m3b];
-    // The device that held a's branch as the main one.
+    // The device that held a's branch as the main one: it pinned the
+    // revocation of b, so b's manifest past it is an alarm (2b, C-2), lifted
+    // with «continue».
     let mut v = ov(None, None);
     for s in &all[..5] {
         gv(&mut v, &w, s);
     }
+    v.reached_server_head();
     assert_eq!(v.health(), SpaceHealth::Ok);
     assert!(applied(&v, &m4a) && applied(&v, &cpa));
     let pins = v.pins().unwrap();
     gv(&mut v, &w, &m3b);
+    v.reached_server_head();
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    v.continue_after_alarm().unwrap();
     // The same device after a restart.
     let mut again = ov(None, Some(pins));
     for s in [&m3b, &g, &m2, &m3a, &cpa, &m4a] {
         gv(&mut again, &w, s);
     }
     again.reached_server_head();
+    assert_eq!(
+        again.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    again.continue_after_alarm().unwrap();
     // A device that saw b's manifest first.
     let mut other = ov(None, None);
     for s in [&g, &m2, &m3b, &m3a, &cpa, &m4a] {
@@ -2360,11 +2396,17 @@ fn a_fork_at_a_cut_candidate_does_not_take_away_the_recount() {
             });
         }),
     );
+    // The candidate is remembered by the pins of a whole read (2b).
     for order in [[&g, &m2, &m3, &m2t, &m3f], [&g, &m2, &m3, &m3f, &m2t]] {
         let mut v = ov(Some(w.c.device_id()), None);
-        for e in order {
+        for e in &order[..3] {
             gv(&mut v, &w, e);
         }
+        v.reached_server_head();
+        for e in &order[3..] {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
         assert_eq!(
             v.health(),
             SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
