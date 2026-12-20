@@ -12,7 +12,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 default = []
 # The sync runner without DAV, for a dedicated browser Worker (wasm32-unknown-unknown).
 web-runner = [
-  "wasm",
+  "wasm-base",
   "dep:kamori-engine",
   "dep:sqlite-wasm-rs",
   "dep:sqlite-wasm-vfs",
@@ -20,12 +20,18 @@ web-runner = [
   "dep:web-sys",
   "time/wasm-bindgen"
 ]
-wasm = [
+# What both web modules share. The engine module takes only this: the page
+# functions of `wasm` (sign-in, recovery words, QR) belong to the crypto module.
+wasm-base = [
   "wasm-bindgen",
   "wasm-bindgen-futures",
   "getrandom/wasm_js",
-  "serde-wasm-bindgen",
+  "serde-wasm-bindgen"
+]
+wasm = [
+  "wasm-base",
   "dep:opaque-ke",
+  "dep:sha2_opaque",
   "dep:qrcode",
   "dep:getrandom02"
 ]
@@ -34,6 +40,7 @@ frb = [
   "flutter_rust_bridge",
   "dep:kamori-engine",
   "dep:opaque-ke",
+  "dep:sha2_opaque",
   "dep:reqwest",
   "dep:tokio"
 ]
@@ -54,7 +61,7 @@ kamori-engine = { path = "../kamori-engine", optional = true }
 
 # Crypto
 sha2 = "0.11"
-sha2_opaque = { package = "sha2", version = "0.10.9" }
+sha2_opaque = { package = "sha2", version = "0.10.9", optional = true }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 getrandom02 = { package = "getrandom", version = "0.2.17", features = ["js"], optional = true }

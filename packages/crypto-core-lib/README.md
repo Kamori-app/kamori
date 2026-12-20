@@ -44,8 +44,11 @@ Token contract implemented in the engine (`kamori-engine`):
 - `default = []`: an empty build; nothing builds this crate without a feature.
 - `frb`: the Flutter bridge exports, with `kamori-engine` (no DAV). cargokit
   builds it as `--no-default-features --features frb`.
+- `wasm-base`: what both web modules share (`wasm-bindgen`, the browser
+  random source); nothing builds it alone.
 - `wasm`: the web crypto module (OPAQUE helpers, QR rendering); no engine.
-- `web-runner`: `wasm` plus the engine for the browser worker.
+- `web-runner`: `wasm-base` plus the engine for the browser worker; it leaves
+  out the page functions of `wasm`.
 
 `kamori-engine` features:
 - `dav`: the desktop's local DAV bridge (`src/dav/`). Mobile and web builds
