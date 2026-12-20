@@ -2216,3 +2216,32 @@ fn a_genesis_read_before_the_pinned_heads_waits_and_moves_no_pins() {
         );
     }
 }
+
+#[test]
+fn an_integrity_error_before_the_pinned_heads_are_back_keeps_the_earlier_pins() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    let c1 = w.log.append(&w.c, 1, opd(mh, 0x7002, vec![]));
+    let a2 = w.log.append(&w.a, 1, opd(mh, 0x7003, vec![]));
+    let mut other = w.log.clone();
+    let a3 = w.log.append(&w.a, 1, opd(mh, 0x7004, vec![]));
+    let a3f = other.append(&w.a, 1, opd(mh, 0x7005, vec![]));
+    let mut v = ov(Some(w.c.device_id()), None);
+    for e in [&g, &a1, &c1] {
+        gv(&mut v, &w, e);
+    }
+    let earlier = v.pins();
+    // c1 is not back yet: what is read is a part of the files.
+    let mut next = ov(Some(w.c.device_id()), Some(earlier.clone()));
+    for e in [&g, &a1, &a2, &a3, &a3f] {
+        gv(&mut next, &w, e);
+    }
+    assert!(
+        matches!(next.health(), SpaceHealth::IntegrityError(_)),
+        "{:?}",
+        next.health()
+    );
+    assert_eq!(next.pins(), earlier);
+}

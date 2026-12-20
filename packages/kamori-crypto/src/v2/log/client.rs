@@ -518,6 +518,11 @@ impl SpaceView {
     /// The pins to keep: in an integrity error or withheld, the last ones of
     /// a sound state (or those of the earlier session), never lower.
     pub fn pins(&self) -> Pins {
+        // While the earlier session's heads are not all back, what is read
+        // is a part of the files: the pins do not move, whatever its health.
+        if let Some(earlier) = self.pins.as_ref().filter(|_| !self.pins_back()) {
+            return earlier.clone();
+        }
         if matches!(
             self.health,
             SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
@@ -525,19 +530,20 @@ impl SpaceView {
         {
             return kept.clone();
         }
-        // While the earlier session's heads are not all back, what is read
-        // is a part of the files: the pins do not move.
-        if let Some(earlier) = &self.pins
-            && !earlier.chain_heads.iter().all(|h| {
+        // Stopped: not below the last sound state either.
+        self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
+    }
+
+    /// Every head the earlier session pinned is read and verified (or there
+    /// were no pins): the read is no longer a part of the files.
+    fn pins_back(&self) -> bool {
+        self.pins.as_ref().is_none_or(|p| {
+            p.chain_heads.iter().all(|h| {
                 self.by_body
                     .get(&h.entry_hash)
                     .is_some_and(|i| matches!(self.items[i].status, Status::Verified))
             })
-        {
-            return earlier.clone();
-        }
-        // Stopped: not below the last sound state either.
-        self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
+        })
     }
 
     /// The pins of the entries the rules admit, never below those of the
@@ -729,8 +735,9 @@ impl SpaceView {
         self.health = health;
         self.manifests = admitted_manifests;
         self.orders = pass.orders;
-        // After every field above: the pins read them.
-        if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
+        // After every field above: the pins read them. Remembered only from
+        // a read that has the earlier session's heads back.
+        if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) && self.pins_back() {
             self.last_good = Some(self.current_pins(false));
             for i in candidates {
                 self.candidates
@@ -1514,13 +1521,8 @@ impl SpaceView {
         // change.
         // Judged once every pinned head is back: while the files are read
         // again, what is missing may still take away what cuts the close.
-        let pins_back = self.pins.as_ref().is_some_and(|p| {
-            p.chain_heads
-                .iter()
-                .all(|h| ix.by_hash.get(&h.entry_hash).is_some())
-        });
         if let Some(close) = self.pins.as_ref().and_then(|p| p.generation_close)
-            && pins_back
+            && self.pins_back()
             && ix.by_hash.get(&close).is_some_and(|i| {
                 !matches!(pass.out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
             })
