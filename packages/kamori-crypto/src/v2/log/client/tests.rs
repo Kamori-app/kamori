@@ -1361,3 +1361,66 @@ fn a_cloud_server_serving_another_genesis_is_an_integrity_error() {
         assert_eq!(v.second_geneses().len(), 1);
     }
 }
+
+/// A served second genesis does not take the proof of an
+/// applied fork closure: the stopped space keeps the closure.
+#[test]
+fn a_served_second_genesis_does_not_roll_back_an_applied_fork_closure() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let Section::Manifest(mut section) = g.entry.section.clone() else {
+        unreachable!()
+    };
+    section.members.truncate(1);
+    section.members[0] = member([0xD4; 32], Role::Owner, &w.p);
+    let mut side = w.log.clone();
+    let other = side.append(
+        &w.p,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    );
+    let a = w
+        .log
+        .sign(&w.m, 1, opd(other.entry_ref.entry_hash, 0xC01, vec![]));
+    let b = w.log.sign(&w.m, 1, opd(mh, 0xC02, vec![]));
+    let chain = mchain(&w);
+    let start = entry::chain_genesis(&SPACE, 1, &chain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members[1].devices[0].chain_segment = 2;
+        n.closed_chains = vec![fork_closed(chain, 0, start, &a, &b)];
+    });
+    let close = w.log.append(&w.o, 1, d);
+    let after = w
+        .log
+        .append(&w.o, 1, opd(close.entry_ref.entry_hash, 0xC03, vec![]));
+    let mut v = view(&w);
+    for s in [&g, &a, &b, &close, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
+    v.take_changes();
+    give(&mut v, &w, &other);
+    eprintln!(
+        "health={:?} close={:?} after={:?} rolled_back={}",
+        v.health(),
+        v.outcome(&close.entry_ref),
+        v.outcome(&after.entry_ref),
+        v.take_changes().rolled_back.len()
+    );
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    // A stopped space keeps what it applied.
+    assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
+    assert!(v.take_changes().rolled_back.is_empty());
+}

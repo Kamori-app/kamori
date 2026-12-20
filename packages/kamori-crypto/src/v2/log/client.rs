@@ -99,9 +99,10 @@ struct Run<'a> {
     items: &'a [Item],
     by_hash: &'a Keys,
     places: &'a Keys,
-    /// Verified entries whose manifests are not all here: no place, but a
-    /// proof of a fork as evidence is.
-    unplaced: &'a Keys,
+    /// Verified entries with no place: their manifests are not all here, or
+    /// they stand on another genesis. They take no place, but a signed
+    /// equivocation still proves a fork whatever manifest it names.
+    proof_only: &'a Keys,
     manifests: &'a [usize],
     manifest_index: &'a Keys,
     /// Manifests whose closures hold from the start of the run.
@@ -984,7 +985,7 @@ impl SpaceView {
             out: vec![EntryOutcome::Waiting; self.items.len()],
             by_hash: Keys::default(),
             places: Keys::default(),
-            unplaced: Keys::default(),
+            proof_only: Keys::default(),
             bad: Keys::default(),
             chains: Vec::new(),
             chain_index: Keys::default(),
@@ -1019,7 +1020,9 @@ impl SpaceView {
                 }
                 // Another genesis, or what stands on one: in the cloud the
                 // server served another start, an integrity error; in the
-                // own store it is discarded and proves nothing.
+                // own store it is discarded. It takes no place, but a signed
+                // equivocation of a segment key proves a fork whatever
+                // manifest its entries name (2a), so it stays a proof.
                 Status::Verified if lineages[i] == Lineage::Foreign => {
                     match self.profile {
                         Profile::Cloud if self.is_seq_one(&item.entry) => {
@@ -1029,11 +1032,13 @@ impl SpaceView {
                         Profile::Cloud => {}
                         Profile::OwnStore => ix.out[i] = EntryOutcome::Discarded,
                     }
+                    ix.proof_only.insert(r.entry_hash.to_vec(), i);
                     continue;
                 }
-                // Its manifests are not all here: it waits, with no place.
+                // Its manifests are not all here: it waits, with no place,
+                // but it can prove a fork.
                 Status::Verified if lineages[i] == Lineage::Unknown => {
-                    ix.unplaced.insert(r.entry_hash.to_vec(), i);
+                    ix.proof_only.insert(r.entry_hash.to_vec(), i);
                     continue;
                 }
                 Status::Verified => {
@@ -1296,7 +1301,7 @@ impl SpaceView {
                         items: &self.items,
                         by_hash: &ix.by_hash,
                         places: &ix.places,
-                        unplaced: &ix.unplaced,
+                        proof_only: &ix.proof_only,
                         manifests: &manifests,
                         manifest_index: &manifest_index,
                         closing,
@@ -1454,7 +1459,7 @@ impl SpaceView {
                 items: &self.items,
                 by_hash: &ix.by_hash,
                 places: &ix.places,
-                unplaced: &ix.unplaced,
+                proof_only: &ix.proof_only,
                 manifests: &manifests,
                 manifest_index: &manifest_index,
                 closing,
@@ -1765,7 +1770,10 @@ impl SpaceView {
         // state of this one) that a manifest of a lower level, not known
         // then, now cuts: a device may be compromised. Nothing else takes a
         // candidate away, so nothing else is asked: not the choice of the
-        // main branch, not a race of checkpoints, not a generation close.
+        // main branch, not a race of checkpoints, not a generation close,
+        // not another genesis (entries on one take no place, but a signed
+        // equivocation among them still proves a fork whatever manifest it
+        // names).
         if self.profile == Profile::OwnStore && !pass.cut.is_empty() {
             let pinned = |hash: &[u8; 32]| {
                 self.pins
@@ -2188,7 +2196,7 @@ impl SpaceView {
                 items: &self.items,
                 by_hash: &ix.by_hash,
                 places: &ix.places,
-                unplaced: &ix.unplaced,
+                proof_only: &ix.proof_only,
                 manifests: &levels.candidates,
                 manifest_index: &index,
                 closing: &[],
@@ -2849,7 +2857,7 @@ impl EntryLookup for Proofs<'_> {
             })
             .or_else(|| {
                 self.run
-                    .unplaced
+                    .proof_only
                     .get(hash)
                     .map(|i| &self.run.items[i].entry)
             })
@@ -2862,8 +2870,10 @@ struct Index {
     out: Vec<EntryOutcome>,
     by_hash: Keys,
     places: Keys,
-    /// Verified entries whose manifests are not all here yet.
-    unplaced: Keys,
+    /// Verified entries with no place (manifests not all here yet, or
+    /// another genesis): no place, but a signed equivocation among them
+    /// still proves a fork whatever manifest it names.
+    proof_only: Keys,
     /// Places held by an entry of its author refused on its own.
     bad: Keys,
     chains: Vec<ChainId>,

@@ -2597,3 +2597,116 @@ fn own_store_pins_hold_every_candidate() {
     want.sort();
     assert_eq!(v.pins().unwrap().manifests, want);
 }
+
+/// A candidate whose fork proof names entries of unknown
+/// lineage stays a candidate once a second genesis makes them foreign.
+#[test]
+fn a_second_genesis_does_not_take_a_fork_closure_its_proof() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let (cid, bid) = (w.c.device_id(), w.b.device_id());
+    let (c1, c2, bc) = (ch(&w.c, 1), ch(&w.c, 2), ch(&w.b, 1));
+    // The planted genesis of `c`, kept back.
+    let mut side = w.log.clone();
+    let g2 = side.append(&w.c, 9, genesis_by(&w.c, ACC));
+    // Two entries of `c` at its position 1, both naming the kept-back genesis.
+    let x = w
+        .log
+        .sign(&w.c, 1, opd(g2.entry_ref.entry_hash, 0x7101, vec![]));
+    let y = w
+        .log
+        .sign(&w.c, 1, opd(g2.entry_ref.entry_hash, 0x7102, vec![]));
+    // `c`, still an owner, closes its own fork and reopens in segment 2.
+    let start = entry::chain_genesis(&SPACE, 1, &c1);
+    let m2 = w.log.append(
+        &w.c,
+        1,
+        nm(&g, |m| {
+            for d in &mut m.members[0].devices {
+                if d.device_id == cid {
+                    d.chain_segment = 2;
+                }
+            }
+            m.closed_chains = vec![fork_closed(c1, 0, start, &x, &y)];
+        }),
+    );
+    // The honest `a` revokes `b` and `c`.
+    let m3 = w.log.append(
+        &w.a,
+        1,
+        nm(&m2, |m| {
+            m.members[0]
+                .devices
+                .retain(|d| d.device_id != cid && d.device_id != bid);
+            for chain in [bc, c2] {
+                m.closed_chains.push(Closed {
+                    chain,
+                    position: 0,
+                    entry_hash: entry::chain_genesis(&SPACE, 1, &chain),
+                    fork: None,
+                });
+            }
+            m.closed_chains
+                .sort_by_key(|c| (c.chain.device_id, c.chain.chain_segment));
+        }),
+    );
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(m3.entry_ref.entry_hash, 0x7103, vec![]));
+    // The revoked `b` writes under the genesis manifest.
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7104, vec![]));
+    let honest = [&g, &x, &y, &m2, &m3, &a1, &b1];
+    let mut v = ov(Some(w.a.device_id()), None);
+    for e in honest {
+        gv(&mut v, &w, e);
+    }
+    v.reached_server_head();
+    let show = |tag: &str, v: &SpaceView| {
+        eprintln!(
+            "{tag}: health={:?} m2={:?} m3={:?} a1={:?} b1={:?} x={:?} pins_m={}",
+            v.health(),
+            v.outcome(&m2.entry_ref),
+            v.outcome(&m3.entry_ref),
+            v.outcome(&a1.entry_ref),
+            v.outcome(&b1.entry_ref),
+            v.outcome(&x.entry_ref),
+            v.pins().unwrap().manifests.len()
+        );
+    };
+    show("before", &v);
+    assert!(applied(&v, &m2) && applied(&v, &m3) && applied(&v, &a1));
+    assert_eq!(
+        v.outcome(&b1.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    let pins = v.pins().unwrap();
+    // One file more: the planted genesis.
+    gv(&mut v, &w, &g2);
+    v.reached_server_head();
+    let mut again = ov(Some(w.a.device_id()), Some(pins.clone()));
+    for e in [&g2].into_iter().chain(honest) {
+        gv(&mut again, &w, e);
+    }
+    again.reached_server_head();
+    let mut fresh = ov(None, None);
+    for e in [&g2].into_iter().chain(honest) {
+        gv(&mut fresh, &w, e);
+    }
+    fresh.reached_server_head();
+    for (tag, v) in [("same", &v), ("again", &again), ("fresh", &fresh)] {
+        show(tag, v);
+    }
+    for (tag, v) in [("same", &v), ("again", &again), ("fresh", &fresh)] {
+        assert!(
+            applied(v, &m2) && applied(v, &m3) && applied(v, &a1),
+            "{tag}"
+        );
+        assert_eq!(
+            v.outcome(&b1.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut)),
+            "{tag}"
+        );
+    }
+    assert_eq!(v.pins().unwrap().manifests, pins.manifests);
+}
