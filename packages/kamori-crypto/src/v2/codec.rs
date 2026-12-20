@@ -370,6 +370,13 @@ impl<'a> Reader<'a> {
         Tlv::parse(entries, known, EXT_MAX_LEN)
     }
 
+    /// The `ext` of a log entry: an unknown critical tag is kept, not refused
+    /// (2b M-4).
+    pub fn ext_keeping_critical(&mut self) -> Result<Tlv, ErrorCode> {
+        let entries = self.bytes32(EXT_MAX_LEN)?;
+        Tlv::parse_keeping_critical(entries, EXT_MAX_LEN)
+    }
+
     /// Bytes left after the last field are `encoding_trailing_bytes`.
     pub fn finish(self) -> Result<(), ErrorCode> {
         if self.remaining() == 0 {

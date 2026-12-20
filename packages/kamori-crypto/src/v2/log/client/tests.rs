@@ -163,6 +163,15 @@ fn a_reader_entry_is_rejected_and_so_is_its_chain() {
     let refused = Some(EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted));
     assert_eq!(v.outcome(&first.entry_ref), refused);
     assert_eq!(v.outcome(&second.entry_ref), refused);
+    // An author's refusal is final: another signature does not reopen it.
+    v.ingest(
+        &first.body,
+        &[7; crate::v2::sig::SIGNATURE_ED25519_LEN],
+        &w.certs,
+    )
+    .unwrap();
+    assert_eq!(v.outcome(&first.entry_ref), refused);
+    assert_eq!(v.outcome(&second.entry_ref), refused);
 }
 
 #[test]
@@ -518,48 +527,74 @@ fn signatures_kept_for_an_entry_are_bounded() {
     assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
 }
 
-/// `m`'s next entry with a non-empty `ext`, signed by `m`, after `prev`.
-fn with_ext(w: &World, prev: &EntryRef, mh: [u8; 32], op: u128) -> Signed {
-    let mut d = Draft::ordinary(mh, STREAM, vec![]);
-    d.op_id = Some(Uuid::from_u128(op));
-    let mut b = w.log.clone();
-    b.advance(prev);
-    let mut s = b.sign(&w.m, 1, d);
-    s.entry.ext.set(1, vec![1]);
-    s.body = s.entry.encode().unwrap();
-    s.signature = crate::v2::log::testkit::sign_body(&w.m.key, &s.body);
-    s.entry_ref = s.entry.entry_ref(entry::entry_hash(&s.body));
-    s
+/// `draft` with `tag` in its `ext`, appended to `signer`'s chain.
+fn tagged(log: &mut LogBuilder, signer: &Signer, mut draft: Draft, tag: u16) -> Signed {
+    draft.ext.set(tag, vec![1]);
+    log.append(signer, 1, draft)
 }
 
 #[test]
-fn two_entries_with_ext_in_a_row_refuse_the_rest_of_the_chain() {
-    let w = world();
+fn a_noncritical_ext_tag_changes_nothing() {
+    let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;
-    let start = w.log.head(&ChainId {
-        device_id: w.m.device_id(),
-        chain_segment: 1,
-    });
-    let first = with_ext(&w, &start, mh, 0x901);
-    let second = with_ext(&w, &first.entry_ref, mh, 0x902);
-    let mut b = w.log.clone();
-    b.advance(&second.entry_ref);
-    let third = b.append(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let first = tagged(&mut w.log, &w.m, opd(mh, 0x901, vec![]), 0x0007);
+    let second = w.log.append(&w.m, 1, opd(mh, 0x902, vec![]));
     let mut v = view(&w);
-    for s in [&w.genesis.clone(), &first, &second, &third] {
+    for s in [&w.genesis.clone(), &first, &second] {
         give(&mut v, &w, s);
     }
-    let refused = Some(EntryOutcome::Rejected(ErrorCode::EncodingNonCanonical));
-    assert_eq!(v.outcome(&second.entry_ref), refused);
-    assert_eq!(v.outcome(&third.entry_ref), refused);
-    // An author's refusal is final: another signature does not reopen it.
-    v.ingest(
-        &first.body,
-        &[7; crate::v2::sig::SIGNATURE_HYBRID_LEN],
-        &w.certs,
-    )
-    .unwrap();
-    assert_eq!(v.outcome(&first.entry_ref), refused);
+    assert_eq!(v.outcome(&first.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn an_ordinary_entry_that_needs_a_newer_version_is_kept_and_the_chain_goes_on() {
+    // An unknown critical `ext` tag, then an unknown suite.
+    for suite in [false, true] {
+        let mut w = world();
+        let mh = w.genesis.entry_ref.entry_hash;
+        let mut d = opd(mh, 0x901, vec![]);
+        if suite {
+            let Section::Ordinary(section) = &mut d.section else {
+                unreachable!()
+            };
+            section.aead_suite = 0x02;
+        } else {
+            d.ext.set(0x8007, vec![1]);
+        }
+        let newer = w.log.append(&w.m, 1, d);
+        assert!(newer.entry.needs_newer_version());
+        let next = w.log.append(&w.m, 1, opd(mh, 0x902, vec![]));
+        let mut v = view(&w);
+        for s in [&w.genesis.clone(), &newer, &next] {
+            give(&mut v, &w, s);
+        }
+        assert_eq!(v.outcome(&newer.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(v.outcome(&next.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        let applied = [&newer, &next].map(|s| (s.entry_ref, &s.entry));
+        let order = order_stream(&applied);
+        assert_eq!(order.placed, vec![next.entry_ref]);
+        assert!(order.blocked.is_empty());
+    }
+}
+
+#[test]
+fn a_control_entry_with_an_unknown_critical_tag_stops_the_space() {
+    let mut w = world();
+    let genesis = w.genesis.clone();
+    let mh = genesis.entry_ref.entry_hash;
+    let draft = next_manifest(&w, &genesis, |_| {});
+    let manifest = tagged(&mut w.log, &w.o, draft, 0x8007);
+    let after = w.log.append(&w.m, 1, opd(mh, 0x902, vec![]));
+    let mut v = view(&w);
+    for s in [&genesis, &manifest, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.outcome(&manifest.entry_ref), Some(EntryOutcome::Waiting));
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
 }
 
 #[test]
@@ -1218,6 +1253,7 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
     }
     assert_eq!((bad, midbad), (0, 0));
 }
+mod alarm;
 mod own;
 
 #[test]
@@ -1416,4 +1452,38 @@ fn a_served_second_genesis_does_not_roll_back_an_applied_fork_closure() {
     assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Applied));
     assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
     assert!(v.take_changes().rolled_back.is_empty());
+}
+#[test]
+fn entries_under_a_newer_writers_manifest_wait_for_an_update() {
+    let mut w = world();
+    let genesis = w.genesis.clone();
+    let draft = next_manifest(&w, &genesis, |_| {});
+    let manifest = tagged(&mut w.log, &w.o, draft, 0x8007);
+    let after = w
+        .log
+        .append(&w.m, 1, opd(manifest.entry_ref.entry_hash, 0x902, vec![]));
+    let mut v = view(&w);
+    for s in [&genesis, &manifest, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+}
+
+#[test]
+fn entries_under_a_manifest_on_a_newer_writers_manifest_wait_for_an_update() {
+    let mut w = world();
+    let genesis = w.genesis.clone();
+    let draft = next_manifest(&w, &genesis, |_| {});
+    let newer = tagged(&mut w.log, &w.o, draft, 0x8007);
+    let m3 = w.log.append(&w.o, 1, next_manifest(&w, &newer, |_| {}));
+    let after = w
+        .log
+        .append(&w.m, 1, opd(m3.entry_ref.entry_hash, 0x903, vec![]));
+    let mut v = view(&w);
+    for s in [&genesis, &newer, &m3, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
 }

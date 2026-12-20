@@ -192,7 +192,7 @@ impl Pins {
 
     /// What no pins may hold, beyond what the reader refuses by itself: the
     /// limits first, so that the code does not depend on the order of checks.
-    fn check(&self) -> Result<(), ErrorCode> {
+    pub(crate) fn check(&self) -> Result<(), ErrorCode> {
         if self.manifests.len() > PINS_MANIFEST_MAX
             || self.acknowledged.len() > PINS_ACKNOWLEDGED_MAX
             || self.chain_heads.len() > FRONTIER_MAX

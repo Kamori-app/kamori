@@ -101,6 +101,11 @@ impl ManifestHistory for ServerSpace {
             .map(|i| self.closure_lists[i].iter().collect())
             .unwrap_or_default()
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.manifests
+            .iter()
+            .any(|(_, m)| rights::carries_below(m, closed, seq))
+    }
 }
 
 /// The accepted closures and those a manifest under check adds.
@@ -117,6 +122,10 @@ impl ManifestHistory for WithClosures<'_> {
         let mut all = self.space.closures(chain);
         all.extend(self.added.iter().copied().filter(|c| c.chain == *chain));
         all
+    }
+    // The closures added are of the manifest under check: none below it.
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.space.closed_below(closed, seq)
     }
 }
 
@@ -277,11 +286,9 @@ impl ServerSpace {
         ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
         pair: Pair,
     ) -> Result<EntryRef, ErrorCode> {
-        // 1. Limits, strict parse, empty `ext`, signature.
+        // 1. Limits, strict parse, empty `ext`, a known suite, signature.
         let parsed = LogEntry::parse(body)?;
-        if parsed.ext != Tlv::default() {
-            return Err(ErrorCode::EncodingNonCanonical);
-        }
+        server_format(&parsed)?;
         let certificate = certificates
             .certificate(&parsed.device_certificate_hash)
             .ok_or(ErrorCode::LogReferenceUnknown)?;
@@ -293,11 +300,9 @@ impl ServerSpace {
         let hash = entry::entry_hash(body);
         if let Some(i) = self.by_hash.get(&hash) {
             let (accepted, e) = &self.entries[i];
-            if self
-                .closures(&e.chain)
-                .iter()
-                .any(|closed| e.position > closed.position && !rights::self_closing(e, closed))
-            {
+            if self.closures(&e.chain).iter().any(|closed| {
+                e.position > closed.position && !rights::self_closing(e, closed, self, self)
+            }) {
                 return Err(ErrorCode::LogAfterCut);
             }
             return Ok(*accepted);
@@ -503,10 +508,8 @@ impl ServerSpace {
                 .ok_or(ErrorCode::ForkProofInvalid)?;
             let e = entry::verify_entry(&certificate.sig_public_key, body, signature)
                 .map_err(|_| ErrorCode::ForkProofInvalid)?;
-            // The same check as for the log's own entries: an empty `ext`.
-            if e.ext != Tlv::default() {
-                return Err(ErrorCode::ForkProofInvalid);
-            }
+            // The same check as for the log's own entries.
+            server_format(&e).map_err(|_| ErrorCode::ForkProofInvalid)?;
             proofs.push((e.entry_ref(hash), e));
         }
         for closed in &added {
@@ -804,6 +807,20 @@ impl ServerSpace {
                 self.checkpoint_index.remove(&c.entry_hash);
             }
         }
+    }
+}
+
+/// What the server of version 2 takes of a newer writer's format (2a check
+/// 1, 2b M-4): no `ext` at all and only the suite it knows.
+fn server_format(entry: &LogEntry) -> Result<(), ErrorCode> {
+    if entry.ext != Tlv::default() {
+        return Err(ErrorCode::EncodingNonCanonical);
+    }
+    match &entry.section {
+        Section::Ordinary(s) if s.aead_suite != entry::AEAD_SUITE_XCHACHA20_POLY1305 => {
+            Err(ErrorCode::EncodingUnknownEnum)
+        }
+        _ => Ok(()),
     }
 }
 

@@ -147,6 +147,15 @@ impl rights::ManifestHistory for Known {
             .filter(|c| c.chain == *chain)
             .collect()
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.entries
+            .iter()
+            .filter_map(|s| match &s.entry.section {
+                Section::Manifest(m) => Some(m),
+                _ => None,
+            })
+            .any(|m| rights::carries_below(m, closed, seq))
+    }
 }
 
 impl CertificateLookup for Known {
@@ -493,6 +502,26 @@ fn state_cases() -> Vec<Value> {
         let again = log.append(&owner, 1, draft);
         (first, again)
     };
+    // A newer writer's `0x01` entry over two of this version: by a critical
+    // `ext` tag, or by another `aead_suite` (2b M-4).
+    let mut newer = |stream: Uuid, op_id: u128, tweak: &dyn Fn(&mut Draft)| {
+        let mut draft = Draft::ordinary(mh, stream, vec![]);
+        draft.op_id = Some(id(op_id));
+        let first = log.append(&member, 1, draft);
+        let mut draft = Draft::ordinary(mh, stream, vec![op(&member, id(op_id))]);
+        draft.op_id = Some(id(op_id + 1));
+        let second = log.append(&member, 1, draft);
+        let mut draft = Draft::ordinary(mh, stream, vec![op(&member, id(op_id + 1))]);
+        draft.op_id = Some(id(op_id + 2));
+        tweak(&mut draft);
+        (first, second, log.append(&member, 1, draft))
+    };
+    let tagged = newer(id(0x57), 0x110, &|d| d.ext.set(0x8007, vec![1]));
+    let suite = newer(id(0x58), 0x120, &|d| {
+        if let Section::Ordinary(s) = &mut d.section {
+            s.aead_suite = 0x02;
+        }
+    });
     vec![
         state_case(
             1,
@@ -523,6 +552,16 @@ fn state_cases() -> Vec<Value> {
             6,
             "a cycle and a second entry of one operation are not placed",
             &[&loop_a, &loop_b, &twin.0, &twin.1],
+        ),
+        state_case(
+            7,
+            "a 0x01 entry with the critical ext tag 0x8007 makes its stream a version vector",
+            &[&tagged.0, &tagged.1, &tagged.2, &elsewhere],
+        ),
+        state_case(
+            8,
+            "a 0x01 entry with aead_suite 0x02 makes its stream a version vector",
+            &[&suite.0, &suite.1, &suite.2, &elsewhere],
         ),
     ]
 }
@@ -707,6 +746,7 @@ fn checkpoint_cases() -> Vec<Value> {
                 checkpoint_ref: s.entry.checkpoint_ref,
                 seen_heads: s.entry.seen_heads.clone(),
                 section: s.entry.section.clone(),
+                ext: s.entry.ext.clone(),
             },
         );
         assert_eq!(again.body, s.body);

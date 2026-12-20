@@ -17,6 +17,23 @@ impl Tlv {
     /// Parses `entry*` (without the block's own length prefix). `max_len` limits
     /// the whole of `bytes`; `known` are the tags the caller understands.
     pub fn parse(bytes: &[u8], known: &[u16], max_len: usize) -> Result<Tlv, ErrorCode> {
+        Tlv::parse_with(bytes, Some(known), max_len)
+    }
+
+    /// Parses `entry*` and keeps an unknown critical tag too: the `ext` of a
+    /// log entry, whose reader decides what such a tag means (2b M-4). Order,
+    /// repeats and lengths are checked as by [`Tlv::parse`].
+    pub fn parse_keeping_critical(bytes: &[u8], max_len: usize) -> Result<Tlv, ErrorCode> {
+        Tlv::parse_with(bytes, None, max_len)
+    }
+
+    /// Whether a tag from `0x8000` up is present.
+    pub fn has_critical(&self) -> bool {
+        self.entries.last().is_some_and(|(tag, _)| *tag >= CRITICAL)
+    }
+
+    /// `known: None` keeps every critical tag.
+    fn parse_with(bytes: &[u8], known: Option<&[u16]>, max_len: usize) -> Result<Tlv, ErrorCode> {
         if bytes.len() > max_len {
             return Err(ErrorCode::EncodingLengthExceeded);
         }
@@ -34,7 +51,7 @@ impl Tlv {
             if tag == 0 || entries.last().is_some_and(|(last, _)| *last >= tag) {
                 return Err(malformed);
             }
-            if tag >= CRITICAL && !known.contains(&tag) {
+            if tag >= CRITICAL && known.is_some_and(|known| !known.contains(&tag)) {
                 return Err(ErrorCode::TlvUnknownCritical);
             }
             let (value, tail) = tail.split_at(len);

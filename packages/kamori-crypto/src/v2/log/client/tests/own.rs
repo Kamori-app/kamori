@@ -257,11 +257,11 @@ fn history(variant: u32) -> (Ow, Vec<(String, Signed)>, Signer) {
     (w, all, d)
 }
 
-fn applied(v: &SpaceView, s: &Signed) -> bool {
+pub(super) fn applied(v: &SpaceView, s: &Signed) -> bool {
     v.outcome(&s.entry_ref) == Some(EntryOutcome::Applied)
 }
 
-fn sound(v: &SpaceView) -> bool {
+pub(super) fn sound(v: &SpaceView) -> bool {
     matches!(v.health(), SpaceHealth::Ok | SpaceHealth::Syncing)
 }
 
@@ -811,7 +811,7 @@ fn an_honest_own_store_history_with_races_is_the_same_in_every_order() {
     }
 }
 
-fn cpd(mh: [u8; 32], s: CpS, cref: Option<[u8; 32]>) -> Draft {
+pub(super) fn cpd(mh: [u8; 32], s: CpS, cref: Option<[u8; 32]>) -> Draft {
     let mut d = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(s));
     d.checkpoint_ref = cref;
     d
@@ -1089,12 +1089,15 @@ fn a_lower_manifest_that_cuts_a_remembered_candidate_is_a_compromise() {
             });
         }),
     );
+    // The candidate is remembered by the pins of a whole read (2b).
     let mut v = ov(Some(aid), None);
     for e in [&g, &m2, &m3] {
         gv(&mut v, &w, e);
     }
+    v.reached_server_head();
     let pins = v.pins().unwrap();
     gv(&mut v, &w, &m2t);
+    v.reached_server_head();
     assert_eq!(
         v.health(),
         SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
@@ -1103,13 +1106,14 @@ fn a_lower_manifest_that_cuts_a_remembered_candidate_is_a_compromise() {
     for e in [&m2t, &g, &m2, &m3] {
         gv(&mut again, &w, e);
     }
+    again.reached_server_head();
     assert_eq!(
         again.health(),
         SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
     );
 }
 
-fn gen0(chain: &ChainId) -> EntryRef {
+pub(super) fn gen0(chain: &ChainId) -> EntryRef {
     EntryRef {
         chain: *chain,
         position: 0,
@@ -1119,7 +1123,7 @@ fn gen0(chain: &ChainId) -> EntryRef {
 
 /// A manifest after `prev` that takes the device of `chain` out and closes
 /// its chain at `at`.
-fn revoking(prev: &Signed, chain: ChainId, at: EntryRef) -> Draft {
+pub(super) fn revoking(prev: &Signed, chain: ChainId, at: EntryRef) -> Draft {
     nm(prev, |m| {
         m.members[0]
             .devices
@@ -1135,7 +1139,7 @@ fn revoking(prev: &Signed, chain: ChainId, at: EntryRef) -> Draft {
     })
 }
 
-fn outcomes(v: &SpaceView, all: &[&Signed]) -> Vec<Option<EntryOutcome>> {
+pub(super) fn outcomes(v: &SpaceView, all: &[&Signed]) -> Vec<Option<EntryOutcome>> {
     all.iter().map(|s| v.outcome(&s.entry_ref)).collect()
 }
 
@@ -1260,26 +1264,44 @@ fn a_closure_with_an_unknown_anchor_does_not_undo_a_revocation() {
                 "{tag}, op {with_op}"
             );
         };
-        // The device that applied the revocation, in the same session.
+        // The device that pinned the revocation, in the same session: the
+        // revoked device's reply is an alarm (2b, C-2), and «continue»
+        // undoes nothing.
         let mut v = ov(Some(aid), None);
         for e in &first {
             gv(&mut v, &w, e);
         }
+        v.reached_server_head();
         let pins = v.pins().unwrap();
-        let _ = v.take_changes();
         for e in late {
             gv(&mut v, &w, e);
         }
         v.reached_server_head();
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+        );
+        assert!(applied(&v, &m3) && applied(&v, &a4));
+        v.continue_after_alarm().unwrap();
         holds(&v, "same session");
         assert!(applied(&v, &m3) && applied(&v, &a4));
-        assert!(v.take_changes().rolled_back.is_empty());
+        assert!(
+            v.take_changes()
+                .rolled_back
+                .iter()
+                .all(|r| *r != m3.entry_ref && *r != a4.entry_ref)
+        );
         // The same device after a restart, in another order.
         let mut again = ov(Some(aid), Some(pins));
         for e in late.iter().chain(&first) {
             gv(&mut again, &w, e);
         }
         again.reached_server_head();
+        assert_eq!(
+            again.health(),
+            SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+        );
+        again.continue_after_alarm().unwrap();
         holds(&again, "restart");
         assert!(applied(&again, &m3) && applied(&again, &a4));
         // A device that never saw the revocation applied.
@@ -1306,7 +1328,7 @@ fn a_closure_with_an_unknown_anchor_does_not_undo_a_revocation() {
 
 /// The branch of `a` drops a covered closure over its own checkpoint and
 /// revokes `b`, while `b`'s smaller manifest takes the main branch.
-fn main_switch_under_a_dropped_closure() -> (Ow, [Signed; 6]) {
+pub(super) fn main_switch_under_a_dropped_closure() -> (Ow, [Signed; 6]) {
     let mut w = ow();
     let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
     w.certs.0.push(d.certificate.clone());
@@ -1347,21 +1369,35 @@ fn main_switch_under_a_dropped_closure() -> (Ow, [Signed; 6]) {
 fn an_honest_main_switch_leaves_every_candidate_and_no_alarm() {
     let (w, [g, m2, m3a, cpa, m4a, m3b]) = main_switch_under_a_dropped_closure();
     let all = [&g, &m2, &m3a, &cpa, &m4a, &m3b];
-    // The device that held a's branch as the main one.
+    // The device that held a's branch as the main one: it pinned the
+    // revocation of b, so b's manifest past it is an alarm (2b, C-2), lifted
+    // with «continue».
     let mut v = ov(None, None);
     for s in &all[..5] {
         gv(&mut v, &w, s);
     }
+    v.reached_server_head();
     assert_eq!(v.health(), SpaceHealth::Ok);
     assert!(applied(&v, &m4a) && applied(&v, &cpa));
     let pins = v.pins().unwrap();
     gv(&mut v, &w, &m3b);
+    v.reached_server_head();
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    v.continue_after_alarm().unwrap();
     // The same device after a restart.
     let mut again = ov(None, Some(pins));
     for s in [&m3b, &g, &m2, &m3a, &cpa, &m4a] {
         gv(&mut again, &w, s);
     }
     again.reached_server_head();
+    assert_eq!(
+        again.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    again.continue_after_alarm().unwrap();
     // A device that saw b's manifest first.
     let mut other = ov(None, None);
     for s in [&g, &m2, &m3b, &m3a, &cpa, &m4a] {
@@ -2085,7 +2121,13 @@ fn a_manifest_at_a_forked_place_is_judged_the_same_in_any_order() {
             for e in &order {
                 gv(&mut v, &w, e);
             }
-            assert!(!applied(&v, &m2f));
+            // `m2` closes `b` below the fork at `m2f`'s place, so the fork
+            // is closed and `m2f`, a candidate, is applied; a self-closure
+            // holds the fork, and under it only the pinned genesis counts.
+            assert_eq!(applied(&v, &m2f), !selfclose);
+            // A neighbour does not take its candidacy (2b «Развилка на
+            // месте состава»).
+            assert!(candidate_hashes(&v).contains(&m2f.entry_ref.entry_hash));
             let pins = sound(&v).then(|| v.pins());
             seen.push((v.health(), v.outcome(&a2.entry_ref), pins));
         }
@@ -2360,11 +2402,17 @@ fn a_fork_at_a_cut_candidate_does_not_take_away_the_recount() {
             });
         }),
     );
+    // The candidate is remembered by the pins of a whole read (2b).
     for order in [[&g, &m2, &m3, &m2t, &m3f], [&g, &m2, &m3, &m3f, &m2t]] {
         let mut v = ov(Some(w.c.device_id()), None);
-        for e in order {
+        for e in &order[..3] {
             gv(&mut v, &w, e);
         }
+        v.reached_server_head();
+        for e in &order[3..] {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
         assert_eq!(
             v.health(),
             SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
@@ -2693,4 +2741,525 @@ fn a_second_genesis_does_not_take_a_fork_closure_its_proof() {
         );
     }
     assert_eq!(v.pins().unwrap().manifests, pins.manifests);
+}
+
+// 2b «Развилка на месте состава».
+
+/// The hashes of the view's candidates of every level, over the whole set.
+fn candidate_hashes(v: &SpaceView) -> Vec<[u8; 32]> {
+    v.level_candidates
+        .iter()
+        .map(|&i| v.items[i].entry_ref.entry_hash)
+        .collect()
+}
+
+/// `a` revokes `b` by `m`, and the device pinned it; a second entry of
+/// `a`'s key comes at `m`'s place.
+#[test]
+fn a_fork_at_a_pinned_manifest_does_not_roll_back_its_revocation() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let mut other = w.log.clone();
+    let m = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let x = other.append(&w.a, 1, opd(gh, 0x7e01, vec![]));
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7e02, vec![]));
+    let mut first = ov(None, None);
+    for e in [&g, &m, &b1] {
+        gv(&mut first, &w, e);
+    }
+    first.reached_server_head();
+    let pins = first.pins().unwrap();
+    assert!(pins.chain_heads.contains(&m.entry_ref));
+    // The same session, and a restart in both orders of `m` and `x`.
+    gv(&mut first, &w, &x);
+    first.reached_server_head();
+    let mut views = vec![first];
+    for order in [[&g, &m, &b1, &x], [&x, &b1, &m, &g]] {
+        let mut v = ov(None, Some(pins.clone()));
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        views.push(v);
+    }
+    for (k, v) in views.iter_mut().enumerate() {
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::LogFork),
+            "{k}"
+        );
+        assert!(applied(v, &g) && applied(v, &m), "{k}");
+        assert_eq!(
+            v.outcome(&b1.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut)),
+            "{k}"
+        );
+        assert_eq!(v.take_changes().rolled_back, Vec::new(), "{k}");
+    }
+}
+
+/// `a`'s key signs two manifests at one place: one revokes `b`, the other
+/// `c`.
+#[test]
+fn two_valid_manifests_at_one_place_are_both_candidates() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let (bc, cc) = (ch(&w.b, 1), ch(&w.c, 1));
+    let mut other = w.log.clone();
+    let m2a = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let m2b = other.append(&w.a, 1, revoking(&g, cc, gen0(&cc)));
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7e11, vec![]));
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7e12, vec![]));
+    let smaller = m2a.entry_ref.entry_hash.min(m2b.entry_ref.entry_hash);
+    for order in [
+        [&g, &m2a, &m2b, &b1, &c1],
+        [&c1, &b1, &m2b, &m2a, &g],
+        [&m2b, &g, &c1, &m2a, &b1],
+    ] {
+        let mut v = ov(None, None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+        let candidates = candidate_hashes(&v);
+        assert!(candidates.contains(&m2a.entry_ref.entry_hash));
+        assert!(candidates.contains(&m2b.entry_ref.entry_hash));
+        let main = v.main_branch(&v.level_candidates);
+        assert_eq!(v.items[main[1]].entry_ref.entry_hash, smaller);
+        // Over the whole set the closures of both act.
+        let ix = v.index(&gh);
+        let full = v.settle(&ix, None);
+        for e in [&b1, &c1] {
+            let i = v.by_body.get(&e.entry_ref.entry_hash).unwrap();
+            assert_eq!(full.out[i], EntryOutcome::Rejected(ErrorCode::LogAfterCut));
+        }
+    }
+    // A device that pinned either reads the other one first: its pinned
+    // candidate stays one.
+    for (kept, came) in [(&m2a, &m2b), (&m2b, &m2a)] {
+        let mut v = ov(None, None);
+        for e in [&g, kept] {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        let mut again = ov(None, v.pins());
+        for e in [came, &g, kept, &b1, &c1] {
+            gv(&mut again, &w, e);
+        }
+        again.reached_server_head();
+        assert_eq!(again.alarm(), None);
+    }
+}
+
+#[test]
+fn a_manifest_holds_its_place_against_an_ordinary_entry() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let mut other = w.log.clone();
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let x = other.append(&w.a, 1, opd(gh, 0x7e21, vec![]));
+    for order in [[&g, &m2, &x], [&g, &x, &m2]] {
+        let mut v = ov(None, None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        let r = m2.entry_ref;
+        let ix = v.index(&gh);
+        let holder = ix.places.get(&place_key(&r.chain, r.position)).unwrap();
+        assert_eq!(v.items[holder].entry_ref, r);
+        assert!(candidate_hashes(&v).contains(&r.entry_hash));
+    }
+}
+
+#[test]
+fn a_fork_at_a_manifests_place_is_closed_by_a_fork_closure() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let aid = w.a.device_id();
+    let mut other = w.log.clone();
+    let m = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let x = other.append(&w.a, 1, opd(gh, 0x7e01, vec![]));
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7e02, vec![]));
+    // `c` closes the fork of `a`'s chain right below the forked place.
+    let fc = w.log.append(
+        &w.c,
+        1,
+        nm(&g, |s| {
+            s.members[0].devices.retain(|d| d.device_id != aid);
+            s.closed_chains.push(fork_closed(ac, 1, gh, &m, &x));
+            s.closed_chains
+                .sort_by_key(|c| (c.chain.device_id, c.chain.chain_segment));
+        }),
+    );
+    let mut first = ov(None, None);
+    for e in [&g, &m, &b1] {
+        gv(&mut first, &w, e);
+    }
+    first.reached_server_head();
+    for pins in [first.pins(), None] {
+        for order in [[&g, &m, &b1, &x, &fc], [&fc, &x, &b1, &m, &g]] {
+            let mut v = ov(None, pins.clone());
+            for e in order {
+                gv(&mut v, &w, e);
+            }
+            v.reached_server_head();
+            assert!(sound(&v), "{:?}", v.health());
+            assert_eq!(v.alarm(), None);
+            assert!(applied(&v, &m) && applied(&v, &fc));
+            assert_eq!(
+                v.outcome(&b1.entry_ref),
+                Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_revoked_devices_manifest_at_a_forked_place_below_its_closure_alarms() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7f01, vec![]));
+    let mut other = w.log.clone();
+    let b2 = w.log.append(&w.b, 1, opd(gh, 0x7f02, vec![]));
+    let b3 = w.log.append(&w.b, 1, opd(gh, 0x7f03, vec![]));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, b3.entry_ref));
+    // After its revocation `b` answers at level 2, closing `a`: not above
+    // its closure, but at a second entry of place 2.
+    let b2f = other.append(&w.b, 1, revoking(&g, ac, g.entry_ref));
+    let mut v = ov(Some(w.a.device_id()), None);
+    for e in [&g, &b1, &b2, &b3, &m2] {
+        gv(&mut v, &w, e);
+    }
+    v.reached_server_head();
+    assert_eq!(v.alarm(), None);
+    gv(&mut v, &w, &b2f);
+    v.reached_server_head();
+    assert!(candidate_hashes(&v).contains(&b2f.entry_ref.entry_hash));
+    assert_eq!(
+        v.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+}
+
+#[test]
+fn pins_under_a_fork_do_not_depend_on_the_order_of_the_read() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let ac = ch(&w.a, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    // A level below `m3`, `b` closes `a` under it.
+    let x = w.log.append(&w.b, 1, revoking(&g, ac, g.entry_ref));
+    let mut other = w.log.clone();
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7a01, vec![]));
+    let c1f = other.append(&w.c, 1, opd(gh, 0x7a02, vec![]));
+    let mut seen = Vec::new();
+    for order in [
+        [&g, &m2, &m3, &c1, &c1f, &x],
+        [&x, &c1f, &c1, &g, &m2, &m3],
+        [&g, &m2, &m3, &x, &c1, &c1f],
+    ] {
+        let mut v = ov(None, None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+        let pins = v.pins().unwrap();
+        // The next read of the same files with what this one left.
+        let mut again = ov(None, Some(pins.clone()));
+        for e in [&g, &m2, &m3, &x, &c1, &c1f] {
+            gv(&mut again, &w, e);
+        }
+        again.reached_server_head();
+        assert_eq!(again.alarm(), None, "{}", seen.len());
+        seen.push(pins);
+    }
+    assert!(seen.windows(2).all(|p| p[0] == p[1]));
+}
+
+#[test]
+fn a_newer_writers_genesis_stops_the_space() {
+    let a = Signer::new(1, ACC, Uuid::from_u128(0x10), &["pim"]);
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![member(ACC, Role::Owner, &a)],
+        closed_chains: vec![],
+    };
+    let mut log = LogBuilder::new(SPACE, 1);
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.ext.set(0x8007, vec![1]);
+    let g = log.append(&a, 1, d);
+    let certs = Certs(vec![a.certificate.clone()]);
+    for profile in [Profile::OwnStore, Profile::Cloud] {
+        let pins = Pins::created(profile, &g.entry, g.entry_ref.entry_hash, &ACC).unwrap();
+        let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, Some(pins)).unwrap();
+        v.ingest(&g.body, &g.signature, &certs).unwrap();
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate, "{profile:?}");
+        assert_eq!(v.alarm(), None);
+    }
+}
+
+#[test]
+fn a_revoked_device_does_not_stop_the_space_with_a_newer_writers_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    // After its revocation `b` signs a manifest with a critical tag in a
+    // segment nobody opened, and an entry of its closed chain that names it.
+    let mut d = nm(&g, |_| {});
+    d.ext.set(0x8007, vec![1]);
+    let n = w.log.append(&w.b, 2, d);
+    let e = w
+        .log
+        .append(&w.b, 1, opd(n.entry_ref.entry_hash, 0x7b01, vec![]));
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7b02, vec![]));
+    for order in [[&g, &m2, &n, &e, &a1], [&a1, &e, &n, &m2, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert!(sound(&v), "{:?}", v.health());
+        assert!(applied(&v, &a1));
+    }
+}
+
+#[test]
+fn a_closure_with_a_missing_anchor_is_judged_the_same_in_any_order() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7c01, vec![]));
+    let b2 = w.log.append(&w.b, 1, opd(gh, 0x7c02, vec![]));
+    let b3 = w.log.append(&w.b, 1, opd(gh, 0x7c03, vec![]));
+    let _b4 = w.log.append(&w.b, 1, opd(gh, 0x7c04, vec![]));
+    let b5 = w.log.append(&w.b, 1, opd(gh, 0x7c05, vec![]));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, b5.entry_ref));
+    let mut seen = Vec::new();
+    for order in [
+        [&g, &b1, &b2, &b3, &m2],
+        [&g, &m2, &b1, &b2, &b3],
+        [&m2, &b3, &b2, &b1, &g],
+    ] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        let now = (
+            v.health(),
+            v.outcome(&m2.entry_ref),
+            v.outcome(&b1.entry_ref),
+            v.outcome(&b3.entry_ref),
+            v.pins().map(|p| p.chain_heads.len()),
+        );
+        seen.push((now, v.pins()));
+    }
+    assert!(seen.windows(2).all(|p| p[0] == p[1]));
+}
+
+#[test]
+fn a_pinned_candidate_no_head_covers_is_kept_and_returned() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let mut other = w.log.clone();
+    // The revoked `b` answers twice at one place, at the level of `m2`.
+    let p = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let q = other.append(&w.b, 1, revoking(&g, ac, g.entry_ref));
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7d01, vec![]));
+    let mut other_c = w.log.clone();
+    let c2 = w.log.append(&w.c, 1, opd(gh, 0x7d02, vec![]));
+    let c2f = other_c.append(&w.c, 1, opd(gh, 0x7d03, vec![]));
+    let mut first = ov(None, None);
+    for x in [&g, &m2, &p, &q, &c1] {
+        gv(&mut first, &w, x);
+    }
+    first.reached_server_head();
+    assert!(sound(&first));
+    assert!(applied(&first, &p) && applied(&first, &q));
+    let pins = first.pins().unwrap();
+    let head = pins.chain_heads.iter().find(|h| h.chain == bc).unwrap();
+    let (kept, lost) = if head.entry_hash == p.entry_ref.entry_hash {
+        (&p, &q)
+    } else {
+        (&q, &p)
+    };
+    assert!(
+        pins.manifests
+            .iter()
+            .any(|(_, h)| *h == lost.entry_ref.entry_hash)
+    );
+    // (b) a fork elsewhere: the pinned candidate the heads do not cover.
+    let mut v = ov(None, Some(pins.clone()));
+    for x in [&g, &m2, &p, &q, &c1, &c2, &c2f] {
+        gv(&mut v, &w, x);
+    }
+    v.reached_server_head();
+    let fork_ok = applied(&v, kept) && applied(&v, lost);
+    // (a) whoever writes the store takes the file of `lost` away.
+    let mut v = ov(None, Some(pins.clone()));
+    for x in [&g, &m2, kept, &c1] {
+        gv(&mut v, &w, x);
+    }
+    v.reached_server_head();
+    // Its place cannot be known from the set: a reference with a nil
+    // device, segment 0 and position 0, and the real hash.
+    let nameless = EntryRef {
+        chain: ChainId {
+            device_id: Uuid::nil(),
+            chain_segment: 0,
+        },
+        position: 0,
+        entry_hash: lost.entry_ref.entry_hash,
+    };
+    assert!(
+        v.missing_pinned().contains(&nameless),
+        "the device cannot return the pinned candidate: {:?}",
+        v.missing_pinned()
+    );
+    assert!(fork_ok, "a fork elsewhere rolls back a pinned candidate");
+}
+
+fn newer_writers_manifest(g: &Signed, prev: [u8; 32]) -> Draft {
+    let mut d = nm(g, |m| m.prev_manifest_hash = prev);
+    d.manifest_hash = prev;
+    d.ext.set(0x8007, vec![1]);
+    d
+}
+
+#[test]
+fn a_revoked_devices_newer_manifest_at_the_level_of_its_revocation_stops_nothing() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let n = w.log.append(&w.b, 1, newer_writers_manifest(&g, gh));
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7e02, vec![]));
+    for order in [[&g, &m2, &n, &a1], [&a1, &n, &m2, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert!(sound(&v), "{:?}", v.health());
+        assert!(applied(&v, &a1));
+    }
+}
+
+#[test]
+fn a_revoked_device_does_not_stop_the_space_through_a_second_newer_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    // Cut by the closure of `m2`, a newer writer's manifest all the same.
+    let n = w.log.append(&w.b, 1, newer_writers_manifest(&g, gh));
+    // On top of it, in segments nobody opened.
+    let n2 = w
+        .log
+        .append(&w.b, 2, newer_writers_manifest(&g, n.entry_ref.entry_hash));
+    let e = w
+        .log
+        .append(&w.b, 3, opd(n2.entry_ref.entry_hash, 0x7e01, vec![]));
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7e02, vec![]));
+    for order in [[&g, &m2, &n, &n2, &e, &a1], [&a1, &e, &n2, &n, &m2, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert!(sound(&v), "{:?}", v.health());
+        assert!(applied(&v, &a1));
+    }
+}
+
+#[test]
+fn a_stopped_own_store_applies_the_same_in_any_order() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(gh, 0x7f01, vec![]));
+    let n = w.log.append(&w.a, 1, newer_writers_manifest(&g, gh));
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f02, vec![]));
+    let mut seen = Vec::new();
+    for order in [[&g, &a1, &n, &c1], [&g, &c1, &a1, &n], [&n, &c1, &a1, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        seen.push((
+            v.health(),
+            v.outcome(&a1.entry_ref),
+            v.outcome(&c1.entry_ref),
+            v.outcome(&n.entry_ref),
+            v.pins(),
+        ));
+    }
+    assert!(seen.windows(2).all(|p| p[0] == p[1]), "{seen:?}");
+}
+
+#[test]
+fn pins_do_not_move_while_an_own_store_is_stopped() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(gh, 0x7f03, vec![]));
+    let n = w.log.append(&w.a, 1, newer_writers_manifest(&g, gh));
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f04, vec![]));
+    let mut first = ov(None, None);
+    for x in [&g, &a1] {
+        gv(&mut first, &w, x);
+    }
+    first.reached_server_head();
+    let before = first.pins().unwrap();
+    for order in [[&g, &a1, &n, &c1], [&g, &c1, &a1, &n], [&n, &c1, &a1, &g]] {
+        let mut v = ov(None, Some(before.clone()));
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+        // Held back by the stop: not pinned, so not applied until the
+        // update's next whole read.
+        assert_eq!(v.pins(), Some(before.clone()));
+        assert_eq!(v.outcome(&a1.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(v.outcome(&c1.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(v.outcome(&n.entry_ref), Some(EntryOutcome::Waiting));
+    }
 }
