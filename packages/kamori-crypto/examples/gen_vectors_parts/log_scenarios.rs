@@ -10,8 +10,10 @@ use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, OpRef, Section};
 use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
 };
+use kamori_crypto::v2::log::pins::{Finality, GenesisSource, Pins};
 use kamori_crypto::v2::log::state;
 use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+use kamori_crypto::v2::log::transition::Profile;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -36,6 +38,8 @@ struct World {
     r: Signer,
     log: LogBuilder,
     genesis_section: ManifestSection,
+    /// The first genesis signed: the one the scenario's device trusts.
+    first: Option<Signed>,
 }
 
 fn direct(role: Role) -> Source {
@@ -96,6 +100,7 @@ impl World {
             r,
             log: LogBuilder::new(id(SPACE), 1),
             genesis_section,
+            first: None,
         }
     }
 
@@ -106,7 +111,9 @@ impl World {
             section.prev_manifest_hash,
             Section::Manifest(section),
         );
-        self.log.append(&self.o, 1, draft)
+        let genesis = self.log.append(&self.o, 1, draft);
+        self.first.get_or_insert_with(|| genesis.clone());
+        genesis
     }
 
     /// A checkpoint section over the given heads, of any state: the checks
@@ -138,7 +145,17 @@ struct Scenario {
     outcomes: Vec<String>,
     /// Entries the rules admit that a stop holds back: pinned all the same.
     held: Vec<EntryRef>,
-    own_device: Option<Uuid>,
+    /// The device reading the space and its account.
+    own: Option<(Uuid, [u8; 32])>,
+    /// The genesis the device signed itself: its pins of own creation,
+    /// unless the input names other pins.
+    trusted: Option<Signed>,
+    /// No pins at all: nothing applies.
+    untrusted: bool,
+    /// The own store's candidates at the end, when not the manifests pinned.
+    candidates: Option<Vec<Signed>>,
+    /// `final.second_genesis`.
+    second_genesis: Vec<Value>,
     /// `changes` at the end, when not empty.
     changes: Option<Value>,
     /// The pins at the end, when not those of the applied entries (an
@@ -167,12 +184,21 @@ impl Scenario {
             entries: Vec::new(),
             outcomes: Vec::new(),
             held: Vec::new(),
-            own_device: None,
+            own: None,
+            trusted: w.first.clone(),
+            untrusted: false,
+            candidates: None,
+            second_genesis: Vec::new(),
             changes: None,
             pins_from: None,
             input: Map::new(),
             states: Map::new(),
         }
+    }
+
+    /// The device of `signer` reads the space.
+    fn own(&mut self, signer: &Signer) {
+        self.own = Some((signer.device_id(), signer.certificate.account_identity_hash));
     }
 
     /// The entry `s` sent with the entries next to it of the same `batch`.
@@ -224,7 +250,7 @@ impl Scenario {
     fn cases(self, health: &str) -> Vec<Value> {
         let mut outcomes = Map::new();
         let mut heads: Vec<EntryRef> = Vec::new();
-        let mut manifest: Option<(u64, [u8; 32])> = None;
+        let mut manifests: Vec<(u64, [u8; 32])> = Vec::new();
         let mut point: Option<(u64, [u8; 32])> = None;
         let mut close: Option<[u8; 32]> = None;
         for (s, outcome) in self.entries.iter().zip(&self.outcomes) {
@@ -247,10 +273,8 @@ impl Scenario {
                 Some(_) => {}
                 None => heads.push(r),
             }
-            if let Section::Manifest(m) = &s.entry.section
-                && manifest.is_none_or(|(seq, _)| seq < m.manifest_seq)
-            {
-                manifest = Some((m.manifest_seq, r.entry_hash));
+            if let Section::Manifest(m) = &s.entry.section {
+                manifests.push((m.manifest_seq, r.entry_hash));
             }
             if let Section::Checkpoint(c) = &s.entry.section
                 && point.is_none_or(|(seq, _)| seq < c.checkpoint_seq)
@@ -279,23 +303,80 @@ impl Scenario {
             "steps": self.steps,
             "order_sensitive": self.order_sensitive,
         });
-        if let Some(device) = self.own_device {
+        if let Some((device, account)) = self.own {
             input["own_device"] = Value::String(device.to_string());
+            input["own_account"] = hex_of(&account);
         }
         for (k, v) in &self.input {
             input[k.as_str()] = v.clone();
         }
-        let generation = input["log_generation"].clone();
+        let profile = match input["profile"].as_str() {
+            Some("own_store") => Profile::OwnStore,
+            _ => Profile::Cloud,
+        };
+        // The pins the device starts with: those the input names, or those
+        // of its own creation of the world's genesis.
+        let start = match input.get("pins").and_then(Value::as_str) {
+            Some(bytes) => Some(Pins::parse(&hex::decode(bytes).unwrap()).expect("pins")),
+            None if self.untrusted => None,
+            None => {
+                let genesis = self.trusted.as_ref().expect("a genesis");
+                let account = self.own.map_or([0xA1; 32], |(_, a)| a);
+                let pins = Pins::created(
+                    profile,
+                    &genesis.entry,
+                    genesis.entry_ref.entry_hash,
+                    &account,
+                )
+                .expect("pins of own creation");
+                input["pins"] = hex_of(&pins.encode().unwrap());
+                Some(pins)
+            }
+        };
         let changes = self.changes.clone().unwrap_or_else(
             || json!({ "rolled_back": [], "blocked": [], "reordered_streams": [] }),
         );
-        let pins = json!({
-            "log_generation": generation,
-            "generation_close": close.map(|h| hex_of(&h)),
-            "chain_heads": heads.iter().map(|r| hex_of(&r.encode())).collect::<Vec<_>>(),
-            "manifest": manifest.map(|(seq, h)| json!({"seq": seq, "hash": hex::encode(h)})),
-            "checkpoint": point.map(|(seq, h)| json!({"seq": seq, "hash": hex::encode(h)})),
-        });
+        let pins = match start {
+            None => Value::Null,
+            Some(start) => {
+                // The cloud: the genesis and the last manifest; the own
+                // store: every candidate, those of the earlier session too.
+                let mut list = start.manifests.clone();
+                match profile {
+                    Profile::Cloud => {
+                        list.extend(manifests.iter().filter(|(seq, _)| *seq > 1));
+                        let last = list.iter().copied().filter(|(seq, _)| *seq > 1).max();
+                        list = vec![(1, start.trusted_genesis)];
+                        list.extend(last);
+                    }
+                    Profile::OwnStore => {
+                        match &self.candidates {
+                            Some(c) => list.extend(c.iter().map(|s| {
+                                let Section::Manifest(m) = &s.entry.section else {
+                                    panic!("a manifest")
+                                };
+                                (m.manifest_seq, s.entry_ref.entry_hash)
+                            })),
+                            None => list.extend(manifests),
+                        }
+                        list.sort();
+                        list.dedup();
+                    }
+                }
+                let finality = match profile {
+                    Profile::Cloud => Finality::Final,
+                    Profile::OwnStore => Finality::Preliminary,
+                };
+                let end = Pins {
+                    manifests: list,
+                    chain_heads: heads,
+                    checkpoint: point.or(start.checkpoint),
+                    generation_close: close.map(|h| (h, finality)).or(start.generation_close),
+                    ..start
+                };
+                hex_of(&end.encode().expect("pins"))
+            }
+        };
         vec![
             case(
                 format!("{}/client", self.name),
@@ -310,6 +391,7 @@ impl Scenario {
                         "changes": changes,
                         "states": self.states,
                         "pins": pins,
+                        "second_genesis": self.second_genesis,
                     },
                 }}),
             ),
@@ -325,6 +407,8 @@ impl Scenario {
 }
 
 const APPLIED: &str = "applied";
+/// The server's answer to a second manifest of seq 1.
+const SERVER_SECOND_GENESIS: &str = "log_reference_unknown";
 const WAITING: &str = "waiting";
 const ACCEPTED: &str = "accepted";
 
@@ -1135,7 +1219,7 @@ fn fork_from_p08_attempts_requeues_records() -> Vec<Value> {
         "the taken and the refused attempt of one P08 repack serve as fork proof: the author's entry cut by the closure goes back to its queue and is sent again with the same op_id",
         &w,
     );
-    s.own_device = Some(w.m.device_id());
+    s.own(&w.m);
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&a, APPLIED, ACCEPTED);
     s.evidence(&b);
@@ -1182,7 +1266,7 @@ fn restore_from_backup() -> Vec<Value> {
         "a device restored from a backup writes a position it had written before: the fork is closed right before it, and the device's cut entry goes back to its queue",
         &w,
     );
-    s.own_device = Some(w.m.device_id());
+    s.own(&w.m);
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&m1, APPLIED, ACCEPTED);
     s.entry(&a, APPLIED, ACCEPTED);
@@ -1845,6 +1929,12 @@ fn next_generation_genesis() -> Vec<Value> {
     );
     s.input.insert("log_generation".into(), json!(2));
     s.input.insert("anchor".into(), hex_of(&anchor));
+    // The pinned close of generation 1 names its successor's genesis.
+    let mut pins = pins_of(GenesisSource::GenerationSuccession, &genesis, &[]);
+    pins.log_generation = 2;
+    pins.anchor = anchor;
+    s.input
+        .insert("pins".into(), hex_of(&pins.encode().expect("pins")));
     s.input
         .insert("previous_generation_last".into(), hex_of(&genesis1.body));
     s.entry(&genesis, APPLIED, ACCEPTED);
@@ -1853,16 +1943,34 @@ fn next_generation_genesis() -> Vec<Value> {
     s.cases("ok")
 }
 
-fn pins_value(generation: u32, heads: &[EntryRef], manifest: &Signed) -> Value {
+/// The pins of generation 1 that trust `genesis`, from `source`, with
+/// `heads` read: the bytes of the input.
+fn pins_of(source: GenesisSource, genesis: &Signed, heads: &[EntryRef]) -> Pins {
     let mut heads = heads.to_vec();
     heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
-    json!({
-        "log_generation": generation,
-        "generation_close": null,
-        "chain_heads": heads.iter().map(|r| hex_of(&r.encode())).collect::<Vec<_>>(),
-        "manifest": { "seq": 1, "hash": hex::encode(manifest.entry_ref.entry_hash) },
-        "checkpoint": null,
-    })
+    Pins {
+        space_id: id(SPACE),
+        log_generation: 1,
+        anchor: [0; 32],
+        genesis_source: source,
+        trusted_genesis: genesis.entry_ref.entry_hash,
+        manifests: vec![(1, genesis.entry_ref.entry_hash)],
+        acknowledged: vec![],
+        chain_heads: heads,
+        checkpoint: None,
+        generation_close: None,
+        ext: Default::default(),
+    }
+}
+
+/// The pins an earlier session of the device that signed `genesis` kept,
+/// with `heads` read.
+fn pins_value(heads: &[EntryRef], genesis: &Signed) -> Value {
+    hex_of(
+        &pins_of(GenesisSource::OwnCreation, genesis, heads)
+            .encode()
+            .expect("pins"),
+    )
 }
 
 fn pin_rollback_below_pin() -> Vec<Value> {
@@ -1883,7 +1991,7 @@ fn pin_rollback_below_pin() -> Vec<Value> {
     s.order_sensitive = true;
     s.input.insert(
         "pins".into(),
-        pins_value(1, &[genesis.entry_ref, m2.entry_ref], &genesis),
+        pins_value(&[genesis.entry_ref, m2.entry_ref], &genesis),
     );
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&m1, APPLIED, ACCEPTED);
@@ -1906,7 +2014,7 @@ fn pin_different_content() -> Vec<Value> {
     s.order_sensitive = true;
     s.input.insert(
         "pins".into(),
-        pins_value(1, &[genesis.entry_ref, pinned.entry_ref], &genesis),
+        pins_value(&[genesis.entry_ref, pinned.entry_ref], &genesis),
     );
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&shown, WAITING, ACCEPTED);
@@ -1934,6 +2042,28 @@ fn unknown_certificate_waits_then_withheld() -> Vec<Value> {
     s.cases("withheld")
 }
 
+fn cloud_second_genesis_is_integrity_error() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let other = second_genesis(&mut w.log, &w.p, 1, [0xD4; 32]);
+    let mut s = Scenario::new(
+        "cloud_second_genesis_is_integrity_error",
+        "the server serves a manifest of seq 1 other than the one the pins trust: an integrity error; the server refuses a second start of the generation",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry(&other, "rejected:manifest_fork", SERVER_SECOND_GENESIS);
+    s.pins_from = Some(vec![genesis, m1]);
+    s.second_genesis = second(&other, false);
+    s.cases("integrity_error:manifest_fork")
+}
+
 fn point_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(checkpoint_state_full());
@@ -1951,6 +2081,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
     cases.extend(unknown_certificate_waits_then_withheld());
+    cases.extend(cloud_second_genesis_is_integrity_error());
     cases
 }
 
@@ -2390,6 +2521,16 @@ fn own_store_single_owner_account() -> Vec<Value> {
         &w,
         &[&b, &c],
     );
+    // Such a genesis gives no pins of own creation: the device got them
+    // from another one, and still finds the manifest invalid.
+    s.input.insert(
+        "pins".into(),
+        hex_of(
+            &pins_of(GenesisSource::TrustTransfer, &genesis, &[])
+                .encode()
+                .expect("pins"),
+        ),
+    );
     s.entry(&genesis, DISCARDED, NOT_SENT);
     s.entry(&op, WAITING, NOT_SENT);
     s.pins_from = Some(vec![]);
@@ -2417,7 +2558,7 @@ fn own_store_generation_close() -> Vec<Value> {
         &w,
         &[&b, &c],
     );
-    s.own_device = Some(c.device_id());
+    s.own(&c);
     s.entry(&genesis, APPLIED, NOT_SENT);
     s.entry(&c1, APPLIED, NOT_SENT);
     s.entry(&point, APPLIED, NOT_SENT);
@@ -2425,6 +2566,126 @@ fn own_store_generation_close() -> Vec<Value> {
     s.entry(&own_late, REQUEUED, NOT_SENT);
     s.entry(&other_late, AFTER_CUT, NOT_SENT);
     s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+/// A manifest of seq 1 of generation 1 whose one member is `account` with
+/// `signer`'s segment `segment`, signed by `signer` in `log`.
+fn second_genesis(
+    log: &mut LogBuilder,
+    signer: &Signer,
+    segment: u64,
+    account: [u8; 32],
+) -> Signed {
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&id(SPACE), 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![member(account, Role::Owner, vec![slot(signer, segment)])],
+        closed_chains: vec![],
+    };
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.op_id = Some(id(0x9F0));
+    log.append(signer, segment, d)
+}
+
+/// `final.second_genesis` for one genesis.
+fn second(genesis: &Signed, own: bool) -> Vec<Value> {
+    vec![json!({ "hash": hex::encode(genesis.entry_ref.entry_hash), "own": own })]
+}
+
+fn own_store_no_pins_applies_nothing() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9B1));
+    let b1 = w.log.append(&b, 1, op_draft(g, 0x9B2));
+    let mut s = own_scenario(
+        "own_store_no_pins_applies_nothing",
+        "a device with no pins has no trusted genesis: it applies nothing, not even the genesis, after a complete read",
+        &w,
+        &[&b, &c],
+    );
+    s.untrusted = true;
+    s.entry(&genesis, WAITING, NOT_SENT);
+    s.entry(&c1, WAITING, NOT_SENT);
+    s.entry(&b1, WAITING, NOT_SENT);
+    s.reached_server_head();
+    s.cases("genesis_untrusted")
+}
+
+fn own_store_second_genesis_own_account_warns() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9C1));
+    let g2 = second_genesis(&mut w.log, &b, 2, [0xA1; 32]);
+    let x1 = w
+        .log
+        .append(&b, 2, op_draft(g2.entry_ref.entry_hash, 0x9C2));
+    let mut s = own_scenario(
+        "own_store_second_genesis_own_account_warns",
+        "a second manifest of seq 1 of the own account alone: discarded with what stands on it, the device warns and goes on by the trusted genesis",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&c);
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&g2, DISCARDED, NOT_SENT);
+    s.entry(&x1, DISCARDED, NOT_SENT);
+    s.reached_server_head();
+    s.second_genesis = second(&g2, true);
+    s.cases("ok")
+}
+
+fn own_store_second_genesis_foreign_account_silent() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let x = Signer::new(0x47, [0xEE; 32], id(0x14), &["pim"]);
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9D1));
+    let g2 = second_genesis(&mut w.log, &x, 1, [0xEE; 32]);
+    let mut s = own_scenario(
+        "own_store_second_genesis_foreign_account_silent",
+        "a second manifest of seq 1 of another account: discarded, and the device shows nothing (only its diagnostics note it)",
+        &w,
+        &[&b, &c, &x],
+    );
+    s.own(&c);
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&g2, DISCARDED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.second_genesis = second(&g2, false);
+    s.cases("ok")
+}
+
+fn own_store_second_genesis_same_place_is_no_fork() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let a2 = w.log.append(&w.o, 1, op_draft(g, 0x9E1));
+    // The same device at position 1 of the same segment, a second start.
+    let mut fresh = LogBuilder::new(id(SPACE), 1);
+    let g2 = second_genesis(&mut fresh, &w.o, 1, [0xA1; 32]);
+    let mut s = own_scenario(
+        "own_store_second_genesis_same_place_is_no_fork",
+        "a second manifest of seq 1 at position 1 of the device that signed the trusted one takes no place: discarded, no fork of the chain",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&c);
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&g2, DISCARDED, NOT_SENT);
+    s.entry(&a2, APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.second_genesis = second(&g2, true);
     s.cases("ok")
 }
 
@@ -2441,6 +2702,10 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_checkpoint_above_branch_closure());
     cases.extend(own_store_single_owner_account());
     cases.extend(own_store_generation_close());
+    cases.extend(own_store_no_pins_applies_nothing());
+    cases.extend(own_store_second_genesis_own_account_warns());
+    cases.extend(own_store_second_genesis_foreign_account_silent());
+    cases.extend(own_store_second_genesis_same_place_is_no_fork());
     cases
 }
 

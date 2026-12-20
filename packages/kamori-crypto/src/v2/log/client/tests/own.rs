@@ -53,8 +53,21 @@ pub(super) fn ow() -> Ow {
         g,
     }
 }
+/// The pins of the device that signed the world's genesis: the own store's
+/// genesis, of the one account, and nothing else.
+pub(super) fn created() -> Pins {
+    let g = ow().g;
+    Pins::created(Profile::OwnStore, &g.entry, g.entry_ref.entry_hash, &ACC).unwrap()
+}
+/// A view of the own store, of the device `own` of the world's account;
+/// without `pins`, those of the world's genesis.
 pub(super) fn ov(own: Option<Uuid>, pins: Option<Pins>) -> SpaceView {
-    SpaceView::new(Profile::OwnStore, SPACE, 1, [0; 32], None, own, pins)
+    let own = own.map(|device_id| OwnIdentity {
+        device_id,
+        account_identity_hash: ACC,
+    });
+    let pins = pins.unwrap_or_else(created);
+    SpaceView::new(Profile::OwnStore, SPACE, 1, [0; 32], None, own, Some(pins)).unwrap()
 }
 pub(super) fn gv(v: &mut SpaceView, w: &Ow, s: &Signed) {
     v.ingest(&s.body, &s.signature, &w.certs).unwrap();
@@ -263,7 +276,7 @@ fn an_honest_manifest_race_holds_across_a_restart() {
         gv(&mut v, &w, s);
     }
     assert_eq!(v.health(), SpaceHealth::Ok);
-    let mut again = ov(None, Some(v.pins()));
+    let mut again = ov(None, v.pins());
     for s in [&g, &m2a, &m2b] {
         gv(&mut again, &w, s);
     }
@@ -274,7 +287,7 @@ fn an_honest_manifest_race_holds_across_a_restart() {
         let mut v = ov(None, None);
         gv(&mut v, &w, &g);
         gv(&mut v, &w, first);
-        let mut again = ov(None, Some(v.pins()));
+        let mut again = ov(None, v.pins());
         for s in [&g, &m2a, &m2b] {
             gv(&mut again, &w, s);
         }
@@ -309,7 +322,7 @@ fn an_honest_checkpoint_race_holds_across_a_restart() {
     gv(&mut v, &w, &g);
     gv(&mut v, &w, large);
     assert!(applied(&v, large));
-    let mut again = ov(None, Some(v.pins()));
+    let mut again = ov(None, v.pins());
     for s in [&g, large, small] {
         gv(&mut again, &w, s);
     }
@@ -567,17 +580,17 @@ fn a_checkpoint_sealed_by_a_generation_close_holds_its_level() {
     for s in [&g, &cpa, &close, &op] {
         gv(&mut v, &w, s);
     }
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     assert!(pins.generation_close.is_some());
     gv(&mut v, &w, &cpb);
     assert!(applied(&v, &cpa) && applied(&v, &close));
-    assert_eq!(v.pins(), pins);
+    assert_eq!(v.pins(), Some(pins.clone()));
     let mut again = ov(Some(w.c.device_id()), Some(pins.clone()));
     for s in [&g, &cpa, &close, &op, &cpb] {
         gv(&mut again, &w, s);
     }
     assert_eq!(again.health(), SpaceHealth::Ok);
-    assert_eq!(again.pins(), pins);
+    assert_eq!(again.pins(), Some(pins.clone()));
 }
 
 #[test]
@@ -870,7 +883,7 @@ fn a_generation_close_holds_the_checkpoints_under_it() {
         for e in &first {
             gv(&mut v, &w, e);
         }
-        let pins = v.pins();
+        let pins = v.pins().unwrap();
         gv(&mut v, &w, &cpb1);
         let mut again = ov(Some(w.c.device_id()), Some(pins.clone()));
         for e in first.iter().copied().chain([&cpb1]) {
@@ -880,7 +893,7 @@ fn a_generation_close_holds_the_checkpoints_under_it() {
             assert!(sound(v), "close {with_close}: {:?}", v.health());
             if with_close {
                 assert!(applied(v, &cpa1) && applied(v, &cpa2) && applied(v, &close));
-                assert_eq!(v.pins(), pins);
+                assert_eq!(v.pins(), Some(pins.clone()));
             } else {
                 assert!(applied(v, &cpb1));
             }
@@ -902,7 +915,7 @@ fn a_pinned_close_that_comes_first_only_waits() {
     for e in [&g, &b1, &cp, &close] {
         gv(&mut v, &w, e);
     }
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     for order in [
         [&g, &b1, &cp, &close],
         [&close, &cp, &g, &b1],
@@ -967,7 +980,7 @@ fn a_checkpoint_past_a_lagging_cut_loses_to_the_cut() {
         for e in [&g, &m2, &r1] {
             gv(&mut v, &w, e);
         }
-        let mut again = ov(None, Some(v.pins()));
+        let mut again = ov(None, v.pins());
         for e in [&g, &m2, &r1, &v1, &cpv] {
             gv(&mut again, &w, e);
         }
@@ -1002,7 +1015,7 @@ fn a_close_that_does_not_apply_seals_nothing() {
         for e in &first {
             gv(&mut v, &w, e);
         }
-        let pins = v.pins();
+        let pins = v.pins().unwrap();
         for e in [&cpb, &close_b] {
             gv(&mut v, &w, e);
         }
@@ -1080,7 +1093,7 @@ fn a_lower_manifest_that_cuts_a_remembered_candidate_is_a_compromise() {
     for e in [&g, &m2, &m3] {
         gv(&mut v, &w, e);
     }
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     gv(&mut v, &w, &m2t);
     assert_eq!(
         v.health(),
@@ -1184,7 +1197,7 @@ fn a_revoked_device_cannot_close_the_generation_past_its_revocation() {
                 assert!(sound(&v), "{tag}: {:?}", v.health());
                 assert!(applied(&v, &m2) && applied(&v, &r1), "{tag}");
                 assert!(!applied(&v, &cpv) && !applied(&v, &close), "{tag}");
-                assert_eq!(v.pins().generation_close, None, "{tag}");
+                assert_eq!(v.pins().unwrap().generation_close, None, "{tag}");
                 ends.push((outcomes(&v, order), v.pins()));
             }
             assert_eq!(ends[0].1, ends[1].1, "{tag}");
@@ -1193,7 +1206,7 @@ fn a_revoked_device_cannot_close_the_generation_past_its_revocation() {
             for e in &honest {
                 gv(&mut v, &w, e);
             }
-            let mut again = ov(None, Some(v.pins()));
+            let mut again = ov(None, v.pins());
             for e in stolen.iter().rev().chain(&honest) {
                 gv(&mut again, &w, e);
             }
@@ -1252,7 +1265,7 @@ fn a_closure_with_an_unknown_anchor_does_not_undo_a_revocation() {
         for e in &first {
             gv(&mut v, &w, e);
         }
-        let pins = v.pins();
+        let pins = v.pins().unwrap();
         let _ = v.take_changes();
         for e in late {
             gv(&mut v, &w, e);
@@ -1341,7 +1354,7 @@ fn an_honest_main_switch_leaves_every_candidate_and_no_alarm() {
     }
     assert_eq!(v.health(), SpaceHealth::Ok);
     assert!(applied(&v, &m4a) && applied(&v, &cpa));
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     gv(&mut v, &w, &m3b);
     // The same device after a restart.
     let mut again = ov(None, Some(pins));
@@ -1363,7 +1376,7 @@ fn an_honest_main_switch_leaves_every_candidate_and_no_alarm() {
         }
         assert_eq!(outcomes(v, &all), outcomes(&other, &all), "{tag}");
     }
-    assert_eq!(v.pins().manifest, other.pins().manifest);
+    assert_eq!(v.pins().unwrap().manifests, other.pins().unwrap().manifests);
 }
 
 #[test]
@@ -1395,7 +1408,7 @@ fn a_manifest_after_an_entry_the_main_branch_refuses_is_still_a_candidate() {
         gv(&mut v, &w, s);
     }
     assert!(applied(&v, &d1) && applied(&v, &m3d));
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     for s in &all[4..] {
         gv(&mut v, &w, s);
     }
@@ -1453,8 +1466,11 @@ fn a_later_generation_close_with_a_larger_hash_changes_nothing() {
         gv(&mut v, &w, e);
     }
     assert!(applied(&v, &close_b) && applied(&v, &cpb));
-    let pins = v.pins();
-    assert_eq!(pins.generation_close, Some(close_b.entry_ref.entry_hash));
+    let pins = v.pins().unwrap();
+    assert_eq!(
+        pins.generation_close,
+        Some((close_b.entry_ref.entry_hash, Finality::Preliminary))
+    );
     let _ = v.take_changes();
     gv(&mut v, &w, &close_a);
     let mut again = ov(None, Some(pins.clone()));
@@ -1472,7 +1488,7 @@ fn a_later_generation_close_with_a_larger_hash_changes_nothing() {
         assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
         assert!(applied(v, &close_b) && applied(v, &cpb), "{tag}");
         assert!(!applied(v, &close_a) && !applied(v, &cpa), "{tag}");
-        assert_eq!(v.pins(), pins, "{tag}");
+        assert_eq!(v.pins(), Some(pins.clone()), "{tag}");
     }
     assert!(v.take_changes().rolled_back.is_empty());
 }
@@ -1501,8 +1517,11 @@ fn a_generation_close_with_a_smaller_hash_wins_and_stops_who_held_the_other() {
     for e in [&g, &cpa, &cpb, &close_b] {
         gv(&mut v, &w, e);
     }
-    let pins = v.pins();
-    assert_eq!(pins.generation_close, Some(close_b.entry_ref.entry_hash));
+    let pins = v.pins().unwrap();
+    assert_eq!(
+        pins.generation_close,
+        Some((close_b.entry_ref.entry_hash, Finality::Preliminary))
+    );
     let mut again = ov(None, Some(pins.clone()));
     for e in [&g, &cpa, &cpb, &close_b] {
         gv(&mut again, &w, e);
@@ -1514,7 +1533,7 @@ fn a_generation_close_with_a_smaller_hash_wins_and_stops_who_held_the_other() {
         again.health(),
         SpaceHealth::IntegrityError(ErrorCode::CheckpointMismatch)
     );
-    assert_eq!(again.pins(), pins);
+    assert_eq!(again.pins(), Some(pins.clone()));
     // What it applied stays applied.
     assert!(applied(&again, &close_b) && applied(&again, &cpb));
     assert!(again.take_changes().rolled_back.is_empty());
@@ -1542,7 +1561,7 @@ fn a_held_close_whose_checkpoint_still_waits_is_no_error() {
     assert!(applied(&v, &close) && applied(&v, &cpa));
     // After a restart the entry under the close's checkpoint comes last:
     // until then the smaller sibling is the only checkpoint that is whole.
-    for pins in [Some(v.pins()), None] {
+    for pins in [v.pins(), None] {
         let mut again = ov(None, pins);
         for e in [&g, &cpa, &close, &cpb] {
             gv(&mut again, &w, e);
@@ -1575,7 +1594,7 @@ fn a_pinned_checkpoint_that_loses_a_race_is_no_regression() {
     for e in [&g, &cpa1, &cpa2] {
         gv(&mut v, &w, e);
     }
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     assert_eq!(pins.checkpoint, Some((2, cpa2.entry_ref.entry_hash)));
     gv(&mut v, &w, &cpb1);
     let mut again = ov(None, Some(pins.clone()));
@@ -1708,7 +1727,10 @@ fn closes_that_do_not_follow_their_checkpoint_are_never_tried() {
     for e in &all {
         gv(&mut v, &w, e);
     }
-    assert!(v.sealing_closes(&v.index()).is_empty());
+    assert!(
+        v.sealing_closes(&v.index(&v.pins.as_ref().unwrap().trusted_genesis))
+            .is_empty()
+    );
     assert_eq!(v.health(), SpaceHealth::Ok);
     for e in &all[3..] {
         assert_eq!(
@@ -1808,7 +1830,7 @@ fn revocation_race_in_every_order(variants: std::ops::Range<u32>) {
                     gv(&mut v, &w, &all[k].1);
                     assert!(sound(&v), "variant {variant}: {:?}", v.health());
                     if restart == Some(n) {
-                        pins = Some(v.pins());
+                        pins = v.pins();
                     }
                 }
                 let held_close = pins.as_ref().is_some_and(|p| p.generation_close.is_some());
@@ -1842,7 +1864,7 @@ fn revocation_race_in_every_order(variants: std::ops::Range<u32>) {
                 !with_close && variant & 4 == 0,
                 "variant {variant}"
             );
-            assert_eq!(want.2.generation_close, None);
+            assert_eq!(want.2.as_ref().unwrap().generation_close, None);
             let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(variant);
             for round in 0..10 {
                 let mut order = base.clone();
@@ -1986,7 +2008,7 @@ fn a_second_genesis_does_not_replace_the_trusted_one() {
         for e in honest {
             gv(&mut v, &w, e);
         }
-        let pins = v.pins();
+        let pins = v.pins().unwrap();
         gv(&mut v, &w, &g2);
         gv(&mut v, &w, &x1);
         let mut again = ov(Some(w.a.device_id()), Some(pins.clone()));
@@ -2011,7 +2033,7 @@ fn a_second_genesis_does_not_replace_the_trusted_one() {
                 v.outcome(&x1.entry_ref)
             );
             assert!(!applied(v, &g2) && !applied(v, &x1), "tid {tid:#x}");
-            assert_eq!(v.pins().manifest, pins.manifest);
+            assert_eq!(v.pins().unwrap().manifests, pins.manifests);
         }
     }
 }
@@ -2094,7 +2116,7 @@ fn invariant_5_binds_by_a_checkpoint_an_earlier_entry_of_the_signer_named() {
     for e in [&g, &b1, &b2, &cpa, &close] {
         gv(&mut v, &w, e);
     }
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     for e in [&c1, &m2] {
         gv(&mut v, &w, e);
     }
@@ -2143,8 +2165,11 @@ fn a_pinned_close_is_judged_only_once_the_pinned_heads_are_back() {
         gv(&mut v, &w, e);
     }
     assert!(sound(&v), "{:?}", v.health());
-    let pins = v.pins();
-    assert_eq!(pins.generation_close, Some(close_h.entry_ref.entry_hash));
+    let pins = v.pins().unwrap();
+    assert_eq!(
+        pins.generation_close,
+        Some((close_h.entry_ref.entry_hash, Finality::Preliminary))
+    );
     let mut again = ov(None, Some(pins));
     for e in [&g, &v1, &cpv, &close_v, &cph, &close_h, &m2] {
         gv(&mut again, &w, e);
@@ -2192,7 +2217,7 @@ fn a_genesis_read_before_the_pinned_heads_waits_and_moves_no_pins() {
         for e in [&g, &a1, &c1] {
             gv(&mut v, &w, e);
         }
-        let first = v.pins();
+        let first = v.pins().unwrap();
         // The second genesis comes first; the pins are saved before the rest.
         let mut next = ov(Some(w.c.device_id()), Some(first.clone()));
         for e in [&g2, &x1] {
@@ -2202,7 +2227,7 @@ fn a_genesis_read_before_the_pinned_heads_waits_and_moves_no_pins() {
             !applied(&next, &g2) && !applied(&next, &x1),
             "smaller {smaller}"
         );
-        let early = next.pins();
+        let early = next.pins().unwrap();
         assert_eq!(early, first, "smaller {smaller}");
         let mut last = ov(Some(w.c.device_id()), Some(early));
         for e in [&g, &a1, &c1, &g2, &x1] {
@@ -2232,7 +2257,7 @@ fn an_integrity_error_before_the_pinned_heads_are_back_keeps_the_earlier_pins() 
     for e in [&g, &a1, &c1] {
         gv(&mut v, &w, e);
     }
-    let earlier = v.pins();
+    let earlier = v.pins().unwrap();
     // c1 is not back yet: what is read is a part of the files.
     let mut next = ov(Some(w.c.device_id()), Some(earlier.clone()));
     for e in [&g, &a1, &a2, &a3, &a3f] {
@@ -2243,7 +2268,7 @@ fn an_integrity_error_before_the_pinned_heads_are_back_keeps_the_earlier_pins() 
         "{:?}",
         next.health()
     );
-    assert_eq!(next.pins(), earlier);
+    assert_eq!(next.pins(), Some(earlier.clone()));
 }
 
 #[test]
@@ -2264,7 +2289,7 @@ fn heads_back_with_a_hole_below_them_are_not_a_complete_read() {
     }
     v.reached_server_head();
     assert!(sound(&v), "{:?}", v.health());
-    let pins = v.pins();
+    let pins = v.pins().unwrap();
     for order in [
         [&g, &m2, &m2c, &c1, &m3],
         [&g, &m2, &m3, &m2c, &c1],
@@ -2277,7 +2302,7 @@ fn heads_back_with_a_hole_below_them_are_not_a_complete_read() {
         }
         again.reached_server_head();
         assert!(sound(&again), "{:?}", again.health());
-        assert_eq!(again.pins(), pins);
+        assert_eq!(again.pins(), Some(pins.clone()));
     }
 }
 
@@ -2345,4 +2370,230 @@ fn a_fork_at_a_cut_candidate_does_not_take_away_the_recount() {
             SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
         );
     }
+}
+
+/// A view of the own store with no pins at all: no trusted genesis.
+pub(super) fn untrusted(profile: Profile) -> SpaceView {
+    SpaceView::new(profile, SPACE, 1, [0; 32], None, None, None).unwrap()
+}
+
+/// The world's genesis section, with one member: `s` of `account`.
+fn genesis_by(s: &Signer, account: [u8; 32]) -> Draft {
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![member(account, Role::Owner, s)],
+        closed_chains: vec![],
+    };
+    Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    )
+}
+
+#[test]
+fn a_view_without_pins_applies_nothing() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7002, vec![]));
+    for profile in [Profile::Cloud, Profile::OwnStore] {
+        let mut v = untrusted(profile);
+        for e in [&g, &a1, &b1] {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::GenesisUntrusted, "{profile:?}");
+        for e in [&g, &a1, &b1] {
+            assert_eq!(v.outcome(&e.entry_ref), Some(EntryOutcome::Waiting));
+        }
+        assert_eq!(v.pins(), None);
+        assert!(v.second_geneses().is_empty());
+    }
+}
+
+#[test]
+fn a_second_genesis_of_the_own_account_warns_and_stops_nothing() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    let b = Signer::new(2, ACC, Uuid::from_u128(0x20), &["pim"]);
+    let g2 = w.log.append(&b, 2, genesis_by(&b, ACC));
+    let x1 = w
+        .log
+        .append(&b, 2, opd(g2.entry_ref.entry_hash, 0x7009, vec![]));
+    for order in [[&g, &a1, &g2, &x1], [&x1, &g2, &a1, &g]] {
+        let mut v = ov(Some(w.c.device_id()), None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(v.outcome(&g2.entry_ref), Some(EntryOutcome::Discarded));
+        assert_eq!(v.outcome(&x1.entry_ref), Some(EntryOutcome::Discarded));
+        assert!(applied(&v, &g) && applied(&v, &a1));
+        assert_eq!(
+            v.second_geneses(),
+            vec![SecondGenesis {
+                manifest_hash: g2.entry_ref.entry_hash,
+                own_account: true,
+            }]
+        );
+        assert_eq!(v.pins().unwrap().manifests, vec![(1, mh)]);
+    }
+}
+
+#[test]
+fn a_second_genesis_of_another_account_is_silent() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    let x = Signer::new(9, [0xEE; 32], Uuid::from_u128(0x90), &["pim"]);
+    w.certs.0.push(x.certificate.clone());
+    let g2 = w.log.append(&x, 1, genesis_by(&x, [0xEE; 32]));
+    let mut v = ov(Some(w.a.device_id()), None);
+    for e in [&g2, &g, &a1] {
+        gv(&mut v, &w, e);
+    }
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&g2.entry_ref), Some(EntryOutcome::Discarded));
+    assert!(applied(&v, &a1));
+    assert_eq!(
+        v.second_geneses(),
+        vec![SecondGenesis {
+            manifest_hash: g2.entry_ref.entry_hash,
+            own_account: false,
+        }]
+    );
+}
+
+#[test]
+fn a_second_genesis_at_position_1_of_the_same_device_is_no_fork() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a2 = w.log.append(&w.a, 1, opd(mh, 0x7001, vec![]));
+    // The same device, the same segment, position 1 again.
+    let mut fresh = LogBuilder::new(SPACE, 1);
+    let mut d = genesis_by(&w.a, ACC);
+    d.op_id = Some(Uuid::from_u128(0x7777));
+    let g2 = fresh.sign(&w.a, 1, d);
+    assert_eq!(g2.entry_ref.chain, g.entry_ref.chain);
+    assert_eq!(g2.entry_ref.position, 1);
+    for order in [[&g, &a2, &g2], [&g2, &g, &a2], [&a2, &g2, &g]] {
+        let mut v = ov(None, None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(v.outcome(&g2.entry_ref), Some(EntryOutcome::Discarded));
+        assert!(applied(&v, &g) && applied(&v, &a2));
+        assert_eq!(v.second_geneses().len(), 1);
+    }
+}
+
+#[test]
+fn entries_under_another_genesis_take_no_place() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let mut other = w.log.clone();
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0x7001, vec![]));
+    // Under a second genesis, at `b1`'s place.
+    let g2 = other.append(&w.c, 2, genesis_by(&w.c, ACC));
+    let x1 = other.append(&w.b, 1, opd(g2.entry_ref.entry_hash, 0x7009, vec![]));
+    assert_eq!(x1.entry_ref.chain, b1.entry_ref.chain);
+    assert_eq!(x1.entry_ref.position, b1.entry_ref.position);
+    for order in [[&g, &g2, &x1, &b1], [&g, &b1, &g2, &x1]] {
+        let mut v = ov(None, None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(v.outcome(&x1.entry_ref), Some(EntryOutcome::Discarded));
+        assert_eq!(v.outcome(&b1.entry_ref), Some(EntryOutcome::Applied));
+    }
+}
+
+#[test]
+fn pins_of_another_space_generation_or_profile_are_refused() {
+    let w = ow();
+    let own = ov(None, None).pins().unwrap();
+    let refused = |profile, generation, anchor, pins: Pins| {
+        SpaceView::new(profile, SPACE, generation, anchor, None, None, Some(pins)).err()
+    };
+    let bad = Some(ErrorCode::EncodingNonCanonical);
+    let mut other_space = own.clone();
+    other_space.space_id = Uuid::from_u128(0x5ACE);
+    assert_eq!(refused(Profile::OwnStore, 1, [0; 32], other_space), bad);
+    assert_eq!(refused(Profile::OwnStore, 2, [0xA7; 32], own.clone()), bad);
+    let mut second = own.clone();
+    second.log_generation = 2;
+    second.anchor = [0xA7; 32];
+    assert_eq!(
+        refused(Profile::OwnStore, 2, [0xA8; 32], second.clone()),
+        bad
+    );
+    assert!(refused(Profile::OwnStore, 2, [0xA7; 32], second).is_none());
+    // The own store's three candidates, given to a view of the cloud.
+    let mut three = own.clone();
+    three.manifests.extend([(2, [0x21; 32]), (2, [0x22; 32])]);
+    assert!(refused(Profile::OwnStore, 1, [0; 32], three.clone()).is_none());
+    assert_eq!(refused(Profile::Cloud, 1, [0; 32], three), bad);
+    let _ = w;
+}
+
+#[test]
+fn cloud_pins_hold_the_genesis_and_the_last_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    let mut v = SpaceView::new(
+        Profile::Cloud,
+        SPACE,
+        1,
+        [0; 32],
+        None,
+        None,
+        ov(None, None).pins(),
+    )
+    .unwrap();
+    for e in [&g, &m2, &m3] {
+        gv(&mut v, &w, e);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(
+        v.pins().unwrap().manifests,
+        vec![(1, g.entry_ref.entry_hash), (3, m3.entry_ref.entry_hash)]
+    );
+}
+
+#[test]
+fn own_store_pins_hold_every_candidate() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let by_a = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let by_b = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let top = w.log.append(&w.c, 1, nm(&by_b, |_| {}));
+    let mut v = ov(None, None);
+    for e in [&top, &by_b, &g, &by_a] {
+        gv(&mut v, &w, e);
+    }
+    assert!(sound(&v), "{:?}", v.health());
+    let mut want = vec![
+        (1, g.entry_ref.entry_hash),
+        (2, by_a.entry_ref.entry_hash),
+        (2, by_b.entry_ref.entry_hash),
+        (3, top.entry_ref.entry_hash),
+    ];
+    want.sort();
+    assert_eq!(v.pins().unwrap().manifests, want);
 }

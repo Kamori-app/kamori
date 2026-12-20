@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{Case, ErrorCode, Expect};
 use crate::v2::identity::DeviceCertificate;
-use crate::v2::log::client::{EntryOutcome, Pins, SpaceHealth, SpaceView};
+use crate::v2::log::client::{EntryOutcome, OwnIdentity, Pins, SpaceHealth, SpaceView};
 use crate::v2::log::entry::{self, EntryRef, LogEntry, Section};
 use crate::v2::log::manifest::ManifestSection;
 use crate::v2::log::p08::{
@@ -59,61 +59,12 @@ pub fn health_name(health: SpaceHealth) -> String {
         SpaceHealth::Withheld => "withheld".into(),
         SpaceHealth::StoppedUntilUpdate => "stopped_until_update".into(),
         SpaceHealth::Syncing => "syncing".into(),
+        SpaceHealth::GenesisUntrusted => "genesis_untrusted".into(),
     }
 }
 
 fn entry_ref_value(r: &EntryRef) -> Value {
     hex_of(&r.encode())
-}
-
-/// Pins in the files.
-pub fn pins_json(pins: &Pins) -> Value {
-    json!({
-        "log_generation": pins.log_generation,
-        "generation_close": pins.generation_close.map(|h| hex_of(&h)),
-        "chain_heads": pins.chain_heads.iter().map(entry_ref_value).collect::<Vec<_>>(),
-        "manifest": pins.manifest.map(|(seq, h)| json!({"seq": seq, "hash": hex_of(&h)})),
-        "checkpoint": pins.checkpoint.map(|(seq, h)| json!({"seq": seq, "hash": hex_of(&h)})),
-    })
-}
-
-fn pins_of(value: &Value) -> Result<Pins, ErrorCode> {
-    let map = value.as_object().ok_or(MALFORMED)?;
-    let pair = |name: &str| -> Result<Option<(u64, [u8; 32])>, ErrorCode> {
-        match map.get(name) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Object(p)) => Ok(Some((
-                p.get("seq").and_then(Value::as_u64).ok_or(MALFORMED)?,
-                hex32(p, "hash")?,
-            ))),
-            _ => Err(MALFORMED),
-        }
-    };
-    Ok(Pins {
-        log_generation: map
-            .get("log_generation")
-            .and_then(Value::as_u64)
-            .and_then(|g| u32::try_from(g).ok())
-            .ok_or(MALFORMED)?,
-        generation_close: match map.get("generation_close") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(hex32(map, "generation_close")?),
-        },
-        chain_heads: map
-            .get("chain_heads")
-            .and_then(Value::as_array)
-            .ok_or(MALFORMED)?
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .and_then(|h| hex::decode(h).ok())
-                    .and_then(|b| EntryRef::parse(&b).ok())
-                    .ok_or(MALFORMED)
-            })
-            .collect::<Result<_, _>>()?,
-        manifest: pair("manifest")?,
-        checkpoint: pair("checkpoint")?,
-    })
 }
 
 #[derive(Default)]
@@ -146,7 +97,7 @@ struct Scenario {
     log_generation: u32,
     anchor: [u8; 32],
     previous_generation_last: Option<ManifestSection>,
-    own_device: Option<Uuid>,
+    own: Option<OwnIdentity>,
     pins: Option<Pins>,
     #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
     state_limit: Option<u64>,
@@ -240,13 +191,18 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
             .ok_or(MALFORMED)?,
         anchor: hex32(input, "anchor")?,
         previous_generation_last,
-        own_device: match input.get("own_device") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(uuid_field(input, "own_device")?),
+        // The own device and its account come together.
+        own: match (input.get("own_device"), input.get("own_account")) {
+            (None | Some(Value::Null), None | Some(Value::Null)) => None,
+            (Some(_), Some(_)) => Some(OwnIdentity {
+                device_id: uuid_field(input, "own_device")?,
+                account_identity_hash: hex32(input, "own_account")?,
+            }),
+            _ => return Err(MALFORMED),
         },
         pins: match input.get("pins") {
             None | Some(Value::Null) => None,
-            Some(p) => Some(pins_of(p)?),
+            Some(_) => Some(Pins::parse(&hex_field(input, "pins")?).map_err(|_| MALFORMED)?),
         },
         state_limit: match input.get("state_limit") {
             None => None,
@@ -271,9 +227,10 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
         s.log_generation,
         s.anchor,
         s.previous_generation_last.clone(),
-        s.own_device,
+        s.own,
         s.pins.clone(),
-    );
+    )
+    .map_err(|_| MALFORMED)?;
     let mut after = Vec::with_capacity(order.len());
     let mut entries: Vec<EntryRef> = Vec::new();
     for &k in order {
@@ -313,6 +270,15 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
         states.insert(seq.to_string(), Value::String(hex::encode(hash)));
     }
     let refs = |list: &[EntryRef]| list.iter().map(entry_ref_value).collect::<Vec<_>>();
+    let pins = match view.pins() {
+        Some(p) => hex_of(&p.encode().map_err(|_| MALFORMED)?),
+        None => Value::Null,
+    };
+    let second_genesis: Vec<Value> = view
+        .second_geneses()
+        .iter()
+        .map(|g| json!({"hash": hex_of(&g.manifest_hash), "own": g.own_account}))
+        .collect();
     Ok(json!({
         "after_step": after,
         "final": {
@@ -328,7 +294,8 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
                     .collect::<Vec<_>>(),
             },
             "states": states,
-            "pins": pins_json(&view.pins()),
+            "pins": pins,
+            "second_genesis": second_genesis,
         },
     }))
 }

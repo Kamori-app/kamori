@@ -7,6 +7,7 @@
 use std::{fs, path::PathBuf};
 
 use kamori_crypto::v2::log::entry;
+use kamori_crypto::v2::log::pins::Pins;
 use kamori_crypto::v2::vectors::{run_client_steps, run_server_steps};
 use serde_json::{Map, Value, json};
 
@@ -192,10 +193,19 @@ fn client_accepts_what_server_accepts() {
         let Some(name) = id.strip_suffix("/server") else {
             continue;
         };
-        // Pins of an earlier session are what the client saw, not the server.
-        if input["profile"] != "cloud" || !input.get("pins").is_none_or(Value::is_null) {
+        if input["profile"] != "cloud" {
             continue;
         }
+        // The client trusts its genesis from outside the log, and the server
+        // takes whichever comes first: the same start, or nothing to compare.
+        // Heads of an earlier session are what the client saw, not the
+        // server.
+        let pins = input["pins"]
+            .as_str()
+            .map(|h| Pins::parse(&hex::decode(h).expect("hex")).expect("pins"));
+        let Some(pins) = pins.filter(|p| p.chain_heads.is_empty()) else {
+            continue;
+        };
         let answers = run_server_steps(&input).expect("a scenario");
         let steps = input["steps"].as_array().expect("steps");
         // What the server took, with the events and evidence kept in place.
@@ -205,6 +215,15 @@ fn client_accepts_what_server_accepts() {
             .filter(|(s, a)| *a == "accepted" || s.get("entry").is_none())
             .map(|(s, _)| s.clone())
             .collect();
+        let trusted = hex::encode(pins.trusted_genesis);
+        if !step_hashes(&Map::from_iter([(
+            "steps".to_owned(),
+            Value::Array(kept.clone()),
+        )]))
+        .contains(&Some(trusted))
+        {
+            continue;
+        }
         let mut accepted = input.clone();
         accepted["steps"] = Value::Array(kept.clone());
         let order: Vec<usize> = (0..kept.len()).collect();

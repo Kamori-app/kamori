@@ -5,8 +5,8 @@
 use uuid::Uuid;
 
 use super::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX, PINS_MANIFEST_MAX};
-use super::entry::{ENTRY_REF_KEY_LEN, EntryRef, check_ext};
-use super::manifest::ascending;
+use super::entry::{ENTRY_REF_KEY_LEN, EntryRef, KIND_MANIFEST, LogEntry, Section, check_ext};
+use super::manifest::{self, ascending};
 use super::transition::Profile;
 use crate::v2::codec::{self, Reader, Writer};
 use crate::v2::error::ErrorCode;
@@ -119,6 +119,49 @@ impl Pins {
         };
         pins.check()?;
         codec::check_canonical(bytes, &pins.write())?;
+        Ok(pins)
+    }
+
+    /// The pins of a device that signed the genesis of generation 1 itself
+    /// (`OwnCreation`): the genesis as the only candidate, no heads yet. The
+    /// own store's genesis holds exactly one account, the own one (2b
+    /// «Доверие к составу `seq 1`», M1); otherwise no pins are made.
+    pub fn created(
+        profile: Profile,
+        genesis: &LogEntry,
+        genesis_hash: [u8; 32],
+        own_account: &[u8; 32],
+    ) -> Result<Pins, ErrorCode> {
+        let Section::Manifest(section) = &genesis.section else {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        };
+        let start = manifest::manifest_genesis(&genesis.space_id, genesis.log_generation, &[0; 32]);
+        if genesis.content_kind != KIND_MANIFEST
+            || genesis.log_generation != 1
+            || genesis.manifest_hash != start
+            || section.manifest_seq != 1
+        {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
+        let own_only = matches!(section.members.as_slice(),
+            [only] if only.account_identity_hash == *own_account);
+        if profile == Profile::OwnStore && !own_only {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
+        let pins = Pins {
+            space_id: genesis.space_id,
+            log_generation: 1,
+            anchor: [0; 32],
+            genesis_source: GenesisSource::OwnCreation,
+            trusted_genesis: genesis_hash,
+            manifests: vec![(1, genesis_hash)],
+            acknowledged: Vec::new(),
+            chain_heads: Vec::new(),
+            checkpoint: None,
+            generation_close: None,
+            ext: Tlv::default(),
+        };
+        pins.check()?;
         Ok(pins)
     }
 
@@ -509,5 +552,93 @@ mod tests {
             Err(ErrorCode::TlvUnknownCritical)
         );
         assert_eq!(p.encode(), Err(ErrorCode::TlvUnknownCritical));
+    }
+
+    /// A genesis of generation 1 of `space()` with one member a device for
+    /// each account of `accounts`.
+    fn genesis_of(accounts: &[[u8; 32]]) -> crate::v2::log::testkit::Signed {
+        use crate::v2::log::entry::{self, Section};
+        use crate::v2::log::manifest::{
+            self, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
+        };
+        use crate::v2::log::testkit::{Draft, LogBuilder, Signer};
+        let signers: Vec<Signer> = accounts
+            .iter()
+            .enumerate()
+            .map(|(k, a)| Signer::new(k as u8 + 1, *a, Uuid::from_u128(0x10 + k as u128), &["pim"]))
+            .collect();
+        let section = ManifestSection {
+            manifest_seq: 1,
+            prev_manifest_hash: manifest::manifest_genesis(&space(), 1, &[0; 32]),
+            key_epoch: 1,
+            module_id: "pim".into(),
+            members: accounts
+                .iter()
+                .zip(&signers)
+                .map(|(a, s)| Member {
+                    account_identity_hash: *a,
+                    identity_generation: 1,
+                    sources: vec![Source {
+                        kind: SourceKind::Direct,
+                        role: Role::Owner,
+                        category_space_id: None,
+                    }],
+                    devices: vec![DeviceSlot {
+                        device_id: s.device_id(),
+                        chain_segment: 1,
+                        device_certificate_hash: s.certificate_hash,
+                    }],
+                })
+                .collect(),
+            closed_chains: vec![],
+        };
+        LogBuilder::new(space(), 1).append(
+            &signers[0],
+            1,
+            Draft::control(
+                entry::KIND_MANIFEST,
+                section.prev_manifest_hash,
+                Section::Manifest(section),
+            ),
+        )
+    }
+
+    #[test]
+    fn created_pins_need_the_own_account() {
+        let own = [0xA1; 32];
+        let other = [0xB2; 32];
+        let alone = genesis_of(&[own]);
+        let hash = alone.entry_ref.entry_hash;
+        let pins = Pins::created(Profile::OwnStore, &alone.entry, hash, &own).unwrap();
+        assert_eq!(pins.genesis_source, GenesisSource::OwnCreation);
+        assert_eq!(pins.trusted_genesis, hash);
+        assert_eq!(pins.manifests, vec![(1, hash)]);
+        assert!(pins.chain_heads.is_empty());
+        assert_eq!(
+            pins.check_for(Profile::OwnStore, &space(), 1, &[0; 32]),
+            Ok(())
+        );
+        let two = genesis_of(&[own, other]);
+        let two_hash = two.entry_ref.entry_hash;
+        let foreign = genesis_of(&[other]);
+        let foreign_hash = foreign.entry_ref.entry_hash;
+        assert_eq!(
+            Pins::created(Profile::OwnStore, &two.entry, two_hash, &own),
+            Err(ErrorCode::ManifestChangeNotPermitted)
+        );
+        assert_eq!(
+            Pins::created(Profile::OwnStore, &foreign.entry, foreign_hash, &own),
+            Err(ErrorCode::ManifestChangeNotPermitted)
+        );
+        // The cloud shares a space: any accounts.
+        assert!(Pins::created(Profile::Cloud, &two.entry, two_hash, &own).is_ok());
+        assert!(Pins::created(Profile::Cloud, &foreign.entry, foreign_hash, &own).is_ok());
+        // No genesis: an ordinary entry, or a manifest of a later seq.
+        let mut later = alone.entry.clone();
+        later.manifest_hash = [0x77; 32];
+        assert_eq!(
+            Pins::created(Profile::Cloud, &later, hash, &own),
+            Err(ErrorCode::ManifestChangeNotPermitted)
+        );
     }
 }
