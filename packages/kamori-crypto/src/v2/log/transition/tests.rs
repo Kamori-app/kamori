@@ -1293,3 +1293,27 @@ fn fork_closure_anchor_is_a_known_entry_of_the_chain() {
         Err(LogReferenceUnknown)
     );
 }
+
+/// What keeps a revoked device out of the current manifest, so the server
+/// never meets a manifest of it past its revocation's closure (rule 3):
+/// a closure takes the segment out of the manifest.
+#[test]
+fn a_closure_that_leaves_its_segment_open_is_refused() {
+    let w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    n.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+/// ... and the closed segment never opens again under its number.
+#[test]
+fn a_closed_segment_is_not_opened_again() {
+    let w = world();
+    let mut p = prev(&w);
+    member_of(&mut p, ACCOUNT_C).devices.clear();
+    p.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices = vec![slot(&w.r, 1)];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}

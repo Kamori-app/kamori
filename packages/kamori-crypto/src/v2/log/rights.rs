@@ -19,6 +19,20 @@ pub trait ManifestHistory {
     /// their union. For a checkpoint, only the manifests up to it (2a: later
     /// closures do not count).
     fn closures(&self, chain: &ChainId) -> Vec<&Closed>;
+    /// A manifest of a level below `seq` carries `closed` (`carries_below`):
+    /// for a manifest of level `seq`, a closure independent of it. Its own
+    /// closure and those its descendants carry on are of its level or above.
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool;
+}
+
+/// `m` is of a level below `seq` and closes `closed`'s chain at its place.
+pub fn carries_below(m: &ManifestSection, closed: &Closed, seq: u64) -> bool {
+    m.manifest_seq < seq
+        && m.closed_chains.iter().any(|c| {
+            c.chain == closed.chain
+                && c.position == closed.position
+                && c.entry_hash == closed.entry_hash
+        })
 }
 
 /// The checkpoint before the one under check: its `entry_hash`, its section
@@ -122,7 +136,7 @@ pub fn check_entry_rights(
             if hash != closed.entry_hash {
                 return Err(ErrorCode::LogFork);
             }
-        } else if !self_closing(entry, closed) {
+        } else if !self_closing(entry, closed, entries, manifests) {
             return Err(ErrorCode::LogAfterCut);
         }
     }
@@ -130,14 +144,72 @@ pub fn check_entry_rights(
 }
 
 /// The manifest entry that closes its own segment right before itself: the
-/// last entry the segment admits.
-pub(super) fn self_closing(entry: &LogEntry, closed: &Closed) -> bool {
-    let Section::Manifest(section) = &entry.section else {
+/// last entry the segment admits, past `closed` (2a rule 3). Past a closure
+/// a manifest of a lower level carries (a revocation), only a pure
+/// self-closure; past its own closure, or one its descendants carry on, any
+/// self-closing manifest. `entries` gives the manifest it follows.
+pub(super) fn self_closing(
+    entry: &LogEntry,
+    closed: &Closed,
+    entries: &dyn EntryLookup,
+    manifests: &dyn ManifestHistory,
+) -> bool {
+    let Section::Manifest(next) = &entry.section else {
         return false;
     };
-    closed.position.checked_add(1) == Some(entry.position)
+    let at_its_place = closed.position.checked_add(1) == Some(entry.position)
         && closed.entry_hash == entry.prev_entry_hash
-        && section.closure(&entry.chain) == Some(closed)
+        && next.closure(&entry.chain) == Some(closed);
+    if !at_its_place || !manifests.closed_below(closed, next.manifest_seq) {
+        return at_its_place;
+    }
+    let prev = entries
+        .by_hash(&next.prev_manifest_hash)
+        .and_then(|e| match &e.section {
+            Section::Manifest(prev) => Some(prev),
+            _ => None,
+        });
+    pure_self_closure(entry, closed, prev)
+}
+
+/// `entry` is a manifest whose closure of its own segment is `closed`, right
+/// before itself, and against `prev`, the manifest it follows, it only takes
+/// out the signer's slot and adds that closure: the other members, the key
+/// epoch and the other closures stay (2a rule 3, «кроме самозакрывающей
+/// записи состава»). A revoked device may take itself out past the closure
+/// of its revocation, and nothing more.
+pub(super) fn pure_self_closure(
+    entry: &LogEntry,
+    closed: &Closed,
+    prev: Option<&ManifestSection>,
+) -> bool {
+    let (Section::Manifest(next), Some(prev)) = (&entry.section, prev) else {
+        return false;
+    };
+    if closed.position.checked_add(1) != Some(entry.position)
+        || closed.entry_hash != entry.prev_entry_hash
+        || next.closure(&entry.chain) != Some(closed)
+        || prev.closure(&entry.chain).is_some()
+    {
+        return false;
+    }
+    let mut expected = prev.clone();
+    expected.manifest_seq = next.manifest_seq;
+    expected.prev_manifest_hash = next.prev_manifest_hash;
+    let device = entry.chain.device_id;
+    let Some(member) = expected
+        .members
+        .iter_mut()
+        .find(|m| m.devices.iter().any(|d| d.chain() == entry.chain))
+    else {
+        return false;
+    };
+    member.devices.retain(|d| d.device_id != device);
+    let at = expected
+        .closed_chains
+        .partition_point(|c| c.chain < closed.chain);
+    expected.closed_chains.insert(at, *closed);
+    expected == *next
 }
 
 /// The set of a checkpoint (2a «Набор точки»): the set of the one before and
@@ -209,7 +281,7 @@ fn add_self_closing(
             let Some(next) = entries.at(&head.chain, head.position + 1) else {
                 continue;
             };
-            if !self_closing(next, closed) {
+            if !self_closing(next, closed, entries, manifests) {
                 continue;
             }
             let r = next.entry_ref(entry::entry_hash(&next.encode()?));
@@ -323,7 +395,7 @@ fn check_causal_closure(
         manifests
             .closures(&e.chain)
             .iter()
-            .any(|c| c.position < e.position && !self_closing(e, c))
+            .any(|c| c.position < e.position && !self_closing(e, c, entries, manifests))
     };
     let refers = |hash: &[u8; 32]| match in_set.get(hash) {
         Some(_) => Ok(()),

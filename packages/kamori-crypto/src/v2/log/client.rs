@@ -9,7 +9,7 @@
 
 use uuid::Uuid;
 
-use super::bounds::{PINS_ACKNOWLEDGED_MAX, PINS_MANIFEST_MAX};
+use super::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX, PINS_MANIFEST_MAX};
 use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
@@ -185,6 +185,15 @@ impl Run<'_> {
             .find(|x| x.manifest_seq <= m.manifest_seq)
     }
 
+    /// A manifest of the run below level `seq` closes at `closed`.
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.closing
+            .iter()
+            .chain(self.manifests)
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .any(|m| rights::carries_below(m, closed, seq))
+    }
+
     /// The closures of the manifests of a run below level `seq`.
     fn closures_below(&self, chain: &ChainId, seq: u64) -> Vec<&Closed> {
         self.closing
@@ -210,6 +219,9 @@ impl ManifestHistory for Main<'_, '_> {
     fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
         self.run.closures(chain)
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.run.closed_below(closed, seq)
+    }
 }
 
 /// The manifests of a run for a manifest of level `seq` at `position` in the
@@ -233,6 +245,9 @@ impl ManifestHistory for Below<'_, '_> {
             .into_iter()
             .filter(|c| c.position <= self.position)
             .collect()
+    }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        closed.position <= self.position && self.run.closed_below(closed, seq.min(self.seq))
     }
 }
 
@@ -279,6 +294,12 @@ impl ManifestHistory for Branch<'_, '_> {
             .filter(|c| c.chain == *chain)
             .collect()
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.manifests
+            .iter()
+            .filter_map(|&i| manifest_section(&self.run.items[i].entry))
+            .any(|m| rights::carries_below(m, closed, seq))
+    }
 }
 
 /// The manifests of a run up to one of them, for a checkpoint that names it.
@@ -302,6 +323,12 @@ impl ManifestHistory for UpTo<'_, '_> {
             .filter(|c| c.chain == *chain)
             .collect()
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.manifests
+            .iter()
+            .filter_map(|&i| manifest_section(&self.run.items[i].entry))
+            .any(|m| rights::carries_below(m, closed, seq))
+    }
 }
 
 /// The manifests of a run, without the closures whose anchor is unknown and
@@ -323,6 +350,9 @@ impl ManifestHistory for Confirmed<'_, '_> {
                 c.position <= self.position || self.run.by_hash.get(&c.entry_hash).is_some()
             })
             .collect()
+    }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.run.closed_below(closed, seq)
     }
 }
 
@@ -360,6 +390,9 @@ impl ManifestHistory for Run<'_> {
             .flat_map(|m| &m.closed_chains)
             .filter(|c| c.chain == *chain)
             .collect()
+    }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        Run::closed_below(self, closed, seq)
     }
 }
 
@@ -403,6 +436,8 @@ pub struct SpaceView {
     alarm: Option<Alarm>,
     /// The own store's candidates the pins may hold.
     candidate_limit: usize,
+    /// The heads the pins may hold: `FRONTIER_MAX`, less in the tests.
+    head_limit: usize,
 }
 
 impl SpaceView {
@@ -450,6 +485,7 @@ impl SpaceView {
             changes: Changes::default(),
             alarm: None,
             candidate_limit: PINS_MANIFEST_MAX,
+            head_limit: FRONTIER_MAX,
         })
     }
 
@@ -651,7 +687,8 @@ impl SpaceView {
             return Err(ErrorCode::ManifestFork);
         }
         let base = acknowledging(pins.clone(), &extra);
-        let next = within_limits(self.pins_of(&base, &[]), pins);
+        let next = self.pins_of(&base, &[]);
+        let next = if self.fits(&next) { next } else { pins.clone() };
         self.pins = Some(next);
         self.alarm = None;
         self.frozen = None;
@@ -664,6 +701,29 @@ impl SpaceView {
     /// less in the scenarios. A candidate past it is `pins_full`.
     pub fn limit_candidates(&mut self, max: usize) {
         self.candidate_limit = max;
+        self.evaluate();
+    }
+
+    /// The pins the set gives hold more than the pins' bytes can, so
+    /// `pins()` keeps the earlier ones: they no longer move, and the way out
+    /// is the next generation, as at the limit of candidates.
+    pub fn pins_frozen(&self) -> bool {
+        self.pins.is_some()
+            && self.pins_back()
+            && self.alarm.is_none()
+            && !matches!(
+                self.health,
+                SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
+            )
+            && self
+                .fitted_pins(self.health == SpaceHealth::StoppedUntilUpdate)
+                .is_some_and(|(_, fits)| !fits)
+    }
+
+    /// A lower limit of heads, for the tests.
+    #[cfg(test)]
+    pub(crate) fn limit_heads(&mut self, max: usize) {
+        self.head_limit = max;
         self.evaluate();
     }
 
@@ -702,6 +762,11 @@ impl SpaceView {
         }
         // Stopped: not below the last sound state either.
         self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
+    }
+
+    /// `next` holds no more than the pins' bytes and the limit of heads.
+    fn fits(&self, next: &Pins) -> bool {
+        next.check().is_ok() && next.chain_heads.len() <= self.head_limit
     }
 
     /// Every verified manifest of seq 1 of this generation other than the
@@ -780,10 +845,21 @@ impl SpaceView {
     /// In a sound state they are a function of the set of entries. `None`
     /// without the earlier session's pins: no trusted genesis.
     fn current_pins(&self, hold: bool) -> Option<Pins> {
+        self.fitted_pins(hold).map(|(pins, _)| pins)
+    }
+
+    /// `current_pins`, and whether the pins of the set fit: when they do
+    /// not, the earlier session's stay.
+    fn fitted_pins(&self, hold: bool) -> Option<(Pins, bool)> {
         let first = self.pins.as_ref()?;
         let last_good = self.last_good.iter().filter(|_| hold);
         let earlier: Vec<&Pins> = self.pins.iter().chain(last_good).collect();
-        Some(within_limits(self.pins_of(first, &earlier), first))
+        let next = self.pins_of(first, &earlier);
+        Some(if self.fits(&next) {
+            (next, true)
+        } else {
+            (first.clone(), false)
+        })
     }
 
     /// The pins of the entries the rules admit, with the space, the trust
@@ -1090,16 +1166,23 @@ impl SpaceView {
         let extra = self.late(&ix, &accumulated, |h| {
             acknowledged(h) || candidates.contains(&h)
         });
-        let alarm = (conditions != 0).then(|| Alarm {
+        // A pinned head or a proof file not here: «continue» would pin less.
+        missing |= !self.missing_pinned().is_empty();
+        // What the pins would acknowledge does not fit: the alarm rises now,
+        // not on the next read with pins that left those manifests out.
+        let overflow = pins.acknowledged.len() + extra.len() > PINS_ACKNOWLEDGED_MAX;
+        if overflow {
+            conditions |= ALARM_LATE_MANIFEST;
+        }
+        let alarm = (conditions != 0).then_some(Alarm {
             conditions,
-            can_continue: !missing
-                && pins.acknowledged.len() + extra.len() <= PINS_ACKNOWLEDGED_MAX,
+            can_continue: !missing && !overflow,
         });
         (alarm, extra)
     }
 
     /// The hashes of the set's manifests past a closure of `closures`, other
-    /// than seq 1, those `skip` names and the self-closing manifest of that
+    /// than seq 1, those `skip` names and the pure self-closure past that
     /// closure (rule C-2), in the order of the items.
     fn late(
         &self,
@@ -1116,10 +1199,12 @@ impl SpaceView {
                     && !self.is_seq_one(&item.entry)
                     && !skip(&r.entry_hash)
                     && closures.iter().any(|z| {
-                        let self_closing = r.position == z.position + 1
-                            && manifest_section(&item.entry)
-                                .is_some_and(|m| m.closed_chains.contains(*z));
-                        z.chain == r.chain && r.position > z.position && !self_closing
+                        let prev = manifest_section(&item.entry)
+                            .and_then(|m| ix.by_hash.get(&m.prev_manifest_hash))
+                            .and_then(|i| manifest_section(&self.items[i].entry));
+                        z.chain == r.chain
+                            && r.position > z.position
+                            && !rights::pure_self_closure(&item.entry, z, prev)
                     })
             })
             .map(|item| item.entry_ref.entry_hash)

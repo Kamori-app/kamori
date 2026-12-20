@@ -147,6 +147,15 @@ impl rights::ManifestHistory for Known {
             .filter(|c| c.chain == *chain)
             .collect()
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.entries
+            .iter()
+            .filter_map(|s| match &s.entry.section {
+                Section::Manifest(m) => Some(m),
+                _ => None,
+            })
+            .any(|m| rights::carries_below(m, closed, seq))
+    }
 }
 
 impl CertificateLookup for Known {

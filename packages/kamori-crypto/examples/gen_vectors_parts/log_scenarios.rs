@@ -3169,6 +3169,72 @@ fn own_store_pins_full() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// `a` revokes `b` at `b1` (level 2) and writes on; the device pinned it.
+/// `c` signs a harmless manifest of level 2, and `b` answers a level above
+/// the revocation, closing itself at `b1` but also taking `a` out.
+fn impure_self_closure_world() -> (World, Signer, Signer, Vec<Signed>) {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let (ac, bc) = (chain(&w.o, 1), chain(&b, 1));
+    let b1 = w
+        .log
+        .append(&b, 1, op_draft(genesis.entry_ref.entry_hash, 0x9F7));
+    let bid = b.device_id();
+    let m2 = w.log.append(
+        &w.o,
+        1,
+        after(&w, &genesis, |next| revoke(next, bid, bc, &b1.entry_ref)),
+    );
+    let a3 = w
+        .log
+        .append(&w.o, 1, op_draft(m2.entry_ref.entry_hash, 0x9F8));
+    let m2c = w.log.append(&c, 1, after(&w, &genesis, |_| {}));
+    let aid = w.o.device_id();
+    let far = EntryRef {
+        chain: ac,
+        position: 100,
+        entry_hash: [0x77; 32],
+    };
+    let m3b = w.log.append(
+        &b,
+        1,
+        after(&w, &m2c, |next| {
+            revoke(next, aid, ac, &far);
+            revoke(next, bid, bc, &b1.entry_ref);
+        }),
+    );
+    (w, b, c, vec![genesis, b1, m2, a3, m2c, m3b])
+}
+
+fn own_store_impure_self_closure_past_lower_revocation() -> Vec<Value> {
+    let (w, b, c, e) = impure_self_closure_world();
+    let mut s = own_scenario(
+        "own_store_impure_self_closure_past_lower_revocation",
+        "the revoked device answers a level above its revocation with a manifest that closes itself at the revocation's place but also takes another device out: only a pure self-closure escapes a closure of a lower level, so the manifest is cut; the device that pinned the revocation sees it as a late manifest, and «continue» acknowledges it",
+        &w,
+        &[&b, &c],
+    );
+    s.input.insert(
+        "pins".into(),
+        own_pins(&e[0], &[&e[2]], &[&e[0], &e[1], &e[2], &e[3]]),
+    );
+    for x in &e[..5] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&e[5], AFTER_CUT, NOT_SENT);
+    s.reached_server_head();
+    s.continue_after_alarm(None);
+    s.acknowledged = vec![e[5].entry_ref.entry_hash];
+    // Under the alarm only what the pins cover applies: `c`'s manifest
+    // until «continue».
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&e[4]]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.cases("ok")
+}
+
 fn own_store_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(own_store_dangling_reference());
@@ -3195,6 +3261,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_missing_pinned_manifest_alarms());
     cases.extend(own_store_missing_pinned_manifest_restored());
     cases.extend(own_store_pins_full());
+    cases.extend(own_store_impure_self_closure_past_lower_revocation());
     cases
 }
 

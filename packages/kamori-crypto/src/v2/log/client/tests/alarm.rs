@@ -576,3 +576,244 @@ fn a_pinned_fork_closure_whose_proof_file_is_gone_withholds_continue() {
         assert!(applied(&v, &m2));
     }
 }
+
+/// The pinned head of `c` is gone from the store while `b`'s late
+/// manifests come: «continue» waits for the file, then keeps it pinned.
+#[test]
+fn continue_is_withheld_while_a_pinned_head_is_missing() {
+    let o = offline();
+    let mut w = o.w;
+    let m3 = o.first[2].clone();
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(m3.entry_ref.entry_hash, 0x7901, vec![]));
+    let first: Vec<&Signed> = o.first.iter().chain([&c1]).collect();
+    let pins = pinned(&w, &first);
+    assert!(pins.chain_heads.contains(&c1.entry_ref));
+    let mut v = ov(Some(w.a.device_id()), Some(pins.clone()));
+    read(
+        &mut v,
+        &w,
+        &o.first.iter().chain(&o.late).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        v.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: false
+        })
+    );
+    assert_eq!(v.continue_after_alarm(), Err(ErrorCode::ManifestFork));
+    assert_eq!(v.pins(), Some(pins));
+    assert_eq!(v.missing_pinned(), vec![c1.entry_ref]);
+    read(&mut v, &w, &[&c1]);
+    assert_eq!(
+        v.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+    v.continue_after_alarm().unwrap();
+    assert!(v.pins().unwrap().chain_heads.contains(&c1.entry_ref));
+    assert!(applied(&v, &c1), "{:?}", v.outcome(&c1.entry_ref));
+}
+
+/// The manifests a whole read would acknowledge do not fit: the alarm
+/// rises in that read, and the pins stay.
+#[test]
+fn a_read_whose_late_manifests_do_not_fit_alarms_at_once() {
+    let o = offline();
+    let mut pins = created();
+    pins.acknowledged = (0..PINS_ACKNOWLEDGED_MAX as u16)
+        .map(|k| {
+            let mut h = [0xEE; 32];
+            h[..2].copy_from_slice(&k.to_be_bytes());
+            h
+        })
+        .collect();
+    let mut v = ov(Some(o.w.c.device_id()), Some(pins.clone()));
+    read(&mut v, &o.w, &o.all());
+    assert_eq!(
+        v.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: false
+        })
+    );
+    assert_eq!(v.pins(), Some(pins));
+}
+
+/// Pins past the limit of heads do not move, and the view says so.
+#[test]
+fn pins_that_do_not_fit_are_reported() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(g.entry_ref.entry_hash, 0x7a01, vec![]));
+    let b1 = w
+        .log
+        .append(&w.b, 1, opd(g.entry_ref.entry_hash, 0x7a02, vec![]));
+    let mut v = ov(None, None);
+    read(&mut v, &w, &[&g, &a1]);
+    assert!(!v.pins_frozen());
+    let pins = v.pins().unwrap();
+    assert_eq!(pins.chain_heads.len(), 1);
+    v.limit_heads(1);
+    read(&mut v, &w, &[&b1]);
+    assert!(v.pins_frozen());
+    assert_eq!(v.pins(), Some(pins));
+}
+
+/// `b`'s answer at `b1 + 1` to `a`'s revocation at `b1`: it closes itself
+/// there but also takes `a` out, closing `a` far above; it follows `prev`,
+/// with a hash above `above`.
+fn impure_self_closure(w: &mut Ow, prev: &Signed, b1: &Signed, above: [u8; 32]) -> Signed {
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let (aid, bid) = (w.a.device_id(), w.b.device_id());
+    let draft = nm(prev, |m| {
+        m.members[0]
+            .devices
+            .retain(|d| d.device_id != aid && d.device_id != bid);
+        m.closed_chains = vec![
+            Closed {
+                chain: ac,
+                position: 100,
+                entry_hash: [0x77; 32],
+                fork: None,
+            },
+            Closed {
+                chain: bc,
+                position: b1.entry_ref.position,
+                entry_hash: b1.entry_ref.entry_hash,
+                fork: None,
+            },
+        ];
+        m.closed_chains
+            .sort_by_key(|c| (c.chain.device_id, c.chain.chain_segment));
+    });
+    grind(&mut w.log, &w.b, 1, &draft, |e| {
+        e.entry_ref.entry_hash > above
+    })
+}
+
+/// `a` revokes `b` at `b1` (level 2) and writes `a3`; the device pinned it.
+/// Gives `[g, b1, m2, a3]` and their pins.
+fn revoked_at_b1(w: &mut Ow) -> (Vec<Signed>, Pins) {
+    let g = w.g.clone();
+    let bc = ch(&w.b, 1);
+    let b1 = w
+        .log
+        .append(&w.b, 1, opd(g.entry_ref.entry_hash, 0x7b01, vec![]));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, b1.entry_ref));
+    let a3 = w
+        .log
+        .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7b02, vec![]));
+    let pins = pinned(w, &[&g, &b1, &m2, &a3]);
+    (vec![g, b1, m2, a3], pins)
+}
+
+/// `b`'s impure answer of the revocation's level: no pure self-closure, so
+/// it is a late manifest for the device that pinned the revocation; a
+/// manifest of the same level is still a candidate (2a «Развилка составов»).
+#[test]
+fn a_self_closing_manifest_that_changes_more_is_a_late_manifest() {
+    let mut w = ow();
+    let (first, pins) = revoked_at_b1(&mut w);
+    let g = first[0].clone();
+    // `a`'s branch stays the main one: its device's entries apply.
+    let m2b = impure_self_closure(&mut w, &g, &first[1], first[2].entry_ref.entry_hash);
+    let mut v = ov(Some(w.a.device_id()), Some(pins));
+    read(&mut v, &w, &first.iter().chain([&m2b]).collect::<Vec<_>>());
+    assert_eq!(
+        v.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+    v.continue_after_alarm().unwrap();
+    assert!(sound(&v), "{:?}", v.health());
+    assert!(applied(&v, &m2b), "{:?}", v.outcome(&m2b.entry_ref));
+    assert!(
+        applied(&v, &first[3]),
+        "{:?}",
+        v.outcome(&first[3].entry_ref)
+    );
+}
+
+/// The same answer a level above the revocation, after `c`'s harmless
+/// manifest: the revocation is a closure of a lower level, and only a pure
+/// self-closure escapes it.
+#[test]
+fn a_self_closing_manifest_that_changes_more_above_its_revocation_is_cut() {
+    let mut w = ow();
+    let (first, pins) = revoked_at_b1(&mut w);
+    let g = first[0].clone();
+    let m2c = w.log.append(&w.c, 1, nm(&g, |_| {}));
+    let m3b = impure_self_closure(&mut w, &m2c, &first[1], [0; 32]);
+    let mut v = ov(Some(w.a.device_id()), Some(pins));
+    read(
+        &mut v,
+        &w,
+        &first.iter().chain([&m2c, &m3b]).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        v.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+    v.continue_after_alarm().unwrap();
+    assert!(sound(&v), "{:?}", v.health());
+    assert_eq!(
+        v.outcome(&m3b.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    assert!(
+        applied(&v, &first[3]),
+        "{:?}",
+        v.outcome(&first[3].entry_ref)
+    );
+}
+
+/// `c` closes its own segment and opens its device again in segment 2: no
+/// pure self-closure, but its own act, pinned as a candidate; reading the
+/// store again raises no alarm.
+#[test]
+fn an_honest_self_closure_that_reopens_is_no_late_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let cid = w.c.device_id();
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7c01, vec![]));
+    let m2 = w.log.append(
+        &w.c,
+        1,
+        nm(&g, |m| {
+            for d in &mut m.members[0].devices {
+                if d.device_id == cid {
+                    d.chain_segment = 2;
+                }
+            }
+            m.closed_chains = vec![Closed {
+                chain: c1.entry_ref.chain,
+                position: c1.entry_ref.position,
+                entry_hash: c1.entry_ref.entry_hash,
+                fork: None,
+            }];
+        }),
+    );
+    let all = [&g, &c1, &m2];
+    let pins = pinned(&w, &all);
+    assert!(pins.manifests.contains(&(2, m2.entry_ref.entry_hash)));
+    let mut v = ov(Some(cid), Some(pins.clone()));
+    read(&mut v, &w, &all);
+    read(&mut v, &w, &all);
+    assert_eq!(v.alarm(), None);
+    assert!(applied(&v, &m2), "{:?}", v.outcome(&m2.entry_ref));
+    assert_eq!(v.pins(), Some(pins));
+}

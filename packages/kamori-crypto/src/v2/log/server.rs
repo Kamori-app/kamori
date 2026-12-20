@@ -101,6 +101,11 @@ impl ManifestHistory for ServerSpace {
             .map(|i| self.closure_lists[i].iter().collect())
             .unwrap_or_default()
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.manifests
+            .iter()
+            .any(|(_, m)| rights::carries_below(m, closed, seq))
+    }
 }
 
 /// The accepted closures and those a manifest under check adds.
@@ -117,6 +122,10 @@ impl ManifestHistory for WithClosures<'_> {
         let mut all = self.space.closures(chain);
         all.extend(self.added.iter().copied().filter(|c| c.chain == *chain));
         all
+    }
+    // The closures added are of the manifest under check: none below it.
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.space.closed_below(closed, seq)
     }
 }
 
@@ -291,11 +300,9 @@ impl ServerSpace {
         let hash = entry::entry_hash(body);
         if let Some(i) = self.by_hash.get(&hash) {
             let (accepted, e) = &self.entries[i];
-            if self
-                .closures(&e.chain)
-                .iter()
-                .any(|closed| e.position > closed.position && !rights::self_closing(e, closed))
-            {
+            if self.closures(&e.chain).iter().any(|closed| {
+                e.position > closed.position && !rights::self_closing(e, closed, self, self)
+            }) {
                 return Err(ErrorCode::LogAfterCut);
             }
             return Ok(*accepted);

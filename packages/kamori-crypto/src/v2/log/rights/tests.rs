@@ -44,6 +44,11 @@ impl ManifestHistory for Store {
             .filter(|c| c.chain == *chain)
             .collect()
     }
+    fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
+        self.manifests
+            .values()
+            .any(|m| carries_below(m, closed, seq))
+    }
 }
 
 impl Store {
@@ -381,6 +386,78 @@ fn self_closing_manifest_names_the_entry_before_it() {
     );
     w.store.manifests.insert(closing.entry_ref.entry_hash, own);
     assert_eq!(w.rights(&closing.entry), Err(LogAfterCut));
+}
+
+/// `m`'s manifest of level `seq` after `prev`, at position 2, that closes
+/// its own segment at `first`; with `more`, it changes the key epoch too.
+fn own_closure(w: &mut World, first: &Signed, prev: [u8; 32], seq: u64, more: bool) -> Signed {
+    let mut own = w.store.manifests[&prev].clone();
+    own.manifest_seq = seq;
+    own.prev_manifest_hash = prev;
+    own.members[1].devices.clear();
+    own.closed_chains = vec![Closed {
+        chain: first.entry.chain,
+        position: 1,
+        entry_hash: first.entry_ref.entry_hash,
+        fork: None,
+    }];
+    if more {
+        own.key_epoch += 1;
+    }
+    let draft = Draft::control(entry::KIND_MANIFEST, prev, Section::Manifest(own.clone()));
+    let signed = w.append(Who::M, draft);
+    w.store.manifests.insert(signed.entry_ref.entry_hash, own);
+    signed
+}
+
+/// Whether a frontier at `first` covers `closing` with its segment.
+fn covered_with_segment(w: &World, first: &Signed, closing: &Signed) -> bool {
+    let mut set = vec![first.entry_ref];
+    add_self_closing(&mut set, &[first.entry_ref], &w.store, &w.store).unwrap();
+    set.contains(&closing.entry_ref)
+}
+
+/// Past a revocation of a lower level only a pure self-closure escapes the
+/// cut and is covered with its segment; past one of its own level, or with
+/// no revocation at all, any self-closing manifest does (2a rule 3).
+#[test]
+fn only_a_pure_self_closure_escapes_a_lower_revocation() {
+    for (revoked, level, more, escapes) in [
+        (false, 2, true, true),
+        (true, 2, true, true),
+        (true, 3, false, true),
+        (true, 3, true, false),
+    ] {
+        let mut w = world();
+        let first = w.write(Who::M);
+        let prev = if level == 3 {
+            let mut keep = w.store.manifests[&w.mh()].clone();
+            keep.manifest_seq = 2;
+            keep.prev_manifest_hash = w.mh();
+            let draft = Draft::control(
+                entry::KIND_MANIFEST,
+                w.mh(),
+                Section::Manifest(keep.clone()),
+            );
+            let signed = w.append(Who::O, draft);
+            w.store.manifests.insert(signed.entry_ref.entry_hash, keep);
+            signed.entry_ref.entry_hash
+        } else {
+            w.mh()
+        };
+        if revoked {
+            close_m_at(&mut w, 1, first.entry_ref.entry_hash);
+        }
+        let closing = own_closure(&mut w, &first, prev, level, more);
+        let case = (revoked, level, more);
+        let want = if escapes { Ok(()) } else { Err(LogAfterCut) };
+        assert_eq!(w.rights(&closing.entry), want, "{case:?}");
+        assert_eq!(
+            covered_with_segment(&w, &first, &closing),
+            escapes,
+            "{case:?}"
+        );
+    }
 }
 
 // The checkpoint.

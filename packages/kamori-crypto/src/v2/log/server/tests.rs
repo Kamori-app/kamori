@@ -1212,3 +1212,82 @@ fn a_closed_generation_answers_generation_closed() {
     let manifest = w.sign(Who::O2, draft);
     assert_eq!(w.send(&manifest), Err(GenerationClosed));
 }
+
+/// The server never meets rule 3 for a revoked device's manifest past its
+/// revocation: it names a manifest that no longer holds the device
+/// (`transition::tests::a_closure_that_leaves_its_segment_open_is_refused`,
+/// `a_closed_segment_is_not_opened_again`), or an old one.
+#[test]
+fn a_revoked_devices_self_closing_manifest_is_refused_before_rule_3() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    let closure = Closed {
+        chain: chain(&w.m),
+        position: first.entry_ref.position,
+        entry_hash: first.entry_ref.entry_hash,
+        fork: None,
+    };
+    let genesis_hash = w.mh;
+    let mut revoking = w.genesis.clone();
+    revoking.manifest_seq = 2;
+    revoking.prev_manifest_hash = w.mh;
+    revoking.members[1].devices.clear();
+    revoking.closed_chains = vec![closure];
+    let draft = Draft::control(
+        entry::KIND_MANIFEST,
+        w.mh,
+        Section::Manifest(revoking.clone()),
+    );
+    let revocation = w.sign(Who::O, draft);
+    assert_eq!(w.send(&revocation), Ok(revocation.entry_ref));
+    w.mh = revocation.entry_ref.entry_hash;
+    // `m`'s answer closes itself and takes the reader out as well: under the
+    // manifest it knew, and under the current one.
+    let mut answer = w.genesis.clone();
+    answer.manifest_seq = 2;
+    answer.prev_manifest_hash = genesis_hash;
+    answer.members[1].devices.clear();
+    answer.members[2].devices.clear();
+    answer.closed_chains = vec![closure];
+    let stale = w.sign(
+        Who::M,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            genesis_hash,
+            Section::Manifest(answer),
+        ),
+    );
+    assert_eq!(w.send(&stale), Err(ManifestStale));
+    let mut answer = revoking;
+    answer.manifest_seq = 3;
+    answer.prev_manifest_hash = w.mh;
+    answer.members[2].devices.clear();
+    let current = w.sign(
+        Who::M,
+        Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(answer)),
+    );
+    assert_eq!(w.send(&current), Err(LogAuthorNotPermitted));
+}
+
+/// An honest self-closure that does more than take the slot out (the owner
+/// opens its device again in a new segment) keeps its answer when sent
+/// again: its own closure does not cut it.
+#[test]
+fn a_resent_self_closure_that_reopens_gets_its_answer() {
+    let mut w = world();
+    let last = w.write(Who::O);
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[0].devices[0].chain_segment = 2;
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.o),
+        position: last.entry_ref.position,
+        entry_hash: last.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let closing = w.sign(Who::O, draft);
+    assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+    assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+}
