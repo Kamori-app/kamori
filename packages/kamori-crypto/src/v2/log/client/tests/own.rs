@@ -3020,3 +3020,122 @@ fn a_newer_writers_genesis_stops_the_space() {
         assert_eq!(v.alarm(), None);
     }
 }
+
+#[test]
+fn a_revoked_device_does_not_stop_the_space_with_a_newer_writers_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    // After its revocation `b` signs a manifest with a critical tag in a
+    // segment nobody opened, and an entry of its closed chain that names it.
+    let mut d = nm(&g, |_| {});
+    d.ext.set(0x8007, vec![1]);
+    let n = w.log.append(&w.b, 2, d);
+    let e = w
+        .log
+        .append(&w.b, 1, opd(n.entry_ref.entry_hash, 0x7b01, vec![]));
+    let a1 = w
+        .log
+        .append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7b02, vec![]));
+    for order in [[&g, &m2, &n, &e, &a1], [&a1, &e, &n, &m2, &g]] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert!(sound(&v), "{:?}", v.health());
+        assert!(applied(&v, &a1));
+    }
+}
+
+#[test]
+fn a_closure_with_a_missing_anchor_is_judged_the_same_in_any_order() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let bc = ch(&w.b, 1);
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7c01, vec![]));
+    let b2 = w.log.append(&w.b, 1, opd(gh, 0x7c02, vec![]));
+    let b3 = w.log.append(&w.b, 1, opd(gh, 0x7c03, vec![]));
+    let _b4 = w.log.append(&w.b, 1, opd(gh, 0x7c04, vec![]));
+    let b5 = w.log.append(&w.b, 1, opd(gh, 0x7c05, vec![]));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, b5.entry_ref));
+    let mut seen = Vec::new();
+    for order in [
+        [&g, &b1, &b2, &b3, &m2],
+        [&g, &m2, &b1, &b2, &b3],
+        [&m2, &b3, &b2, &b1, &g],
+    ] {
+        let mut v = ov(None, None);
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        let now = (
+            v.health(),
+            v.outcome(&m2.entry_ref),
+            v.outcome(&b1.entry_ref),
+            v.outcome(&b3.entry_ref),
+            v.pins().map(|p| p.chain_heads.len()),
+        );
+        seen.push((now, v.pins()));
+    }
+    assert!(seen.windows(2).all(|p| p[0] == p[1]));
+}
+
+#[test]
+fn a_pinned_candidate_no_head_covers_is_kept_and_returned() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let mut other = w.log.clone();
+    // The revoked `b` answers twice at one place, at the level of `m2`.
+    let p = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let q = other.append(&w.b, 1, revoking(&g, ac, g.entry_ref));
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7d01, vec![]));
+    let mut other_c = w.log.clone();
+    let c2 = w.log.append(&w.c, 1, opd(gh, 0x7d02, vec![]));
+    let c2f = other_c.append(&w.c, 1, opd(gh, 0x7d03, vec![]));
+    let mut first = ov(None, None);
+    for x in [&g, &m2, &p, &q, &c1] {
+        gv(&mut first, &w, x);
+    }
+    first.reached_server_head();
+    assert!(sound(&first));
+    assert!(applied(&first, &p) && applied(&first, &q));
+    let pins = first.pins().unwrap();
+    let head = pins.chain_heads.iter().find(|h| h.chain == bc).unwrap();
+    let (kept, lost) = if head.entry_hash == p.entry_ref.entry_hash {
+        (&p, &q)
+    } else {
+        (&q, &p)
+    };
+    assert!(
+        pins.manifests
+            .iter()
+            .any(|(_, h)| *h == lost.entry_ref.entry_hash)
+    );
+    // (b) a fork elsewhere: the pinned candidate the heads do not cover.
+    let mut v = ov(None, Some(pins.clone()));
+    for x in [&g, &m2, &p, &q, &c1, &c2, &c2f] {
+        gv(&mut v, &w, x);
+    }
+    v.reached_server_head();
+    let fork_ok = applied(&v, kept) && applied(&v, lost);
+    // (a) whoever writes the store takes the file of `lost` away.
+    let mut v = ov(None, Some(pins.clone()));
+    for x in [&g, &m2, kept, &c1] {
+        gv(&mut v, &w, x);
+    }
+    v.reached_server_head();
+    assert!(
+        v.missing_pinned()
+            .iter()
+            .any(|r| r.entry_hash == lost.entry_ref.entry_hash),
+        "the device cannot return the pinned candidate"
+    );
+    assert!(fork_ok, "a fork elsewhere rolls back a pinned candidate");
+}

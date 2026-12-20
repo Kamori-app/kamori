@@ -1469,3 +1469,21 @@ fn entries_under_a_newer_writers_manifest_wait_for_an_update() {
     v.reached_server_head();
     assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
 }
+
+#[test]
+fn entries_under_a_manifest_on_a_newer_writers_manifest_wait_for_an_update() {
+    let mut w = world();
+    let genesis = w.genesis.clone();
+    let draft = next_manifest(&w, &genesis, |_| {});
+    let newer = tagged(&mut w.log, &w.o, draft, 0x8007);
+    let m3 = w.log.append(&w.o, 1, next_manifest(&w, &newer, |_| {}));
+    let after = w
+        .log
+        .append(&w.m, 1, opd(m3.entry_ref.entry_hash, 0x903, vec![]));
+    let mut v = view(&w);
+    for s in [&genesis, &newer, &m3, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+}

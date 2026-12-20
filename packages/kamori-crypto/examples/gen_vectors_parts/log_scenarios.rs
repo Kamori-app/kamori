@@ -3116,12 +3116,11 @@ fn own_store_missing_pinned_manifest_alarms() -> Vec<Value> {
     s.entry(&a3, WAITING, NOT_SENT);
     s.entry(&genesis, APPLIED, NOT_SENT);
     s.reached_server_head();
-    s.settle(&genesis, WAITING);
     s.alarm = alarm(&[1], false);
     s.restore = vec![a3.entry_ref];
     s.pins_held = true;
     s.changes = Some(json!({
-        "rolled_back": refs(&[&genesis]),
+        "rolled_back": [],
         "blocked": [],
         "reordered_streams": [],
     }));
@@ -3145,10 +3144,9 @@ fn own_store_missing_pinned_manifest_restored() -> Vec<Value> {
     s.continue_after_alarm(Some("manifest_fork"));
     s.entry(&m2, APPLIED, NOT_SENT);
     s.settle(&a3, APPLIED);
-    s.settle(&genesis, APPLIED);
     s.reached_server_head();
     s.changes = Some(json!({
-        "rolled_back": refs(&[&genesis]),
+        "rolled_back": [],
         "blocked": [],
         "reordered_streams": [],
     }));
@@ -3310,6 +3308,42 @@ fn own_store_revoked_device_stops_writing() -> Vec<Value> {
     s.entry(&b1, "returned_to_queue", NOT_SENT);
     s.reached_server_head();
     s.write = Some("own_segment_closed");
+    s.cases("ok")
+}
+
+fn own_store_revoked_device_newer_manifest_does_not_stop() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let bc = chain(&b, 1);
+    let bid = b.device_id();
+    let m2 = w.log.append(
+        &w.o,
+        1,
+        after(&w, &genesis, |next| revoke(next, bid, bc, &chain_start(bc))),
+    );
+    // After its revocation `b` signs a newer writer's manifest in a segment
+    // nobody opened, and an entry of its closed chain that names it.
+    let newer = w
+        .log
+        .append(&b, 2, with_tag(after(&w, &genesis, |_| {}), 0x8007));
+    let b1 = w
+        .log
+        .append(&b, 1, op_draft(newer.entry_ref.entry_hash, 0x9FC));
+    let o1 = w
+        .log
+        .append(&w.o, 1, op_draft(m2.entry_ref.entry_hash, 0x9FD));
+    let mut s = own_scenario(
+        "own_store_revoked_device_newer_manifest_does_not_stop",
+        "a revoked device signs a newer writer's manifest the rules refuse, and an entry under it: only a newer writer's manifest that passes the rules up to its unknown kind stops the space; this one stops nothing",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&m2, APPLIED, NOT_SENT);
+    s.entry(&newer, "rejected:log_author_not_permitted", NOT_SENT);
+    s.entry(&b1, AFTER_CUT, NOT_SENT);
+    s.entry(&o1, APPLIED, NOT_SENT);
+    s.reached_server_head();
     s.cases("ok")
 }
 
@@ -3492,7 +3526,7 @@ fn own_store_fork_after_sound_prefix_keeps_pins() -> Vec<Value> {
     let c1f = backup.append(&c, 1, op_draft(g, 0xA02));
     let mut s = own_scenario(
         "own_store_fork_after_sound_prefix_keeps_pins",
-        "a sound read of manifests and a revocation, then a second entry at one place of an ordinary chain: an integrity error; the pins name no head, so nothing stays applied, and the pins are those the device started the read with, in any order of the files",
+        "a sound read of manifests and a revocation, then a second entry at one place of an ordinary chain: an integrity error; the pins name no head, so only the pinned genesis stays applied, and the pins are those the device started the read with, in any order of the files",
         &w,
         &[&b, &c],
     );
@@ -3503,13 +3537,13 @@ fn own_store_fork_after_sound_prefix_keeps_pins() -> Vec<Value> {
     s.settle(&m3, AFTER_CUT);
     s.entry(&c1, APPLIED, NOT_SENT);
     s.entry(&c1f, WAITING, NOT_SENT);
-    for e in [&genesis, &m2, &m3, &x, &c1] {
+    for e in [&m2, &m3, &x, &c1] {
         s.settle(e, WAITING);
     }
     s.reached_server_head();
     s.pins_held = true;
     s.changes = Some(json!({
-        "rolled_back": refs(&[&m3, &genesis, &m2, &x, &c1]),
+        "rolled_back": refs(&[&m3, &m2, &x, &c1]),
         "blocked": [],
         "reordered_streams": [id(STREAM).to_string()],
     }));
@@ -3546,6 +3580,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_late_revocation_device_a());
     cases.extend(own_store_late_revocation_device_c());
     cases.extend(own_store_revoked_device_stops_writing());
+    cases.extend(own_store_revoked_device_newer_manifest_does_not_stop());
     cases.extend(own_store_fork_at_pinned_manifest_keeps_revocation());
     cases.extend(own_store_two_manifests_at_one_place());
     cases.extend(own_store_fork_at_manifest_place_closed());
