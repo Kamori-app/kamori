@@ -24,7 +24,19 @@ fn in_graph(entry: &LogEntry) -> bool {
     matches!(
         entry.content_kind,
         entry::KIND_OPERATION | entry::KIND_SNAPSHOT
-    ) && !entry.needs_newer_version()
+    ) && !by_a_newer_writer(entry)
+}
+
+/// A newer writer's entry for the state of a checkpoint: any critical `ext`
+/// tag, or an ordinary entry with an `aead_suite` other than `0x01`.
+///
+/// Frozen: the state is inside the signed `state_sha256`, so every version
+/// must compute it alike. It must never narrow, and it does not follow
+/// `LogEntry::needs_newer_version`, which may change with the format.
+fn by_a_newer_writer(entry: &LogEntry) -> bool {
+    entry.ext.has_critical()
+        || matches!(&entry.section,
+            Section::Ordinary(s) if s.aead_suite != entry::AEAD_SUITE_XCHACHA20_POLY1305)
 }
 
 fn op_of(entry: &LogEntry) -> OpRef {

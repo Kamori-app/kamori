@@ -465,3 +465,51 @@ fn add_within_refuses_past_the_limit_and_forgets_the_entry() {
         assert_eq!(exact.add_within(*r, e, would), Ok(would));
     }
 }
+
+// A newer writer's entry in the state of a checkpoint (2b M-4). The
+// predicate is inside the signed `state_sha256`: these tests freeze it.
+
+#[test]
+fn an_entry_with_a_critical_ext_tag_makes_its_stream_a_version_vector() {
+    let mut set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 2)]),
+        mk(0x01, OTHER, 4, 0x40, &[]),
+    ];
+    set[2].1.ext.set(0x8007, vec![1]);
+    let state = streams(&set);
+    assert_eq!(
+        state[0].view,
+        StreamView::VersionVector {
+            heads: vec![set[2].0]
+        }
+    );
+    assert!(matches!(state[1].view, StreamView::Graph { .. }));
+    // A noncritical tag changes nothing.
+    set[2].1.ext = Tlv::default();
+    set[2].1.ext.set(0x0007, vec![1]);
+    assert!(matches!(streams(&set)[0].view, StreamView::Graph { .. }));
+}
+
+#[test]
+fn an_entry_of_another_aead_suite_makes_its_stream_a_version_vector() {
+    let mut set = vec![
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
+        mk(0x01, STREAM, 3, 0x30, &[(7, 2)]),
+        mk(0x01, OTHER, 4, 0x40, &[]),
+    ];
+    let Section::Ordinary(section) = &mut set[2].1.section else {
+        unreachable!()
+    };
+    section.aead_suite = 0x02;
+    let state = streams(&set);
+    assert_eq!(
+        state[0].view,
+        StreamView::VersionVector {
+            heads: vec![set[2].0]
+        }
+    );
+    assert!(matches!(state[1].view, StreamView::Graph { .. }));
+}

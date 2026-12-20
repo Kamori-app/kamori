@@ -292,7 +292,8 @@ impl Scenario {
         for s in pinned {
             let r = s.entry_ref;
             match heads.iter_mut().find(|h| h.chain == r.chain) {
-                Some(h) if h.position < r.position => *h = r,
+                // At one place, the smaller hash (a closed fork's candidates).
+                Some(h) if (h.position, r.entry_hash) < (r.position, h.entry_hash) => *h = r,
                 Some(_) => {}
                 None => heads.push(r),
             }
@@ -3382,6 +3383,139 @@ fn own_store_two_manifests_at_one_place() -> Vec<Value> {
     s.cases("integrity_error:log_fork")
 }
 
+/// The fork of `own_store_fork_at_pinned_manifest_keeps_revocation`, and
+/// `c`'s manifest of the same level that closes `o` below it with both
+/// entries as proof: the fork is closed, the pinned manifest stays a
+/// candidate and its revocation holds.
+fn own_store_fork_at_manifest_place_closed() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let (oc, bc) = (chain(&w.o, 1), chain(&b, 1));
+    let (oid, bid) = (w.o.device_id(), b.device_id());
+    let mut backup = w.log.clone();
+    let m2 = w.log.append(
+        &w.o,
+        1,
+        after(&w, &genesis, |next| revoke(next, bid, bc, &chain_start(bc))),
+    );
+    let x = backup.append(&w.o, 1, op_draft(g, 0x9FE));
+    let b1 = w.log.append(&b, 1, op_draft(g, 0x9FF));
+    let fc = w.log.append(
+        &c,
+        1,
+        after(&w, &genesis, |next| {
+            next.members[0].devices.retain(|d| d.device_id != oid);
+            next.closed_chains.push(fork_closure(oc, 1, g, 2, &m2, &x));
+        }),
+    );
+    let mut s = own_scenario(
+        "own_store_fork_at_manifest_place_closed",
+        "a fork at the place of a pinned manifest, closed by a manifest of the same level that closes the forked chain below it with both entries as proof: the fork is gone, the pinned manifest stays a candidate and its revocation holds",
+        &w,
+        &[&b, &c],
+    );
+    s.input
+        .insert("pins".into(), own_pins(&genesis, &[&m2], &[&genesis, &m2]));
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&m2, APPLIED, NOT_SENT);
+    s.entry(&b1, AFTER_CUT, NOT_SENT);
+    s.entry(&x, WAITING, NOT_SENT);
+    s.entry(&fc, APPLIED, NOT_SENT);
+    s.settle(&x, AFTER_CUT);
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+/// Two valid manifests of `o` at one place, and `c`'s fork closure of `o`
+/// below them: both stay candidates, the fork is gone.
+fn own_store_two_manifests_at_one_place_fork_closed() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let (oc, bc) = (chain(&w.o, 1), chain(&b, 1));
+    let (oid, bid) = (w.o.device_id(), b.device_id());
+    let mut backup = w.log.clone();
+    let m2a = w.log.append(
+        &w.o,
+        1,
+        after(&w, &genesis, |next| revoke(next, bid, bc, &chain_start(bc))),
+    );
+    let m2b = backup.append(&w.o, 1, after(&w, &genesis, |_| {}));
+    let b1 = w.log.append(&b, 1, op_draft(g, 0xA00));
+    let fc = w.log.append(
+        &c,
+        1,
+        after(&w, &genesis, |next| {
+            next.members[0].devices.retain(|d| d.device_id != oid);
+            next.closed_chains
+                .push(fork_closure(oc, 1, g, 2, &m2a, &m2b));
+        }),
+    );
+    let mut s = own_scenario(
+        "own_store_two_manifests_at_one_place_fork_closed",
+        "one key signs two valid manifests at one place, and a manifest of the same level closes that chain below them with both as proof: all three are candidates, the fork is gone, the revocation holds",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&m2a, APPLIED, NOT_SENT);
+    s.entry(&b1, AFTER_CUT, NOT_SENT);
+    // The closure waits for the second entry of its proof.
+    s.entry(&fc, WAITING, NOT_SENT);
+    s.entry(&m2b, APPLIED, NOT_SENT);
+    s.settle(&fc, APPLIED);
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+/// A sound prefix, then a fork of an ordinary chain: the pins the device
+/// keeps under the integrity error are those of its last whole read, not of
+/// the moment the read was sound, so no order of the files changes them.
+fn own_store_fork_after_sound_prefix_keeps_pins() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let oc = chain(&w.o, 1);
+    let m2 = w.log.append(&w.o, 1, after(&w, &genesis, |_| {}));
+    let m3 = w.log.append(&w.o, 1, after(&w, &m2, |_| {}));
+    let oid = w.o.device_id();
+    let x = w.log.append(
+        &b,
+        1,
+        after(&w, &genesis, |next| {
+            revoke(next, oid, oc, &genesis.entry_ref)
+        }),
+    );
+    let mut backup = w.log.clone();
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xA01));
+    let c1f = backup.append(&c, 1, op_draft(g, 0xA02));
+    let mut s = own_scenario(
+        "own_store_fork_after_sound_prefix_keeps_pins",
+        "a sound read of manifests and a revocation, then a second entry at one place of an ordinary chain: an integrity error; the pins name no head, so nothing stays applied, and the pins are those the device started the read with, in any order of the files",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&m2, APPLIED, NOT_SENT);
+    s.entry(&m3, APPLIED, NOT_SENT);
+    s.entry(&x, APPLIED, NOT_SENT);
+    s.settle(&m3, AFTER_CUT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&c1f, WAITING, NOT_SENT);
+    for e in [&genesis, &m2, &m3, &x, &c1] {
+        s.settle(e, WAITING);
+    }
+    s.reached_server_head();
+    s.pins_held = true;
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&m3, &genesis, &m2, &x, &c1]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.cases("integrity_error:log_fork")
+}
+
 fn own_store_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(own_store_dangling_reference());
@@ -3414,6 +3548,9 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_revoked_device_stops_writing());
     cases.extend(own_store_fork_at_pinned_manifest_keeps_revocation());
     cases.extend(own_store_two_manifests_at_one_place());
+    cases.extend(own_store_fork_at_manifest_place_closed());
+    cases.extend(own_store_two_manifests_at_one_place_fork_closed());
+    cases.extend(own_store_fork_after_sound_prefix_keeps_pins());
     cases
 }
 

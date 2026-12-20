@@ -2121,7 +2121,10 @@ fn a_manifest_at_a_forked_place_is_judged_the_same_in_any_order() {
             for e in &order {
                 gv(&mut v, &w, e);
             }
-            assert!(!applied(&v, &m2f));
+            // `m2` closes `b` below the fork at `m2f`'s place, so the fork
+            // is closed and `m2f`, a candidate, is applied; a self-closure
+            // holds the fork, and under it only the pinned genesis counts.
+            assert_eq!(applied(&v, &m2f), !selfclose);
             // A neighbour does not take its candidacy (2b «Развилка на
             // месте состава»).
             assert!(candidate_hashes(&v).contains(&m2f.entry_ref.entry_hash));
@@ -2870,5 +2873,150 @@ fn a_manifest_holds_its_place_against_an_ordinary_entry() {
         let holder = ix.places.get(&place_key(&r.chain, r.position)).unwrap();
         assert_eq!(v.items[holder].entry_ref, r);
         assert!(candidate_hashes(&v).contains(&r.entry_hash));
+    }
+}
+
+#[test]
+fn a_fork_at_a_manifests_place_is_closed_by_a_fork_closure() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let aid = w.a.device_id();
+    let mut other = w.log.clone();
+    let m = w.log.append(&w.a, 1, revoking(&g, bc, gen0(&bc)));
+    let x = other.append(&w.a, 1, opd(gh, 0x7e01, vec![]));
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7e02, vec![]));
+    // `c` closes the fork of `a`'s chain right below the forked place.
+    let fc = w.log.append(
+        &w.c,
+        1,
+        nm(&g, |s| {
+            s.members[0].devices.retain(|d| d.device_id != aid);
+            s.closed_chains.push(fork_closed(ac, 1, gh, &m, &x));
+            s.closed_chains
+                .sort_by_key(|c| (c.chain.device_id, c.chain.chain_segment));
+        }),
+    );
+    let mut first = ov(None, None);
+    for e in [&g, &m, &b1] {
+        gv(&mut first, &w, e);
+    }
+    first.reached_server_head();
+    for pins in [first.pins(), None] {
+        for order in [[&g, &m, &b1, &x, &fc], [&fc, &x, &b1, &m, &g]] {
+            let mut v = ov(None, pins.clone());
+            for e in order {
+                gv(&mut v, &w, e);
+            }
+            v.reached_server_head();
+            assert!(sound(&v), "{:?}", v.health());
+            assert_eq!(v.alarm(), None);
+            assert!(applied(&v, &m) && applied(&v, &fc));
+            assert_eq!(
+                v.outcome(&b1.entry_ref),
+                Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_revoked_devices_manifest_at_a_forked_place_below_its_closure_alarms() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let b1 = w.log.append(&w.b, 1, opd(gh, 0x7f01, vec![]));
+    let mut other = w.log.clone();
+    let b2 = w.log.append(&w.b, 1, opd(gh, 0x7f02, vec![]));
+    let b3 = w.log.append(&w.b, 1, opd(gh, 0x7f03, vec![]));
+    let m2 = w.log.append(&w.a, 1, revoking(&g, bc, b3.entry_ref));
+    // After its revocation `b` answers at level 2, closing `a`: not above
+    // its closure, but at a second entry of place 2.
+    let b2f = other.append(&w.b, 1, revoking(&g, ac, g.entry_ref));
+    let mut v = ov(Some(w.a.device_id()), None);
+    for e in [&g, &b1, &b2, &b3, &m2] {
+        gv(&mut v, &w, e);
+    }
+    v.reached_server_head();
+    assert_eq!(v.alarm(), None);
+    gv(&mut v, &w, &b2f);
+    v.reached_server_head();
+    assert!(candidate_hashes(&v).contains(&b2f.entry_ref.entry_hash));
+    assert_eq!(
+        v.alarm(),
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+}
+
+#[test]
+fn pins_under_a_fork_do_not_depend_on_the_order_of_the_read() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let ac = ch(&w.a, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    // A level below `m3`, `b` closes `a` under it.
+    let x = w.log.append(&w.b, 1, revoking(&g, ac, g.entry_ref));
+    let mut other = w.log.clone();
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7a01, vec![]));
+    let c1f = other.append(&w.c, 1, opd(gh, 0x7a02, vec![]));
+    let mut seen = Vec::new();
+    for order in [
+        [&g, &m2, &m3, &c1, &c1f, &x],
+        [&x, &c1f, &c1, &g, &m2, &m3],
+        [&g, &m2, &m3, &x, &c1, &c1f],
+    ] {
+        let mut v = ov(None, None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+        let pins = v.pins().unwrap();
+        // The next read of the same files with what this one left.
+        let mut again = ov(None, Some(pins.clone()));
+        for e in [&g, &m2, &m3, &x, &c1, &c1f] {
+            gv(&mut again, &w, e);
+        }
+        again.reached_server_head();
+        assert_eq!(again.alarm(), None, "{}", seen.len());
+        seen.push(pins);
+    }
+    assert!(seen.windows(2).all(|p| p[0] == p[1]));
+}
+
+#[test]
+fn a_newer_writers_genesis_stops_the_space() {
+    let a = Signer::new(1, ACC, Uuid::from_u128(0x10), &["pim"]);
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![member(ACC, Role::Owner, &a)],
+        closed_chains: vec![],
+    };
+    let mut log = LogBuilder::new(SPACE, 1);
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.ext.set(0x8007, vec![1]);
+    let g = log.append(&a, 1, d);
+    let certs = Certs(vec![a.certificate.clone()]);
+    for profile in [Profile::OwnStore, Profile::Cloud] {
+        let pins = Pins::created(profile, &g.entry, g.entry_ref.entry_hash, &ACC).unwrap();
+        let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, Some(pins)).unwrap();
+        v.ingest(&g.body, &g.signature, &certs).unwrap();
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate, "{profile:?}");
+        assert_eq!(v.alarm(), None);
     }
 }

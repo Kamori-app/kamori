@@ -1453,3 +1453,19 @@ fn a_served_second_genesis_does_not_roll_back_an_applied_fork_closure() {
     assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
     assert!(v.take_changes().rolled_back.is_empty());
 }
+#[test]
+fn entries_under_a_newer_writers_manifest_wait_for_an_update() {
+    let mut w = world();
+    let genesis = w.genesis.clone();
+    let draft = next_manifest(&w, &genesis, |_| {});
+    let manifest = tagged(&mut w.log, &w.o, draft, 0x8007);
+    let after = w
+        .log
+        .append(&w.m, 1, opd(manifest.entry_ref.entry_hash, 0x902, vec![]));
+    let mut v = view(&w);
+    for s in [&genesis, &manifest, &after] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+}

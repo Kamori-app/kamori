@@ -934,8 +934,8 @@ fn pins_that_do_not_fit_close_the_write_gate() {
     assert_eq!(v.write_gate(), WriteGate::PinsFull);
 }
 
-/// Two gates at once: the alarm before the full pins before the own
-/// segment's closure.
+/// Two gates at once: the alarm before the own segment's closure before the
+/// full pins.
 #[test]
 fn the_write_gates_go_in_their_order() {
     // The alarm and the own segment's closure: `b` pinned its revocation,
@@ -949,7 +949,7 @@ fn the_write_gates_go_in_their_order() {
     assert_eq!(vb.write_gate(), WriteGate::Alarm);
     vb.continue_after_alarm().unwrap();
     assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
-    // The full pins and the own segment's closure.
+    // The own segment's closure and the full pins.
     let mut w = ow();
     let g = w.g.clone();
     let bc = ch(&w.b, 1);
@@ -962,7 +962,7 @@ fn the_write_gates_go_in_their_order() {
         vb.outcome(&m3.entry_ref),
         Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
     );
-    assert_eq!(vb.write_gate(), WriteGate::PinsFull);
+    assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
     // The alarm and the full pins.
     let o = offline();
     let pins = pinned(&o.w, &o.first.iter().collect::<Vec<_>>());
