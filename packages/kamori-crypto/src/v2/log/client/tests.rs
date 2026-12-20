@@ -1211,3 +1211,40 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
     assert_eq!((bad, midbad), (0, 0));
 }
 mod own;
+
+#[test]
+fn a_closure_with_an_unknown_anchor_before_the_pinned_heads_are_back_keeps_what_was_applied() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let p1 = w.log.append(&w.p, 1, opd(mh, 0x3100, vec![]));
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0x3001, vec![]));
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0x3002, vec![]));
+    let _m3 = w.log.append(&w.m, 1, opd(mh, 0x3003, vec![]));
+    let m4 = w.log.append(&w.m, 1, opd(mh, 0x3004, vec![]));
+    let man = closing_m(&mut w, &m4);
+    let mut first = view();
+    for s in [&g, &m1, &p1] {
+        give(&mut first, &w, s);
+    }
+    first.reached_server_head();
+    let pins = first.pins();
+    for order in [[&g, &m1, &p1, &m2, &man], [&g, &m1, &m2, &man, &p1]] {
+        let mut v = SpaceView::new(
+            Profile::Cloud,
+            SPACE,
+            1,
+            [0; 32],
+            None,
+            None,
+            Some(pins.clone()),
+        );
+        let mut rolled = 0;
+        for s in order {
+            give(&mut v, &w, s);
+            rolled += v.take_changes().rolled_back.len();
+        }
+        assert_eq!(rolled, 0);
+        assert_eq!(v.outcome(&m2.entry_ref), Some(EntryOutcome::Applied));
+    }
+}

@@ -2245,3 +2245,104 @@ fn an_integrity_error_before_the_pinned_heads_are_back_keeps_the_earlier_pins() 
     );
     assert_eq!(next.pins(), earlier);
 }
+
+#[test]
+fn heads_back_with_a_hole_below_them_are_not_a_complete_read() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let ac = ch(&w.a, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    // c, at level 2, takes a out and closes its chain at m2.
+    let m2c = w.log.append(&w.c, 1, revoking(&g, ac, m2.entry_ref));
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(m2c.entry_ref.entry_hash, 0x7101, vec![]));
+    let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    let mut v = ov(Some(w.b.device_id()), None);
+    for e in [&g, &m2, &m2c, &c1, &m3] {
+        gv(&mut v, &w, e);
+    }
+    v.reached_server_head();
+    assert!(sound(&v), "{:?}", v.health());
+    let pins = v.pins();
+    for order in [
+        [&g, &m2, &m2c, &c1, &m3],
+        [&g, &m2, &m3, &m2c, &c1],
+        [&g, &m2, &m3, &c1, &m2c],
+        [&c1, &g, &m2, &m3, &m2c],
+    ] {
+        let mut again = ov(Some(w.b.device_id()), Some(pins.clone()));
+        for e in order {
+            gv(&mut again, &w, e);
+        }
+        again.reached_server_head();
+        assert!(sound(&again), "{:?}", again.health());
+        assert_eq!(again.pins(), pins);
+    }
+}
+
+#[test]
+fn a_fork_at_a_cut_candidate_does_not_take_away_the_recount() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let (aid, bid) = (w.a.device_id(), w.b.device_id());
+    let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
+    let bgen = entry::chain_genesis(&SPACE, 1, &bc);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let mut other = w.log.clone();
+    let m3 = w.log.append(
+        &w.a,
+        1,
+        nm(&m2, |m| {
+            m.members[0].devices.retain(|x| x.device_id != bid);
+            m.closed_chains.push(Closed {
+                chain: bc,
+                position: 0,
+                entry_hash: bgen,
+                fork: None,
+            });
+        }),
+    );
+    let m3f = other.append(&w.a, 1, opd(m2.entry_ref.entry_hash, 0x7777, vec![]));
+    let bcert = w.b.certificate_hash;
+    let m2t = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| {
+            m.members[0]
+                .devices
+                .retain(|x| x.device_id != aid && x.device_id != bid);
+            m.members[0].devices.insert(
+                0,
+                DeviceSlot {
+                    device_id: bid,
+                    chain_segment: 2,
+                    device_certificate_hash: bcert,
+                },
+            );
+            m.members[0].devices.sort_by_key(|x| x.device_id);
+            m.closed_chains.push(Closed {
+                chain: ac,
+                position: 2,
+                entry_hash: m2.entry_ref.entry_hash,
+                fork: None,
+            });
+            m.closed_chains.push(Closed {
+                chain: bc,
+                position: 0,
+                entry_hash: bgen,
+                fork: None,
+            });
+        }),
+    );
+    for order in [[&g, &m2, &m3, &m2t, &m3f], [&g, &m2, &m3, &m3f, &m2t]] {
+        let mut v = ov(Some(w.c.device_id()), None);
+        for e in order {
+            gv(&mut v, &w, e);
+        }
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+        );
+    }
+}

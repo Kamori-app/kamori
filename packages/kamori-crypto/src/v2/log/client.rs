@@ -534,14 +534,30 @@ impl SpaceView {
         self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
     }
 
-    /// Every head the earlier session pinned is read and verified (or there
-    /// were no pins): the read is no longer a part of the files.
+    /// Every head the earlier session pinned is read and verified, with its
+    /// chain under it (or there were no pins): the read is no longer a part of the files.
     fn pins_back(&self) -> bool {
         self.pins.as_ref().is_none_or(|p| {
             p.chain_heads.iter().all(|h| {
-                self.by_body
-                    .get(&h.entry_hash)
-                    .is_some_and(|i| matches!(self.items[i].status, Status::Verified))
+                // The head and every entry under it, down to position 1.
+                let (mut at, mut position) = (h.entry_hash, h.position);
+                loop {
+                    let Some(i) = self.by_body.get(&at) else {
+                        return false;
+                    };
+                    let item = &self.items[i];
+                    if !matches!(item.status, Status::Verified)
+                        || item.entry_ref.chain != h.chain
+                        || item.entry_ref.position != position
+                    {
+                        return false;
+                    }
+                    if position <= 1 {
+                        return true;
+                    }
+                    position -= 1;
+                    at = item.entry.prev_entry_hash;
+                }
             })
         })
     }
@@ -735,9 +751,13 @@ impl SpaceView {
         self.health = health;
         self.manifests = admitted_manifests;
         self.orders = pass.orders;
-        // After every field above: the pins read them. Remembered only from
-        // a read that has the earlier session's heads back.
-        if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) && self.pins_back() {
+        // After every field above: the pins read them. In the own store,
+        // remembered only from a read that has the earlier session's
+        // history back; the cloud confirms what it applied by `last_good`,
+        // and `pins()` does not move before that history is back anyway.
+        if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing)
+            && (self.profile == Profile::Cloud || self.pins_back())
+        {
             self.last_good = Some(self.current_pins(false));
             for i in candidates {
                 self.candidates
@@ -2044,15 +2064,14 @@ impl SpaceView {
         let hash = &self.items[i].entry_ref.entry_hash;
         // Another entry at its place: a fork of its author's chain. Whichever
         // came first, the manifest does not act; the fork itself is judged
-        // with the others, after the walk (2a «Развилка»).
+        // with the others, after the walk (2a «Развилка»). A cut by a lower
+        // level is read first: it is what the recount looks at.
         let r = &self.items[i].entry_ref;
         let place = place_key(&r.chain, r.position);
-        if ix.forks.iter().any(|&j| {
+        let forked = ix.forks.iter().any(|&j| {
             let o = &self.items[j].entry_ref;
             j == i || place_key(&o.chain, o.position) == place
-        }) {
-            return Verdict::Refused(ErrorCode::LogFork);
-        }
+        });
         let Section::Manifest(next) = &entry.section else {
             return Verdict::Waits;
         };
@@ -2174,6 +2193,7 @@ impl SpaceView {
             server_heads: None,
         };
         let checked = match prev {
+            None if forked => return Verdict::Refused(ErrorCode::LogFork),
             None => transition::check_genesis_manifest(
                 entry,
                 next,
@@ -2193,6 +2213,7 @@ impl SpaceView {
                 match rights::check_entry_rights(entry, &below, run) {
                     Err(code @ ErrorCode::LogAfterCut) => return Verdict::Refused(code),
                     Err(ErrorCode::LogFork) => return Verdict::Forked,
+                    _ if forked => return Verdict::Refused(ErrorCode::LogFork),
                     other => other,
                 }
                 .and_then(|()| transition::check_transition(prev, entry, next, &ctx))
