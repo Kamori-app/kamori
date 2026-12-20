@@ -27,6 +27,16 @@ pub const OWNER_LEASE_SECONDS: u32 = 120;
 pub const MANIFEST_BODY_WORST: usize = 221_992;
 /// The largest `body` of a checkpoint entry.
 pub const CHECKPOINT_BODY_WORST: usize = 184_615;
+/// The most candidate manifests in the own store's pins (2b «Закрепления»);
+/// past it a new manifest is not applied (`pins_full`).
+pub const PINS_MANIFEST_MAX: usize = 4_096;
+/// At this many candidates, 80 % of the limit, the device offers to open the
+/// next generation.
+pub const PINS_MANIFEST_WARN: usize = 3_276;
+/// The most manifests in `acknowledged` of the pins.
+pub const PINS_ACKNOWLEDGED_MAX: usize = 256;
+/// The constant part of the pins' bytes.
+pub const PINS_FIXED_BYTES: usize = 104;
 
 #[cfg(test)]
 mod tests {
@@ -59,6 +69,15 @@ mod tests {
         let checkpoint_section = 85 + FRONTIER_MAX * ENTRY_REF;
         let checkpoint = HEADER + SEEN_HEADS_MAX * ENTRY_REF + checkpoint_section + EXT_WORST;
         assert_eq!(checkpoint, CHECKPOINT_BODY_WORST);
+    }
+
+    #[test]
+    fn pins_bounds() {
+        // 2b «Закрепления»: 40 B a candidate, 4 096 of them, a warning at 80 %.
+        assert_eq!(PINS_MANIFEST_MAX * 40, 163_840);
+        assert_eq!(PINS_MANIFEST_WARN, PINS_MANIFEST_MAX * 4 / 5);
+        assert_eq!(PINS_ACKNOWLEDGED_MAX, 256);
+        assert_eq!(PINS_FIXED_BYTES, 104);
     }
 
     #[test]

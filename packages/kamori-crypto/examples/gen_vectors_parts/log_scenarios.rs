@@ -726,7 +726,6 @@ pub fn log_scenario_cases() -> Vec<Value> {
     for (name, kind, owner) in [
         ("server_kinds_83", 0x83, true),
         ("server_kinds_84", 0x84, false),
-        ("server_kinds_85", 0x85, true),
     ] {
         cases.extend(server_kind(
             name,
@@ -735,6 +734,23 @@ pub fn log_scenario_cases() -> Vec<Value> {
             owner,
             WAITING,
             "log_control_kind_unknown",
+            "stopped_until_update",
+        ));
+    }
+    // 2b: the chain seal (any device of the manifest) and the object release
+    // (a device that may write) are known kinds the server of version 2 does
+    // not take; this client does not apply them yet.
+    for (name, kind, owner) in [
+        ("server_kinds_85", entry::KIND_CHAIN_SEAL, true),
+        ("server_kinds_86", entry::KIND_OBJECT_RELEASE, false),
+    ] {
+        cases.extend(server_kind(
+            name,
+            "a control kind of document 2b the server does not take; the client of this layer does not know it yet and stops the space",
+            kind,
+            owner,
+            WAITING,
+            "log_kind_not_accepted",
             "stopped_until_update",
         ));
     }
@@ -1789,7 +1805,7 @@ fn entry_past_generation_close_served() -> Vec<Value> {
     let (w, genesis, m1, point, close, late) = closed_generation();
     let mut s = Scenario::new(
         "entry_past_generation_close_served",
-        "an entry past the final checkpoint's frontier, which the server refused, served anyway: the rules would admit it, and an honest server holds nothing past the frontier, an integrity error",
+        "an entry past the final checkpoint's frontier, which the server refused as of a closed generation, served anyway: the rules would admit it, and an honest server holds nothing past the frontier, an integrity error",
         &w,
     );
     s.order_sensitive = true;
@@ -1797,7 +1813,7 @@ fn entry_past_generation_close_served() -> Vec<Value> {
     s.entry(&m1, APPLIED, ACCEPTED);
     s.entry_in(&point, APPLIED, ACCEPTED, 1);
     s.entry_in(&close, APPLIED, ACCEPTED, 1);
-    s.entry(&late, AFTER_CUT, "log_after_cut");
+    s.entry(&late, AFTER_CUT, "generation_closed");
     s.states.insert("1".into(), state_hash(&point));
     s.pins_from = Some(vec![genesis, m1, point, close]);
     s.cases("integrity_error:checkpoint_mismatch")

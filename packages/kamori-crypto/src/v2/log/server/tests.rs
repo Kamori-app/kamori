@@ -523,6 +523,14 @@ fn kinds_from_table() {
     let draft = Draft::control(0x83, w.mh, Section::UnknownControl(vec![]));
     let cascade = w.sign(Who::O, draft);
     assert_eq!(w.send(&cascade), Err(LogControlKindUnknown));
+    for (kind, who) in [
+        (entry::KIND_CHAIN_SEAL, Who::O),
+        (entry::KIND_OBJECT_RELEASE, Who::M),
+    ] {
+        let draft = Draft::control(kind, w.mh, Section::UnknownControl(vec![]));
+        let known = w.sign(who, draft);
+        assert_eq!(w.send(&known), Err(LogKindNotAccepted), "{kind}");
+    }
     let snapshot = {
         let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
         draft.content_kind = entry::KIND_SNAPSHOT;
@@ -781,7 +789,7 @@ fn checkpoint_and_close_are_one_transaction() {
         vec![Ok(last.entry_ref), Ok(close.entry_ref)]
     );
     let after = w.op(Who::M);
-    assert_eq!(w.send(&after), Err(LogAfterCut));
+    assert_eq!(w.send(&after), Err(GenerationClosed));
 }
 
 #[test]
@@ -1104,4 +1112,91 @@ fn a_frontier_below_a_self_closure_leaves_the_closing_manifest_out_of_the_set() 
     let draft = Draft::control(entry::KIND_CHECKPOINT, w.mh, Section::Checkpoint(section));
     let point = w.sign(Who::O, draft);
     assert_eq!(w.send(&point), Err(CheckpointNotClosed));
+}
+
+#[test]
+fn an_owner_reopening_its_device_is_accepted() {
+    let mut w = world();
+    // `o2` leaves first: `o` is the only device of the only owner.
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[0]
+        .devices
+        .retain(|d| d.device_id != w.o2.device_id());
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.o2),
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, &chain(&w.o2)),
+        fork: None,
+    }];
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next.clone()));
+    let second = w.sign(Who::O, draft);
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    w.mh = second.entry_ref.entry_hash;
+    // `o` closes its segment right before the manifest and opens the device
+    // again in the segment `seq`.
+    next.manifest_seq = 3;
+    next.prev_manifest_hash = w.mh;
+    next.members[0].devices[0].chain_segment = 3;
+    next.closed_chains.push(Closed {
+        chain: chain(&w.o),
+        position: second.entry_ref.position,
+        entry_hash: second.entry_ref.entry_hash,
+        fork: None,
+    });
+    next.closed_chains.sort_by_key(|c| c.chain);
+    let draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let third = w.sign(Who::O, draft);
+    assert_eq!(w.send(&third), Ok(third.entry_ref));
+    w.mh = third.entry_ref.entry_hash;
+    let op = w.log.sign(&w.o, 3, Draft::ordinary(w.mh, STREAM, vec![]));
+    assert_eq!(w.send(&op), Ok(op.entry_ref));
+}
+
+#[test]
+fn a_replay_of_a_cut_entry_is_log_after_cut_and_the_head_is_the_closure() {
+    let mut w = world();
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x740));
+    let first = w.sign(Who::M, draft);
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x741));
+    let second = w.sign(Who::M, draft);
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    let rival = unseen(&w, Some(&first.entry_ref), 0x742, OTHER);
+    let closing = fork_closing(&mut w, 1, first.entry_ref.entry_hash, [&second, &rival]);
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Ok(closing.entry_ref)]
+    );
+    // The entry the closure cut is no longer the answer it got; the head
+    // names the closure, for P08.
+    assert_eq!(w.send(&second), Err(LogAfterCut));
+    assert_eq!(w.space.head(&chain(&w.m)), Some(first.entry_ref));
+    // What stands at or below the closure, and the closing manifest, replay.
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+}
+
+#[test]
+fn a_closed_generation_answers_generation_closed() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    assert_eq!(
+        w.send_batch(&[&point, &close]),
+        vec![Ok(point.entry_ref), Ok(close.entry_ref)]
+    );
+    let after = w.op(Who::M);
+    assert_eq!(w.send(&after), Err(GenerationClosed));
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    let mut draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let manifest = w.sign(Who::O2, draft);
+    assert_eq!(w.send(&manifest), Err(GenerationClosed));
 }

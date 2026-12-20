@@ -1890,6 +1890,37 @@
         "fn": "h",
         "label": "kamori/v2/hash/derived-record-id"
       }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/generation-carry",
+      "expect": {
+        "ok": {
+          "okm": "8026247d80da55762c7d6e41243818530446cb2394e53289e112b979a653e175"
+        }
+      },
+      "id": "kdf-derive-062",
+      "input": {
+        "context": "a0a1a2a3a4a5a6a7",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/generation-carry"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/generation-carry",
+      "expect": {
+        "ok": {
+          "hash": "b20fd674ebc06a985f7a5d75d6e179e10e3a8f18daf9f0a5ed4b552e19e3ddcf"
+        }
+      },
+      "id": "kdf-h-062",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/generation-carry"
+      }
     }
   ],
   "file": "kdf",

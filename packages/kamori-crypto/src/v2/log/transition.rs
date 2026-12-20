@@ -150,9 +150,10 @@ pub fn check_transition(
         check_member_rights(prev, next, signer, ctx)?;
     }
     check_devices(prev, next)?;
-    check_closures(prev, entry, next, ctx)?;
     // An owner keeps an open device: without one nobody signs a checkpoint,
-    // a generation close or a manifest again (2a «Кто меняет состав»).
+    // a generation close or a manifest again (2a «Кто меняет состав»). Before
+    // the closures: a manifest that loses the last owner is refused for that,
+    // whatever its closures (2b «Что меняется в документе 2a»).
     if !next
         .members
         .iter()
@@ -160,6 +161,7 @@ pub fn check_transition(
     {
         return Err(ErrorCode::ManifestChangeNotPermitted);
     }
+    check_closures(prev, entry, next, ctx)?;
     // Last: an unknown certificate makes the check wait, so every refusal
     // that does not need one comes first.
     check_devices_known(next, ctx)

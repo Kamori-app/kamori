@@ -515,6 +515,22 @@ impl SpaceView {
         self.health
     }
 
+    /// The applied entry of this `device_id ‖ op_id` pair. An entry returned
+    /// to the queue counts as sent once an entry with its `op_id` applies, in
+    /// a new segment or generation (2b M-2); its own outcome stays
+    /// `ReturnedToQueue`.
+    pub fn applied_op(&self, device_id: &Uuid, op_id: &Uuid) -> Option<EntryRef> {
+        self.items
+            .iter()
+            .zip(&self.outcomes)
+            .find(|(item, outcome)| {
+                **outcome == EntryOutcome::Applied
+                    && item.entry.chain.device_id == *device_id
+                    && item.entry.op_id == *op_id
+            })
+            .map(|(item, _)| item.entry_ref)
+    }
+
     /// The pins to keep: in an integrity error or withheld, the last ones of
     /// a sound state (or those of the earlier session), never lower.
     pub fn pins(&self) -> Pins {

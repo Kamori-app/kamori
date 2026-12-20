@@ -1248,3 +1248,91 @@ fn a_closure_with_an_unknown_anchor_before_the_pinned_heads_are_back_keeps_what_
         assert_eq!(v.outcome(&m2.entry_ref), Some(EntryOutcome::Applied));
     }
 }
+
+#[test]
+fn an_owner_reopening_its_device_is_applied() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    // `p` leaves first: `o` is the only device of the only owner.
+    let pchain = chain_of(&w.p);
+    let start = entry::chain_genesis(&SPACE, 1, &pchain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members.retain(|m| m.account_identity_hash != [0xD4; 32]);
+        n.closed_chains = vec![Closed {
+            chain: pchain,
+            position: 0,
+            entry_hash: start,
+            fork: None,
+        }];
+    });
+    let m2 = w.log.append(&w.o, 1, d);
+    // `o` closes its segment right before the manifest and opens the device
+    // again in the segment `seq`.
+    let ochain = chain_of(&w.o);
+    let head = w.log.head(&ochain);
+    let d = next_manifest(&w, &m2, |n| {
+        n.members[0].devices[0].chain_segment = 3;
+        n.closed_chains.push(Closed {
+            chain: ochain,
+            position: head.position,
+            entry_hash: head.entry_hash,
+            fork: None,
+        });
+        n.closed_chains.sort_by_key(|c| c.chain);
+    });
+    let m3 = w.log.append(&w.o, 1, d);
+    let op = w.log.append(
+        &w.o,
+        3,
+        Draft::ordinary(m3.entry_ref.entry_hash, STREAM, vec![]),
+    );
+    let mut v = view();
+    for s in [&g, &m2, &m3, &op] {
+        give(&mut v, &w, s);
+    }
+    for s in [&m2, &m3, &op] {
+        assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
+    }
+    assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+#[test]
+fn a_returned_entry_is_found_resent_by_its_op_id() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let a = w.log.sign(&w.m, 1, opd(mh, 0x4002, vec![]));
+    let b = w.log.sign(&w.m, 1, opd(mh, 0x4003, vec![]));
+    w.log.advance(&a.entry_ref);
+    let chain = mchain(&w);
+    let start = entry::chain_genesis(&SPACE, 1, &chain);
+    let d = next_manifest(&w, &g, |n| {
+        n.members[1].devices[0].chain_segment = 2;
+        n.closed_chains = vec![fork_closed(chain, 0, start, &a, &b)];
+    });
+    let m2 = w.log.append(&w.o, 1, d);
+    let resent = w
+        .log
+        .append(&w.m, 2, opd(m2.entry_ref.entry_hash, 0x4002, vec![]));
+    let mut v = SpaceView::new(
+        Profile::Cloud,
+        SPACE,
+        1,
+        [0; 32],
+        None,
+        Some(w.m.device_id()),
+        None,
+    );
+    for s in [&g, &a] {
+        give(&mut v, &w, s);
+    }
+    v.ingest_evidence(&b.body, &b.signature, &w.certs).unwrap();
+    give(&mut v, &w, &m2);
+    let op = Uuid::from_u128(0x4002);
+    assert_eq!(v.outcome(&a.entry_ref), Some(EntryOutcome::ReturnedToQueue));
+    assert_eq!(v.applied_op(&w.m.device_id(), &op), None);
+    give(&mut v, &w, &resent);
+    assert_eq!(v.applied_op(&w.m.device_id(), &op), Some(resent.entry_ref));
+    // The returned entry keeps its outcome: the pair is the contract.
+    assert_eq!(v.outcome(&a.entry_ref), Some(EntryOutcome::ReturnedToQueue));
+}
