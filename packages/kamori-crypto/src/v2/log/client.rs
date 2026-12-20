@@ -525,6 +525,17 @@ impl SpaceView {
         {
             return kept.clone();
         }
+        // While the earlier session's heads are not all back, what is read
+        // is a part of the files: the pins do not move.
+        if let Some(earlier) = &self.pins
+            && !earlier.chain_heads.iter().all(|h| {
+                self.by_body
+                    .get(&h.entry_hash)
+                    .is_some_and(|i| matches!(self.items[i].status, Status::Verified))
+            })
+        {
+            return earlier.clone();
+        }
         // Stopped: not below the last sound state either.
         self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
     }
@@ -1926,7 +1937,7 @@ impl SpaceView {
     /// session's pinned heads. Trust in `seq 1` comes from outside the log
     /// (2a «Проверка `seq 1`»); a device without either takes the first valid
     /// one by chain order until an invitation names it (2b).
-    fn trusted_genesis(&self, ix: &Index) -> Option<[u8; 32]> {
+    fn trusted_genesis(&self, ix: &Index) -> Trust {
         let pinned = self.ancestors(ix, self.pins.iter());
         let geneses = || {
             self.items
@@ -1936,10 +1947,22 @@ impl SpaceView {
         };
         // The pins first: what came before the pinned history in this
         // session does not outweigh it.
+        if let Some(h) = geneses().filter(|h| pinned.get(h).is_some()).min() {
+            return Trust::Only(h);
+        }
+        // Pinned heads, and no genesis under them yet: none starts the
+        // generation before the pinned history is back.
+        if self
+            .pins
+            .as_ref()
+            .is_some_and(|p| !p.chain_heads.is_empty())
+        {
+            return Trust::Waits;
+        }
         geneses()
-            .filter(|h| pinned.get(h).is_some())
+            .filter(|h| self.candidates.get(h).is_some())
             .min()
-            .or_else(|| geneses().filter(|h| self.candidates.get(h).is_some()).min())
+            .map_or(Trust::Any, Trust::Only)
     }
 
     /// The own store's manifests, level by level and without iterations (2a
@@ -1995,7 +2018,7 @@ impl SpaceView {
                 prefer: &none,
                 close: CloseRule::Unsealed,
             };
-            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts, trusted.as_ref());
+            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts, trusted);
             if verdict == Verdict::Candidate {
                 index.insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
                 levels.candidates.push(i);
@@ -2013,7 +2036,7 @@ impl SpaceView {
         ix: &Index,
         i: usize,
         verdicts: &[Option<Verdict>],
-        trusted: Option<&[u8; 32]>,
+        trusted: Trust,
     ) -> Verdict {
         let entry = &self.items[i].entry;
         let hash = &self.items[i].entry_ref.entry_hash;
@@ -2064,8 +2087,10 @@ impl SpaceView {
         let is_genesis = entry.manifest_hash == genesis;
         // The genesis this device trusts (2a «Проверка `seq 1`»): no other
         // starts the generation.
-        if is_genesis && trusted.is_some_and(|t| t != hash) {
-            return Verdict::Discarded;
+        match trusted {
+            Trust::Only(t) if is_genesis && t != *hash => return Verdict::Discarded,
+            Trust::Waits if is_genesis => return Verdict::Waits,
+            _ => {}
         }
         let prev = run.manifest(&entry.manifest_hash);
         // One manifest starts the generation; any other names a candidate.
@@ -2662,6 +2687,14 @@ struct Index {
 /// The checkpoints judged in one branch of the own store: for each, its set
 /// or why it is not valid there.
 type Judged = Vec<(usize, Result<Vec<EntryRef>, ErrorCode>)>;
+
+/// Which genesis may start the generation in the own store.
+#[derive(Clone, Copy)]
+enum Trust {
+    Any,
+    Only([u8; 32]),
+    Waits,
+}
 
 /// What the own store's levels make of a manifest, before any other entry
 /// is read (2a «Развилка составов»).

@@ -2151,3 +2151,68 @@ fn a_pinned_close_is_judged_only_once_the_pinned_heads_are_back() {
         assert!(sound(&again), "{:?}", again.health());
     }
 }
+
+fn second_genesis(w: &mut Ow, s: &Signer, seg: u64, smaller: bool) -> Signed {
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![member(ACC, Role::Owner, s)],
+        closed_chains: vec![],
+    };
+    let gh = w.g.entry_ref.entry_hash;
+    let d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    grind(&mut w.log, s, seg, &d, |x| {
+        (x.entry_ref.entry_hash < gh) == smaller
+    })
+}
+
+#[test]
+fn a_genesis_read_before_the_pinned_heads_waits_and_moves_no_pins() {
+    for smaller in [true, false] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let a1 = w
+            .log
+            .append(&w.a, 1, opd(g.entry_ref.entry_hash, 0x7001, vec![]));
+        let c1 = w
+            .log
+            .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7002, vec![]));
+        let b = Signer::new(2, ACC, Uuid::from_u128(0x20), &["pim"]);
+        let g2 = second_genesis(&mut w, &b, 1, smaller);
+        let x1 = w
+            .log
+            .append(&w.b, 1, opd(g2.entry_ref.entry_hash, 0x7009, vec![]));
+        let mut v = ov(Some(w.c.device_id()), None);
+        for e in [&g, &a1, &c1] {
+            gv(&mut v, &w, e);
+        }
+        let first = v.pins();
+        // The second genesis comes first; the pins are saved before the rest.
+        let mut next = ov(Some(w.c.device_id()), Some(first.clone()));
+        for e in [&g2, &x1] {
+            gv(&mut next, &w, e);
+        }
+        assert!(
+            !applied(&next, &g2) && !applied(&next, &x1),
+            "smaller {smaller}"
+        );
+        let early = next.pins();
+        assert_eq!(early, first, "smaller {smaller}");
+        let mut last = ov(Some(w.c.device_id()), Some(early));
+        for e in [&g, &a1, &c1, &g2, &x1] {
+            gv(&mut last, &w, e);
+        }
+        last.reached_server_head();
+        assert!(sound(&last), "smaller {smaller}: {:?}", last.health());
+        assert!(
+            applied(&last, &a1) && applied(&last, &c1) && !applied(&last, &g2),
+            "smaller {smaller}"
+        );
+    }
+}
