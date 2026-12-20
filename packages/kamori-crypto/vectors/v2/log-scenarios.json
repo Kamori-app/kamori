@@ -16419,7 +16419,7 @@
     },
     {
       "class": "deterministic",
-      "description": "a newer writer's manifest stops the own store until an update: under the stop only what the pins cover applies, as under an alarm and a fork; the whole read pins what the rules admit beside the stop, never what stands on the newer writer's manifest, so the outcomes and the pins are the same in any order of the files",
+      "description": "a newer writer's manifest stops the own store until an update: under the stop only what the pins cover applies, as under an alarm and a fork, and the pins do not move: what the stop holds back waits for the update, and the outcomes and the pins are the same in any order of the files",
       "expect": {
         "ok": {
           "after_step": [
@@ -16434,20 +16434,18 @@
             "alarm": null,
             "changes": {
               "blocked": [],
-              "reordered_streams": [
-                "6b616d6f-7269-0000-0000-000000000050"
-              ],
+              "reordered_streams": [],
               "rolled_back": []
             },
             "health": "stopped_until_update",
             "outcomes": {
               "0985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f9": "applied",
               "445192786edabdcf551c123ab7d70d250f892644592fd6da1a87b222b4c55cb3": "waiting",
-              "7f6439d3558f4ac244bbdf69bb00d9b8190367760e6c175f88fa89056e5d0dbc": "applied",
+              "7f6439d3558f4ac244bbdf69bb00d9b8190367760e6c175f88fa89056e5d0dbc": "waiting",
               "da08d3f30d19b1772fad02f36b64170bdabf0d37ddf6835173693025657c54ad": "waiting",
               "f39c4b1daf9355d2628d1bfe3b58be27ac8173364ae0f672a4534baed6bd065f": "applied"
             },
-            "pins": "016b616d6f726900000000000000000002000000010000000000000000000000000000000000000000000000000000000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f90000000100000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f900000000000000026b616d6f72690000000000000000001000000000000000010000000000000002f39c4b1daf9355d2628d1bfe3b58be27ac8173364ae0f672a4534baed6bd065f6b616d6f726900000000000000000013000000000000000100000000000000017f6439d3558f4ac244bbdf69bb00d9b8190367760e6c175f88fa89056e5d0dbc000000000000",
+            "pins": "016b616d6f726900000000000000000002000000010000000000000000000000000000000000000000000000000000000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f90000000100000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f900000000000000016b616d6f72690000000000000000001000000000000000010000000000000002f39c4b1daf9355d2628d1bfe3b58be27ac8173364ae0f672a4534baed6bd065f000000000000",
             "restore": [],
             "second_genesis": [],
             "states": {},
@@ -16536,7 +16534,7 @@
     },
     {
       "class": "deterministic",
-      "description": "a newer writer's manifest stops the own store until an update: under the stop only what the pins cover applies, as under an alarm and a fork; the whole read pins what the rules admit beside the stop, never what stands on the newer writer's manifest, so the outcomes and the pins are the same in any order of the files",
+      "description": "a newer writer's manifest stops the own store until an update: under the stop only what the pins cover applies, as under an alarm and a fork, and the pins do not move: what the stop holds back waits for the update, and the outcomes and the pins are the same in any order of the files",
       "expect": {
         "ok": {
           "after_step": [

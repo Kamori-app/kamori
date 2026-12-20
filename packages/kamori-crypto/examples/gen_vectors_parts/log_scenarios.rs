@@ -3567,7 +3567,7 @@ fn own_store_stopped_applies_the_same_in_any_order() -> Vec<Value> {
         .append(&b, 1, op_draft(newer.entry_ref.entry_hash, 0xA05));
     let mut s = own_scenario(
         "own_store_stopped_applies_the_same_in_any_order",
-        "a newer writer's manifest stops the own store until an update: under the stop only what the pins cover applies, as under an alarm and a fork; the whole read pins what the rules admit beside the stop, never what stands on the newer writer's manifest, so the outcomes and the pins are the same in any order of the files",
+        "a newer writer's manifest stops the own store until an update: under the stop only what the pins cover applies, as under an alarm and a fork, and the pins do not move: what the stop holds back waits for the update, and the outcomes and the pins are the same in any order of the files",
         &w,
         &[&b, &c],
     );
@@ -3578,16 +3578,10 @@ fn own_store_stopped_applies_the_same_in_any_order() -> Vec<Value> {
     s.entry(&newer, WAITING, NOT_SENT);
     s.entry(&c1, WAITING, NOT_SENT);
     s.entry(&b1, WAITING, NOT_SENT);
-    // The whole read pins what the rules admit and the stop holds back
-    // (`c`'s entry, not the entry under the newer writer's manifest), and
-    // what the pins cover applies.
     s.reached_server_head();
-    s.settle(&c1, APPLIED);
-    s.changes = Some(json!({
-        "rolled_back": [],
-        "blocked": [],
-        "reordered_streams": [id(STREAM).to_string()],
-    }));
+    // The pins do not move while the store is stopped: `c`'s entry waits
+    // for the update's next whole read.
+    s.pins_held = true;
     s.cases("stopped_until_update")
 }
 

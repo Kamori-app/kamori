@@ -3233,3 +3233,33 @@ fn a_stopped_own_store_applies_the_same_in_any_order() {
     }
     assert!(seen.windows(2).all(|p| p[0] == p[1]), "{seen:?}");
 }
+
+#[test]
+fn pins_do_not_move_while_an_own_store_is_stopped() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let a1 = w.log.append(&w.a, 1, opd(gh, 0x7f03, vec![]));
+    let n = w.log.append(&w.a, 1, newer_writers_manifest(&g, gh));
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f04, vec![]));
+    let mut first = ov(None, None);
+    for x in [&g, &a1] {
+        gv(&mut first, &w, x);
+    }
+    first.reached_server_head();
+    let before = first.pins().unwrap();
+    for order in [[&g, &a1, &n, &c1], [&g, &c1, &a1, &n], [&n, &c1, &a1, &g]] {
+        let mut v = ov(None, Some(before.clone()));
+        for x in order {
+            gv(&mut v, &w, x);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+        // Held back by the stop: not pinned, so not applied until the
+        // update's next whole read.
+        assert_eq!(v.pins(), Some(before.clone()));
+        assert_eq!(v.outcome(&a1.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(v.outcome(&c1.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(v.outcome(&n.entry_ref), Some(EntryOutcome::Waiting));
+    }
+}

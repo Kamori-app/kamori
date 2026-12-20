@@ -866,8 +866,12 @@ impl SpaceView {
         let earlier = self.pins.as_ref()?;
         // While the earlier session's heads are not all back, what is read
         // is a part of the files: the pins do not move, whatever its health;
-        // nor under the own store's alarm.
-        if !self.pins_back() || self.alarm.is_some() {
+        // nor under the own store's alarm, nor while it is stopped: what the
+        // stop holds back waits for the update's next whole read.
+        if !self.pins_back()
+            || self.alarm.is_some()
+            || (self.profile == Profile::OwnStore && self.health == SpaceHealth::StoppedUntilUpdate)
+        {
             return Some(earlier.clone());
         }
         if matches!(
@@ -880,7 +884,7 @@ impl SpaceView {
                 .filter(|_| self.profile == Profile::Cloud);
             return Some(last_good.unwrap_or(earlier).clone());
         }
-        // Stopped: not below the last sound state either.
+        // The cloud stopped: not below the last sound state either.
         self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
     }
 
