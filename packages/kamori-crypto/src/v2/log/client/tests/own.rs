@@ -2662,19 +2662,6 @@ fn a_second_genesis_does_not_take_a_fork_closure_its_proof() {
         gv(&mut v, &w, e);
     }
     v.reached_server_head();
-    let show = |tag: &str, v: &SpaceView| {
-        eprintln!(
-            "{tag}: health={:?} m2={:?} m3={:?} a1={:?} b1={:?} x={:?} pins_m={}",
-            v.health(),
-            v.outcome(&m2.entry_ref),
-            v.outcome(&m3.entry_ref),
-            v.outcome(&a1.entry_ref),
-            v.outcome(&b1.entry_ref),
-            v.outcome(&x.entry_ref),
-            v.pins().unwrap().manifests.len()
-        );
-    };
-    show("before", &v);
     assert!(applied(&v, &m2) && applied(&v, &m3) && applied(&v, &a1));
     assert_eq!(
         v.outcome(&b1.entry_ref),
@@ -2694,9 +2681,6 @@ fn a_second_genesis_does_not_take_a_fork_closure_its_proof() {
         gv(&mut fresh, &w, e);
     }
     fresh.reached_server_head();
-    for (tag, v) in [("same", &v), ("again", &again), ("fresh", &fresh)] {
-        show(tag, v);
-    }
     for (tag, v) in [("same", &v), ("again", &again), ("fresh", &fresh)] {
         assert!(
             applied(v, &m2) && applied(v, &m3) && applied(v, &a1),

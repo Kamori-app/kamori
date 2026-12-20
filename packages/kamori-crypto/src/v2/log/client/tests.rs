@@ -1408,13 +1408,6 @@ fn a_served_second_genesis_does_not_roll_back_an_applied_fork_closure() {
     assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
     v.take_changes();
     give(&mut v, &w, &other);
-    eprintln!(
-        "health={:?} close={:?} after={:?} rolled_back={}",
-        v.health(),
-        v.outcome(&close.entry_ref),
-        v.outcome(&after.entry_ref),
-        v.take_changes().rolled_back.len()
-    );
     assert_eq!(
         v.health(),
         SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
