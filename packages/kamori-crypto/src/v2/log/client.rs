@@ -15,6 +15,7 @@ use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
 use super::manifest::{self, Closed, ManifestSection, Role};
 pub use super::pins::{Finality, GenesisSource, Pins};
+use super::rebase;
 use super::rights::{self, ManifestHistory};
 use super::state::{StreamOrder, order_stream};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
@@ -855,6 +856,144 @@ impl SpaceView {
                     && item.entry.op_id == *op_id
             })
             .map(|(item, _)| item.entry_ref)
+    }
+
+    /// The own store's main branch tip: its item.
+    fn main_tip(&self) -> Option<usize> {
+        self.main_branch(&self.level_candidates).last().copied()
+    }
+
+    /// The accumulated closures of the own store that the main branch's tip
+    /// lacks, of segments it holds open: what any manifest signed on top of
+    /// it writes (2b «Перенос изменения проигравшего состава (F6)»). Of two
+    /// closures of one segment, the lower; in the order of the chains. Empty
+    /// in the cloud.
+    pub fn accumulated_closures(&self) -> Vec<Closed> {
+        let mut list: Vec<Closed> = Vec::new();
+        let Some(tip) = self
+            .main_tip()
+            .and_then(|t| manifest_section(&self.items[t].entry))
+        else {
+            return list;
+        };
+        for c in self
+            .level_candidates
+            .iter()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .flat_map(|m| &m.closed_chains)
+        {
+            let open = tip
+                .device(&c.chain.device_id)
+                .is_some_and(|(_, slot)| slot.chain() == c.chain);
+            if open && tip.closure(&c.chain).is_none() {
+                rebase::note_lower(&mut list, c);
+            }
+        }
+        list
+    }
+
+    /// The own device's manifest to sign on top of the main branch's tip:
+    /// the change of its first candidate off the main branch, in the order
+    /// of the levels, that still carries something (`rebase_manifest`).
+    /// `None` when there is none, before a whole sound read, or while the
+    /// device may not write (`write_gate`, its own segment closed).
+    pub fn rebase_pending(&self) -> Option<ManifestSection> {
+        let own = self.own_device?;
+        if self.health != SpaceHealth::Ok || self.write_gate() != WriteGate::Open {
+            return None;
+        }
+        let main = self.main_branch(&self.level_candidates);
+        let &t = main.last()?;
+        let tip = manifest_section(&self.items[t].entry)?;
+        let tip_hash = self.items[t].entry_ref.entry_hash;
+        tip.device(&own)?;
+        let accumulated = self.accumulated_closures();
+        self.level_candidates
+            .iter()
+            .filter(|&&i| self.items[i].entry.chain.device_id == own && !main.contains(&i))
+            .find_map(|&i| {
+                let entry = &self.items[i].entry;
+                let prev = self
+                    .level_candidates
+                    .iter()
+                    .find(|&&j| self.items[j].entry_ref.entry_hash == entry.manifest_hash)
+                    .and_then(|&j| manifest_section(&self.items[j].entry))?;
+                rebase::rebase_manifest(
+                    prev,
+                    manifest_section(entry)?,
+                    &tip_hash,
+                    tip,
+                    &accumulated,
+                )
+            })
+    }
+
+    /// The rules of the own store's manifest `entry`, not signed yet, on top
+    /// of the main branch's tip, with the context a candidate is judged by:
+    /// the builder calls it before it signs (2b F6). `manifest_stale` for a
+    /// manifest that names anything else (in the cloud there is no main
+    /// branch: the server checks there); `log_reference_unknown` while
+    /// something it needs is not here, or without a trusted genesis.
+    pub fn check_draft_manifest(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
+        let Section::Manifest(next) = &entry.section else {
+            return Err(ErrorCode::LogKindNotAccepted);
+        };
+        let trusted = self
+            .pins
+            .as_ref()
+            .map(|p| p.trusted_genesis)
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        let ix = self.index(&trusted);
+        let levels = self.own_levels(&ix, None);
+        let t = *self
+            .main_branch(&levels.candidates)
+            .last()
+            .ok_or(ErrorCode::ManifestStale)?;
+        if self.items[t].entry_ref.entry_hash != entry.manifest_hash {
+            return Err(ErrorCode::ManifestStale);
+        }
+        let held = |verdict: Verdict| match verdict {
+            Verdict::Refused(code) => code,
+            Verdict::Discarded => ErrorCode::ManifestChangeNotPermitted,
+            _ => ErrorCode::LogReferenceUnknown,
+        };
+        let before = self.chain_before(&ix, entry).map_err(held)?;
+        if let Some(verdict) = self.held_by_chain(&before, &levels.verdicts) {
+            return Err(held(verdict));
+        }
+        // The candidates of the tip's level and below.
+        let tip_seq = manifest_section(&self.items[t].entry).map_or(0, |m| m.manifest_seq);
+        let below: Vec<usize> = levels
+            .candidates
+            .iter()
+            .copied()
+            .filter(|&m| {
+                manifest_section(&self.items[m].entry).is_some_and(|s| s.manifest_seq <= tip_seq)
+            })
+            .collect();
+        let mut index = Keys::default();
+        for &m in &below {
+            index.insert(self.items[m].entry_ref.entry_hash.to_vec(), m);
+        }
+        let none = Keys::default();
+        let run = Run {
+            items: &self.items,
+            by_hash: &ix.by_hash,
+            places: &ix.places,
+            proof_only: &ix.proof_only,
+            manifests: &below,
+            manifest_index: &index,
+            closing: &[],
+            allowed: None,
+            confirmed: &none,
+            points: &[],
+            main: &[],
+            decided: &[],
+            stuck: &none,
+            prefer: &none,
+            close: CloseRule::Unsealed,
+        };
+        self.own_rules(&run, &ix, entry, next, &before)
     }
 
     /// The pins to keep: in an integrity error or withheld, in the cloud the
@@ -2779,6 +2918,7 @@ impl SpaceView {
             history_positions: &history,
             signer_seen: &seen,
             server_heads: None,
+            inherited: &[],
         };
         let checked = if is_genesis {
             transition::check_genesis_manifest(
@@ -2919,16 +3059,33 @@ impl SpaceView {
         // are worth as data depends on the main branch, and a candidate
         // must not; but an invalid manifest before it, of its level or a
         // lower one, holds its author's chain.
-        let before = match self.chain_before(ix, i) {
+        let before = match self.chain_before(ix, entry) {
             Ok(before) => before,
             Err(verdict) => return verdict,
         };
-        for &j in &before {
+        if let Some(verdict) = self.held_by_chain(&before, verdicts) {
+            return verdict;
+        }
+        match self.own_rules(run, ix, entry, next, &before) {
+            Ok(()) => Verdict::Candidate,
+            Err(ErrorCode::LogReferenceUnknown) => Verdict::Waits,
+            Err(code @ (ErrorCode::LogAfterCut | ErrorCode::LogOpIdConflict)) => {
+                Verdict::Refused(code)
+            }
+            Err(ErrorCode::LogFork) => Verdict::Forked,
+            Err(_) => Verdict::Discarded,
+        }
+    }
+
+    /// Rule 1 over the entries `before` a manifest in its chain: what holds
+    /// it, if anything.
+    fn held_by_chain(&self, before: &[usize], verdicts: &[Option<Verdict>]) -> Option<Verdict> {
+        for &j in before {
             let earlier = &self.items[j].entry;
             match verdicts[j] {
                 None | Some(Verdict::Candidate | Verdict::Refused(ErrorCode::LogAfterCut)) => {}
-                Some(Verdict::Refused(code)) => return Verdict::Refused(code),
-                Some(_) => return Verdict::Waits,
+                Some(Verdict::Refused(code)) => return Some(Verdict::Refused(code)),
+                Some(_) => return Some(Verdict::Waits),
             }
             // An unknown control kind, or a newer writer's control entry,
             // stops its chain until an update.
@@ -2941,30 +3098,50 @@ impl SpaceView {
                             | entry::KIND_GENERATION_CLOSE
                     ))
             {
-                return Verdict::Waits;
+                return Some(Verdict::Waits);
             }
         }
+        None
+    }
+
+    /// The rules of one own store's manifest `entry` (section `next`) after
+    /// the entries `before` it in its chain, against the candidates of the
+    /// levels below (`run.manifests`): `log_reference_unknown` while it
+    /// waits, `log_after_cut` and `log_op_id_conflict` for a refused place,
+    /// `log_fork` at a place a lower closure names for another entry, any
+    /// other code for an invalid manifest. A draft is checked by the same
+    /// rules before it is signed.
+    fn own_rules(
+        &self,
+        run: &Run<'_>,
+        ix: &Index,
+        entry: &LogEntry,
+        next: &ManifestSection,
+        before: &[usize],
+    ) -> Result<(), ErrorCode> {
         // Only the trusted genesis is here of all the manifests of seq 1:
         // the index left out every other (2b «Доверие к составу `seq 1`»).
         let is_genesis = self.is_seq_one(entry);
         let prev = run.manifest(&entry.manifest_hash);
         // One manifest starts the generation; any other names a candidate.
         if (is_genesis && !run.manifests.is_empty()) || (!is_genesis && prev.is_none()) {
-            return Verdict::Waits;
+            return Err(ErrorCode::LogReferenceUnknown);
         }
-        let bound = match self.bound_points(ix, entry, &before) {
-            Ok(bound) => bound,
-            Err(verdict) => return verdict,
-        };
+        let bound = self
+            .bound_points(ix, entry, before)
+            .map_err(|verdict| match verdict {
+                Verdict::Waits => ErrorCode::LogReferenceUnknown,
+                _ => ErrorCode::CheckpointMismatch,
+            })?;
         if before
             .iter()
             .any(|&j| self.items[j].entry.op_id == entry.op_id)
         {
-            return Verdict::Refused(ErrorCode::LogOpIdConflict);
+            return Err(ErrorCode::LogOpIdConflict);
         }
         // One account owns the store.
         if next.members.len() != 1 || next.members[0].role() != Role::Owner {
-            return Verdict::Discarded;
+            return Err(ErrorCode::ManifestChangeNotPermitted);
         }
         // Its branch: the manifests before it, by level.
         let mut lineage: Vec<usize> = Vec::new();
@@ -2989,27 +3166,34 @@ impl SpaceView {
                 .iter()
                 .filter(|c| next.closure(&c.chain).is_none())
                 .collect();
-            match self.covered(run, &lineage, &dropped) {
-                Ok(()) => covered.extend(dropped.iter().map(|c| EntryRef {
-                    chain: c.chain,
-                    position: c.position,
-                    entry_hash: c.entry_hash,
-                })),
-                Err(ErrorCode::LogReferenceUnknown) => return Verdict::Waits,
-                Err(_) => return Verdict::Discarded,
-            }
+            self.covered(run, &lineage, &dropped)?;
+            covered.extend(dropped.iter().map(|c| EntryRef {
+                chain: c.chain,
+                position: c.position,
+                entry_hash: c.entry_hash,
+            }));
         }
         // Invariant 5 by what the signer knew: the checkpoints its entry
         // names and those it signed. A checkpoint it never saw does not bind
         // it: past a closure of any branch that checkpoint is not used (2a
         // «Развилка контрольных точек»), so the closure wins.
         let history = self.history_positions(&lineage, &bound);
-        let seen = self.signer_seen(&before);
+        let seen = self.signer_seen(before);
         let frontiers: Vec<&[EntryRef]> = bound
             .iter()
             .filter_map(|&p| point_section(&self.items[p].entry))
             .map(|c| c.frontier.as_slice())
             .chain(Some(covered.as_slice()).filter(|c| !c.is_empty()))
+            .collect();
+        // The closures of the candidates of the levels below: one repeated
+        // as it is binds neither by the history nor by what the signer saw
+        // (2b «Унаследованное закрытие и инвариант 5»).
+        let inherited: Vec<Closed> = run
+            .manifests
+            .iter()
+            .filter_map(|&m| manifest_section(&self.items[m].entry))
+            .filter(|m| m.manifest_seq < next.manifest_seq)
+            .flat_map(|m| m.closed_chains.iter().copied())
             .collect();
         let proofs = Proofs {
             run,
@@ -3025,8 +3209,9 @@ impl SpaceView {
             history_positions: &history,
             signer_seen: &seen,
             server_heads: None,
+            inherited: &inherited,
         };
-        let checked = match prev {
+        match prev {
             None => transition::check_genesis_manifest(
                 entry,
                 next,
@@ -3043,29 +3228,20 @@ impl SpaceView {
                     seq: next.manifest_seq,
                     position: entry.position,
                 };
-                match rights::check_entry_rights(entry, &below, run) {
-                    Err(code @ ErrorCode::LogAfterCut) => return Verdict::Refused(code),
-                    Err(ErrorCode::LogFork) => return Verdict::Forked,
-                    other => other,
-                }
-                .and_then(|()| transition::check_transition(prev, entry, next, &ctx))
+                rights::check_entry_rights(entry, &below, run)
+                    .and_then(|()| transition::check_transition(prev, entry, next, &ctx))
             }
-        };
-        match checked {
-            Ok(()) => Verdict::Candidate,
-            Err(ErrorCode::LogReferenceUnknown) => Verdict::Waits,
-            Err(_) => Verdict::Discarded,
         }
     }
 
-    /// The entries before entry `i` in its chain, by their hashes, from the
+    /// The entries before `entry` in its chain, by their hashes, from the
     /// one right before it down to the chain's first.
-    fn chain_before(&self, ix: &Index, i: usize) -> Result<Vec<usize>, Verdict> {
+    fn chain_before(&self, ix: &Index, entry: &LogEntry) -> Result<Vec<usize>, Verdict> {
         let mut list = Vec::new();
-        let mut at = &self.items[i];
-        while at.entry_ref.position > 1 {
-            let (chain, position) = (at.entry_ref.chain, at.entry_ref.position - 1);
-            let prev = &at.entry.prev_entry_hash;
+        let mut at = entry;
+        while at.position > 1 {
+            let (chain, position) = (at.chain, at.position - 1);
+            let prev = &at.prev_entry_hash;
             let place = place_key(&chain, position);
             match ix.by_hash.get(prev) {
                 Some(j)
@@ -3073,7 +3249,7 @@ impl SpaceView {
                         && self.items[j].entry_ref.position == position =>
                 {
                     list.push(j);
-                    at = &self.items[j];
+                    at = &self.items[j].entry;
                 }
                 Some(_) => return Err(Verdict::Refused(ErrorCode::LogChainMismatch)),
                 // An entry of its author refused on its own holds the place,
@@ -3093,8 +3269,8 @@ impl SpaceView {
             }
         }
         if !list.is_empty()
-            && at.entry.prev_entry_hash
-                != entry::chain_genesis(&self.space_id, self.log_generation, &at.entry_ref.chain)
+            && at.prev_entry_hash
+                != entry::chain_genesis(&self.space_id, self.log_generation, &at.chain)
         {
             return Err(Verdict::Refused(ErrorCode::LogChainMismatch));
         }

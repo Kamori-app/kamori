@@ -93,6 +93,7 @@ fn client_permutations() {
                 assert_eq!(got["pins"], want["pins"], "{what}");
                 assert_eq!(got["outcomes"], want["outcomes"], "{what}");
                 assert_eq!(got["alarm"], want["alarm"], "{what}");
+                assert_eq!(got["rebase"], want["rebase"], "{what}");
             }
         }
     }

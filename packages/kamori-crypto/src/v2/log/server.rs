@@ -557,6 +557,7 @@ impl ServerSpace {
             history_positions: &self.history,
             signer_seen: &seen,
             server_heads: Some(&heads),
+            inherited: &[],
         };
         let Some(current) = current else {
             transition::check_genesis_manifest(

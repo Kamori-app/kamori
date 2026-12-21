@@ -326,6 +326,10 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             json!({ "conditions": conditions, "continue": a.can_continue })
         }
     };
+    let rebase = match view.rebase_pending() {
+        Some(section) => hex_of(&section.encode().map_err(|_| MALFORMED)?),
+        None => Value::Null,
+    };
     let second_genesis: Vec<Value> = view
         .second_geneses()
         .iter()
@@ -351,6 +355,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             "alarm": alarm,
             "restore": refs(&view.missing_pinned()),
             "write": write_name(view.write_gate()),
+            "rebase": rebase,
         },
     }))
 }

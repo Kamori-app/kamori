@@ -3263,3 +3263,239 @@ fn pins_do_not_move_while_an_own_store_is_stopped() {
         assert_eq!(v.outcome(&n.entry_ref), Some(EntryOutcome::Waiting));
     }
 }
+
+// The change of a losing manifest carried over the main branch (2b «Перенос
+// изменения проигравшего состава (F6)»).
+
+/// The main branch's tip of the view.
+fn main_tip(v: &SpaceView) -> [u8; 32] {
+    let main = v.main_branch(&v.level_candidates);
+    v.items[*main.last().expect("a main branch")]
+        .entry_ref
+        .entry_hash
+}
+
+fn slot_of(s: &Signer, segment: u64) -> DeviceSlot {
+    DeviceSlot {
+        device_id: s.device_id(),
+        chain_segment: segment,
+        device_certificate_hash: s.certificate_hash,
+    }
+}
+
+/// `b` admits `d` by a manifest that loses the race to `a`'s, and `d` writes
+/// under it.
+#[test]
+fn the_loser_rebases_and_its_device_resends_in_the_new_segment() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let m2b = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| m.members[0].devices.push(slot_of(&d, 2))),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let ha = m2a.entry_ref.entry_hash;
+    let d1 = w.log.append(&d, 2, opd(hb, 0x7f21, vec![]));
+    let read = [&g, &m2b, &m2a, &d1];
+    let mut vb = ov(Some(w.b.device_id()), None);
+    for s in read {
+        gv(&mut vb, &w, s);
+    }
+    vb.reached_server_head();
+    assert_eq!(vb.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&vb), ha);
+    let section = vb.rebase_pending().expect("the loser carries its change");
+    assert_eq!(section.manifest_seq, 3);
+    assert_eq!(section.prev_manifest_hash, ha);
+    let draft = Draft::control(entry::KIND_MANIFEST, ha, Section::Manifest(section));
+    assert_eq!(
+        vb.check_draft_manifest(&w.log.sign(&w.b, 1, draft.clone()).entry),
+        Ok(())
+    );
+    let m3b = w.log.append(&w.b, 1, draft);
+    gv(&mut vb, &w, &m3b);
+    vb.reached_server_head();
+    assert_eq!(vb.health(), SpaceHealth::Ok);
+    assert!(applied(&vb, &m3b));
+    assert_eq!(main_tip(&vb), m3b.entry_ref.entry_hash);
+    assert_eq!(vb.rebase_pending(), None);
+    // The admitted device: its entry goes back to the queue and again, with
+    // the same op id, in the segment the carried manifest opens.
+    let mut vd = ov(Some(d.device_id()), None);
+    for s in read.into_iter().chain([&m3b]) {
+        gv(&mut vd, &w, s);
+    }
+    vd.reached_server_head();
+    assert_eq!(
+        vd.outcome(&d1.entry_ref),
+        Some(EntryOutcome::ReturnedToQueue)
+    );
+    let d3 = w
+        .log
+        .append(&d, 3, opd(m3b.entry_ref.entry_hash, 0x7f21, vec![]));
+    gv(&mut vd, &w, &d3);
+    vd.reached_server_head();
+    assert_eq!(vd.health(), SpaceHealth::Ok);
+    assert!(applied(&vd, &d3));
+    assert_eq!(
+        vd.applied_op(&d.device_id(), &d1.entry.op_id),
+        Some(d3.entry_ref)
+    );
+    assert_eq!(
+        vd.outcome(&d1.entry_ref),
+        Some(EntryOutcome::ReturnedToQueue)
+    );
+}
+
+/// `b`'s manifest admits `d` and revokes `c`; `a`'s, of the same level and
+/// the smaller hash, revokes `b` right at it.
+#[test]
+fn a_closed_loser_does_not_rebase() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let cc = ch(&w.c, 1);
+    let c_closed = Closed {
+        chain: cc,
+        position: 0,
+        entry_hash: gen0(&cc).entry_hash,
+        fork: None,
+    };
+    let cid = w.c.device_id();
+    let m2b = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| {
+            m.members[0].devices.retain(|x| x.device_id != cid);
+            m.members[0].devices.push(slot_of(&d, 2));
+            m.closed_chains.push(c_closed);
+        }),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(
+        &mut w.log,
+        &w.a,
+        1,
+        &revoking(&g, ch(&w.b, 1), m2b.entry_ref),
+        |s| s.entry_ref.entry_hash < hb,
+    );
+    let read = [&g, &m2b, &m2a];
+    let mut vb = ov(Some(w.b.device_id()), None);
+    let mut va = ov(Some(w.a.device_id()), None);
+    for v in [&mut vb, &mut va] {
+        for s in read {
+            gv(v, &w, s);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert!(applied(v, &m2a) && applied(v, &m2b));
+    }
+    assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
+    assert_eq!(vb.rebase_pending(), None);
+    assert_eq!(va.rebase_pending(), None);
+    assert_eq!(va.accumulated_closures(), vec![c_closed]);
+}
+
+/// `c` writes twice, `a` sees both, `b` revokes `c` after its first entry by
+/// a manifest that loses the race to `a`'s.
+fn inherited_world() -> (Ow, Vec<Signed>, Closed) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let cc = ch(&w.c, 1);
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f31, vec![]));
+    let c2 = w.log.append(&w.c, 1, opd(gh, 0x7f32, vec![]));
+    let mut saw = opd(gh, 0x7f33, vec![]);
+    saw.seen_heads = vec![c2.entry_ref];
+    let a1 = w.log.append(&w.a, 1, saw);
+    let m2b = w.log.append(&w.b, 1, revoking(&g, cc, c1.entry_ref));
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let closed = Closed {
+        chain: cc,
+        position: c1.entry_ref.position,
+        entry_hash: c1.entry_ref.entry_hash,
+        fork: None,
+    };
+    (w, vec![g, c1, c2, a1, m2b, m2a], closed)
+}
+
+#[test]
+fn a_draft_is_checked_before_it_is_signed() {
+    let (mut w, all, closed) = inherited_world();
+    let m2a = all[5].clone();
+    let mut va = ov(Some(w.a.device_id()), None);
+    for s in &all {
+        gv(&mut va, &w, s);
+    }
+    va.reached_server_head();
+    assert_eq!(va.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&va), m2a.entry_ref.entry_hash);
+    assert_eq!(va.accumulated_closures(), vec![closed]);
+    let cid = w.c.device_id();
+    let writing = |edit: Closed| {
+        nm(&m2a, move |m| {
+            m.members[0].devices.retain(|x| x.device_id != cid);
+            m.closed_chains.push(edit);
+        })
+    };
+    // Below what `a` saw of `c`, but inherited.
+    let carry = writing(closed);
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry.clone()).entry),
+        Ok(())
+    );
+    // The same place with another hash is no inherited closure.
+    let other = Closed {
+        entry_hash: [0x55; 32],
+        ..closed
+    };
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, writing(other)).entry),
+        Err(ErrorCode::CutBelowHistory)
+    );
+    // An epoch change waits for plan B.
+    let epoch = nm(&m2a, |m| m.key_epoch += 1);
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, epoch).entry),
+        Err(ErrorCode::ManifestChangeNotPermitted)
+    );
+    // Signed and read, it is the main branch's tip, and nothing is left.
+    let m3a = w.log.append(&w.a, 1, carry);
+    gv(&mut va, &w, &m3a);
+    va.reached_server_head();
+    assert_eq!(va.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&va), m3a.entry_ref.entry_hash);
+    assert_eq!(va.accumulated_closures(), Vec::new());
+}
+
+#[test]
+fn a_manifest_without_a_known_accumulated_closure_stays_a_candidate() {
+    let (mut w, all, closed) = inherited_world();
+    let m2a = all[5].clone();
+    let c2 = all[2].clone();
+    let m3a = w.log.append(&w.a, 1, nm(&m2a, |_| {}));
+    let mut v = ov(None, None);
+    for s in all.iter().chain([&m3a]) {
+        gv(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(candidate_hashes(&v).contains(&m3a.entry_ref.entry_hash));
+    assert_eq!(main_tip(&v), m3a.entry_ref.entry_hash);
+    // The closure acts as before, and the next signer still owes it.
+    assert_eq!(
+        v.outcome(&c2.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    assert_eq!(v.accumulated_closures(), vec![closed]);
+}

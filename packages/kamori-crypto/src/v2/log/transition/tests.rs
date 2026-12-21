@@ -167,6 +167,7 @@ struct Ctx {
     history: Vec<(ChainId, u64)>,
     seen: Vec<(ChainId, u64)>,
     heads: Option<Vec<EntryRef>>,
+    inherited: Vec<Closed>,
 }
 
 impl Ctx {
@@ -177,6 +178,7 @@ impl Ctx {
             history: Vec::new(),
             seen: Vec::new(),
             heads: None,
+            inherited: Vec::new(),
         }
     }
 }
@@ -193,6 +195,7 @@ fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result
         history_positions: &c.history,
         signer_seen: &c.seen,
         server_heads: c.heads.as_deref(),
+        inherited: &c.inherited,
     };
     let Section::Manifest(next) = &entry.section else {
         unreachable!()
@@ -637,6 +640,82 @@ fn closure_boundaries() {
     assert_eq!(check(&w, &c, &p, &closing(6)), Err(CutBelowHistory));
 }
 
+// Inherited closures (2b «Унаследованное закрытие и инвариант 5»).
+
+/// The reader's chain closed at `position` with hash `[position; 32]`.
+fn reader_closure(w: &World, position: u64) -> Closed {
+    plain_closure(chain(&w.r, 1), position, [position as u8; 32])
+}
+
+/// The owner closes the reader's chain by `closed`.
+fn closing_by_owner(w: &World, p: &ManifestSection, closed: Closed) -> LogEntry {
+    let mut n = next_of(p);
+    member_of(&mut n, ACCOUNT_C).devices.clear();
+    n.closed_chains = vec![closed];
+    entry_by(&w.o, p, &n)
+}
+
+#[test]
+fn an_inherited_closure_below_what_the_signer_saw_passes() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let mut c = Ctx::new();
+    c.history = [(r, 8)].into();
+    c.seen = [(r, 9)].into();
+    let e = closing_by_owner(&w, &p, reader_closure(&w, 7));
+    assert_eq!(check(&w, &c, &p, &e), Err(CutBelowHistory));
+    c.history = Vec::new();
+    assert_eq!(check(&w, &c, &p, &e), Err(CutBelowHistory));
+    c.history = [(r, 8)].into();
+    c.inherited = vec![reader_closure(&w, 7)];
+    assert_eq!(check(&w, &c, &p, &e), Ok(()));
+}
+
+#[test]
+fn an_inherited_closure_still_respects_the_checkpoint_frontier() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let mut c = Ctx::new();
+    c.inherited = vec![reader_closure(&w, 7)];
+    c.frontiers = vec![vec![EntryRef {
+        chain: r,
+        position: 8,
+        entry_hash: [8; 32],
+    }]];
+    let e = closing_by_owner(&w, &p, reader_closure(&w, 7));
+    assert_eq!(check(&w, &c, &p, &e), Err(CutBelowHistory));
+}
+
+#[test]
+fn an_inherited_closure_must_match_in_every_field() {
+    let w = world();
+    let p = prev(&w);
+    let r = chain(&w.r, 1);
+    let mut c = Ctx::new();
+    c.history = [(r, 8)].into();
+    c.seen = [(r, 8)].into();
+    let e = closing_by_owner(&w, &p, reader_closure(&w, 7));
+    let inherited = reader_closure(&w, 7);
+    let mut at_another_position = inherited;
+    at_another_position.position = 6;
+    let mut with_another_hash = inherited;
+    with_another_hash.entry_hash = [0x77; 32];
+    let mut of_another_kind = inherited;
+    of_another_kind.fork = Some(ForkProof {
+        fork_position: 8,
+        hash_a: [1; 32],
+        hash_b: [2; 32],
+    });
+    for other in [at_another_position, with_another_hash, of_another_kind] {
+        c.inherited = vec![other];
+        assert_eq!(check(&w, &c, &p, &e), Err(CutBelowHistory), "{other:?}");
+    }
+    c.inherited = vec![inherited];
+    assert_eq!(check(&w, &c, &p, &e), Ok(()));
+}
+
 #[test]
 fn self_closure_names_previous_position() {
     let w = world();
@@ -984,6 +1063,7 @@ fn genesis(
         history_positions: &c.history,
         signer_seen: &c.seen,
         server_heads: None,
+        inherited: &[],
     };
     let Section::Manifest(section) = &e.section else {
         unreachable!()

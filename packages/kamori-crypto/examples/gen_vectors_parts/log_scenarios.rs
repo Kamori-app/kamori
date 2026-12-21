@@ -11,6 +11,7 @@ use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
 };
 use kamori_crypto::v2::log::pins::{Finality, GenesisSource, Pins};
+use kamori_crypto::v2::log::rebase;
 use kamori_crypto::v2::log::state;
 use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
 use kamori_crypto::v2::log::transition::Profile;
@@ -176,6 +177,8 @@ struct Scenario {
     pins_held: bool,
     /// `final.write`, when not the one the trust and the alarm give.
     write: Option<&'static str>,
+    /// `final.rebase`: the own device's manifest to carry, if any.
+    rebase: Option<ManifestSection>,
 }
 
 impl Scenario {
@@ -208,6 +211,7 @@ impl Scenario {
             acknowledged: Vec::new(),
             pins_held: false,
             write: None,
+            rebase: None,
         }
     }
 
@@ -431,6 +435,7 @@ impl Scenario {
                         "alarm": self.alarm,
                         "restore": self.restore.iter().map(|r| hex_of(&r.encode())).collect::<Vec<_>>(),
                         "write": write,
+                        "rebase": self.rebase.as_ref().map(|m| hex_of(&m.encode().expect("a section"))),
                     },
                 }}),
             ),
@@ -3644,6 +3649,176 @@ fn own_store_missing_pinned_candidate_no_head_covers() -> Vec<Value> {
     s.cases("integrity_error:manifest_fork")
 }
 
+// The change of a losing manifest carried over the main branch (2b «Перенос
+// изменения проигравшего состава (F6)»).
+
+/// `draft` by `signer` (segment 1), its op id tried until its hash is below
+/// `bound`: the winner of a race of manifests.
+fn smaller_than(log: &mut LogBuilder, signer: &Signer, draft: &Draft, bound: &[u8; 32]) -> Signed {
+    for k in 0..10_000u128 {
+        let mut d = draft.clone();
+        d.op_id = Some(id(0x9E00 + k));
+        let e = log.sign(signer, 1, d);
+        if e.entry_ref.entry_hash < *bound {
+            log.advance(&e.entry_ref);
+            return e;
+        }
+    }
+    panic!("no smaller hash")
+}
+
+fn section_of(s: &Signed) -> &ManifestSection {
+    match &s.entry.section {
+        Section::Manifest(m) => m,
+        _ => panic!("a manifest"),
+    }
+}
+
+/// `b` admits `d` by a manifest that loses the race to `o`'s; `d` writes
+/// under it; `b` carries the addition over `o`'s manifest and `d` sends its
+/// edit again there. The entries: `[g, m2b, m2o, d1, m3b, d3]`, and what
+/// `m3b` carries.
+fn f6_world() -> (World, Signer, Signer, Signer, Vec<Signed>, ManifestSection) {
+    let (mut w, b, c) = own_world();
+    let d = Signer::new(0x47, [0xA1; 32], id(0x14), &["pim"]);
+    let genesis = w.genesis();
+    let m2b = w.log.append(
+        &b,
+        1,
+        after(&w, &genesis, |next| {
+            next.members[0].devices.push(slot(&d, 2))
+        }),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let same = after(&w, &genesis, |_| {});
+    let m2o = smaller_than(&mut w.log, &w.o, &same, &hb);
+    let ho = m2o.entry_ref.entry_hash;
+    let d1 = w.log.append(&d, 2, op_draft(hb, 0x9E1));
+    let carried = rebase::rebase_manifest(
+        section_of(&genesis),
+        section_of(&m2b),
+        &ho,
+        section_of(&m2o),
+        &[],
+    )
+    .expect("a carried addition");
+    assert_eq!(carried.manifest_seq, 3);
+    assert_eq!(
+        carried.device(&d.device_id()).map(|(_, s)| s.chain_segment),
+        Some(3)
+    );
+    let m3b = w.log.append(
+        &b,
+        1,
+        Draft::control(entry::KIND_MANIFEST, ho, Section::Manifest(carried.clone())),
+    );
+    let d3 = w
+        .log
+        .append(&d, 3, op_draft(m3b.entry_ref.entry_hash, 0x9E1));
+    (w, b, c, d, vec![genesis, m2b, m2o, d1, m3b, d3], carried)
+}
+
+fn own_store_f6_rebase_pending() -> Vec<Value> {
+    let (w, b, c, d, e, carried) = f6_world();
+    let mut s = own_scenario(
+        "own_store_f6_rebase_pending",
+        "the device that signed the losing manifest, which admitted a device, reads the race: the core gives it the manifest that carries the addition on top of the main branch, in the segment of the tip's seq plus one",
+        &w,
+        &[&b, &c, &d],
+    );
+    s.own(&b);
+    for x in &e[..3] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&e[3], "rejected:log_author_not_permitted", NOT_SENT);
+    s.reached_server_head();
+    s.rebase = Some(carried);
+    s.cases("ok")
+}
+
+fn own_store_f6_rebase_device_addition() -> Vec<Value> {
+    let (w, b, c, d, e, _) = f6_world();
+    let mut s = own_scenario(
+        "own_store_f6_rebase_device_addition",
+        "the losing manifest's addition is carried over the main branch: the admitted device's entry under the loser goes back to its queue, and the same op id sent again in the segment the carrying manifest opens applies",
+        &w,
+        &[&b, &c, &d],
+    );
+    s.own(&d);
+    for x in &e[..3] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&e[3], REQUEUED, NOT_SENT);
+    s.entry(&e[4], APPLIED, NOT_SENT);
+    s.entry(&e[5], APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+fn own_store_f6_empty_difference() -> Vec<Value> {
+    let (w, b, c, d, e, _) = f6_world();
+    let mut s = own_scenario(
+        "own_store_f6_empty_difference",
+        "once the carrying manifest is in the store, the loser's change against the main branch is empty: nothing is carried again, so a repeat after a restart is harmless",
+        &w,
+        &[&b, &c, &d],
+    );
+    s.own(&b);
+    for x in &e[..3] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&e[3], "rejected:log_author_not_permitted", NOT_SENT);
+    s.entry(&e[4], APPLIED, NOT_SENT);
+    s.entry(&e[5], APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+fn own_store_inherited_closure_below_signer_seen() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let cc = chain(&c, 1);
+    let cid = c.device_id();
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9E2));
+    let c2 = w.log.append(&c, 1, op_draft(g, 0x9E3));
+    let mut saw = op_draft(g, 0x9E4);
+    saw.seen_heads = vec![c2.entry_ref];
+    let o1 = w.log.append(&w.o, 1, saw);
+    let m2b = w.log.append(
+        &b,
+        1,
+        after(&w, &genesis, |next| revoke(next, cid, cc, &c1.entry_ref)),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let same = after(&w, &genesis, |_| {});
+    let m2o = smaller_than(&mut w.log, &w.o, &same, &hb);
+    // `o` saw `c` up to its second entry, and writes the closure after the
+    // first all the same: it is inherited from `b`'s candidate.
+    let m3o = w.log.append(
+        &w.o,
+        1,
+        after(&w, &m2o, |next| revoke(next, cid, cc, &c1.entry_ref)),
+    );
+    let mut s = own_scenario(
+        "own_store_inherited_closure_below_signer_seen",
+        "a manifest writes the accumulated closure of a lower candidate below the position its signer saw: the closure is inherited, invariant 5 binds it by the checkpoints only, and the manifest is a candidate on the main branch",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&w.o);
+    for x in [&genesis, &c1, &m2b] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&c2, AFTER_CUT, NOT_SENT);
+    for x in [&o1, &m2o, &m3o] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.reached_server_head();
+    s.changes = Some(reordered_stream());
+    s.cases("ok")
+}
+
 fn own_store_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(own_store_dangling_reference());
@@ -3682,6 +3857,10 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_fork_after_sound_prefix_keeps_pins());
     cases.extend(own_store_stopped_applies_the_same_in_any_order());
     cases.extend(own_store_missing_pinned_candidate_no_head_covers());
+    cases.extend(own_store_f6_rebase_pending());
+    cases.extend(own_store_f6_rebase_device_addition());
+    cases.extend(own_store_f6_empty_difference());
+    cases.extend(own_store_inherited_closure_below_signer_seen());
     cases
 }
 

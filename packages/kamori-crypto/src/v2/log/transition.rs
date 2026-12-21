@@ -52,6 +52,10 @@ pub struct TransitionContext<'a> {
     pub signer_seen: &'a [(ChainId, u64)],
     /// The server's head of each chain, on the server only (`cut_stale`).
     pub server_heads: Option<&'a [EntryRef]>,
+    /// The own store's closures of the candidates of the levels below the
+    /// manifest checked (2b «Унаследованное закрытие и инвариант 5»); empty
+    /// in the cloud and on the server.
+    pub inherited: &'a [Closed],
 }
 
 /// The manifest of `seq 1` of a generation, checked against its own section
@@ -386,14 +390,19 @@ fn check_closures(
             Some((_, slot)) if slot.chain_segment == closed.chain.chain_segment => slot,
             _ => return Err(ErrorCode::ManifestChangeNotPermitted),
         };
+        // An inherited closure repeats one already in force: the history
+        // and what the signer saw do not bind it, a checkpoint does (2b
+        // «Унаследованное закрытие и инвариант 5»).
+        let inherited = ctx.inherited.contains(closed);
         // Invariant 5: not below any accepted checkpoint or the history.
         let below_frontier = ctx.accepted_frontiers.iter().any(|frontier| {
             frontier
                 .iter()
                 .any(|head| head.chain == closed.chain && closed.position < head.position)
         });
-        let below_history = position_of(ctx.history_positions, &closed.chain)
-            .is_some_and(|position| closed.position < position);
+        let below_history = !inherited
+            && position_of(ctx.history_positions, &closed.chain)
+                .is_some_and(|position| closed.position < position);
         if below_frontier || below_history {
             return Err(ErrorCode::CutBelowHistory);
         }
@@ -409,21 +418,24 @@ fn check_closures(
                 }
                 check_fork_closure(closed, proof, &slot.device_certificate_hash, ctx)?
             }
-            None => check_plain_closure(closed, entry, ctx)?,
+            None => check_plain_closure(closed, entry, inherited, ctx)?,
         }
     }
     Ok(())
 }
 
-/// A plain closure: not below what the signer saw, on the server's head, and
-/// a self-closure names the position and hash before its own entry.
+/// A plain closure: not below what the signer saw unless `inherited`, on
+/// the server's head, and a self-closure names the position and hash before
+/// its own entry.
 fn check_plain_closure(
     closed: &Closed,
     entry: &LogEntry,
+    inherited: bool,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
-    if position_of(ctx.signer_seen, &closed.chain)
-        .is_some_and(|position| closed.position < position)
+    if !inherited
+        && position_of(ctx.signer_seen, &closed.chain)
+            .is_some_and(|position| closed.position < position)
     {
         return Err(ErrorCode::CutBelowHistory);
     }
