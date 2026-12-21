@@ -426,7 +426,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
 #[cfg(feature = "log-server")]
 pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
     use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
-    use crate::v2::log::server::ServerSpace;
+    use crate::v2::log::server::{Closing, ServerSpace};
 
     let s = scenario(input)?;
     let mut answers = vec![Value::String("not_sent".into()); s.steps.len()];
@@ -499,7 +499,11 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                 }
                 let answer = space
                     .close_generation(point, close, genesis, &s.certificates, &ciphertexts)
-                    .map(|space| next = Some(space));
+                    .map(|closing| {
+                        if let Closing::Opened(space) = closing {
+                            next = Some(*space);
+                        }
+                    });
                 vec![answer, answer, answer]
             }
             _ if with_genesis => return Err(MALFORMED),

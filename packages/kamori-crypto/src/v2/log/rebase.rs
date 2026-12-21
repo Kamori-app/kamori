@@ -11,9 +11,13 @@ use super::manifest::{Closed, DeviceSlot, ManifestSection};
 ///
 /// The epoch and the module are `tip`'s: an epoch change of `lost` is not
 /// carried (plan B). A device `lost` added, or opened in a new segment, gets
-/// the segment `tip.manifest_seq + 1` unless it is open there already, or a
-/// closure of `tip` or of `accumulated` closes its segment or closes the
-/// device by a change `lost` did not know (a closure `lost` itself lacks).
+/// the segment `tip.manifest_seq + 1` unless it is open there already, `tip`
+/// closes any segment of the device (the tip revoked it: `lost`'s own
+/// reopening is not carried, even with the same closure), or a closure of
+/// `accumulated` closes its segment or closes the device by a change `lost`
+/// did not know (a closure `lost` itself lacks). A closure that a later
+/// manifest of the main branch dropped after a covering checkpoint is no
+/// longer in `tip` and blocks nothing.
 /// Each closure of `lost` and of `accumulated` of a segment `tip` holds open
 /// is written as it is (position, hash, kind, proof), the lower of two of
 /// one segment, and the segment leaves the devices. What does not apply to
@@ -53,10 +57,17 @@ pub fn rebase_manifest(
             let added = lost_prev
                 .device(&slot.device_id)
                 .is_none_or(|(_, before)| before.chain_segment != slot.chain_segment);
-            let closed = tip.closed_chains.iter().chain(accumulated).any(|c| {
-                c.chain == slot.chain()
-                    || (c.chain.device_id == slot.device_id && !lost.closed_chains.contains(c))
-            });
+            // Any closure of the device in `tip`: the tip revoked it, and
+            // `lost` reopening it concurrently does not admit it again.
+            let revoked = tip
+                .closed_chains
+                .iter()
+                .any(|c| c.chain.device_id == slot.device_id);
+            let closed = revoked
+                || accumulated.iter().any(|c| {
+                    c.chain == slot.chain()
+                        || (c.chain.device_id == slot.device_id && !lost.closed_chains.contains(c))
+                });
             if !added || closed || next.device(&slot.device_id).is_some() {
                 continue;
             }
@@ -289,6 +300,24 @@ mod tests {
         lost.key_epoch = 2;
         assert_eq!(
             rebase_manifest(&lost_prev, &lost, &TIP_HASH, &tip, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_device_the_tip_revoked_is_not_admitted_again() {
+        let lost_prev = manifest(2, three(), vec![]);
+        // `lost` closes the first segment of device 3 and opens it anew.
+        let lost = manifest(
+            3,
+            vec![slot(1, 1), slot(2, 1), slot(3, 3)],
+            vec![closed(3, 1, 4)],
+        );
+        assert_eq!(lost.check(), Ok(()));
+        // The tip revoked device 3 at the same head.
+        let tip = manifest(4, vec![slot(1, 1), slot(2, 1)], vec![closed(3, 1, 4)]);
+        assert_eq!(
+            rebase_manifest(&lost_prev, &lost, &TIP_HASH, &tip, &[closed(3, 1, 4)]),
             None
         );
     }

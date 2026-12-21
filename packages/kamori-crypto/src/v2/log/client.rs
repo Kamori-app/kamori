@@ -992,16 +992,19 @@ impl SpaceView {
     }
 
     /// The accumulated closures of the own store that the main branch's tip
-    /// lacks, of segments it holds open: what any manifest signed on top of
-    /// it writes (2b «Перенос изменения проигравшего состава (F6)»). Of two
-    /// closures of one segment, the lower; in the order of the chains. Empty
-    /// in the cloud.
+    /// lacks, of segments it holds open, that a manifest signed by the own
+    /// device on top of it (level `tip.seq + 1`) can write (2b «Перенос
+    /// изменения проигравшего состава (F6)»). Of two closures of one
+    /// segment, the lower; in the order of the chains. Empty in the cloud.
+    ///
+    /// Invariant 5 binds that manifest: a closure of a candidate of the
+    /// tip's level or below is inherited and passes, one of a higher level
+    /// only when neither the history of the main branch nor what the own
+    /// device saw stands above it. The rest the next manifest writes, as
+    /// inherited then (уточнено 2026-12-21 по ревью PR 3).
     pub fn accumulated_closures(&self) -> Vec<Closed> {
         let mut list: Vec<Closed> = Vec::new();
-        let Some(tip) = self
-            .main_tip()
-            .and_then(|t| manifest_section(&self.items[t].entry))
-        else {
+        let Some((tip, writable)) = self.writable_closures() else {
             return list;
         };
         for c in self
@@ -1017,17 +1020,78 @@ impl SpaceView {
                 rebase::note_lower(&mut list, c);
             }
         }
+        list.retain(|c| writable.passes(c));
         list
+    }
+
+    /// The main branch's tip and what decides which closures a manifest of
+    /// the own device on top of it can write (invariant 5, conditions 2 and
+    /// 3, an inherited closure exempt).
+    fn writable_closures(&self) -> Option<(&ManifestSection, Writable)> {
+        let t = self.main_tip()?;
+        let tip = manifest_section(&self.items[t].entry)?;
+        let inherited: Vec<Closed> = self
+            .level_candidates
+            .iter()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .filter(|m| m.manifest_seq <= tip.manifest_seq)
+            .flat_map(|m| m.closed_chains.iter().copied())
+            .collect();
+        let main = self.main_branch(&self.level_candidates);
+        // The own chain as the signer will continue it: its entries here.
+        let (before, bound) = self
+            .pins
+            .as_ref()
+            .zip(self.own_device)
+            .and_then(|(pins, own)| {
+                let chain = tip.device(&own)?.1.chain();
+                let ix = self.index(&pins.trusted_genesis);
+                let head = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| {
+                        item.entry_ref.chain == chain
+                            && ix.by_hash.get(&item.entry_ref.entry_hash).is_some()
+                    })
+                    .max_by_key(|(_, item)| item.entry_ref.position)
+                    .map(|(i, _)| i)?;
+                let mut before = vec![head];
+                before.extend(
+                    self.chain_before(&ix, &self.items[head].entry)
+                        .unwrap_or_default(),
+                );
+                let bound = self
+                    .bound_points(&ix, &self.items[head].entry, &before)
+                    .unwrap_or_default();
+                Some((before, bound))
+            })
+            .unwrap_or_default();
+        Some((
+            tip,
+            Writable {
+                inherited,
+                history: self.history_positions(&main, &bound),
+                seen: self.signer_seen(&before),
+            },
+        ))
     }
 
     /// The own device's manifest to sign on top of the main branch's tip:
     /// the change of its first candidate off the main branch, in the order
-    /// of the levels, that still carries something (`rebase_manifest`).
-    /// `None` when there is none, before a whole sound read, or while the
+    /// of the levels, that still carries something (`rebase_manifest`), with
+    /// only the closures that manifest can write (`accumulated_closures`).
+    /// `None` when there is none, before a whole sound read (the list of
+    /// files read to its end, `reached_server_head`), or while the
     /// device may not write (`write_gate`, its own segment closed).
     pub fn rebase_pending(&self) -> Option<ManifestSection> {
         let own = self.own_device?;
-        if self.health != SpaceHealth::Ok || self.write_gate() != WriteGate::Open {
+        // The list of files read to its end: a part of them may lack the
+        // manifest that makes the difference empty.
+        if !self.reached_head
+            || self.health != SpaceHealth::Ok
+            || self.write_gate() != WriteGate::Open
+        {
             return None;
         }
         let main = self.main_branch(&self.level_candidates);
@@ -1035,6 +1099,7 @@ impl SpaceView {
         let tip = manifest_section(&self.items[t].entry)?;
         let tip_hash = self.items[t].entry_ref.entry_hash;
         tip.device(&own)?;
+        let (_, writable) = self.writable_closures()?;
         let accumulated = self.accumulated_closures();
         self.level_candidates
             .iter()
@@ -1046,13 +1111,9 @@ impl SpaceView {
                     .iter()
                     .find(|&&j| self.items[j].entry_ref.entry_hash == entry.manifest_hash)
                     .and_then(|&j| manifest_section(&self.items[j].entry))?;
-                rebase::rebase_manifest(
-                    prev,
-                    manifest_section(entry)?,
-                    &tip_hash,
-                    tip,
-                    &accumulated,
-                )
+                let mut lost = manifest_section(entry)?.clone();
+                lost.closed_chains.retain(|c| writable.passes(c));
+                rebase::rebase_manifest(prev, &lost, &tip_hash, tip, &accumulated)
             })
     }
 
@@ -3866,6 +3927,25 @@ struct Index {
     integrity: Option<ErrorCode>,
     /// Verified entries at a place another one holds.
     forks: Vec<usize>,
+}
+
+/// Which closures a manifest of the own device on top of the main branch's
+/// tip can write: invariant 5's conditions 2 and 3, an inherited closure
+/// exempt (`accumulated_closures`).
+struct Writable {
+    inherited: Vec<Closed>,
+    history: Vec<(ChainId, u64)>,
+    seen: Vec<(ChainId, u64)>,
+}
+
+impl Writable {
+    fn passes(&self, c: &Closed) -> bool {
+        let above = |list: &[(ChainId, u64)]| {
+            list.iter()
+                .any(|(chain, position)| *chain == c.chain && c.position < *position)
+        };
+        self.inherited.contains(c) || !(above(&self.history) || above(&self.seen))
+    }
 }
 
 /// The checkpoints judged in one branch of the own store: for each, its set

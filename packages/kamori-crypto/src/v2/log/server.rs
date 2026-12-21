@@ -43,11 +43,26 @@ enum Pair {
 }
 
 /// What `undo` needs to take a checkpoint back when its close is refused.
+/// `close_generation` lets only a checkpoint and a close through, which
+/// change neither the state size nor the manifests; both are kept anyway, so
+/// that a refused request leaves nothing whatever stood in their place.
 struct Mark {
     entries: usize,
     chains: Vec<ChainState>,
     checkpoints: usize,
     history: Vec<(ChainId, u64)>,
+    state: StateSize,
+    manifests: usize,
+}
+
+/// What an accepted `close_generation` gives.
+pub enum Closing {
+    /// The generation is closed now: the space of `g + 1`, its genesis
+    /// accepted.
+    Opened(Box<ServerSpace>),
+    /// The same three entries again, after the generation was closed by
+    /// them: nothing changes and no second space of `g + 1` comes back.
+    Replayed,
 }
 
 /// One space of one generation on the server.
@@ -70,6 +85,9 @@ pub struct ServerSpace {
     checkpoint_index: Keys,
     state: StateSize,
     closed: bool,
+    /// The hash of the genesis of `g + 1` accepted with the close: the only
+    /// one a closed generation answers as a replay.
+    next_genesis: Option<[u8; 32]>,
     /// Every closure an accepted manifest wrote, by chain, each once.
     closure_index: Keys,
     closure_lists: Vec<Vec<Closed>>,
@@ -182,6 +200,7 @@ impl ServerSpace {
             checkpoint_index: Keys::default(),
             state: StateSize::default(),
             closed: false,
+            next_genesis: None,
             closure_index: Keys::default(),
             closure_lists: Vec::new(),
             history_index: Keys::default(),
@@ -250,7 +269,11 @@ impl ServerSpace {
     /// transaction (2b «Открытие следующего поколения»). On success this
     /// space is closed and the space of `g + 1` comes back, with its genesis
     /// accepted and the base the server put together itself; on any refusal
-    /// nothing changes.
+    /// nothing changes. `point` must be a checkpoint and `close` a
+    /// `generation-close` accepted by this very request (`checkpoint_mismatch`
+    /// otherwise): old entries replayed in their places close nothing. A
+    /// closed generation answers the same three entries again with
+    /// [`Closing::Replayed`] and any other request with `generation_closed`.
     pub fn close_generation(
         &mut self,
         point: (&[u8], &[u8]),
@@ -258,13 +281,62 @@ impl ServerSpace {
         next_genesis: (&[u8], &[u8]),
         certificates: &dyn CertificateLookup,
         ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
-    ) -> Result<ServerSpace, ErrorCode> {
+    ) -> Result<Closing, ErrorCode> {
+        if point.0.first() != Some(&entry::KIND_CHECKPOINT)
+            || close.0.first() != Some(&entry::KIND_GENERATION_CLOSE)
+        {
+            return Err(ErrorCode::CheckpointMismatch);
+        }
+        if self.closed {
+            return self.replayed_close(point, close, next_genesis, certificates);
+        }
         let mark = self.mark();
         let next = self.close_and_open(point, close, next_genesis, certificates, ciphertexts);
-        if next.is_err() {
-            self.undo(mark);
+        match next {
+            Ok(next) => {
+                self.next_genesis = Some(entry::entry_hash(next_genesis.0));
+                Ok(Closing::Opened(Box::new(next)))
+            }
+            Err(code) => {
+                self.undo(mark);
+                Err(code)
+            }
         }
-        next
+    }
+
+    /// A closed generation: the three entries that closed it, each with a
+    /// valid signature, are a replay; anything else is `generation_closed`.
+    fn replayed_close(
+        &self,
+        (point, point_signature): (&[u8], &[u8]),
+        (close, close_signature): (&[u8], &[u8]),
+        (genesis, genesis_signature): (&[u8], &[u8]),
+        certificates: &dyn CertificateLookup,
+    ) -> Result<Closing, ErrorCode> {
+        let accepted_close = self
+            .entries
+            .iter()
+            .find(|(_, e)| matches!(e.section, Section::GenerationClose))
+            .ok_or(ErrorCode::GenerationClosed)?;
+        let same = entry::entry_hash(close) == accepted_close.0.entry_hash
+            && Some(entry::entry_hash(point)) == accepted_close.1.checkpoint_ref
+            && Some(entry::entry_hash(genesis)) == self.next_genesis;
+        if !same {
+            return Err(ErrorCode::GenerationClosed);
+        }
+        // The same bytes: only with a valid signature, as any replay.
+        for (body, signature) in [
+            (point, point_signature),
+            (close, close_signature),
+            (genesis, genesis_signature),
+        ] {
+            let parsed = LogEntry::parse(body)?;
+            let certificate = certificates
+                .certificate(&parsed.device_certificate_hash)
+                .ok_or(ErrorCode::LogReferenceUnknown)?;
+            entry::verify_entry(&certificate.sig_public_key, body, signature)?;
+        }
+        Ok(Closing::Replayed)
     }
 
     fn close_and_open(
@@ -285,6 +357,14 @@ impl ServerSpace {
         )?;
         let pair = Pair::Close(k.entry_hash);
         let x = self.accept(close, close_signature, &[], certificates, ciphertexts, pair)?;
+        // The close is accepted by this request, not replayed.
+        if !self.closed
+            || !self
+                .by_hash(&x.entry_hash)
+                .is_some_and(|e| matches!(e.section, Section::GenerationClose))
+        {
+            return Err(ErrorCode::CheckpointMismatch);
+        }
         // The base, put together here: the state of `K` from its set.
         let accepted = self
             .checkpoints
@@ -837,12 +917,14 @@ impl ServerSpace {
             chains: self.chains.clone(),
             checkpoints: self.checkpoints.len(),
             history: self.history.clone(),
+            state: self.state.clone(),
+            manifests: self.manifests.len(),
         }
     }
 
-    /// Takes back the control entries accepted since `mark`: a checkpoint
-    /// whose `generation-close` was refused. Neither changes the state size
-    /// or the manifests.
+    /// Takes back the entries accepted since `mark`: a checkpoint whose
+    /// `generation-close` was refused, with the state size and the manifests
+    /// as they were.
     fn undo(&mut self, mark: Mark) {
         while self.entries.len() > mark.entries {
             let Some((r, e)) = self.entries.pop() else {
@@ -874,6 +956,12 @@ impl ServerSpace {
                 self.checkpoint_index.remove(&c.entry_hash);
             }
         }
+        while self.manifests.len() > mark.manifests {
+            if let Some((hash, _)) = self.manifests.pop() {
+                self.manifest_index.remove(&hash);
+            }
+        }
+        self.state = mark.state;
     }
 }
 

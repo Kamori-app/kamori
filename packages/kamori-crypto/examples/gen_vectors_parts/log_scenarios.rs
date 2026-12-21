@@ -2165,6 +2165,59 @@ fn next_generation_epoch_out_of_range() -> Vec<Value> {
     s.cases("ok")
 }
 
+fn generation_close_by_ordinary_entries_refused() -> Vec<Value> {
+    let (mut w, genesis, m1, _, _, _) = closed_generation();
+    let g = genesis.entry_ref.entry_hash;
+    // A fresh world: the checkpoint and the close of `closed_generation`
+    // are not in this log; the editor writes in their places.
+    w.log = LogBuilder::new(id(SPACE), 1);
+    w.log.advance(&genesis.entry_ref);
+    w.log.advance(&m1.entry_ref);
+    let ordinary = |op: u128| {
+        let mut d = Draft::ordinary(g, id(STREAM), vec![]);
+        d.op_id = Some(id(op));
+        d
+    };
+    let a = w.log.append(&w.m, 1, ordinary(0x9CB));
+    let b = w.log.append(&w.m, 1, ordinary(0x9CC));
+    let next = next_genesis_of(&w, &b, &w.m, 1, 0x9C8);
+    let mut s = Scenario::new(
+        "generation_close_by_ordinary_entries_refused",
+        "an editor's two ordinary entries in the places of the checkpoint and the close, with a genesis of the next generation by the editor anchored at the second: the server closes nothing and refuses all three with checkpoint_mismatch; the view applies both entries and takes no genesis",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry_in(&a, APPLIED, "checkpoint_mismatch", 1);
+    s.entry_in(&b, APPLIED, "checkpoint_mismatch", 1);
+    s.next_genesis(&next, "checkpoint_mismatch", 1);
+    // Three roots of the stream: the order of the reading changes it.
+    s.order_sensitive = true;
+    s.changes = Some(reordered_stream());
+    s.cases("ok")
+}
+
+fn generation_close_replayed() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C9);
+    let other = next_genesis_of(&w, &close, &w.o, 1, 0x9CA);
+    let mut s = Scenario::new(
+        "generation_close_replayed",
+        "the request that closed the generation sent again: the server answers the same three entries as accepted and opens no second generation 2; the same checkpoint and close with another genesis of the close's author are refused with generation_closed; the view, given both geneses, takes the one with the smaller hash",
+        &w,
+    );
+    s.order_sensitive = true;
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
+    s.entry_in(&point, APPLIED, ACCEPTED, 2);
+    s.entry_in(&close, APPLIED, ACCEPTED, 2);
+    s.next_genesis(&next, ACCEPTED, 2);
+    s.entry_in(&point, APPLIED, "generation_closed", 3);
+    s.entry_in(&close, APPLIED, "generation_closed", 3);
+    s.next_genesis(&other, "generation_closed", 3);
+    s.next_genesis = Some(next.entry_ref.entry_hash.min(other.entry_ref.entry_hash));
+    s.cases("ok")
+}
+
 /// The base of generation 2 after `close` and `point`: the state of the
 /// checkpoint over `set` and the manifest the checkpoint names.
 fn base_value(point: &Signed, close: &Signed, set: &[&Signed], named: &Signed) -> Value {
@@ -2348,6 +2401,8 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(generation_closed_refuses_entries());
     cases.extend(next_generation_genesis_not_by_close_author());
     cases.extend(next_generation_epoch_out_of_range());
+    cases.extend(generation_close_by_ordinary_entries_refused());
+    cases.extend(generation_close_replayed());
     cases.extend(p08_cases());
     cases.extend(next_generation_genesis());
     cases.extend(pin_rollback_below_pin());
