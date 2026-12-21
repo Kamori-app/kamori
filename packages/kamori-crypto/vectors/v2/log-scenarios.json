@@ -15822,15 +15822,15 @@
     },
     {
       "class": "deterministic",
-      "description": "the pins hold 3 candidates here (4 096 in use): the third applies, the fourth is pins_full and so is what its author wrote after it; the way out is the next generation",
+      "description": "the pins hold 3 candidates here (4 096 in use): the fourth candidate and what its author wrote after it apply like any other, the fourth stays out of the pins, and the device writes only what closes the generation (pins_full); the way out is the next generation",
       "expect": {
         "ok": {
           "after_step": [
             "applied",
             "applied",
             "applied",
-            "rejected:pins_full",
-            "rejected:pins_full",
+            "applied",
+            "applied",
             null
           ],
           "final": {
@@ -15843,13 +15843,13 @@
             "health": "ok",
             "next_genesis": null,
             "outcomes": {
-              "08dadc5cfa781f272d2cae7ca0ca20fb7863447c9aedf9e078ff3f6ce434cfd9": "rejected:pins_full",
+              "08dadc5cfa781f272d2cae7ca0ca20fb7863447c9aedf9e078ff3f6ce434cfd9": "applied",
               "0985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f9": "applied",
-              "65a218882a51cbad3fc16d04084972d992b08b66391d61871ceda8a16101c5d9": "rejected:pins_full",
+              "65a218882a51cbad3fc16d04084972d992b08b66391d61871ceda8a16101c5d9": "applied",
               "73ed84da59e54abbe6e11ed99f33e36f579bc88415ec6a7e1f17036bbccac345": "applied",
               "a8300046453a39bcd8030b641eb03aac7449a82cdae4917e7b7a73ff92f23b17": "applied"
             },
-            "pins": "016b616d6f726900000000000000000002000000010000000000000000000000000000000000000000000000000000000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f90000000300000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f9000000000000000273ed84da59e54abbe6e11ed99f33e36f579bc88415ec6a7e1f17036bbccac3450000000000000003a8300046453a39bcd8030b641eb03aac7449a82cdae4917e7b7a73ff92f23b1700000000000000016b616d6f72690000000000000000001000000000000000010000000000000003a8300046453a39bcd8030b641eb03aac7449a82cdae4917e7b7a73ff92f23b17000000000000",
+            "pins": "016b616d6f726900000000000000000002000000010000000000000000000000000000000000000000000000000000000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f90000000300000000000000010985b2f966b70de45ddaba1798aaa0360f698c0cc60ee01f19114e53382800f9000000000000000273ed84da59e54abbe6e11ed99f33e36f579bc88415ec6a7e1f17036bbccac3450000000000000003a8300046453a39bcd8030b641eb03aac7449a82cdae4917e7b7a73ff92f23b1700000000000000016b616d6f7269000000000000000000100000000000000001000000000000000508dadc5cfa781f272d2cae7ca0ca20fb7863447c9aedf9e078ff3f6ce434cfd9000000000000",
             "rebase": null,
             "restore": [],
             "second_genesis": [],
@@ -15940,7 +15940,7 @@
     },
     {
       "class": "deterministic",
-      "description": "the pins hold 3 candidates here (4 096 in use): the third applies, the fourth is pins_full and so is what its author wrote after it; the way out is the next generation",
+      "description": "the pins hold 3 candidates here (4 096 in use): the fourth candidate and what its author wrote after it apply like any other, the fourth stays out of the pins, and the device writes only what closes the generation (pins_full); the way out is the next generation",
       "expect": {
         "ok": {
           "after_step": [

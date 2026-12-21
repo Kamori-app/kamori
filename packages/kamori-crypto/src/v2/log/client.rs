@@ -95,9 +95,13 @@ pub enum WriteGate {
     /// The own device's open segment is closed by a candidate of the set:
     /// its unsent entries stay unsent (2b «Запоздавший отзыв», rule 2).
     OwnSegmentClosed,
-    /// A manifest of the set is past the limit of candidates, or the pins
-    /// no longer fit their bytes (`pins_frozen`): the device writes nothing
-    /// but a generation close.
+    /// A candidate of the set has no place in the pins (the limit of
+    /// candidates, `PINS_MANIFEST_MAX`), or the pins no longer fit their
+    /// bytes (`pins_frozen`): the device writes nothing but the final
+    /// checkpoint, the generation close, the seal and the genesis of
+    /// `g + 1`. The way out is the next generation. The limit bounds the
+    /// pins, never a verdict: a candidate without a place is applied like
+    /// any other (2b «Закрепления», решение владельца 2026-12-21).
     PinsFull,
 }
 
@@ -470,7 +474,7 @@ pub struct SpaceView {
     alarm: Option<Alarm>,
     /// The own store's candidates the pins may hold.
     candidate_limit: usize,
-    /// Over the whole set, a manifest is past the limit of candidates.
+    /// Over the whole set, a candidate has no place in the pins.
     pins_full: bool,
     /// The heads the pins may hold: `FRONTIER_MAX`, less in the tests.
     head_limit: usize,
@@ -941,7 +945,8 @@ impl SpaceView {
     }
 
     /// The own store's limit of candidates in the pins: `PINS_MANIFEST_MAX`,
-    /// less in the scenarios. A candidate past it is `pins_full`.
+    /// less in the scenarios. A candidate past it is applied, not pinned,
+    /// and the write gate is `PinsFull`.
     pub fn limit_candidates(&mut self, max: usize) {
         self.candidate_limit = max;
         self.evaluate();
@@ -1400,12 +1405,29 @@ impl SpaceView {
                     .collect()
             }
             Profile::OwnStore => {
-                let list: Vec<(u64, [u8; 32])> = self
+                // What is pinned stays; the candidates pinned in `base`
+                // first, then the new ones fill the free places (2b
+                // «Закрепления»).
+                let mut list: Vec<(u64, [u8; 32])> = Vec::new();
+                let mut seen = Keys::default();
+                for m in earlier.iter().flat_map(|p| &p.manifests) {
+                    if seen.insert(m.1.to_vec(), 0).is_none() {
+                        list.push(*m);
+                    }
+                }
+                let (pinned, fresh): (Vec<usize>, Vec<usize>) = self
                     .level_candidates
                     .iter()
-                    .filter_map(|&i| seq_hash(i))
-                    .chain(earlier.iter().flat_map(|p| p.manifests.iter().copied()))
-                    .collect();
+                    .partition(|&&i| seq_hash(i).is_some_and(|m| base.manifests.contains(&m)));
+                for i in pinned {
+                    if let Some(m) = seq_hash(i)
+                        && seen.insert(m.1.to_vec(), 0).is_none()
+                    {
+                        list.push(m);
+                    }
+                }
+                let (fit, _) = self.fitting(&list, &fresh);
+                list.extend(fit);
                 // In the order of the encoded element: seq, then hash.
                 let mut sorted = Keys::default();
                 for (k, (seq, hash)) in list.iter().enumerate() {
@@ -1528,10 +1550,12 @@ impl SpaceView {
         // The pins follow what the rules admit, as the heads do.
         let admitted_manifests = full.manifests.clone();
         let level_candidates = full.candidates.clone();
-        let pins_full = self.items.iter().zip(&full.out).any(|(item, o)| {
-            *o == EntryOutcome::Rejected(ErrorCode::PinsFull)
-                && manifest_section(&item.entry).is_some()
-        });
+        // A candidate of the set the pins have no place for.
+        let pins_full = self.profile == Profile::OwnStore
+            && self
+                .pins
+                .as_ref()
+                .is_some_and(|p| self.fitting(&p.manifests, &level_candidates).1);
         let pass = if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
             self.frozen = None;
             full
@@ -1650,9 +1674,17 @@ impl SpaceView {
             conditions |= ALARM_CLOSURE_LOST;
         }
         let acknowledged = |h: &[u8; 32]| pins.acknowledged.contains(h);
+        // A candidate the pins have no place for is applied, not pinned: it
+        // is no late manifest, and nothing acknowledges it.
+        let (fit, _) = self.fitting(&pins.manifests, &levels.candidates);
+        let unpinned = |h: &[u8; 32]| {
+            candidates.contains(&h)
+                && !pins.manifests.iter().any(|(_, p)| p == h)
+                && !fit.iter().any(|(_, p)| p == h)
+        };
         if !self
             .late(&ix, &pinned_closures, |h| {
-                acknowledged(h) || pins.manifests.iter().any(|(_, p)| p == h)
+                acknowledged(h) || pins.manifests.iter().any(|(_, p)| p == h) || unpinned(h)
             })
             .is_empty()
         {
@@ -1676,6 +1708,36 @@ impl SpaceView {
             can_continue: !missing && !overflow,
         });
         (alarm, extra)
+    }
+
+    /// The candidates of `candidates` (in the order of the levels: level,
+    /// chain, position) not in `kept` that the pins have places for, as many
+    /// as `candidate_limit` leaves beside `kept`; and whether a candidate is
+    /// left without one (the gate `pins_full`). The limit bounds the pins
+    /// only, never a verdict (2b «Закрепления»).
+    fn fitting(
+        &self,
+        kept: &[(u64, [u8; 32])],
+        candidates: &[usize],
+    ) -> (Vec<(u64, [u8; 32])>, bool) {
+        let mut free = self.candidate_limit.saturating_sub(kept.len());
+        let mut fit = Vec::new();
+        let mut left_out = false;
+        for m in candidates.iter().filter_map(|&i| {
+            manifest_section(&self.items[i].entry)
+                .map(|m| (m.manifest_seq, self.items[i].entry_ref.entry_hash))
+        }) {
+            if kept.iter().any(|(_, h)| *h == m.1) || fit.contains(&m) {
+                continue;
+            }
+            if free == 0 {
+                left_out = true;
+            } else {
+                free -= 1;
+                fit.push(m);
+            }
+        }
+        (fit, left_out)
     }
 
     /// The hashes of the set's manifests in a chain `closures` close, other
@@ -3194,10 +3256,7 @@ impl SpaceView {
             candidates: Vec::new(),
         };
         let mut index = Keys::default();
-        // The pinned candidates count toward the limit with the new ones.
-        let pinned = self.pins.as_ref().map_or(&[][..], |p| &p.manifests);
-        let mut count = pinned.len();
-        for (seq, _, _, i) in pool {
+        for (_, _, _, i) in pool {
             let run = Run {
                 items: &self.items,
                 by_hash: &ix.by_hash,
@@ -3215,15 +3274,7 @@ impl SpaceView {
                 prefer: &none,
                 close: CloseRule::Unsealed,
             };
-            let mut verdict = self.own_verdict(&run, ix, i, &levels.verdicts);
-            let hash = self.items[i].entry_ref.entry_hash;
-            if verdict == Verdict::Candidate && pinned.binary_search(&(seq, hash)).is_err() {
-                if count >= self.candidate_limit {
-                    verdict = Verdict::Refused(ErrorCode::PinsFull);
-                } else {
-                    count += 1;
-                }
-            }
+            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts);
             if verdict == Verdict::Candidate {
                 index.insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
                 levels.candidates.push(i);

@@ -143,8 +143,10 @@ pub enum ErrorCode {
     /// An entry of a generation whose close the server took: the client goes
     /// on in the next generation instead of mending its chain.
     GenerationClosed,
-    /// The own store's pins hold as many candidate manifests as they may: a
-    /// new manifest is not applied, the way out is the next generation.
+    /// Reserved: no verdict carries it since the owner's decision of
+    /// 2026-12-21 (the limit of candidates bounds the pins, not the
+    /// verdicts). The name stays the write gate's (`WriteGate::PinsFull`)
+    /// and the code keeps its value.
     PinsFull,
 }
 

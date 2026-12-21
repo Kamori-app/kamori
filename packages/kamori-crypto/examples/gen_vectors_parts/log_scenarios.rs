@@ -3399,7 +3399,7 @@ fn own_store_pins_full() -> Vec<Value> {
         .append(&w.o, 1, op_draft(m4.entry_ref.entry_hash, 0x9F6));
     let mut s = own_scenario(
         "own_store_pins_full",
-        "the pins hold 3 candidates here (4 096 in use): the third applies, the fourth is pins_full and so is what its author wrote after it; the way out is the next generation",
+        "the pins hold 3 candidates here (4 096 in use): the fourth candidate and what its author wrote after it apply like any other, the fourth stays out of the pins, and the device writes only what closes the generation (pins_full); the way out is the next generation",
         &w,
         &[&b, &c],
     );
@@ -3407,9 +3407,11 @@ fn own_store_pins_full() -> Vec<Value> {
     s.entry(&genesis, APPLIED, NOT_SENT);
     s.entry(&m2, APPLIED, NOT_SENT);
     s.entry(&m3, APPLIED, NOT_SENT);
-    s.entry(&m4, "rejected:pins_full", NOT_SENT);
-    s.entry(&a5, "rejected:pins_full", NOT_SENT);
+    s.entry(&m4, APPLIED, NOT_SENT);
+    s.entry(&a5, APPLIED, NOT_SENT);
     s.reached_server_head();
+    // The pins: the first 3 candidates in the order of the levels.
+    s.candidates = Some(vec![genesis.clone(), m2.clone(), m3.clone()]);
     s.write = Some("pins_full");
     s.cases("ok")
 }
