@@ -28,7 +28,8 @@ pub const MANIFEST_BODY_WORST: usize = 221_992;
 /// The largest `body` of a checkpoint entry.
 pub const CHECKPOINT_BODY_WORST: usize = 184_615;
 /// The most candidate manifests in the own store's pins (2b «Закрепления»);
-/// past it a new manifest is not applied (`pins_full`).
+/// a candidate past it is applied, not pinned, and the device writes only
+/// what closes the generation (the write gate `pins_full`).
 pub const PINS_MANIFEST_MAX: usize = 4_096;
 /// At this many candidates, 80 % of the limit, the device offers to open the
 /// next generation.

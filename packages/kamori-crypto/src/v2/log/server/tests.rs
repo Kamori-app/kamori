@@ -153,6 +153,52 @@ impl World {
         self.log.sign(signer, 1, draft)
     }
 
+    fn signer(&self, who: Who) -> &Signer {
+        match who {
+            Who::O => &self.o,
+            Who::O2 => &self.o2,
+            Who::M => &self.m,
+            Who::R => &self.r,
+            Who::N => &self.n,
+        }
+    }
+
+    /// The genesis of generation 2 after `close`, signed by `who`, with the
+    /// members of generation 1.
+    fn next_genesis(&self, close: &Signed, who: Who) -> Signed {
+        let mut section = self.genesis.clone();
+        section.prev_manifest_hash =
+            manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
+        let draft = Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        );
+        LogBuilder::new(SPACE, 2).append(self.signer(who), 1, draft)
+    }
+
+    /// `close_generation` with `point`, `close` and `genesis`; the builder
+    /// follows what was accepted.
+    fn close_generation(
+        &mut self,
+        point: &Signed,
+        close: &Signed,
+        genesis: &Signed,
+    ) -> Result<Closing, ErrorCode> {
+        let next = self.space.close_generation(
+            (&point.body, &point.signature),
+            (&close.body, &close.signature),
+            (&genesis.body, &genesis.signature),
+            &self.certs,
+            &|_| Some(64),
+        );
+        if next.is_ok() {
+            self.log.advance(&point.entry_ref);
+            self.log.advance(&close.entry_ref);
+        }
+        next
+    }
+
     fn send_batch(&mut self, batch: &[&Signed]) -> Vec<Result<EntryRef, ErrorCode>> {
         self.send_with(batch, &[], &|_| Some(64))
     }
@@ -751,13 +797,14 @@ fn checkpoint_and_close_are_one_transaction() {
     let mut w = world();
     w.write(Who::M);
     let point = w.point(1, None);
-    // A close that names an unknown checkpoint: both refused, nothing kept.
+    // A close that names an unknown checkpoint: all refused, nothing kept.
     let mut wrong = w.close_after(&point);
     wrong.entry.checkpoint_ref = Some([0x44; 32]);
     let wrong = resign(&w.o, &wrong.entry);
+    let genesis = w.next_genesis(&wrong, Who::O);
     assert_eq!(
-        w.send_batch(&[&point, &wrong]),
-        vec![Err(LogReferenceUnknown), Err(LogReferenceUnknown)]
+        w.close_generation(&point, &wrong, &genesis).err(),
+        Some(LogReferenceUnknown)
     );
     assert_eq!(w.space.head(&chain(&w.o)).map(|h| h.position), Some(1));
     assert!(w.space.checkpoints.is_empty());
@@ -782,24 +829,24 @@ fn checkpoint_and_close_are_one_transaction() {
         entry.checkpoint_ref = Some(point.entry_ref.entry_hash);
         resign(&w.o, &entry)
     };
+    let genesis = w.next_genesis(&elsewhere, Who::O);
     assert_eq!(
-        w.send_batch(&[&behind, &elsewhere]),
-        vec![Err(CheckpointMismatch), Err(CheckpointMismatch)]
+        w.close_generation(&behind, &elsewhere, &genesis).err(),
+        Some(CheckpointMismatch)
     );
     w.write(Who::M);
     let close = w.close_after(&behind);
+    let genesis = w.next_genesis(&close, Who::O);
     assert_eq!(
-        w.send_batch(&[&behind, &close]),
-        vec![Err(CheckpointMismatch), Err(CheckpointMismatch)]
+        w.close_generation(&behind, &close, &genesis).err(),
+        Some(CheckpointMismatch)
     );
     assert_eq!(w.space.checkpoints.len(), 1);
-    // Both, at the heads: the generation is closed.
+    // All three, at the heads: the generation is closed.
     let last = w.point(2, Some(prev));
     let close = w.close_after(&last);
-    assert_eq!(
-        w.send_batch(&[&last, &close]),
-        vec![Ok(last.entry_ref), Ok(close.entry_ref)]
-    );
+    let genesis = w.next_genesis(&close, Who::O);
+    assert!(w.close_generation(&last, &close, &genesis).is_ok());
     let after = w.op(Who::M);
     assert_eq!(w.send(&after), Err(GenerationClosed));
 }
@@ -812,10 +859,12 @@ fn close_follows_its_checkpoint_in_the_same_chain() {
     let mut draft = Draft::control(entry::KIND_GENERATION_CLOSE, w.mh, Section::GenerationClose);
     draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
     let by_other = w.sign(Who::O2, draft);
+    let genesis = w.next_genesis(&by_other, Who::O2);
     assert_eq!(
-        w.send_batch(&[&point, &by_other]),
-        vec![Err(CheckpointMismatch), Err(CheckpointMismatch)]
+        w.close_generation(&point, &by_other, &genesis).err(),
+        Some(CheckpointMismatch)
     );
+    assert!(w.space.checkpoints.is_empty());
 }
 
 #[test]
@@ -846,8 +895,11 @@ fn a_replayed_checkpoint_closes_only_at_the_heads() {
     w.write(Who::M);
     // The checkpoint again, now behind a head, with a close after it.
     let close = w.close_after(&point);
-    let answers = w.send_batch(&[&point, &close]);
-    assert_eq!(answers[1], Err(CheckpointMismatch));
+    let genesis = w.next_genesis(&close, Who::O);
+    assert_eq!(
+        w.close_generation(&point, &close, &genesis).err(),
+        Some(CheckpointMismatch)
+    );
     let after = w.op(Who::M);
     assert_eq!(w.send(&after), Ok(after.entry_ref));
 }
@@ -1072,10 +1124,8 @@ fn a_self_closing_entry_is_covered_with_its_segment() {
     w.write(Who::O);
     let point = w.point(1, None);
     let close = w.close_after(&point);
-    assert_eq!(
-        w.send_batch(&[&point, &close]),
-        vec![Ok(point.entry_ref), Ok(close.entry_ref)]
-    );
+    let genesis = w.next_genesis(&close, Who::O);
+    assert!(w.close_generation(&point, &close, &genesis).is_ok());
 }
 
 #[test]
@@ -1198,10 +1248,8 @@ fn a_closed_generation_answers_generation_closed() {
     w.write(Who::M);
     let point = w.point(1, None);
     let close = w.close_after(&point);
-    assert_eq!(
-        w.send_batch(&[&point, &close]),
-        vec![Ok(point.entry_ref), Ok(close.entry_ref)]
-    );
+    let genesis = w.next_genesis(&close, Who::O);
+    assert!(w.close_generation(&point, &close, &genesis).is_ok());
     let after = w.op(Who::M);
     assert_eq!(w.send(&after), Err(GenerationClosed));
     let mut next = w.genesis.clone();
@@ -1211,6 +1259,72 @@ fn a_closed_generation_answers_generation_closed() {
     draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
     let manifest = w.sign(Who::O2, draft);
     assert_eq!(w.send(&manifest), Err(GenerationClosed));
+}
+
+#[test]
+fn a_close_without_the_next_genesis_is_refused() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    assert_eq!(
+        w.send_batch(&[&point, &close]),
+        vec![Err(CheckpointMismatch), Err(CheckpointMismatch)]
+    );
+    assert!(w.space.checkpoints.is_empty());
+    assert!(w.space.by_hash(&point.entry_ref.entry_hash).is_none());
+    // The generation stays open.
+    w.write(Who::M);
+}
+
+#[test]
+fn close_generation_is_one_transaction() {
+    // Refused: a genesis not by the author of the close; nothing changes.
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    let by_other = w.next_genesis(&close, Who::O2);
+    assert_eq!(
+        w.close_generation(&point, &close, &by_other).err(),
+        Some(LogAuthorNotPermitted)
+    );
+    assert!(w.space.checkpoints.is_empty());
+    assert!(w.space.by_hash(&point.entry_ref.entry_hash).is_none());
+    assert!(w.space.by_hash(&close.entry_ref.entry_hash).is_none());
+    w.write(Who::M);
+    // Taken: generation 1 is closed, generation 2 takes entries under its
+    // genesis.
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    let genesis = w.next_genesis(&close, Who::O);
+    let Ok(Closing::Opened(mut next)) = w.close_generation(&point, &close, &genesis) else {
+        panic!("generation 2 is opened");
+    };
+    let after = w.op(Who::M);
+    assert_eq!(w.send(&after), Err(GenerationClosed));
+    assert_eq!(
+        next.head(&chain(&w.o)),
+        Some(genesis.entry_ref),
+        "the genesis of generation 2"
+    );
+    let mut log = LogBuilder::new(SPACE, 2);
+    log.advance(&genesis.entry_ref);
+    let op = log.append(
+        &w.m,
+        1,
+        Draft::ordinary(genesis.entry_ref.entry_hash, STREAM, vec![]),
+    );
+    assert_eq!(
+        next.append(&[(&op.body, &op.signature)], &[], &w.certs, &|_| Some(64)),
+        vec![Ok(op.entry_ref)]
+    );
+    // The base the server put together.
+    let base = next.base.as_ref().unwrap();
+    assert_eq!(base.anchor(), close.entry_ref.entry_hash);
+    assert_eq!(base.point, point.entry);
+    assert_eq!(base.close, close.entry);
+    assert_eq!(base.point_manifests.len(), 1);
 }
 
 /// The server never meets rule 3 for a revoked device's manifest past its
@@ -1290,4 +1404,199 @@ fn a_resent_self_closure_that_reopens_gets_its_answer() {
     let closing = w.sign(Who::O, draft);
     assert_eq!(w.send(&closing), Ok(closing.entry_ref));
     assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+}
+
+fn pair_of(s: &Signed) -> (&[u8], &[u8]) {
+    (&s.body, &s.signature)
+}
+
+fn genesis_by_editor(w: &World, anchor: &[u8; 32]) -> Signed {
+    let section = ManifestSection {
+        manifest_seq: 1,
+        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 2, anchor),
+        key_epoch: 1,
+        module_id: "pim".into(),
+        members: vec![Member {
+            account_identity_hash: [0xB2; 32],
+            identity_generation: 1,
+            sources: vec![direct(Role::Owner)],
+            devices: vec![slot(&w.m)],
+        }],
+        closed_chains: vec![],
+    };
+    LogBuilder::new(SPACE, 2).append(
+        &w.m,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    )
+}
+
+#[test]
+fn an_editor_does_not_open_the_next_generation() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    // An ordinary entry of the editor in the place of the close.
+    let b = w.op(Who::M);
+    let genesis = genesis_by_editor(&w, &b.entry_ref.entry_hash);
+    let got = w.space.close_generation(
+        pair_of(&point),
+        pair_of(&b),
+        pair_of(&genesis),
+        &w.certs,
+        &|_| Some(64),
+    );
+    assert!(
+        got.is_err(),
+        "an editor opened generation 2 as its only owner"
+    );
+    assert!(!w.space.closed);
+}
+
+#[test]
+fn replayed_old_entries_do_not_open_the_next_generation() {
+    let mut w = world();
+    let b = w.write(Who::M);
+    let point = w.point(1, None);
+    assert_eq!(w.send(&point), Ok(point.entry_ref));
+    let genesis = genesis_by_editor(&w, &b.entry_ref.entry_hash);
+    let got = w.space.close_generation(
+        pair_of(&point),
+        pair_of(&b),
+        pair_of(&genesis),
+        &w.certs,
+        &|_| Some(64),
+    );
+    assert!(got.is_err(), "two replays opened generation 2");
+}
+
+#[test]
+fn a_closed_generation_is_not_closed_again_with_another_genesis() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    let genesis = w.next_genesis(&close, Who::O);
+    assert!(w.close_generation(&point, &close, &genesis).is_ok());
+    // Another genesis of the same author: other members.
+    let mut section = w.genesis.clone();
+    section.members.truncate(1);
+    section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
+    let other = LogBuilder::new(SPACE, 2).append(
+        &w.o,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    );
+    assert_ne!(other.entry_ref.entry_hash, genesis.entry_ref.entry_hash);
+    let again = w.close_generation(&point, &close, &other);
+    assert!(again.is_err(), "a second generation 2 with another genesis");
+}
+
+#[test]
+fn a_manifest_in_the_place_of_the_point_is_taken_back() {
+    let mut w = world();
+    w.write(Who::M);
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    let m2 = w.sign(
+        Who::O,
+        Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next)),
+    );
+    let junk = w.op(Who::M);
+    let genesis = w.next_genesis(&junk, Who::O);
+    let before = w.space.manifests.len();
+    let got = w.space.close_generation(
+        pair_of(&m2),
+        pair_of(&junk),
+        pair_of(&genesis),
+        &w.certs,
+        &|_| Some(64),
+    );
+    assert!(got.is_err());
+    assert!(w.space.by_hash(&m2.entry_ref.entry_hash).is_none());
+    assert_eq!(
+        w.space.manifests.len(),
+        before,
+        "the manifest stayed current without its entry"
+    );
+}
+
+#[test]
+fn an_operation_in_the_place_of_the_point_leaves_no_state() {
+    let mut w = world();
+    w.write(Who::M);
+    let before = w.space.state.total();
+    let a = w.op(Who::M);
+    let junk = w.op(Who::O);
+    let genesis = w.next_genesis(&junk, Who::O);
+    for _ in 0..3 {
+        let got = w.space.close_generation(
+            pair_of(&a),
+            pair_of(&junk),
+            pair_of(&genesis),
+            &w.certs,
+            &|_| Some(64),
+        );
+        assert!(got.is_err());
+    }
+    assert!(w.space.by_hash(&a.entry_ref.entry_hash).is_none());
+    assert_eq!(
+        w.space.state.total(),
+        before,
+        "the state size kept a refused entry"
+    );
+}
+
+#[test]
+fn a_closed_generation_answers_its_own_close_as_a_replay() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    let genesis = w.next_genesis(&close, Who::O);
+    assert!(matches!(
+        w.close_generation(&point, &close, &genesis),
+        Ok(Closing::Opened(_))
+    ));
+    // The same three entries: a replay, no second space of generation 2.
+    assert!(matches!(
+        w.close_generation(&point, &close, &genesis),
+        Ok(Closing::Replayed)
+    ));
+    // The same bytes with another signature are checked.
+    let forged = Signed {
+        signature: sign_body(&w.r.key, &genesis.body),
+        ..genesis.clone()
+    };
+    assert_eq!(
+        w.close_generation(&point, &close, &forged).err(),
+        Some(SignatureInvalid)
+    );
+    // Another genesis after the same close: the generation is closed.
+    let mut section = w.genesis.clone();
+    section.members.truncate(1);
+    section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
+    let other = LogBuilder::new(SPACE, 2).append(
+        &w.o,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        ),
+    );
+    assert_eq!(
+        w.close_generation(&point, &close, &other).err(),
+        Some(GenerationClosed)
+    );
 }

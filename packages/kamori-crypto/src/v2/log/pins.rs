@@ -165,6 +165,35 @@ impl Pins {
         Ok(pins)
     }
 
+    /// The pins of generation `g + 1` that the pinned close of `previous`
+    /// hands over (`GenerationSuccession`): its genesis `genesis_hash` the
+    /// only candidate, no heads yet. `Err(LogReferenceUnknown)` without a
+    /// pinned close.
+    pub fn succeeding(previous: &Pins, genesis_hash: [u8; 32]) -> Result<Pins, ErrorCode> {
+        let (anchor, _) = previous
+            .generation_close
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        let log_generation = previous
+            .log_generation
+            .checked_add(1)
+            .ok_or(ErrorCode::EncodingNonCanonical)?;
+        let pins = Pins {
+            space_id: previous.space_id,
+            log_generation,
+            anchor,
+            genesis_source: GenesisSource::GenerationSuccession,
+            trusted_genesis: genesis_hash,
+            manifests: vec![(1, genesis_hash)],
+            acknowledged: Vec::new(),
+            chain_heads: Vec::new(),
+            checkpoint: None,
+            generation_close: None,
+            ext: Tlv::default(),
+        };
+        pins.check()?;
+        Ok(pins)
+    }
+
     /// The check when pins are loaded to read `space_id` in `log_generation`
     /// after `anchor`: they are of that generation, and the cloud's pins hold
     /// at most the genesis and the last manifest, no lifted alarm and no
@@ -347,6 +376,32 @@ mod tests {
 
     fn check(p: &Pins, profile: Profile) -> Result<(), ErrorCode> {
         p.check_for(profile, &space(), 2, &ANCHOR)
+    }
+
+    #[test]
+    fn succeeding_pins_name_the_pinned_close() {
+        let mut previous = minimal();
+        assert_eq!(
+            Pins::succeeding(&previous, [0x62; 32]),
+            Err(ErrorCode::LogReferenceUnknown)
+        );
+        previous.generation_close = Some(([0xC2; 32], Finality::Preliminary));
+        let next = Pins::succeeding(&previous, [0x62; 32]).unwrap();
+        assert_eq!(next.space_id, previous.space_id);
+        assert_eq!(next.log_generation, 2);
+        assert_eq!(next.anchor, [0xC2; 32]);
+        assert_eq!(next.genesis_source, GenesisSource::GenerationSuccession);
+        assert_eq!(next.trusted_genesis, [0x62; 32]);
+        assert_eq!(next.manifests, vec![(1, [0x62; 32])]);
+        assert!(next.acknowledged.is_empty() && next.chain_heads.is_empty());
+        assert_eq!((next.checkpoint, next.generation_close), (None, None));
+        assert_eq!(
+            next.check_for(Profile::OwnStore, &space(), 2, &[0xC2; 32]),
+            Ok(())
+        );
+        // A final close hands over the same.
+        previous.generation_close = Some(([0xC2; 32], Finality::Final));
+        assert_eq!(Pins::succeeding(&previous, [0x62; 32]), Ok(next));
     }
 
     #[test]

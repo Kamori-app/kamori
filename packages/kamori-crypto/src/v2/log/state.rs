@@ -386,7 +386,7 @@ impl SizedStream {
 /// entry changes only its own stream; a graph stream places it among what is
 /// placed already, and a version-vector stream keeps only its chains, so an
 /// entry costs the work of its own parents.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StateSize {
     by_stream: Keys,
     streams: Vec<SizedStream>,

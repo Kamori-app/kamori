@@ -13,6 +13,7 @@ use crate::v2::log::checkpoint::{self, CheckpointSection, CheckpointState, Strea
 use crate::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OperationPlaintext, Section};
 use crate::v2::log::manifest::{self, Closed, ManifestSection};
 use crate::v2::log::pins::Pins;
+use crate::v2::log::rebase;
 use crate::v2::log::rights;
 use crate::v2::log::state::{StateSize, compute_state};
 use crate::v2::log::transition::{
@@ -321,6 +322,7 @@ fn transition_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
         history_positions: &[],
         signer_seen: &[],
         server_heads: heads.as_deref(),
+        inherited: &[],
     };
     let next = manifest_of(&e)?;
     Ok(
@@ -380,6 +382,35 @@ fn checkpoint_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
         rights::check_checkpoint(&e, checkpoint_of(&e)?, prev, &known, &known)
             .map(|set| vec![("set_len", Value::from(set.len() as u64))]),
     )
+}
+
+/// `rebase_manifest` of the manifest entry `lost` after the manifest entry
+/// `lost_prev`, on top of the manifest entry `tip` (by its hash), with the
+/// closures of the manifest entries `accumulated` in their order: the bytes
+/// of the section, or null when nothing is carried.
+fn rebase_case(input: &Input<'_>) -> Result<Vec<(&'static str, Value)>, ErrorCode> {
+    let (_, lost_prev) = entry_input(input, "lost_prev")?;
+    let (_, lost) = entry_input(input, "lost")?;
+    let (tip_ref, tip) = entry_input(input, "tip")?;
+    let mut accumulated = Vec::new();
+    for body in bodies(input, "accumulated")? {
+        let (_, e) = entry_of(&body)?;
+        accumulated.extend(manifest_of(&e)?.closed_chains.iter().copied());
+    }
+    let section = rebase::rebase_manifest(
+        manifest_of(&lost_prev)?,
+        manifest_of(&lost)?,
+        &tip_ref.entry_hash,
+        manifest_of(&tip)?,
+        &accumulated,
+    );
+    Ok(vec![(
+        "section",
+        match section {
+            Some(s) => hex_of(&s.encode()?),
+            None => Value::Null,
+        },
+    )])
 }
 
 /// One case of `log-entry.json`.
@@ -477,6 +508,7 @@ pub(super) fn log_entry_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
         "check_transition" => fields(transition_case(input)?),
         "compute_state" => fields(Ok(state_case(input)?)),
         "check_checkpoint" => fields(checkpoint_case(input)?),
+        "rebase_manifest" => fields(rebase_case(input)),
         _ => Err(ErrorCode::VectorFileMalformed),
     }
 }

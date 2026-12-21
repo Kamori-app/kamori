@@ -182,6 +182,14 @@ impl ManifestSection {
         Ok(())
     }
 
+    /// The bytes of the section, as an entry carries them.
+    pub fn encode(&self) -> Result<Vec<u8>, ErrorCode> {
+        self.check()?;
+        let mut w = Writer::new();
+        self.write(&mut w);
+        Ok(w.finish())
+    }
+
     pub(crate) fn write(&self, w: &mut Writer) {
         w.counter64(self.manifest_seq)
             .fixed(&self.prev_manifest_hash)

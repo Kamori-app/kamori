@@ -11,6 +11,7 @@ use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
 };
 use kamori_crypto::v2::log::pins::{Finality, GenesisSource, Pins};
+use kamori_crypto::v2::log::rebase;
 use kamori_crypto::v2::log::state;
 use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
 use kamori_crypto::v2::log::transition::Profile;
@@ -176,6 +177,10 @@ struct Scenario {
     pins_held: bool,
     /// `final.write`, when not the one the trust and the alarm give.
     write: Option<&'static str>,
+    /// `final.rebase`: the own device's manifest to carry, if any.
+    rebase: Option<ManifestSection>,
+    /// `final.next_genesis`: the genesis of `g + 1` the view takes.
+    next_genesis: Option<[u8; 32]>,
 }
 
 impl Scenario {
@@ -208,6 +213,8 @@ impl Scenario {
             acknowledged: Vec::new(),
             pins_held: false,
             write: None,
+            rebase: None,
+            next_genesis: None,
         }
     }
 
@@ -253,6 +260,18 @@ impl Scenario {
                 self.outcomes.push(outcome.into());
             }
         }
+    }
+
+    /// The genesis of generation `g + 1` `s`, given to the view of `g`; the
+    /// server takes it in one request with the checkpoint and the close of
+    /// `batch`.
+    fn next_genesis(&mut self, s: &Signed, server: &str, batch: u64) {
+        self.steps.push(json!({
+            "next_genesis": { "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) },
+            "batch": batch,
+        }));
+        self.client_after.push(Value::Null);
+        self.server_after.push(Value::String(server.into()));
     }
 
     fn reached_server_head(&mut self) {
@@ -431,6 +450,8 @@ impl Scenario {
                         "alarm": self.alarm,
                         "restore": self.restore.iter().map(|r| hex_of(&r.encode())).collect::<Vec<_>>(),
                         "write": write,
+                        "rebase": self.rebase.as_ref().map(|m| hex_of(&m.encode().expect("a section"))),
+                        "next_genesis": self.next_genesis.map(|h| hex_of(&h)),
                     },
                 }}),
             ),
@@ -1995,54 +2016,227 @@ fn closed_generation() -> (World, Signed, Signed, Signed, Signed, Signed) {
     (w, genesis, m1, point, close, late)
 }
 
+/// The genesis of generation 2 after `close`: the members of the world's
+/// genesis at `epoch`, signed by `signer` with the op id `op`.
+fn next_genesis_of(w: &World, close: &Signed, signer: &Signer, epoch: u32, op: u128) -> Signed {
+    let mut section = w.genesis_section.clone();
+    section.prev_manifest_hash =
+        manifest::manifest_genesis(&id(SPACE), 2, &close.entry_ref.entry_hash);
+    section.key_epoch = epoch;
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.key_epoch = epoch;
+    d.op_id = Some(id(op));
+    LogBuilder::new(id(SPACE), 2).append(signer, 1, d)
+}
+
+/// The steps of generation 1 up to its close, with `next` in the close's
+/// request.
+fn close_steps(
+    s: &mut Scenario,
+    genesis: &Signed,
+    m1: &Signed,
+    point: &Signed,
+    close: &Signed,
+    next: &Signed,
+    server: &str,
+) {
+    s.entry(genesis, APPLIED, ACCEPTED);
+    s.entry(m1, APPLIED, ACCEPTED);
+    s.entry_in(point, APPLIED, server, 1);
+    s.entry_in(close, APPLIED, server, 1);
+    s.next_genesis(next, server, 1);
+    s.states.insert("1".into(), state_hash(point));
+}
+
 fn generation_close() -> Vec<Value> {
-    let (w, genesis, m1, point, close, late) = closed_generation();
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C0);
     let mut s = Scenario::new(
         "generation_close",
-        "the last checkpoint and the generation close, sent together: nothing past the checkpoint's frontier counts in this generation",
+        "the last checkpoint, the generation close and the genesis of the next generation by the close's author, sent together: the server takes all three at once, nothing past the checkpoint's frontier counts in this generation, and the view names the genesis it takes",
         &w,
     );
-    s.entry(&genesis, APPLIED, ACCEPTED);
-    s.entry(&m1, APPLIED, ACCEPTED);
-    s.entry_in(&point, APPLIED, ACCEPTED, 1);
-    s.entry_in(&close, APPLIED, ACCEPTED, 1);
-    s.states.insert("1".into(), state_hash(&point));
-    let _ = late;
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
     s.cases("ok")
 }
 
 fn entry_past_generation_close_served() -> Vec<Value> {
     let (w, genesis, m1, point, close, late) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C1);
     let mut s = Scenario::new(
         "entry_past_generation_close_served",
         "an entry past the final checkpoint's frontier, which the server refused as of a closed generation, served anyway: the rules would admit it, and an honest server holds nothing past the frontier, an integrity error",
         &w,
     );
     s.order_sensitive = true;
-    s.entry(&genesis, APPLIED, ACCEPTED);
-    s.entry(&m1, APPLIED, ACCEPTED);
-    s.entry_in(&point, APPLIED, ACCEPTED, 1);
-    s.entry_in(&close, APPLIED, ACCEPTED, 1);
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
     s.entry(&late, AFTER_CUT, "generation_closed");
-    s.states.insert("1".into(), state_hash(&point));
     s.pins_from = Some(vec![genesis, m1, point, close]);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
     s.cases("integrity_error:checkpoint_mismatch")
 }
 
-fn next_generation_genesis() -> Vec<Value> {
-    let (w1, genesis1, ..) = closed_generation();
-    let (_, _, _, _, close, _) = closed_generation();
-    let anchor = close.entry_ref.entry_hash;
-    let mut w = World::new();
-    w.log = LogBuilder::new(id(SPACE), 2);
+fn generation_close_without_genesis_refused_cloud() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let mut s = Scenario::new(
+        "generation_close_without_genesis_refused_cloud",
+        "the last checkpoint and the generation close without the genesis of the next generation: the server refuses both, a closed generation without the next one does not exist; the view, which has no genesis either, takes none",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry_in(&point, APPLIED, "checkpoint_mismatch", 1);
+    s.entry_in(&close, APPLIED, "checkpoint_mismatch", 1);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+fn generation_closed_refuses_entries() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C2);
+    let mut w = w;
+    // The other owner's manifest after the close, naming the last
+    // checkpoint.
     let mut section = w.genesis_section.clone();
-    section.prev_manifest_hash = manifest::manifest_genesis(&id(SPACE), 2, &anchor);
-    let d = Draft::control(
+    section.manifest_seq = 2;
+    section.prev_manifest_hash = genesis.entry_ref.entry_hash;
+    let mut d = Draft::control(
         entry::KIND_MANIFEST,
-        section.prev_manifest_hash,
+        genesis.entry_ref.entry_hash,
         Section::Manifest(section),
     );
-    let genesis = w.log.append(&w.o, 1, d);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let late = w.log.append(&w.p, 1, d);
+    let mut s = Scenario::new(
+        "generation_closed_refuses_entries",
+        "after the close of a generation the server answers every entry of it with generation_closed, a manifest as well: the device moves to the next generation instead of mending its chain; served anyway, the manifest past the frontier is an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
+    s.entry(&late, AFTER_CUT, "generation_closed");
+    s.pins_from = Some(vec![genesis, m1, point, close]);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.cases("integrity_error:checkpoint_mismatch")
+}
+
+fn next_generation_genesis_not_by_close_author() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.p, 1, 0x9C3);
+    let mut s = Scenario::new(
+        "next_generation_genesis_not_by_close_author",
+        "the genesis of the next generation signed by another owner of the last manifest, not by the close's author: the server refuses all three entries of the request, the view takes no genesis",
+        &w,
+    );
+    close_steps(
+        &mut s,
+        &genesis,
+        &m1,
+        &point,
+        &close,
+        &next,
+        "log_author_not_permitted",
+    );
+    s.cases("ok")
+}
+
+fn next_generation_epoch_out_of_range() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 3, 0x9C4);
+    let mut s = Scenario::new(
+        "next_generation_epoch_out_of_range",
+        "the genesis of the next generation two key epochs above the last one: it keeps the epoch or adds one, so the server refuses all three entries of the request and the view takes no genesis",
+        &w,
+    );
+    close_steps(
+        &mut s,
+        &genesis,
+        &m1,
+        &point,
+        &close,
+        &next,
+        "manifest_change_not_permitted",
+    );
+    s.cases("ok")
+}
+
+fn generation_close_by_ordinary_entries_refused() -> Vec<Value> {
+    let (mut w, genesis, m1, _, _, _) = closed_generation();
+    let g = genesis.entry_ref.entry_hash;
+    // A fresh world: the checkpoint and the close of `closed_generation`
+    // are not in this log; the editor writes in their places.
+    w.log = LogBuilder::new(id(SPACE), 1);
+    w.log.advance(&genesis.entry_ref);
+    w.log.advance(&m1.entry_ref);
+    let ordinary = |op: u128| {
+        let mut d = Draft::ordinary(g, id(STREAM), vec![]);
+        d.op_id = Some(id(op));
+        d
+    };
+    let a = w.log.append(&w.m, 1, ordinary(0x9CB));
+    let b = w.log.append(&w.m, 1, ordinary(0x9CC));
+    let next = next_genesis_of(&w, &b, &w.m, 1, 0x9C8);
+    let mut s = Scenario::new(
+        "generation_close_by_ordinary_entries_refused",
+        "an editor's two ordinary entries in the places of the checkpoint and the close, with a genesis of the next generation by the editor anchored at the second: the server closes nothing and refuses all three with checkpoint_mismatch; the view applies both entries and takes no genesis",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry_in(&a, APPLIED, "checkpoint_mismatch", 1);
+    s.entry_in(&b, APPLIED, "checkpoint_mismatch", 1);
+    s.next_genesis(&next, "checkpoint_mismatch", 1);
+    // Three roots of the stream: the order of the reading changes it.
+    s.order_sensitive = true;
+    s.changes = Some(reordered_stream());
+    s.cases("ok")
+}
+
+fn generation_close_replayed() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C9);
+    let other = next_genesis_of(&w, &close, &w.o, 1, 0x9CA);
+    let mut s = Scenario::new(
+        "generation_close_replayed",
+        "the request that closed the generation sent again: the server answers the same three entries as accepted and opens no second generation 2; the same checkpoint and close with another genesis of the close's author are refused with generation_closed; the view, given both geneses, takes the one with the smaller hash",
+        &w,
+    );
+    s.order_sensitive = true;
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
+    s.entry_in(&point, APPLIED, ACCEPTED, 2);
+    s.entry_in(&close, APPLIED, ACCEPTED, 2);
+    s.next_genesis(&next, ACCEPTED, 2);
+    s.entry_in(&point, APPLIED, "generation_closed", 3);
+    s.entry_in(&close, APPLIED, "generation_closed", 3);
+    s.next_genesis(&other, "generation_closed", 3);
+    s.next_genesis = Some(next.entry_ref.entry_hash.min(other.entry_ref.entry_hash));
+    s.cases("ok")
+}
+
+/// The base of generation 2 after `close` and `point`: the state of the
+/// checkpoint over `set` and the manifest the checkpoint names.
+fn base_value(point: &Signed, close: &Signed, set: &[&Signed], named: &Signed) -> Value {
+    let pair = |s: &Signed| json!({ "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) });
+    json!({
+        "close": pair(close),
+        "point": pair(point),
+        "state": hex::encode(state_of(set)),
+        "point_manifests": [hex::encode(&named.body)],
+    })
+}
+
+fn next_generation_genesis() -> Vec<Value> {
+    let (w1, genesis1, m1, point, close, _) = closed_generation();
+    let anchor = close.entry_ref.entry_hash;
+    let genesis = next_genesis_of(&w1, &close, &w1.o, 1, 0x9C5);
+    let mut w = World::new();
+    w.log = LogBuilder::new(id(SPACE), 2);
+    w.log.advance(&genesis.entry_ref);
     let op = w.log.append(
         &w.m,
         1,
@@ -2050,22 +2244,23 @@ fn next_generation_genesis() -> Vec<Value> {
     );
     let mut s = Scenario::new(
         "next_generation_genesis",
-        "the manifest of seq 1 of the next generation names the close of the one before as its anchor and is signed by an owner of its last manifest",
+        "generation 2 starts from its base (the close, its checkpoint, the checkpoint's state and the manifest it names), checked by their hashes: its genesis names the close as its anchor and is signed by the close's author, the pins of the close hand the trust over",
         &w,
     );
     s.input.insert("log_generation".into(), json!(2));
     s.input.insert("anchor".into(), hex_of(&anchor));
+    s.input.insert(
+        "base".into(),
+        base_value(&point, &close, &[&genesis1, &m1], &genesis1),
+    );
     // The pinned close of generation 1 names its successor's genesis.
-    let mut pins = pins_of(GenesisSource::GenerationSuccession, &genesis, &[]);
-    pins.log_generation = 2;
-    pins.anchor = anchor;
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &genesis1, &[]);
+    earlier.generation_close = Some((anchor, Finality::Final));
+    let pins = Pins::succeeding(&earlier, genesis.entry_ref.entry_hash).expect("pins");
     s.input
         .insert("pins".into(), hex_of(&pins.encode().expect("pins")));
-    s.input
-        .insert("previous_generation_last".into(), hex_of(&genesis1.body));
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&op, APPLIED, ACCEPTED);
-    let _ = w1;
     s.cases("ok")
 }
 
@@ -2202,6 +2397,12 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(space_state_full());
     cases.extend(generation_close());
     cases.extend(entry_past_generation_close_served());
+    cases.extend(generation_close_without_genesis_refused_cloud());
+    cases.extend(generation_closed_refuses_entries());
+    cases.extend(next_generation_genesis_not_by_close_author());
+    cases.extend(next_generation_epoch_out_of_range());
+    cases.extend(generation_close_by_ordinary_entries_refused());
+    cases.extend(generation_close_replayed());
     cases.extend(p08_cases());
     cases.extend(next_generation_genesis());
     cases.extend(pin_rollback_below_pin());
@@ -2719,6 +2920,40 @@ fn own_store_generation_close() -> Vec<Value> {
     s.cases("ok")
 }
 
+fn own_store_next_generation_two_geneses() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9A6));
+    let frontier = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    let point = point_by(&mut w.log, &w.o, 1, None, g, frontier, &[&genesis, &c1]);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let x = next_genesis_of(&w, &close, &w.o, 1, 0x9C6);
+    let y = next_genesis_of(&w, &close, &w.o, 1, 0x9C7);
+    let smaller = x.entry_ref.entry_hash.min(y.entry_ref.entry_hash);
+    let mut s = own_scenario(
+        "own_store_next_generation_two_geneses",
+        "two geneses of the next generation by the close's author, both naming the applied close: no fork, the view takes the smaller hash in any order",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&c);
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&point, APPLIED, NOT_SENT);
+    s.entry(&close, APPLIED, NOT_SENT);
+    s.next_genesis(&x, NOT_SENT, 1);
+    s.next_genesis(&y, NOT_SENT, 2);
+    s.states.insert("1".into(), state_hash(&point));
+    s.next_genesis = Some(smaller);
+    s.cases("ok")
+}
+
 /// A manifest of seq 1 of generation 1 whose one member is `account` with
 /// `signer`'s segment `segment`, signed by `signer` in `log`.
 fn second_genesis(
@@ -3164,7 +3399,7 @@ fn own_store_pins_full() -> Vec<Value> {
         .append(&w.o, 1, op_draft(m4.entry_ref.entry_hash, 0x9F6));
     let mut s = own_scenario(
         "own_store_pins_full",
-        "the pins hold 3 candidates here (4 096 in use): the third applies, the fourth is pins_full and so is what its author wrote after it; the way out is the next generation",
+        "the pins hold 3 candidates here (4 096 in use): the fourth candidate and what its author wrote after it apply like any other, the fourth stays out of the pins, and the device writes only what closes the generation (pins_full); the way out is the next generation",
         &w,
         &[&b, &c],
     );
@@ -3172,11 +3407,58 @@ fn own_store_pins_full() -> Vec<Value> {
     s.entry(&genesis, APPLIED, NOT_SENT);
     s.entry(&m2, APPLIED, NOT_SENT);
     s.entry(&m3, APPLIED, NOT_SENT);
-    s.entry(&m4, "rejected:pins_full", NOT_SENT);
-    s.entry(&a5, "rejected:pins_full", NOT_SENT);
+    s.entry(&m4, APPLIED, NOT_SENT);
+    s.entry(&a5, APPLIED, NOT_SENT);
     s.reached_server_head();
+    // The pins: the first 3 candidates in the order of the levels.
+    s.candidates = Some(vec![genesis.clone(), m2.clone(), m3.clone()]);
     s.write = Some("pins_full");
     s.cases("ok")
+}
+
+/// `b` revokes `c` at `c1` (level 3) and the device pinned it with the pins
+/// full; `c` signs its own manifest of level 3 past that closure.
+fn own_store_late_manifest_past_full_pins_alarms() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let (cc, cid) = (chain(&c, 1), c.device_id());
+    let m2 = w.log.append(&w.o, 1, after(&w, &genesis, |_| {}));
+    let c1 = w
+        .log
+        .append(&c, 1, op_draft(genesis.entry_ref.entry_hash, 0x9F7));
+    let m3b = w.log.append(
+        &b,
+        1,
+        after(&w, &m2, |next| revoke(next, cid, cc, &c1.entry_ref)),
+    );
+    let m3c = w.log.append(&c, 1, after(&w, &m2, |_| {}));
+    let mut s = own_scenario(
+        "own_store_late_manifest_past_full_pins_alarms",
+        "the pins hold 3 candidates here and are full with the revocation of a device; the revoked device's own manifest past that closure has no place in the pins, yet no pinned head covers it: the device does not know it, so it is a late manifest and an alarm with «continue», as without a limit",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&w.o);
+    s.input.insert("candidate_limit".into(), json!(3));
+    s.input.insert(
+        "pins".into(),
+        own_pins(&genesis, &[&m2, &m3b], &[&genesis, &m2, &c1, &m3b]),
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&m2, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&m3b, APPLIED, NOT_SENT);
+    s.entry(&m3c, APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.settle(&m3c, AFTER_CUT);
+    s.alarm = alarm(&[3], true);
+    s.pins_held = true;
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&m3c]),
+        "blocked": [],
+        "reordered_streams": [],
+    }));
+    s.cases("integrity_error:manifest_fork")
 }
 
 /// `a` revokes `b` at `b1` (level 2) and writes on; the device pinned it.
@@ -3644,6 +3926,176 @@ fn own_store_missing_pinned_candidate_no_head_covers() -> Vec<Value> {
     s.cases("integrity_error:manifest_fork")
 }
 
+// The change of a losing manifest carried over the main branch (2b «Перенос
+// изменения проигравшего состава (F6)»).
+
+/// `draft` by `signer` (segment 1), its op id tried until its hash is below
+/// `bound`: the winner of a race of manifests.
+fn smaller_than(log: &mut LogBuilder, signer: &Signer, draft: &Draft, bound: &[u8; 32]) -> Signed {
+    for k in 0..10_000u128 {
+        let mut d = draft.clone();
+        d.op_id = Some(id(0x9E00 + k));
+        let e = log.sign(signer, 1, d);
+        if e.entry_ref.entry_hash < *bound {
+            log.advance(&e.entry_ref);
+            return e;
+        }
+    }
+    panic!("no smaller hash")
+}
+
+fn section_of(s: &Signed) -> &ManifestSection {
+    match &s.entry.section {
+        Section::Manifest(m) => m,
+        _ => panic!("a manifest"),
+    }
+}
+
+/// `b` admits `d` by a manifest that loses the race to `o`'s; `d` writes
+/// under it; `b` carries the addition over `o`'s manifest and `d` sends its
+/// edit again there. The entries: `[g, m2b, m2o, d1, m3b, d3]`, and what
+/// `m3b` carries.
+fn f6_world() -> (World, Signer, Signer, Signer, Vec<Signed>, ManifestSection) {
+    let (mut w, b, c) = own_world();
+    let d = Signer::new(0x47, [0xA1; 32], id(0x14), &["pim"]);
+    let genesis = w.genesis();
+    let m2b = w.log.append(
+        &b,
+        1,
+        after(&w, &genesis, |next| {
+            next.members[0].devices.push(slot(&d, 2))
+        }),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let same = after(&w, &genesis, |_| {});
+    let m2o = smaller_than(&mut w.log, &w.o, &same, &hb);
+    let ho = m2o.entry_ref.entry_hash;
+    let d1 = w.log.append(&d, 2, op_draft(hb, 0x9E1));
+    let carried = rebase::rebase_manifest(
+        section_of(&genesis),
+        section_of(&m2b),
+        &ho,
+        section_of(&m2o),
+        &[],
+    )
+    .expect("a carried addition");
+    assert_eq!(carried.manifest_seq, 3);
+    assert_eq!(
+        carried.device(&d.device_id()).map(|(_, s)| s.chain_segment),
+        Some(3)
+    );
+    let m3b = w.log.append(
+        &b,
+        1,
+        Draft::control(entry::KIND_MANIFEST, ho, Section::Manifest(carried.clone())),
+    );
+    let d3 = w
+        .log
+        .append(&d, 3, op_draft(m3b.entry_ref.entry_hash, 0x9E1));
+    (w, b, c, d, vec![genesis, m2b, m2o, d1, m3b, d3], carried)
+}
+
+fn own_store_f6_rebase_pending() -> Vec<Value> {
+    let (w, b, c, d, e, carried) = f6_world();
+    let mut s = own_scenario(
+        "own_store_f6_rebase_pending",
+        "the device that signed the losing manifest, which admitted a device, reads the race: the core gives it the manifest that carries the addition on top of the main branch, in the segment of the tip's seq plus one",
+        &w,
+        &[&b, &c, &d],
+    );
+    s.own(&b);
+    for x in &e[..3] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&e[3], "rejected:log_author_not_permitted", NOT_SENT);
+    s.reached_server_head();
+    s.rebase = Some(carried);
+    s.cases("ok")
+}
+
+fn own_store_f6_rebase_device_addition() -> Vec<Value> {
+    let (w, b, c, d, e, _) = f6_world();
+    let mut s = own_scenario(
+        "own_store_f6_rebase_device_addition",
+        "the losing manifest's addition is carried over the main branch: the admitted device's entry under the loser goes back to its queue, and the same op id sent again in the segment the carrying manifest opens applies",
+        &w,
+        &[&b, &c, &d],
+    );
+    s.own(&d);
+    for x in &e[..3] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&e[3], REQUEUED, NOT_SENT);
+    s.entry(&e[4], APPLIED, NOT_SENT);
+    s.entry(&e[5], APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+fn own_store_f6_empty_difference() -> Vec<Value> {
+    let (w, b, c, d, e, _) = f6_world();
+    let mut s = own_scenario(
+        "own_store_f6_empty_difference",
+        "once the carrying manifest is in the store, the loser's change against the main branch is empty: nothing is carried again, so a repeat after a restart is harmless",
+        &w,
+        &[&b, &c, &d],
+    );
+    s.own(&b);
+    for x in &e[..3] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&e[3], "rejected:log_author_not_permitted", NOT_SENT);
+    s.entry(&e[4], APPLIED, NOT_SENT);
+    s.entry(&e[5], APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+fn own_store_inherited_closure_below_signer_seen() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let cc = chain(&c, 1);
+    let cid = c.device_id();
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9E2));
+    let c2 = w.log.append(&c, 1, op_draft(g, 0x9E3));
+    let mut saw = op_draft(g, 0x9E4);
+    saw.seen_heads = vec![c2.entry_ref];
+    let o1 = w.log.append(&w.o, 1, saw);
+    let m2b = w.log.append(
+        &b,
+        1,
+        after(&w, &genesis, |next| revoke(next, cid, cc, &c1.entry_ref)),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let same = after(&w, &genesis, |_| {});
+    let m2o = smaller_than(&mut w.log, &w.o, &same, &hb);
+    // `o` saw `c` up to its second entry, and writes the closure after the
+    // first all the same: it is inherited from `b`'s candidate.
+    let m3o = w.log.append(
+        &w.o,
+        1,
+        after(&w, &m2o, |next| revoke(next, cid, cc, &c1.entry_ref)),
+    );
+    let mut s = own_scenario(
+        "own_store_inherited_closure_below_signer_seen",
+        "a manifest writes the accumulated closure of a lower candidate below the position its signer saw: the closure is inherited, invariant 5 binds it by the checkpoints only, and the manifest is a candidate on the main branch",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&w.o);
+    for x in [&genesis, &c1, &m2b] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&c2, AFTER_CUT, NOT_SENT);
+    for x in [&o1, &m2o, &m3o] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.reached_server_head();
+    s.changes = Some(reordered_stream());
+    s.cases("ok")
+}
+
 fn own_store_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(own_store_dangling_reference());
@@ -3657,6 +4109,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_checkpoint_above_branch_closure());
     cases.extend(own_store_single_owner_account());
     cases.extend(own_store_generation_close());
+    cases.extend(own_store_next_generation_two_geneses());
     cases.extend(own_store_no_pins_applies_nothing());
     cases.extend(own_store_second_genesis_own_account_warns());
     cases.extend(own_store_second_genesis_foreign_account_silent());
@@ -3670,6 +4123,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_missing_pinned_manifest_alarms());
     cases.extend(own_store_missing_pinned_manifest_restored());
     cases.extend(own_store_pins_full());
+    cases.extend(own_store_late_manifest_past_full_pins_alarms());
     cases.extend(own_store_impure_self_closure_past_lower_revocation());
     cases.extend(own_store_late_revocation_device_a());
     cases.extend(own_store_late_revocation_device_c());
@@ -3682,6 +4136,10 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_fork_after_sound_prefix_keeps_pins());
     cases.extend(own_store_stopped_applies_the_same_in_any_order());
     cases.extend(own_store_missing_pinned_candidate_no_head_covers());
+    cases.extend(own_store_f6_rebase_pending());
+    cases.extend(own_store_f6_rebase_device_addition());
+    cases.extend(own_store_f6_empty_difference());
+    cases.extend(own_store_inherited_closure_below_signer_seen());
     cases
 }
 

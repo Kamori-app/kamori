@@ -14,6 +14,7 @@ use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Se
 use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
 };
+use kamori_crypto::v2::log::rebase;
 use kamori_crypto::v2::log::rights;
 use kamori_crypto::v2::log::state::{StateSize, compute_state};
 use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
@@ -186,6 +187,168 @@ pub fn log_rule_cases() -> Vec<Value> {
     let mut cases = transition_cases();
     cases.extend(state_cases());
     cases.extend(checkpoint_cases());
+    cases.extend(rebase_cases());
+    cases
+}
+
+// The change of a losing manifest carried over the main branch (2b «Перенос
+// изменения проигравшего состава (F6)»).
+
+fn rebase_case(
+    n: u32,
+    description: &str,
+    (lost_prev, lost, tip): (&Signed, &Signed, &Signed),
+    accumulated: &[&Signed],
+) -> (Value, Option<ManifestSection>) {
+    let closures: Vec<Closed> = accumulated
+        .iter()
+        .flat_map(|s| manifest_of(&s.entry).closed_chains.iter().copied())
+        .collect();
+    let got = rebase::rebase_manifest(
+        manifest_of(&lost_prev.entry),
+        manifest_of(&lost.entry),
+        &tip.entry_ref.entry_hash,
+        manifest_of(&tip.entry),
+        &closures,
+    );
+    let section = got
+        .as_ref()
+        .map(|m| hex_of(&m.encode().expect("a section")));
+    let value = case(
+        format!("log-rebase-{n:03}"),
+        "deterministic",
+        description,
+        json!({
+            "fn": "rebase_manifest",
+            "lost_prev": hex_of(&lost_prev.body),
+            "lost": hex_of(&lost.body),
+            "tip": hex_of(&tip.body),
+            "accumulated": bodies(accumulated),
+        }),
+        json!({ "ok": { "section": section } }),
+    );
+    (value, got)
+}
+
+fn rebase_cases() -> Vec<Value> {
+    // The own store: one owner account with five devices.
+    let devices: Vec<Signer> = (0..5u8)
+        .map(|k| Signer::new(0x51 + k, OWNER_ACCOUNT, id(0x50 + u128::from(k)), &["pim"]))
+        .collect();
+    let [o, b, c, d, e] = [0, 1, 2, 3, 4].map(|k| &devices[k]);
+    let mut genesis = genesis_manifest();
+    genesis.members = vec![Member {
+        account_identity_hash: OWNER_ACCOUNT,
+        identity_generation: 1,
+        sources: vec![direct(Role::Owner)],
+        devices: vec![slot(o, 1), slot(b, 1), slot(c, 1), slot(e, 1)],
+    }];
+    let mut log = LogBuilder::new(id(SPACE), 1);
+    let g = log.append(
+        o,
+        1,
+        Draft::control(
+            entry::KIND_MANIFEST,
+            genesis.prev_manifest_hash,
+            Section::Manifest(genesis.clone()),
+        ),
+    );
+    let after = |log: &mut LogBuilder,
+                 signer: &Signer,
+                 prev: &Signed,
+                 edit: &dyn Fn(&mut ManifestSection)| {
+        let mut m = manifest_of(&prev.entry).clone();
+        m.manifest_seq += 1;
+        m.prev_manifest_hash = prev.entry_ref.entry_hash;
+        edit(&mut m);
+        log.append(
+            signer,
+            1,
+            Draft::control(
+                entry::KIND_MANIFEST,
+                prev.entry_ref.entry_hash,
+                Section::Manifest(m),
+            ),
+        )
+    };
+    let op = |log: &mut LogBuilder, signer: &Signer| {
+        log.append(
+            signer,
+            1,
+            Draft::ordinary(g.entry_ref.entry_hash, id(0x50), vec![]),
+        )
+    };
+    // Each losing manifest of `b` in a log of its own, right after `g`.
+    let base = log.clone();
+    // `o`'s branch: two manifests that change nothing.
+    let t2 = after(&mut log, o, &g, &|_| {});
+    let t3 = after(&mut log, o, &t2, &|_| {});
+    // `b` adds `d`; `b` changes nothing.
+    let added = after(&mut base.clone(), b, &g, &|m| {
+        m.members[0].devices.insert(3, slot(d, 2));
+    });
+    let mut cases = Vec::new();
+    let (value, got) = rebase_case(
+        1,
+        "the losing manifest added a device: it comes on top of the tip in the segment the carrying manifest opens, of the tip's seq plus one",
+        (&g, &added, &t3),
+        &[],
+    );
+    let got = got.expect("a carried addition");
+    assert_eq!(got.manifest_seq, 4);
+    assert_eq!(got.prev_manifest_hash, t3.entry_ref.entry_hash);
+    assert_eq!(
+        got.device(&d.device_id()).map(|(_, s)| s.chain_segment),
+        Some(4)
+    );
+    cases.push(value);
+    let unchanged = after(&mut base.clone(), b, &g, &|_| {});
+    let (value, got) = rebase_case(
+        2,
+        "the losing manifest changed nothing against the manifest before it, and no accumulated closure is missing: nothing to carry",
+        (&g, &unchanged, &t3),
+        &[],
+    );
+    assert_eq!(got, None);
+    cases.push(value);
+    // `c` writes twice; `b` closes `c` after its second entry, and `e`'s
+    // manifest closes `c` after its first and `b` after its first.
+    let c1 = op(&mut log, c);
+    let c2 = op(&mut log, c);
+    let closing = |chain: ChainId, at: &Signed| Closed {
+        chain,
+        position: at.entry_ref.position,
+        entry_hash: at.entry_ref.entry_hash,
+        fork: None,
+    };
+    let (cid, bid) = (c.device_id(), b.device_id());
+    let lost = after(&mut base.clone(), b, &g, &|m| {
+        m.members[0].devices.retain(|x| x.device_id != cid);
+        m.closed_chains = vec![closing(chain_of(c), &c2)];
+    });
+    let b_chain = ChainId {
+        device_id: bid,
+        chain_segment: 1,
+    };
+    let b1 = op(&mut log, b);
+    let mut both = vec![closing(chain_of(c), &c1), closing(b_chain, &b1)];
+    both.sort_by_key(|x| x.chain);
+    let accumulated = after(&mut log, e, &g, &|m| {
+        m.members[0]
+            .devices
+            .retain(|x| x.device_id != cid && x.device_id != bid);
+        m.closed_chains = both.clone();
+    });
+    let (value, got) = rebase_case(
+        3,
+        "the losing manifest closed a device, another candidate closed it lower and closed one more: every closure the tip lacks is written as it is, the lower of two of one segment, and the closed segments leave the devices",
+        (&g, &lost, &t3),
+        &[&accumulated],
+    );
+    let got = got.expect("closures");
+    assert_eq!(got.closed_chains, both);
+    assert!(got.device(&cid).is_none() && got.device(&bid).is_none());
+    cases.push(value);
     cases
 }
 
@@ -226,6 +389,7 @@ fn transition_case(
         history_positions: &[],
         signer_seen: &[],
         server_heads: heads.as_deref(),
+        inherited: &[],
     };
     let next = manifest_of(&c.entry.entry);
     let result =

@@ -3,8 +3,8 @@
 //! return and the limit of candidates.
 
 use super::own::{
-    Ow, applied, ch, created, gen0, grind, gv, main_switch_under_a_dropped_closure, nm, outcomes,
-    ov, ow, revoking, sound, untrusted,
+    Ow, applied, ch, cpd, created, gen0, grind, gv, main_switch_under_a_dropped_closure, nm,
+    outcomes, ov, ow, pt, revoking, sound, untrusted,
 };
 use super::*;
 use crate::v2::log::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX};
@@ -467,7 +467,8 @@ fn a_self_closing_manifest_is_no_late_manifest() {
     assert_eq!(v.health(), SpaceHealth::Ok);
 }
 
-/// Review Focus 1.
+/// Review Focus 1: the third candidate is pinned and the gate stays open;
+/// the fourth is applied, not pinned, and the gate is `PinsFull`.
 #[test]
 fn candidate_limit_boundary() {
     let mut w = ow();
@@ -480,19 +481,21 @@ fn candidate_limit_boundary() {
         .append(&w.a, 1, opd(m4.entry_ref.entry_hash, 0x7701, vec![]));
     let mut v = ov(None, None);
     v.limit_candidates(3);
-    read(&mut v, &w, &[&g, &m2, &m3, &m4, &a5]);
-    assert!(applied(&v, &m3));
-    for e in [&m4, &a5] {
-        assert_eq!(
-            v.outcome(&e.entry_ref),
-            Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
-        );
-    }
+    read(&mut v, &w, &[&g, &m2, &m3]);
     assert_eq!(v.pins().unwrap().manifests.len(), 3);
+    assert_eq!(v.write_gate(), WriteGate::Open);
+    read(&mut v, &w, &[&m4, &a5]);
+    assert!(applied(&v, &m3) && applied(&v, &m4) && applied(&v, &a5));
+    let pins = v.pins().unwrap();
+    assert_eq!(pins.manifests.len(), 3);
+    assert!(!pins.manifests.contains(&(4, m4.entry_ref.entry_hash)));
+    assert!(pins.chain_heads.contains(&a5.entry_ref));
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
 }
 
-/// The pinned candidates count toward the limit with the new ones: the
-/// pins never hold more than it, so `encode` never refuses them.
+/// The pinned manifests keep their places and take them from the new
+/// candidates: the pins never hold more than the limit, so `encode` never
+/// refuses them; the candidate that does not fit is applied all the same.
 #[test]
 fn pinned_candidates_count_toward_the_limit() {
     let mut w = ow();
@@ -507,14 +510,14 @@ fn pinned_candidates_count_toward_the_limit() {
     for e in [&g, &m2, &m3] {
         gv(&mut v, &w, e);
     }
-    assert!(applied(&v, &m2));
-    assert_eq!(
-        v.outcome(&m3.entry_ref),
-        Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
-    );
+    assert!(applied(&v, &m2) && applied(&v, &m3));
     let pins = v.pins().unwrap();
     assert_eq!(pins.manifests.len(), 3);
+    assert!(pins.manifests.contains(&(2, [0xEE; 32])));
+    assert!(pins.manifests.contains(&(2, m2.entry_ref.entry_hash)));
+    assert!(!pins.manifests.contains(&(3, m3.entry_ref.entry_hash)));
     assert!(pins.encode().is_ok());
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
 }
 
 /// Pins past a limit `encode` holds do not move: the earlier ones stay.
@@ -902,16 +905,18 @@ fn past_the_limit() -> (Ow, Vec<Signed>) {
     (w, vec![g, m2, m3])
 }
 
+/// The revocation past the limit is applied, not pinned: the gate is
+/// `PinsFull` while it stays out of the pins.
 #[test]
 fn a_revocation_past_the_candidate_limit_closes_the_write_gate() {
     let (w, e) = past_the_limit();
     let mut v = ov(Some(w.c.device_id()), None);
     v.limit_candidates(2);
     read(&mut v, &w, &e.iter().collect::<Vec<_>>());
-    assert_eq!(
-        v.outcome(&e[2].entry_ref),
-        Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
-    );
+    assert!(applied(&v, &e[2]), "{:?}", v.outcome(&e[2].entry_ref));
+    let manifests = v.pins().unwrap().manifests;
+    assert_eq!(manifests.len(), 2);
+    assert!(!manifests.contains(&(3, e[2].entry_ref.entry_hash)));
     assert_eq!(v.write_gate(), WriteGate::PinsFull);
 }
 
@@ -958,10 +963,8 @@ fn the_write_gates_go_in_their_order() {
     let mut vb = ov(Some(w.b.device_id()), None);
     vb.limit_candidates(2);
     read(&mut vb, &w, &[&g, &m2, &m3]);
-    assert_eq!(
-        vb.outcome(&m3.entry_ref),
-        Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
-    );
+    assert!(applied(&vb, &m3), "{:?}", vb.outcome(&m3.entry_ref));
+    assert_eq!(vb.pins().unwrap().manifests.len(), 2);
     assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
     // The alarm and the full pins.
     let o = offline();
@@ -973,4 +976,438 @@ fn the_write_gates_go_in_their_order() {
     assert_eq!(v.write_gate(), WriteGate::Alarm);
     v.continue_after_alarm().unwrap();
     assert_eq!(v.write_gate(), WriteGate::PinsFull);
+}
+
+/// At the limit of candidates the device writes nothing but the final
+/// checkpoint and the generation close, and that close applies: its
+/// checkpoint names the main branch's tip, the manifest past the limit, which
+/// is applied and not pinned.
+#[test]
+fn a_generation_close_at_the_candidate_limit_is_applied() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.b, 1, nm(&m2, |_| {}));
+    let mut v = ov(Some(w.c.device_id()), None);
+    v.limit_candidates(2);
+    read(&mut v, &w, &[&g, &m2, &m3]);
+    assert!(applied(&v, &m3), "{:?}", v.outcome(&m3.entry_ref));
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
+    let mh = m3.entry_ref.entry_hash;
+    let section = pt(
+        &w.log,
+        &[ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)],
+        1,
+        None,
+        &[],
+    );
+    let point = w.log.append(&w.a, 1, cpd(mh, section, None));
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.a, 1, d);
+    read(&mut v, &w, &[&point, &close]);
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(applied(&v, &point) && applied(&v, &close));
+    assert!(applied(&v, &m3));
+    let pins = v.pins().unwrap();
+    assert!(!pins.manifests.contains(&(3, mh)));
+    assert_eq!(
+        pins.generation_close,
+        Some((close.entry_ref.entry_hash, Finality::Preliminary))
+    );
+}
+
+// 2b «Закрепления», the limit of candidates (решение владельца 2026-12-21):
+// it bounds the pins, never the verdicts.
+
+/// `a` signs `m2`; on it `b` signs `m3b`, with `close_c` closing `c` at its
+/// start, and `a` signs `m3a` with the smaller hash: the main branch is
+/// `a`'s. With a limit of 3 the pins hold one of the two manifests of level 3.
+fn level_three(close_c: bool) -> (Ow, [Signed; 4]) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let cc = ch(&w.c, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let d = if close_c {
+        revoking(&m2, cc, gen0(&cc))
+    } else {
+        nm(&m2, |_| {})
+    };
+    let m3b = w.log.append(&w.b, 1, d);
+    let above = m3b.entry_ref.entry_hash;
+    let m3a = grind(&mut w.log, &w.a, 1, &nm(&m2, |_| {}), |e| {
+        e.entry_ref.entry_hash < above
+    });
+    (w, [g, m2, m3a, m3b])
+}
+
+/// Views of the device `own` at the limit of 3 that read `all` whole, one
+/// for each `early` read that gave it its pins.
+fn views_at_three(w: &Ow, own: Uuid, earlies: &[Vec<&Signed>], all: &[&Signed]) -> Vec<SpaceView> {
+    earlies
+        .iter()
+        .map(|early| {
+            let mut first = ov(Some(own), None);
+            first.limit_candidates(3);
+            read(&mut first, w, early);
+            let pins = first.pins().unwrap();
+            let mut v = ov(Some(own), Some(pins));
+            v.limit_candidates(3);
+            read(&mut v, w, all);
+            v
+        })
+        .collect()
+}
+
+/// The three views of `level_three`: pinned `m3a`, pinned `m3b`, only `m2`
+/// pinned.
+fn three_views(w: &Ow, e: &[Signed; 4], own: Uuid, all: &[&Signed]) -> Vec<SpaceView> {
+    let [g, m2, m3a, m3b] = e;
+    let views = views_at_three(
+        w,
+        own,
+        &[vec![g, m2, m3a], vec![g, m2, m3b], vec![g, m2]],
+        all,
+    );
+    for (v, pinned) in views.iter().zip([Some(m3a), Some(m3b), None]) {
+        let manifests = v.pins.as_ref().unwrap().manifests.clone();
+        if let Some(m) = pinned {
+            assert!(manifests.contains(&(3, m.entry_ref.entry_hash)));
+        }
+    }
+    views
+}
+
+fn candidate_hashes(v: &SpaceView) -> Vec<[u8; 32]> {
+    let mut list: Vec<[u8; 32]> = v
+        .level_candidates
+        .iter()
+        .map(|&i| v.items[i].entry_ref.entry_hash)
+        .collect();
+    list.sort_unstable();
+    list
+}
+
+fn tip_hash(v: &SpaceView) -> Option<[u8; 32]> {
+    v.main_tip().map(|i| v.items[i].entry_ref.entry_hash)
+}
+
+#[test]
+fn candidates_at_the_limit_do_not_depend_on_the_pins() {
+    let (w, e) = level_three(true);
+    let all: Vec<&Signed> = e.iter().collect();
+    let views = three_views(&w, &e, w.a.device_id(), &all);
+    let first = &views[0];
+    assert_eq!(candidate_hashes(first).len(), 4);
+    assert_eq!(tip_hash(first), Some(e[2].entry_ref.entry_hash));
+    assert_eq!(first.accumulated_closures().len(), 1);
+    for (k, v) in views.iter().enumerate() {
+        assert_eq!(v.alarm(), None, "view {k}");
+        assert!(sound(v), "view {k}: {:?}", v.health());
+        assert_eq!(candidate_hashes(v), candidate_hashes(first), "view {k}");
+        assert_eq!(tip_hash(v), tip_hash(first), "view {k}");
+        assert_eq!(
+            v.accumulated_closures(),
+            first.accumulated_closures(),
+            "view {k}"
+        );
+        assert_eq!(outcomes(v, &all), outcomes(first, &all), "view {k}");
+        assert_eq!(v.write_gate(), WriteGate::PinsFull, "view {k}");
+        assert_eq!(v.pins().unwrap().manifests.len(), 3, "view {k}");
+    }
+}
+
+/// `b`'s manifests fill the pins; `a` revokes `b` with a manifest past the
+/// limit, and `b`'s entry above the closure is cut at once, for every
+/// device.
+#[test]
+fn a_revocation_past_the_limit_acts_at_once() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let bc = ch(&w.b, 1);
+    let m2 = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.b, 1, nm(&m2, |_| {}));
+    let b4 = w
+        .log
+        .append(&w.b, 1, opd(m3.entry_ref.entry_hash, 0x7e01, vec![]));
+    let m4 = w.log.append(&w.a, 1, revoking(&m3, bc, m3.entry_ref));
+    let all = [&g, &m2, &m3, &b4, &m4];
+    let mut views = views_at_three(&w, w.a.device_id(), &[vec![&g, &m2, &m3]], &all);
+    views.extend(views_at_three(
+        &w,
+        w.c.device_id(),
+        &[vec![&g, &m2, &m3, &b4]],
+        &all,
+    ));
+    let mut bare = ov(None, None);
+    bare.limit_candidates(3);
+    read(&mut bare, &w, &all);
+    views.push(bare);
+    for (k, v) in views.iter().enumerate() {
+        assert_eq!(v.health(), SpaceHealth::Ok, "view {k}");
+        assert_eq!(v.alarm(), None, "view {k}");
+        assert!(applied(v, &m4), "view {k}: {:?}", v.outcome(&m4.entry_ref));
+        assert_eq!(
+            v.outcome(&b4.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut)),
+            "view {k}"
+        );
+        assert_eq!(v.write_gate(), WriteGate::PinsFull, "view {k}");
+    }
+}
+
+/// `b`, the author of the manifest of level 3 that is past the limit for
+/// two of the three views, closes the generation: the same close for all.
+#[test]
+fn a_close_past_the_limit_is_the_same_for_all() {
+    let (mut w, e) = level_three(true);
+    let tip = e[2].entry_ref.entry_hash;
+    let section = pt(
+        &w.log,
+        &[ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)],
+        1,
+        None,
+        &[],
+    );
+    let point = w.log.append(&w.b, 1, cpd(tip, section, None));
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, tip, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.b, 1, d);
+    let all: Vec<&Signed> = e.iter().chain([&point, &close]).collect();
+    for (k, v) in three_views(&w, &e, w.c.device_id(), &all)
+        .iter()
+        .enumerate()
+    {
+        assert!(sound(v), "view {k}: {:?}", v.health());
+        assert!(
+            applied(v, &point) && applied(v, &close),
+            "view {k}: {:?}",
+            outcomes(v, &[&point, &close])
+        );
+        assert_eq!(
+            v.pins().unwrap().generation_close,
+            Some((close.entry_ref.entry_hash, Finality::Preliminary)),
+            "view {k}"
+        );
+    }
+}
+
+/// A manifest past the limit revokes `c` below its last entry; `a`'s
+/// checkpoint on top leaves that entry out, and every view computes it.
+#[test]
+fn a_state_past_the_limit_is_one() {
+    let (mut w, e) = level_three(false);
+    let [g, m2, m3a, m3b] = &e;
+    let cc = ch(&w.c, 1);
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7e11, vec![]));
+    let c2 = w
+        .log
+        .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7e12, vec![]));
+    let m4 = w.log.append(&w.a, 1, revoking(m3a, cc, c1.entry_ref));
+    let mut section = pt(&w.log, &[ch(&w.a, 1), ch(&w.b, 1), cc], 1, None, &[&c1]);
+    for f in section.frontier.iter_mut() {
+        if f.chain == cc {
+            *f = c1.entry_ref;
+        }
+    }
+    let point = w
+        .log
+        .append(&w.a, 1, cpd(m4.entry_ref.entry_hash, section, None));
+    let all = [g, m2, m3a, m3b, &c1, &c2, &m4, &point];
+    let views = views_at_three(
+        &w,
+        w.b.device_id(),
+        &[vec![g, m2, m3a], vec![g, m2, m3b], vec![g, m2]],
+        &all,
+    );
+    for (k, v) in views.iter().enumerate() {
+        assert!(sound(v), "view {k}: {:?}", v.health());
+        assert!(applied(v, &m4), "view {k}: {:?}", v.outcome(&m4.entry_ref));
+        assert!(
+            applied(v, &point),
+            "view {k}: {:?}",
+            v.outcome(&point.entry_ref)
+        );
+        assert_eq!(
+            v.outcome(&c2.entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut)),
+            "view {k}"
+        );
+        assert_eq!(outcomes(v, &all), outcomes(&views[0], &all), "view {k}");
+    }
+}
+
+/// A candidate past the limit is applied, not pinned; its file is gone
+/// from the store at the next read: the head of its chain covers it, and
+/// the device names that head to write back. No pinned manifest is lost, so
+/// there is no alarm (conditions 1–3 name only pinned manifests and
+/// closures): the read stops as for any entry lost under a pinned head
+/// (`log_reference_regressed`), and «continue» is not offered. Once the file
+/// is back the next read is sound.
+#[test]
+fn an_unpinned_candidate_cut_from_the_store_is_restored() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
+    let m4 = w.log.append(&w.a, 1, nm(&m3, |_| {}));
+    let a5 = w
+        .log
+        .append(&w.a, 1, opd(m4.entry_ref.entry_hash, 0x7e21, vec![]));
+    let mut v = ov(None, None);
+    v.limit_candidates(3);
+    read(&mut v, &w, &[&g, &m2, &m3, &m4, &a5]);
+    assert!(applied(&v, &m4) && applied(&v, &a5));
+    let pins = v.pins().unwrap();
+    assert!(!pins.manifests.contains(&(4, m4.entry_ref.entry_hash)));
+    assert!(pins.chain_heads.contains(&a5.entry_ref));
+    let mut again = ov(None, Some(pins.clone()));
+    again.limit_candidates(3);
+    read(&mut again, &w, &[&g, &m2, &m3, &a5]);
+    assert_eq!(again.alarm(), None);
+    assert_eq!(
+        again.health(),
+        SpaceHealth::IntegrityError(ErrorCode::LogReferenceRegressed)
+    );
+    assert_eq!(again.missing_pinned(), vec![a5.entry_ref]);
+    assert_eq!(again.pins(), Some(pins));
+    // The device writes the file back; the next read is sound.
+    read(&mut again, &w, &[&m4]);
+    assert!(sound(&again), "{:?}", again.health());
+    assert_eq!(again.alarm(), None);
+    assert!(again.missing_pinned().is_empty());
+    assert!(applied(&again, &m4) && applied(&again, &a5));
+    assert_eq!(again.write_gate(), WriteGate::PinsFull);
+}
+
+/// `b`'s manifest of level 3 closes `c` at `c1`; `c`'s own manifest of the
+/// same level stands past that closure and is a candidate too, but the pins
+/// have no place for it: the next read of the same set is quiet, since a
+/// candidate the pins cannot hold is no late manifest (condition 3).
+#[test]
+fn a_candidate_past_the_limit_is_no_late_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let cc = ch(&w.c, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7e31, vec![]));
+    let m3b = w.log.append(&w.b, 1, revoking(&m2, cc, c1.entry_ref));
+    let m3c = w.log.append(&w.c, 1, nm(&m2, |_| {}));
+    let all = [&g, &m2, &c1, &m3b, &m3c];
+    let mut v = ov(Some(w.a.device_id()), None);
+    v.limit_candidates(3);
+    read(&mut v, &w, &all);
+    assert_eq!(v.alarm(), None);
+    assert!(applied(&v, &m3b) && applied(&v, &m3c));
+    let pins = v.pins().unwrap();
+    assert!(pins.manifests.contains(&(3, m3b.entry_ref.entry_hash)));
+    assert!(!pins.manifests.contains(&(3, m3c.entry_ref.entry_hash)));
+    assert!(pins.acknowledged.is_empty());
+    let mut again = ov(Some(w.a.device_id()), Some(pins.clone()));
+    again.limit_candidates(3);
+    read(&mut again, &w, &all);
+    assert_eq!(again.alarm(), None);
+    assert!(sound(&again), "{:?}", again.health());
+    assert_eq!(outcomes(&again, &all), outcomes(&v, &all));
+    assert_eq!(again.pins(), Some(pins));
+    assert_eq!(again.write_gate(), WriteGate::PinsFull);
+}
+
+// A late manifest past full pins (2b «Пересчёт», condition 3).
+/// `b` revokes `c` at `c1` (level 3); `c` signs its own
+/// manifest of level 3 past that closure.
+fn revoked_late_world() -> (Ow, [Signed; 5]) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let cc = ch(&w.c, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7f31, vec![]));
+    let m3b = w.log.append(&w.b, 1, revoking(&m2, cc, c1.entry_ref));
+    let m3c = w.log.append(&w.c, 1, nm(&m2, |_| {}));
+    (w, [g, m2, c1, m3b, m3c])
+}
+
+fn revoked_late(limit: usize) -> (Option<Alarm>, SpaceView, Ow, [Signed; 5]) {
+    let (w, e) = revoked_late_world();
+    let [g, m2, c1, m3b, m3c] = &e;
+    let mut first = ov(Some(w.a.device_id()), None);
+    first.limit_candidates(limit);
+    read(&mut first, &w, &[g, m2, c1, m3b]);
+    assert_eq!(first.alarm(), None);
+    let pins = first.pins().unwrap();
+    let mut v = ov(Some(w.a.device_id()), Some(pins));
+    v.limit_candidates(limit);
+    read(&mut v, &w, &[g, m2, c1, m3b, m3c]);
+    (v.alarm(), v, w, e)
+}
+
+#[test]
+fn a_late_manifest_of_a_revoked_device_alarms_whether_or_not_the_pins_have_a_place() {
+    let want = Some(Alarm {
+        conditions: ALARM_LATE_MANIFEST,
+        can_continue: true,
+    });
+    assert_eq!(revoked_late(4096).0, want, "no limit");
+    // The revocation m3b is pinned (g, m2, m3b fill the pins).
+    let (alarm, mut v, w, e) = revoked_late(3);
+    assert!(
+        v.pins
+            .as_ref()
+            .unwrap()
+            .manifests
+            .contains(&(3, e[3].entry_ref.entry_hash))
+    );
+    assert_eq!(alarm, want, "at the limit");
+    v.continue_after_alarm().unwrap();
+    assert_eq!(v.alarm(), None);
+    let pins = v.pins().unwrap();
+    let mut again = ov(Some(w.a.device_id()), Some(pins));
+    again.limit_candidates(3);
+    read(&mut again, &w, &e.iter().collect::<Vec<_>>());
+    assert_eq!(again.alarm(), None, "quiet after continue");
+}
+
+/// The revocation itself has no place in the pins.
+#[test]
+fn a_late_manifest_past_an_unpinned_revocation_alarms() {
+    let (alarm, v, _, e) = revoked_late(2);
+    assert!(
+        !v.pins
+            .as_ref()
+            .unwrap()
+            .manifests
+            .contains(&(3, e[3].entry_ref.entry_hash))
+    );
+    assert_eq!(
+        alarm,
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+}
+
+/// An unpinned revocation whose file is taken away with nothing above it.
+#[test]
+fn an_unpinned_revocation_cut_from_the_store_stops_the_device() {
+    let (w, e) = revoked_late_world();
+    let [g, m2, c1, m3b, _] = &e;
+    let mut first = ov(Some(w.a.device_id()), None);
+    first.limit_candidates(2);
+    read(&mut first, &w, &[g, m2, c1, m3b]);
+    let pins = first.pins().unwrap();
+    assert!(!pins.manifests.contains(&(3, m3b.entry_ref.entry_hash)));
+    for order in [[g, m2, c1], [c1, m2, g]] {
+        let mut v = ov(Some(w.a.device_id()), Some(pins.clone()));
+        v.limit_candidates(2);
+        read(&mut v, &w, &order);
+        assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+        assert_eq!(v.missing_pinned(), vec![m3b.entry_ref]);
+    }
 }

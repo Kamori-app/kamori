@@ -7,12 +7,12 @@ use uuid::Uuid;
 
 use super::{Case, ErrorCode, Expect};
 use crate::v2::identity::DeviceCertificate;
+use crate::v2::log::base::GenerationBase;
 use crate::v2::log::client::{
     ALARM_CANDIDATE_LOST, ALARM_CLOSURE_LOST, ALARM_LATE_MANIFEST, EntryOutcome, OwnIdentity, Pins,
     SpaceHealth, SpaceView, WriteGate,
 };
-use crate::v2::log::entry::{self, EntryRef, LogEntry, Section};
-use crate::v2::log::manifest::ManifestSection;
+use crate::v2::log::entry::{self, EntryRef, LogEntry};
 use crate::v2::log::p08::{
     Attempt, LostReply, attempt_to_resend, needs_repack, resolve_lost_batch, resolve_lost_reply,
 };
@@ -104,6 +104,14 @@ enum Step {
     ReachedServerHead,
     /// «It is my device, continue» (2b).
     Continue,
+    /// The genesis of generation `g + 1`, given to the view of `g`; the
+    /// server takes it with the checkpoint and the close of its batch.
+    NextGenesis {
+        body: Vec<u8>,
+        signature: Vec<u8>,
+        #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
+        batch: Option<u64>,
+    },
 }
 
 /// The input of one scenario.
@@ -112,7 +120,7 @@ struct Scenario {
     space_id: Uuid,
     log_generation: u32,
     anchor: [u8; 32],
-    previous_generation_last: Option<ManifestSection>,
+    base: Option<GenerationBase>,
     own: Option<OwnIdentity>,
     pins: Option<Pins>,
     /// The own store's limit of candidates, below `PINS_MANIFEST_MAX`.
@@ -129,21 +137,48 @@ fn signed(map: &Map<String, Value>) -> Result<(Vec<u8>, Vec<u8>), ErrorCode> {
     Ok((hex_field(map, "body")?, hex_field(map, "signature")?))
 }
 
+/// The base of the generation (2b «База поколения»), checked by its hashes:
+/// a base that does not check is a malformed scenario.
+fn base(
+    map: &Map<String, Value>,
+    anchor: &[u8; 32],
+    certificates: &Certificates,
+) -> Result<GenerationBase, ErrorCode> {
+    let pair = |name: &str| signed(map.get(name).and_then(Value::as_object).ok_or(MALFORMED)?);
+    let (close, point) = (pair("close")?, pair("point")?);
+    let manifests = map
+        .get("point_manifests")
+        .and_then(Value::as_array)
+        .ok_or(MALFORMED)?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .and_then(|h| hex::decode(h).ok())
+                .ok_or(MALFORMED)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let manifests: Vec<&[u8]> = manifests.iter().map(Vec::as_slice).collect();
+    let previous_pins = match map.get("previous_pins") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(Pins::parse(&hex_field(map, "previous_pins")?).map_err(|_| MALFORMED)?),
+    };
+    GenerationBase::verify(
+        anchor,
+        (&close.0, &close.1),
+        (&point.0, &point.1),
+        &hex_field(map, "state")?,
+        &manifests,
+        previous_pins.as_ref(),
+        certificates,
+    )
+    .map_err(|_| MALFORMED)
+}
+
 fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
     let profile = match input.get("profile").and_then(Value::as_str) {
         Some("cloud") => Profile::Cloud,
         Some("own_store") => Profile::OwnStore,
         _ => return Err(MALFORMED),
-    };
-    let previous_generation_last = match input.get("previous_generation_last") {
-        None | Some(Value::Null) => None,
-        Some(_) => {
-            let body = hex_field(input, "previous_generation_last")?;
-            match LogEntry::parse(&body).map_err(|_| MALFORMED)?.section {
-                Section::Manifest(m) => Some(m),
-                _ => return Err(MALFORMED),
-            }
-        }
     };
     let mut certificates = Certificates::default();
     for v in input
@@ -188,6 +223,17 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
                 signature,
                 batch,
             }
+        } else if let Some(e) = map.get("next_genesis") {
+            let (body, signature) = signed(e.as_object().ok_or(MALFORMED)?)?;
+            let batch = match map.get("batch") {
+                None => None,
+                Some(b) => Some(b.as_u64().ok_or(MALFORMED)?),
+            };
+            Step::NextGenesis {
+                body,
+                signature,
+                batch,
+            }
         } else if let Some(e) = map.get("evidence") {
             let (body, signature) = signed(e.as_object().ok_or(MALFORMED)?)?;
             Step::Evidence { body, signature }
@@ -210,7 +256,14 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
             .filter(|g| *g != 0)
             .ok_or(MALFORMED)?,
         anchor: hex32(input, "anchor")?,
-        previous_generation_last,
+        base: match input.get("base") {
+            None | Some(Value::Null) => None,
+            Some(b) => Some(base(
+                b.as_object().ok_or(MALFORMED)?,
+                &hex32(input, "anchor")?,
+                &certificates,
+            )?),
+        },
         // The own device and its account come together.
         own: match (input.get("own_device"), input.get("own_account")) {
             (None | Some(Value::Null), None | Some(Value::Null)) => None,
@@ -254,7 +307,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
         s.space_id,
         s.log_generation,
         s.anchor,
-        s.previous_generation_last.clone(),
+        s.base.clone(),
         s.own,
         s.pins.clone(),
     )
@@ -288,6 +341,12 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
                 view.reached_server_head();
                 Value::Null
             }
+            Step::NextGenesis {
+                body, signature, ..
+            } => match view.ingest_next_genesis(body, signature, &s.certificates) {
+                Ok(()) => Value::Null,
+                Err(code) => Value::String(code.as_str().into()),
+            },
             // Refused when not offered: its code.
             Step::Continue => match view.continue_after_alarm() {
                 Ok(()) => Value::Null,
@@ -326,6 +385,10 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             json!({ "conditions": conditions, "continue": a.can_continue })
         }
     };
+    let rebase = match view.rebase_pending() {
+        Some(section) => hex_of(&section.encode().map_err(|_| MALFORMED)?),
+        None => Value::Null,
+    };
     let second_genesis: Vec<Value> = view
         .second_geneses()
         .iter()
@@ -351,6 +414,8 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             "alarm": alarm,
             "restore": refs(&view.missing_pinned()),
             "write": write_name(view.write_gate()),
+            "rebase": rebase,
+            "next_genesis": view.next_genesis().map(|h| hex_of(&h)),
         },
     }))
 }
@@ -361,7 +426,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
 #[cfg(feature = "log-server")]
 pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
     use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
-    use crate::v2::log::server::ServerSpace;
+    use crate::v2::log::server::{Closing, ServerSpace};
 
     let s = scenario(input)?;
     let mut answers = vec![Value::String("not_sent".into()); s.steps.len()];
@@ -372,7 +437,7 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
         s.space_id,
         s.log_generation,
         s.anchor,
-        s.previous_generation_last.clone(),
+        s.base.clone(),
         s.state_limit.unwrap_or(CHECKPOINT_STATE_MAX_BYTES),
     );
     let ciphertexts = |hash: &[u8; 32]| {
@@ -381,46 +446,90 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
             .find(|(h, _)| h == hash)
             .map(|(_, len)| *len)
     };
+    // The space of the next generation, once a close is taken.
+    let mut next: Option<ServerSpace> = None;
     let mut k = 0;
     let mut evidence: Vec<(&[u8], &[u8])> = Vec::new();
     while k < s.steps.len() {
-        match &s.steps[k] {
+        let batch = match &s.steps[k] {
             Step::Evidence { body, signature } => {
                 evidence.push((body, signature));
                 k += 1;
+                continue;
             }
-            Step::ReachedServerHead | Step::Continue => k += 1,
-            Step::Entry { batch, .. } => {
-                // The steps of one request: the same batch, one after another.
-                let mut end = k + 1;
-                while let (Some(b), Some(Step::Entry { batch: next, .. })) =
-                    (batch, s.steps.get(end))
-                {
-                    if next.as_ref() != Some(b) {
-                        break;
-                    }
-                    end += 1;
-                }
-                let request: Vec<(&[u8], &[u8])> = s.steps[k..end]
-                    .iter()
-                    .map(|step| match step {
-                        Step::Entry {
-                            body, signature, ..
-                        } => (body.as_slice(), signature.as_slice()),
-                        _ => unreachable!("a request holds entries only"),
-                    })
-                    .collect();
-                let got = space.append(&request, &evidence, &s.certificates, &ciphertexts);
-                for (j, answer) in got.iter().enumerate() {
-                    answers[k + j] = Value::String(match answer {
-                        Ok(_) => "accepted".into(),
-                        Err(code) => code.as_str().into(),
-                    });
-                }
-                evidence.clear();
-                k = end;
+            Step::ReachedServerHead | Step::Continue => {
+                k += 1;
+                continue;
             }
+            Step::Entry { batch, .. } | Step::NextGenesis { batch, .. } => batch,
+        };
+        // The steps of one request: the same batch, one after another.
+        let mut end = k + 1;
+        while let (
+            Some(b),
+            Some(Step::Entry { batch: n, .. } | Step::NextGenesis { batch: n, .. }),
+        ) = (batch, s.steps.get(end))
+        {
+            if n.as_ref() != Some(b) {
+                break;
+            }
+            end += 1;
         }
+        let request: Vec<(&[u8], &[u8])> = s.steps[k..end]
+            .iter()
+            .map(|step| match step {
+                Step::Entry {
+                    body, signature, ..
+                }
+                | Step::NextGenesis {
+                    body, signature, ..
+                } => Ok((body.as_slice(), signature.as_slice())),
+                _ => Err(MALFORMED),
+            })
+            .collect::<Result<_, _>>()?;
+        let with_genesis = s.steps[k..end]
+            .iter()
+            .any(|step| matches!(step, Step::NextGenesis { .. }));
+        let got: Vec<Result<(), ErrorCode>> = match request[..] {
+            // The checkpoint, the close and the next genesis: one
+            // transaction.
+            [point, close, genesis] if with_genesis => {
+                if !matches!(s.steps[end - 1], Step::NextGenesis { .. }) {
+                    return Err(MALFORMED);
+                }
+                let answer = space
+                    .close_generation(point, close, genesis, &s.certificates, &ciphertexts)
+                    .map(|closing| {
+                        if let Closing::Opened(space) = closing {
+                            next = Some(*space);
+                        }
+                    });
+                vec![answer, answer, answer]
+            }
+            _ if with_genesis => return Err(MALFORMED),
+            _ => {
+                // An entry of the next generation goes to its space.
+                let later = LogEntry::parse(request[0].0)
+                    .is_ok_and(|e| e.log_generation != s.log_generation);
+                let target = match (&mut next, later) {
+                    (Some(n), true) => n,
+                    _ => &mut space,
+                };
+                target
+                    .append(&request, &evidence, &s.certificates, &ciphertexts)
+                    .into_iter()
+                    .map(|a| a.map(|_| ()))
+                    .collect()
+            }
+        };
+        for (j, answer) in got.iter().enumerate() {
+            answers[k + j] = Value::String(match answer {
+                Ok(()) => "accepted".into(),
+                Err(code) => code.as_str().into(),
+            });
+        }
+        evidence.clear();
+        k = end;
     }
     Ok(Value::Array(answers))
 }

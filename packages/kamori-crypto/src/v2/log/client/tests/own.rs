@@ -2588,7 +2588,11 @@ fn pins_of_another_space_generation_or_profile_are_refused() {
         refused(Profile::OwnStore, 2, [0xA8; 32], second.clone()),
         bad
     );
-    assert!(refused(Profile::OwnStore, 2, [0xA7; 32], second).is_none());
+    // The pins of generation 2 fit; the base of that generation is missing.
+    assert_eq!(
+        refused(Profile::OwnStore, 2, [0xA7; 32], second),
+        Some(ErrorCode::LogReferenceUnknown)
+    );
     // The own store's three candidates, given to a view of the cloud.
     let mut three = own.clone();
     three.manifests.extend([(2, [0x21; 32]), (2, [0x22; 32])]);
@@ -3262,4 +3266,449 @@ fn pins_do_not_move_while_an_own_store_is_stopped() {
         assert_eq!(v.outcome(&c1.entry_ref), Some(EntryOutcome::Waiting));
         assert_eq!(v.outcome(&n.entry_ref), Some(EntryOutcome::Waiting));
     }
+}
+
+// The change of a losing manifest carried over the main branch (2b «Перенос
+// изменения проигравшего состава (F6)»).
+
+/// The main branch's tip of the view.
+fn main_tip(v: &SpaceView) -> [u8; 32] {
+    let main = v.main_branch(&v.level_candidates);
+    v.items[*main.last().expect("a main branch")]
+        .entry_ref
+        .entry_hash
+}
+
+fn slot_of(s: &Signer, segment: u64) -> DeviceSlot {
+    DeviceSlot {
+        device_id: s.device_id(),
+        chain_segment: segment,
+        device_certificate_hash: s.certificate_hash,
+    }
+}
+
+/// `b` admits `d` by a manifest that loses the race to `a`'s, and `d` writes
+/// under it.
+#[test]
+fn the_loser_rebases_and_its_device_resends_in_the_new_segment() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let m2b = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| m.members[0].devices.push(slot_of(&d, 2))),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let ha = m2a.entry_ref.entry_hash;
+    let d1 = w.log.append(&d, 2, opd(hb, 0x7f21, vec![]));
+    let read = [&g, &m2b, &m2a, &d1];
+    let mut vb = ov(Some(w.b.device_id()), None);
+    for s in read {
+        gv(&mut vb, &w, s);
+    }
+    vb.reached_server_head();
+    assert_eq!(vb.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&vb), ha);
+    let section = vb.rebase_pending().expect("the loser carries its change");
+    assert_eq!(section.manifest_seq, 3);
+    assert_eq!(section.prev_manifest_hash, ha);
+    let draft = Draft::control(entry::KIND_MANIFEST, ha, Section::Manifest(section));
+    assert_eq!(
+        vb.check_draft_manifest(&w.log.sign(&w.b, 1, draft.clone()).entry),
+        Ok(())
+    );
+    let m3b = w.log.append(&w.b, 1, draft);
+    gv(&mut vb, &w, &m3b);
+    vb.reached_server_head();
+    assert_eq!(vb.health(), SpaceHealth::Ok);
+    assert!(applied(&vb, &m3b));
+    assert_eq!(main_tip(&vb), m3b.entry_ref.entry_hash);
+    assert_eq!(vb.rebase_pending(), None);
+    // The admitted device: its entry goes back to the queue and again, with
+    // the same op id, in the segment the carried manifest opens.
+    let mut vd = ov(Some(d.device_id()), None);
+    for s in read.into_iter().chain([&m3b]) {
+        gv(&mut vd, &w, s);
+    }
+    vd.reached_server_head();
+    assert_eq!(
+        vd.outcome(&d1.entry_ref),
+        Some(EntryOutcome::ReturnedToQueue)
+    );
+    let d3 = w
+        .log
+        .append(&d, 3, opd(m3b.entry_ref.entry_hash, 0x7f21, vec![]));
+    gv(&mut vd, &w, &d3);
+    vd.reached_server_head();
+    assert_eq!(vd.health(), SpaceHealth::Ok);
+    assert!(applied(&vd, &d3));
+    assert_eq!(
+        vd.applied_op(&d.device_id(), &d1.entry.op_id),
+        Some(d3.entry_ref)
+    );
+    assert_eq!(
+        vd.outcome(&d1.entry_ref),
+        Some(EntryOutcome::ReturnedToQueue)
+    );
+}
+
+/// `b`'s manifest admits `d` and revokes `c`; `a`'s, of the same level and
+/// the smaller hash, revokes `b` right at it.
+#[test]
+fn a_closed_loser_does_not_rebase() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let cc = ch(&w.c, 1);
+    let c_closed = Closed {
+        chain: cc,
+        position: 0,
+        entry_hash: gen0(&cc).entry_hash,
+        fork: None,
+    };
+    let cid = w.c.device_id();
+    let m2b = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| {
+            m.members[0].devices.retain(|x| x.device_id != cid);
+            m.members[0].devices.push(slot_of(&d, 2));
+            m.closed_chains.push(c_closed);
+        }),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(
+        &mut w.log,
+        &w.a,
+        1,
+        &revoking(&g, ch(&w.b, 1), m2b.entry_ref),
+        |s| s.entry_ref.entry_hash < hb,
+    );
+    let read = [&g, &m2b, &m2a];
+    let mut vb = ov(Some(w.b.device_id()), None);
+    let mut va = ov(Some(w.a.device_id()), None);
+    for v in [&mut vb, &mut va] {
+        for s in read {
+            gv(v, &w, s);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert!(applied(v, &m2a) && applied(v, &m2b));
+    }
+    assert_eq!(vb.write_gate(), WriteGate::OwnSegmentClosed);
+    assert_eq!(vb.rebase_pending(), None);
+    assert_eq!(va.rebase_pending(), None);
+    assert_eq!(va.accumulated_closures(), vec![c_closed]);
+}
+
+/// `c` writes twice, `a` sees both, `b` revokes `c` after its first entry by
+/// a manifest that loses the race to `a`'s.
+fn inherited_world() -> (Ow, Vec<Signed>, Closed) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let cc = ch(&w.c, 1);
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f31, vec![]));
+    let c2 = w.log.append(&w.c, 1, opd(gh, 0x7f32, vec![]));
+    let mut saw = opd(gh, 0x7f33, vec![]);
+    saw.seen_heads = vec![c2.entry_ref];
+    let a1 = w.log.append(&w.a, 1, saw);
+    let m2b = w.log.append(&w.b, 1, revoking(&g, cc, c1.entry_ref));
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let closed = Closed {
+        chain: cc,
+        position: c1.entry_ref.position,
+        entry_hash: c1.entry_ref.entry_hash,
+        fork: None,
+    };
+    (w, vec![g, c1, c2, a1, m2b, m2a], closed)
+}
+
+#[test]
+fn a_draft_is_checked_before_it_is_signed() {
+    let (mut w, all, closed) = inherited_world();
+    let m2a = all[5].clone();
+    let mut va = ov(Some(w.a.device_id()), None);
+    for s in &all {
+        gv(&mut va, &w, s);
+    }
+    va.reached_server_head();
+    assert_eq!(va.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&va), m2a.entry_ref.entry_hash);
+    assert_eq!(va.accumulated_closures(), vec![closed]);
+    let cid = w.c.device_id();
+    let writing = |edit: Closed| {
+        nm(&m2a, move |m| {
+            m.members[0].devices.retain(|x| x.device_id != cid);
+            m.closed_chains.push(edit);
+        })
+    };
+    // Below what `a` saw of `c`, but inherited.
+    let carry = writing(closed);
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry.clone()).entry),
+        Ok(())
+    );
+    // The same place with another hash is no inherited closure.
+    let other = Closed {
+        entry_hash: [0x55; 32],
+        ..closed
+    };
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, writing(other)).entry),
+        Err(ErrorCode::CutBelowHistory)
+    );
+    // An epoch change waits for plan B.
+    let epoch = nm(&m2a, |m| m.key_epoch += 1);
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, epoch).entry),
+        Err(ErrorCode::ManifestChangeNotPermitted)
+    );
+    // Signed and read, it is the main branch's tip, and nothing is left.
+    let m3a = w.log.append(&w.a, 1, carry);
+    gv(&mut va, &w, &m3a);
+    va.reached_server_head();
+    assert_eq!(va.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&va), m3a.entry_ref.entry_hash);
+    assert_eq!(va.accumulated_closures(), Vec::new());
+}
+
+#[test]
+fn a_manifest_without_a_known_accumulated_closure_stays_a_candidate() {
+    let (mut w, all, closed) = inherited_world();
+    let m2a = all[5].clone();
+    let c2 = all[2].clone();
+    let m3a = w.log.append(&w.a, 1, nm(&m2a, |_| {}));
+    let mut v = ov(None, None);
+    for s in all.iter().chain([&m3a]) {
+        gv(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(candidate_hashes(&v).contains(&m3a.entry_ref.entry_hash));
+    assert_eq!(main_tip(&v), m3a.entry_ref.entry_hash);
+    // The closure acts as before, and the next signer still owes it.
+    assert_eq!(
+        v.outcome(&c2.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    assert_eq!(v.accumulated_closures(), vec![closed]);
+}
+
+/// The revocation of `c` stands at level 3 of the losing branch; `a`, who saw
+/// `c` above it, signs at level 3 of the main branch.
+#[test]
+fn an_accumulated_closure_of_the_same_level_is_written_by_the_next_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let cc = ch(&w.c, 1);
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f31, vec![]));
+    let c2 = w.log.append(&w.c, 1, opd(gh, 0x7f32, vec![]));
+    let mut saw = opd(gh, 0x7f33, vec![]);
+    saw.seen_heads = vec![c2.entry_ref];
+    let a1 = w.log.append(&w.a, 1, saw);
+    let m2b = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let m3b = w.log.append(&w.b, 1, revoking(&m2b, cc, c1.entry_ref));
+    let closed = Closed {
+        chain: cc,
+        position: c1.entry_ref.position,
+        entry_hash: c1.entry_ref.entry_hash,
+        fork: None,
+    };
+    let mut va = ov(Some(w.a.device_id()), None);
+    for s in [&g, &c1, &c2, &a1, &m2b, &m2a, &m3b] {
+        gv(&mut va, &w, s);
+    }
+    va.reached_server_head();
+    assert_eq!(va.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&va), m2a.entry_ref.entry_hash);
+    assert!(candidate_hashes(&va).contains(&m3b.entry_ref.entry_hash));
+    assert_eq!(
+        va.outcome(&c2.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut))
+    );
+    // `a` saw `c` above the closure: a manifest of level 3 cannot write it
+    // (invariant 5, what the signer saw), so it is no duty of that one...
+    assert_eq!(va.accumulated_closures(), vec![]);
+    let cid = w.c.device_id();
+    let carry = nm(&m2a, move |m| {
+        m.members[0].devices.retain(|x| x.device_id != cid);
+        m.closed_chains.push(closed);
+    });
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry).entry),
+        Err(ErrorCode::CutBelowHistory)
+    );
+    // ...and the core's own check lets the manifest without it sign.
+    let m3a = w.log.append(&w.a, 1, nm(&m2a, |_| {}));
+    gv(&mut va, &w, &m3a);
+    assert_eq!(main_tip(&va), m3a.entry_ref.entry_hash);
+    // The next manifest writes it, inherited from level 3.
+    assert_eq!(va.accumulated_closures(), vec![closed]);
+    let carry = nm(&m3a, move |m| {
+        m.members[0].devices.retain(|x| x.device_id != cid);
+        m.closed_chains.push(closed);
+    });
+    assert_eq!(
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry).entry),
+        Ok(())
+    );
+}
+
+#[test]
+fn no_rebase_before_the_read_is_whole() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let m2b = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| m.members[0].devices.push(slot_of(&d, 2))),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let mut vb = ov(Some(w.b.device_id()), None);
+    for s in [&g, &m2b, &m2a] {
+        gv(&mut vb, &w, s);
+    }
+    // The list of files is not read to its end.
+    assert_eq!(vb.rebase_pending(), None);
+}
+
+/// Every section `rebase_pending()` gives the own device passes
+/// `check_draft_manifest` once signed, whatever the order the files were
+/// read in; returns how many orders gave one.
+fn rebase_drafts_pass(w: &Ow, all: &[Signed], own: &Signer) -> usize {
+    let n = all.len();
+    let mut orders: Vec<Vec<usize>> = (0..n)
+        .map(|k| (0..n).map(|i| (i + k) % n).collect())
+        .collect();
+    orders.push((0..n).rev().collect());
+    let mut given = 0;
+    for order in orders {
+        let mut v = ov(Some(own.device_id()), None);
+        for &i in &order {
+            gv(&mut v, w, &all[i]);
+        }
+        v.reached_server_head();
+        let Some(section) = v.rebase_pending() else {
+            continue;
+        };
+        let segment = section
+            .device(&own.device_id())
+            .map(|(_, slot)| slot.chain_segment)
+            .expect("the own device is in the tip");
+        let draft = Draft::control(
+            entry::KIND_MANIFEST,
+            section.prev_manifest_hash,
+            Section::Manifest(section),
+        );
+        assert_eq!(
+            v.check_draft_manifest(&w.log.clone().sign(own, segment, draft).entry),
+            Ok(()),
+            "{order:?}"
+        );
+        given += 1;
+    }
+    given
+}
+
+/// `a` saw `c` above its first entry; `a`'s manifest admitting `d` loses
+/// to `b`'s, and `b` revokes `c` at its first entry on top of `a`'s.
+fn deferred_closure_world() -> (Ow, Vec<Signed>, Closed) {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let cc = ch(&w.c, 1);
+    let c1 = w.log.append(&w.c, 1, opd(gh, 0x7f41, vec![]));
+    let c2 = w.log.append(&w.c, 1, opd(gh, 0x7f42, vec![]));
+    let mut saw = opd(gh, 0x7f43, vec![]);
+    saw.seen_heads = vec![c2.entry_ref];
+    let a1 = w.log.append(&w.a, 1, saw);
+    let m2a = w.log.append(
+        &w.a,
+        1,
+        nm(&g, |m| m.members[0].devices.push(slot_of(&d, 2))),
+    );
+    let ha = m2a.entry_ref.entry_hash;
+    let m2b = grind(&mut w.log, &w.b, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < ha
+    });
+    let m3b = w.log.append(&w.b, 1, revoking(&m2a, cc, c1.entry_ref));
+    let closed = Closed {
+        chain: cc,
+        position: c1.entry_ref.position,
+        entry_hash: c1.entry_ref.entry_hash,
+        fork: None,
+    };
+    (w, vec![g, c1, c2, a1, m2a, m2b, m3b], closed)
+}
+
+/// The closure of a level above the tip that `a` saw past is left to the
+/// next manifest: the carried admission of `d` goes without it.
+#[test]
+fn a_rebase_leaves_a_closure_it_cannot_write_to_the_next_manifest() {
+    let (w, all, closed) = deferred_closure_world();
+    let mut va = ov(Some(w.a.device_id()), None);
+    for s in &all {
+        gv(&mut va, &w, s);
+    }
+    va.reached_server_head();
+    assert_eq!(va.health(), SpaceHealth::Ok);
+    assert_eq!(main_tip(&va), all[5].entry_ref.entry_hash);
+    assert!(candidate_hashes(&va).contains(&all[6].entry_ref.entry_hash));
+    assert_eq!(va.accumulated_closures(), vec![]);
+    let section = va.rebase_pending().expect("the admission of d is carried");
+    assert!(!section.closed_chains.contains(&closed));
+    assert!(section.device(&Uuid::from_u128(0x40)).is_some());
+}
+
+#[test]
+fn every_rebased_section_passes_the_draft_check() {
+    let mut given = 0;
+    let (w, all, _) = inherited_world();
+    given += rebase_drafts_pass(&w, &all, &w.a) + rebase_drafts_pass(&w, &all, &w.b);
+    let (w, all, _) = deferred_closure_world();
+    let deferred = rebase_drafts_pass(&w, &all, &w.a);
+    assert!(deferred > 0, "the deferred world carries a change");
+    given += deferred + rebase_drafts_pass(&w, &all, &w.b);
+    // `b` admits `d` by a manifest that loses the race to `a`'s.
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let g = w.g.clone();
+    let m2b = w.log.append(
+        &w.b,
+        1,
+        nm(&g, |m| m.members[0].devices.push(slot_of(&d, 2))),
+    );
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < hb
+    });
+    let d1 = w.log.append(&d, 2, opd(hb, 0x7f21, vec![]));
+    let all = vec![g, m2b, m2a, d1];
+    let loser = rebase_drafts_pass(&w, &all, &w.b);
+    assert!(loser > 0, "the loser carries its change");
+    given += loser + rebase_drafts_pass(&w, &all, &w.a);
+    assert!(given > 0);
 }
