@@ -1316,3 +1316,98 @@ fn a_candidate_past_the_limit_is_no_late_manifest() {
     assert_eq!(again.pins(), Some(pins));
     assert_eq!(again.write_gate(), WriteGate::PinsFull);
 }
+
+// A late manifest past full pins (2b «Пересчёт», condition 3).
+/// `b` revokes `c` at `c1` (level 3); `c` signs its own
+/// manifest of level 3 past that closure.
+fn revoked_late_world() -> (Ow, [Signed; 5]) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let cc = ch(&w.c, 1);
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let c1 = w
+        .log
+        .append(&w.c, 1, opd(g.entry_ref.entry_hash, 0x7f31, vec![]));
+    let m3b = w.log.append(&w.b, 1, revoking(&m2, cc, c1.entry_ref));
+    let m3c = w.log.append(&w.c, 1, nm(&m2, |_| {}));
+    (w, [g, m2, c1, m3b, m3c])
+}
+
+fn revoked_late(limit: usize) -> (Option<Alarm>, SpaceView, Ow, [Signed; 5]) {
+    let (w, e) = revoked_late_world();
+    let [g, m2, c1, m3b, m3c] = &e;
+    let mut first = ov(Some(w.a.device_id()), None);
+    first.limit_candidates(limit);
+    read(&mut first, &w, &[g, m2, c1, m3b]);
+    assert_eq!(first.alarm(), None);
+    let pins = first.pins().unwrap();
+    let mut v = ov(Some(w.a.device_id()), Some(pins));
+    v.limit_candidates(limit);
+    read(&mut v, &w, &[g, m2, c1, m3b, m3c]);
+    (v.alarm(), v, w, e)
+}
+
+#[test]
+fn a_late_manifest_of_a_revoked_device_alarms_whether_or_not_the_pins_have_a_place() {
+    let want = Some(Alarm {
+        conditions: ALARM_LATE_MANIFEST,
+        can_continue: true,
+    });
+    assert_eq!(revoked_late(4096).0, want, "no limit");
+    // The revocation m3b is pinned (g, m2, m3b fill the pins).
+    let (alarm, mut v, w, e) = revoked_late(3);
+    assert!(
+        v.pins
+            .as_ref()
+            .unwrap()
+            .manifests
+            .contains(&(3, e[3].entry_ref.entry_hash))
+    );
+    assert_eq!(alarm, want, "at the limit");
+    v.continue_after_alarm().unwrap();
+    assert_eq!(v.alarm(), None);
+    let pins = v.pins().unwrap();
+    let mut again = ov(Some(w.a.device_id()), Some(pins));
+    again.limit_candidates(3);
+    read(&mut again, &w, &e.iter().collect::<Vec<_>>());
+    assert_eq!(again.alarm(), None, "quiet after continue");
+}
+
+/// The revocation itself has no place in the pins.
+#[test]
+fn a_late_manifest_past_an_unpinned_revocation_alarms() {
+    let (alarm, v, _, e) = revoked_late(2);
+    assert!(
+        !v.pins
+            .as_ref()
+            .unwrap()
+            .manifests
+            .contains(&(3, e[3].entry_ref.entry_hash))
+    );
+    assert_eq!(
+        alarm,
+        Some(Alarm {
+            conditions: ALARM_LATE_MANIFEST,
+            can_continue: true
+        })
+    );
+}
+
+/// An unpinned revocation whose file is taken away with nothing above it.
+#[test]
+fn an_unpinned_revocation_cut_from_the_store_stops_the_device() {
+    let (w, e) = revoked_late_world();
+    let [g, m2, c1, m3b, _] = &e;
+    let mut first = ov(Some(w.a.device_id()), None);
+    first.limit_candidates(2);
+    read(&mut first, &w, &[g, m2, c1, m3b]);
+    let pins = first.pins().unwrap();
+    assert!(!pins.manifests.contains(&(3, m3b.entry_ref.entry_hash)));
+    for order in [[g, m2, c1], [c1, m2, g]] {
+        let mut v = ov(Some(w.a.device_id()), Some(pins.clone()));
+        v.limit_candidates(2);
+        read(&mut v, &w, &order);
+        assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+        assert_eq!(v.missing_pinned(), vec![m3b.entry_ref]);
+    }
+}

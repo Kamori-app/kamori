@@ -1674,14 +1674,26 @@ impl SpaceView {
             conditions |= ALARM_CLOSURE_LOST;
         }
         let acknowledged = |h: &[u8; 32]| pins.acknowledged.contains(h);
-        // A candidate the pins have no place for is applied, not pinned: it
-        // is no late manifest, and nothing acknowledges it.
-        let (fit, _) = self.fitting(&pins.manifests, &levels.candidates);
+        // A candidate the pins have no place for is applied, not pinned. It
+        // is known to this device only when it lies under a pinned chain
+        // head (2b «Пересчёт», condition 3): then it is no late manifest. Not
+        // fitting is no such knowledge: a manifest no pin covers is late as
+        // any other.
+        let covered = self.pinned_chains();
         let unpinned = |h: &[u8; 32]| {
             candidates.contains(&h)
                 && !pins.manifests.iter().any(|(_, p)| p == h)
-                && !fit.iter().any(|(_, p)| p == h)
+                && covered.get(h).is_some()
         };
+        // Their closures are known to this device as the pinned ones are.
+        pinned_closures.extend(
+            levels
+                .candidates
+                .iter()
+                .filter(|&&i| unpinned(&self.items[i].entry_ref.entry_hash))
+                .filter_map(|&i| manifest_section(&self.items[i].entry))
+                .flat_map(|m| &m.closed_chains),
+        );
         if !self
             .late(&ix, &pinned_closures, |h| {
                 acknowledged(h) || pins.manifests.iter().any(|(_, p)| p == h) || unpinned(h)

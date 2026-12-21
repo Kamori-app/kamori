@@ -3416,6 +3416,51 @@ fn own_store_pins_full() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// `b` revokes `c` at `c1` (level 3) and the device pinned it with the pins
+/// full; `c` signs its own manifest of level 3 past that closure.
+fn own_store_late_manifest_past_full_pins_alarms() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let (cc, cid) = (chain(&c, 1), c.device_id());
+    let m2 = w.log.append(&w.o, 1, after(&w, &genesis, |_| {}));
+    let c1 = w
+        .log
+        .append(&c, 1, op_draft(genesis.entry_ref.entry_hash, 0x9F7));
+    let m3b = w.log.append(
+        &b,
+        1,
+        after(&w, &m2, |next| revoke(next, cid, cc, &c1.entry_ref)),
+    );
+    let m3c = w.log.append(&c, 1, after(&w, &m2, |_| {}));
+    let mut s = own_scenario(
+        "own_store_late_manifest_past_full_pins_alarms",
+        "the pins hold 3 candidates here and are full with the revocation of a device; the revoked device's own manifest past that closure has no place in the pins, yet no pinned head covers it: the device does not know it, so it is a late manifest and an alarm with «continue», as without a limit",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&w.o);
+    s.input.insert("candidate_limit".into(), json!(3));
+    s.input.insert(
+        "pins".into(),
+        own_pins(&genesis, &[&m2, &m3b], &[&genesis, &m2, &c1, &m3b]),
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&m2, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&m3b, APPLIED, NOT_SENT);
+    s.entry(&m3c, APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.settle(&m3c, AFTER_CUT);
+    s.alarm = alarm(&[3], true);
+    s.pins_held = true;
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&m3c]),
+        "blocked": [],
+        "reordered_streams": [],
+    }));
+    s.cases("integrity_error:manifest_fork")
+}
+
 /// `a` revokes `b` at `b1` (level 2) and writes on; the device pinned it.
 /// `c` signs a harmless manifest of level 2, and `b` answers a level above
 /// the revocation, closing itself at `b1` but also taking `a` out.
@@ -4078,6 +4123,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_missing_pinned_manifest_alarms());
     cases.extend(own_store_missing_pinned_manifest_restored());
     cases.extend(own_store_pins_full());
+    cases.extend(own_store_late_manifest_past_full_pins_alarms());
     cases.extend(own_store_impure_self_closure_past_lower_revocation());
     cases.extend(own_store_late_revocation_device_a());
     cases.extend(own_store_late_revocation_device_c());
