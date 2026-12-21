@@ -207,7 +207,7 @@ mod tests {
         );
         let mh = genesis.entry_ref.entry_hash;
         let op = log.append(&o, 1, Draft::ordinary(mh, STREAM, vec![]));
-        let state = compute_state(&[(op.entry_ref, &op.entry)])
+        let state = compute_state(&[(op.entry_ref, &op.entry)], None)
             .encode()
             .unwrap();
         let point_section = CheckpointSection {

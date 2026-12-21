@@ -7,7 +7,7 @@ use super::checkpoint::{self, CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, Section};
 use super::keys::{Keys, chain_key, place_key};
 use super::manifest::{Closed, ManifestSection, Role};
-use super::state::compute_state;
+use super::state::{BaseView, compute_state};
 use super::transition::EntryLookup;
 use crate::v2::error::ErrorCode;
 use crate::v2::kdf;
@@ -310,13 +310,16 @@ fn add_self_closing(
 /// `entry` names; `manifests` holds the manifests up to the checkpoint. The
 /// set is computed here from `prev`'s set and the frontier, the state from
 /// the set's admissible ordinary entries (rules 1–3), and both compared with
-/// what is signed. Gives the set, for the checkpoint after.
+/// what is signed. Gives the set, for the checkpoint after. From generation
+/// 2 on the state counts the `base` of the generation (2b «Перенос
+/// потока»); generation 1 gives `None`.
 pub fn check_checkpoint(
     entry: &LogEntry,
     section: &CheckpointSection,
     prev: Option<PrevCheckpoint<'_>>,
     manifests: &dyn ManifestHistory,
     entries: &dyn EntryLookup,
+    base: Option<&BaseView<'_>>,
 ) -> Result<Vec<EntryRef>, ErrorCode> {
     section.check()?;
     // A decision of the plan: the prefix replacement waits for 4Б.
@@ -362,7 +365,7 @@ pub fn check_checkpoint(
         .collect::<Option<_>>()
         .ok_or(ErrorCode::LogReferenceUnknown)?;
     check_causal_closure(&set, &named, manifests, entries)?;
-    let state = checkpoint_state(&set, manifests, entries)?;
+    let state = checkpoint_state(&set, manifests, entries, base)?;
     if state.len() as u64 != section.state_len || kdf::sha256(&state) != section.state_sha256 {
         return Err(ErrorCode::CheckpointMismatch);
     }
@@ -370,12 +373,14 @@ pub fn check_checkpoint(
 }
 
 /// The state bytes of a checkpoint's `set`: its admissible ordinary
-/// entries. One that waits makes the whole state wait, so the state never
-/// depends on what is missing.
+/// entries, over the `base` of the generation from generation 2 on. One
+/// that waits makes the whole state wait, so the state never depends on
+/// what is missing.
 pub(crate) fn checkpoint_state(
     set: &[EntryRef],
     manifests: &dyn ManifestHistory,
     entries: &dyn EntryLookup,
+    base: Option<&BaseView<'_>>,
 ) -> Result<Vec<u8>, ErrorCode> {
     let mut admitted = Vec::with_capacity(set.len());
     for r in set {
@@ -391,7 +396,17 @@ pub(crate) fn checkpoint_state(
             Err(_) => {}
         }
     }
-    compute_state(&admitted).encode()
+    compute_state(&admitted, base).encode()
+}
+
+/// Whether the author of `entry` has the owner role in the manifest its
+/// header names, as `manifests` reads it (2b «Перенос потока»: the carry of
+/// a stream is an owner's).
+pub(crate) fn owner_signed(manifests: &dyn ManifestHistory, entry: &LogEntry) -> bool {
+    manifests
+        .manifest(&entry.manifest_hash)
+        .and_then(|m| m.device(&entry.chain.device_id))
+        .is_some_and(|(member, _)| member.role() == Role::Owner)
 }
 
 /// Every manifest, checkpoint and seen head an entry of the set names is in

@@ -440,7 +440,7 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
         s.anchor,
         s.base.clone(),
         s.state_limit.unwrap_or(CHECKPOINT_STATE_MAX_BYTES),
-    );
+    )?;
     let ciphertexts = |hash: &[u8; 32]| {
         s.ciphertexts
             .iter()

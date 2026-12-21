@@ -1,5 +1,6 @@
 //! The cases of `log-entry.json` (document 2a, «Тестовые векторы»).
 
+use kamori_crypto::labels;
 use kamori_crypto::v2::error::ErrorCode;
 use kamori_crypto::v2::kdf;
 use kamori_crypto::v2::log::checkpoint::{
@@ -892,7 +893,41 @@ fn hash_cases() -> Vec<Value> {
             }),
             json!({ "stream_id": hex_of(entry::derived_stream_id(&id(2), "pim/event", b"\x01\x02random-calendar-id").as_bytes()) }),
         ),
+        hash_case(
+            7,
+            "carry_op_id: the op id of a stream's carry into the generation of an anchor",
+            json!({
+                "fn": "carry_op_id",
+                "anchor": hex_of(&[0xC5; 32]),
+                "stream_id": hex_of(id(0x50).as_bytes()),
+            }),
+            json!({ "op_id": hex_of(carry(&[0xC5; 32], &id(0x50)).as_bytes()) }),
+        ),
+        hash_case(
+            8,
+            "carry_op_id: another anchor, another op id",
+            json!({
+                "fn": "carry_op_id",
+                "anchor": hex_of(&[0xC6; 32]),
+                "stream_id": hex_of(id(0x50).as_bytes()),
+            }),
+            json!({ "op_id": hex_of(carry(&[0xC6; 32], &id(0x50)).as_bytes()) }),
+        ),
     ]
+}
+
+/// `carry_op_id` as 2b writes it: the first 16 bytes of the labelled hash
+/// of `anchor ‖ stream_id`.
+fn carry(anchor: &[u8; 32], stream_id: &Uuid) -> Uuid {
+    let mut input = anchor.to_vec();
+    input.extend_from_slice(stream_id.as_bytes());
+    let hash = kdf::h(labels::HASH_GENERATION_CARRY, &input);
+    let id = Uuid::from_slice(&hash[..16]).expect("16 bytes");
+    assert_eq!(
+        id,
+        kamori_crypto::v2::log::state::carry_op_id(anchor, stream_id)
+    );
+    id
 }
 
 fn state_cases(state_bytes: &[u8]) -> Vec<Value> {

@@ -18,7 +18,7 @@ use super::manifest::{self, Closed, ManifestSection, Role};
 pub use super::pins::{Finality, GenesisSource, Pins};
 use super::rebase;
 use super::rights::{self, ManifestHistory};
-use super::state::{StreamOrder, order_stream};
+use super::state::{BaseBranches, BaseView, Over, StreamOrder, order_stream};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
 use crate::v2::error::ErrorCode;
 
@@ -443,6 +443,9 @@ pub struct SpaceView {
     anchor: [u8; 32],
     /// The base of a generation after the first.
     base: Option<GenerationBase>,
+    /// The branches of the base: their op ids are taken (2b «Перенос
+    /// потока»).
+    base_branches: Option<BaseBranches>,
     own_device: Option<Uuid>,
     own_account: Option<[u8; 32]>,
     /// The pins of the earlier session; without them nothing applies.
@@ -526,12 +529,16 @@ impl SpaceView {
         } else {
             SpaceHealth::GenesisUntrusted
         };
+        let base_branches = base
+            .as_ref()
+            .map(|b| BaseBranches::new(b.anchor(), &b.state));
         Ok(SpaceView {
             profile,
             space_id,
             log_generation,
             anchor,
             base,
+            base_branches,
             own_device: own.map(|o| o.device_id),
             own_account: own.map(|o| o.account_identity_hash),
             pins,
@@ -2884,6 +2891,29 @@ impl SpaceView {
                 }
             }
         }
+        // From generation 2 on, over the base: the role of a carry's author
+        // in the manifest its header names, on the main branch in the own
+        // store (2b «Перенос потока»).
+        let run = Run {
+            items: &self.items,
+            by_hash: &ix.by_hash,
+            places: &ix.places,
+            proof_only: &ix.proof_only,
+            manifests: &manifests,
+            manifest_index: &manifest_index,
+            closing,
+            allowed,
+            confirmed: &confirmed,
+            points: &points,
+            main: &main,
+            decided: &[],
+            stuck,
+            prefer,
+            close: order.close,
+        };
+        let main_view = Main { run: &run };
+        let owner = |e: &LogEntry| rights::owner_signed(&main_view, e);
+        let base = self.base_view(&owner);
         let mut orders = Vec::new();
         for at in streams.values() {
             let (stream_id, indices) = &members[at];
@@ -2891,8 +2921,8 @@ impl SpaceView {
                 .iter()
                 .map(|&i| (self.items[i].entry_ref, &self.items[i].entry))
                 .collect();
-            let order = order_stream(&entries);
-            let missing = self.waits_for_parents(ix, &out, &order);
+            let order = order_stream(&entries, base.as_ref());
+            let missing = self.waits_for_parents(ix, &out, &order, &owner);
             for (blocked, waits) in order.blocked.iter().zip(missing) {
                 if let Some(i) = ix.by_hash.get(&blocked.entry_hash) {
                     // A parent not given yet: the entry waits; in the cloud,
@@ -3142,6 +3172,26 @@ impl SpaceView {
         }
     }
 
+    /// The base as the state of a checkpoint reads it, with `owner` for the
+    /// role of an entry's author.
+    fn base_view<'a>(&'a self, owner: &'a dyn Fn(&LogEntry) -> bool) -> Option<BaseView<'a>> {
+        self.base.as_ref().map(|b| BaseView {
+            anchor: &b.anchor,
+            state: &b.state,
+            owner_signed: owner,
+        })
+    }
+
+    /// The pair `device_id ‖ op_id` of `entry` is a branch of the base.
+    fn is_base_op(&self, entry: &LogEntry) -> bool {
+        self.base_branches.as_ref().is_some_and(|b| {
+            b.is_op(&OpRef {
+                device_id: entry.chain.device_id,
+                op_id: entry.op_id,
+            })
+        })
+    }
+
     /// Whether the entry `i`, whose chain is applied up to the position before
     /// it, can be applied now.
     fn decide(&self, run: &Run<'_>, i: usize, last: (u64, u64), ops: &Keys) -> Decision {
@@ -3206,6 +3256,14 @@ impl SpaceView {
         });
         if ops.get(&op).is_some() {
             return Decision::Reject(ErrorCode::LogOpIdConflict);
+        }
+        // An op id of a branch of the base (2b «Перенос потока»): the server
+        // refuses it; the own store discards it and the chain goes on.
+        if self.is_base_op(entry) {
+            return match self.profile {
+                Profile::Cloud => Decision::Reject(ErrorCode::LogOpIdConflict),
+                Profile::OwnStore => Decision::Skip(EntryOutcome::Discarded),
+            };
         }
         if let Some(next) = manifest_section(entry) {
             let hash = &self.items[i].entry_ref.entry_hash;
@@ -3337,9 +3395,20 @@ impl SpaceView {
         if stale && self.profile == Profile::Cloud {
             return self.served(ErrorCode::ManifestStale);
         }
+        // The role of a carry's author as the check reads the manifests: in
+        // the own store, on the main branch.
         let checked = match self.profile {
-            Profile::Cloud => rights::check_checkpoint(entry, section, prev, &view, run),
-            Profile::OwnStore => rights::check_checkpoint(entry, section, prev, &Main { run }, run),
+            Profile::Cloud => {
+                let owner = |e: &LogEntry| rights::owner_signed(&view, e);
+                let base = self.base_view(&owner);
+                rights::check_checkpoint(entry, section, prev, &view, run, base.as_ref())
+            }
+            Profile::OwnStore => {
+                let main = Main { run };
+                let owner = |e: &LogEntry| rights::owner_signed(&main, e);
+                let base = self.base_view(&owner);
+                rights::check_checkpoint(entry, section, prev, &main, run, base.as_ref())
+            }
         };
         match checked {
             Ok(set) => Decision::Apply {
@@ -3612,6 +3681,10 @@ impl SpaceView {
         // A stopped space lets no new manifest act.
         if run.allowed.is_some_and(|a| a.get(hash).is_none()) {
             return Verdict::Waits;
+        }
+        // An op id of a branch of the base: discarded (2b «Перенос потока»).
+        if self.is_base_op(entry) {
+            return Verdict::Discarded;
         }
         // Rule 1: its chain holds from the start. What the entries before it
         // are worth as data depends on the main branch, and a candidate
@@ -4004,16 +4077,23 @@ impl SpaceView {
             run,
             manifests: &lineage[..=upto],
         };
-        rights::check_checkpoint(entry, section, prev, &view, run)
+        let owner = |e: &LogEntry| rights::owner_signed(&view, e);
+        let base = self.base_view(&owner);
+        rights::check_checkpoint(entry, section, prev, &view, run, base.as_ref())
     }
 
     /// For each blocked entry, whether it only waits: some parent of it, or
     /// of a blocked ancestor, was never given, and nothing else blocks it.
+    /// Over the base, an entry over a part of the base branches of its
+    /// stream is blocked at once; over all of them it waits for the carry,
+    /// a placed entry of its shape by an author `owner` says is an owner
+    /// (2b «Перенос потока»).
     fn waits_for_parents(
         &self,
         ix: &Index,
         out: &[EntryOutcome],
         order: &StreamOrder,
+        owner: &dyn Fn(&LogEntry) -> bool,
     ) -> Vec<bool> {
         let blocked = &order.blocked;
         // Given: verified and not waiting itself. A placed parent counts as
@@ -4043,34 +4123,54 @@ impl SpaceView {
                 );
             }
         }
+        // The stream's carry is placed: some placed entry has its shape.
+        let carried = self.base_branches.as_ref().is_some_and(|b| {
+            order.placed.iter().any(|r| {
+                ix.by_hash.get(&r.entry_hash).is_some_and(|i| {
+                    let e = &self.items[i].entry;
+                    b.carry_shape(e) && owner(e)
+                })
+            })
+        });
+        let mut hard = vec![false; blocked.len()];
+        let mut soft = vec![false; blocked.len()];
         let mut index = Keys::default();
-        let parents: Vec<&[OpRef]> = blocked
+        let parents: Vec<Vec<OpRef>> = blocked
             .iter()
             .enumerate()
             .map(|(k, r)| {
                 let i = ix.by_hash.get(&r.entry_hash);
-                if let Some(i) = i {
-                    let e = &self.items[i].entry;
-                    index.insert(
-                        op_key(&OpRef {
-                            device_id: e.chain.device_id,
-                            op_id: e.op_id,
-                        }),
-                        k,
-                    );
+                let Some(e) = i.map(|i| &self.items[i].entry) else {
+                    return Vec::new();
+                };
+                index.insert(
+                    op_key(&OpRef {
+                        device_id: e.chain.device_id,
+                        op_id: e.op_id,
+                    }),
+                    k,
+                );
+                // The parents that are base branches of its stream.
+                let Some(b) = &self.base_branches else {
+                    return match &e.section {
+                        Section::Ordinary(o) => o.parents.clone(),
+                        _ => Vec::new(),
+                    };
+                };
+                let (others, over) = b.split(e);
+                match over {
+                    Over::None => {}
+                    Over::All if carried => {}
+                    Over::All => soft[k] = true,
+                    Over::Part => hard[k] = true,
                 }
-                match i.map(|i| &self.items[i].entry.section) {
-                    Some(Section::Ordinary(o)) => o.parents.as_slice(),
-                    _ => &[],
-                }
+                others
             })
             .collect();
         // Hard: a parent given but not blocked and not placed, or a hard
         // blocked parent. Soft: a parent never given or waiting, or a soft one.
-        let mut hard = vec![false; blocked.len()];
-        let mut soft = vec![false; blocked.len()];
         for (k, list) in parents.iter().enumerate() {
-            for p in *list {
+            for p in list {
                 let key = op_key(p);
                 if index.get(&key).is_some() || placed.get(&key).is_some() {
                     continue;
@@ -4086,7 +4186,7 @@ impl SpaceView {
         while moved {
             moved = false;
             for (k, list) in parents.iter().enumerate() {
-                for p in *list {
+                for p in list {
                     if let Some(j) = index.get(&op_key(p)) {
                         if hard[j] && !hard[k] {
                             hard[k] = true;

@@ -1609,7 +1609,7 @@ fn state_of(set: &[&Signed]) -> Vec<u8> {
         .map(|s| (s.entry_ref, &s.entry))
         .collect();
     list.sort_by_key(|(r, _)| (r.chain.device_id, r.chain.chain_segment, r.position));
-    state::compute_state(&list).encode().expect("a state")
+    state::compute_state(&list, None).encode().expect("a state")
 }
 
 /// A checkpoint by `o` after `prev` (its hash), naming `manifest_hash`, over
@@ -2292,6 +2292,270 @@ fn next_generation_genesis() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// Generation 1 closed over `m`'s roots of the stream with the op ids `ops`
+/// (the branches of the base): the world of generation 2 past its genesis,
+/// signed by the close's author `o`, the genesis, the anchor and the input of
+/// a view of generation 2 (generation, anchor, base, pins).
+fn generation_2(ops: &[u128], genesis_op: u128) -> (World, Signed, [u8; 32], Map<String, Value>) {
+    let mut w1 = World::new();
+    let genesis1 = w1.genesis();
+    let g = genesis1.entry_ref.entry_hash;
+    let roots: Vec<Signed> = ops
+        .iter()
+        .map(|&op| w1.log.append(&w1.m, 1, op_draft(g, op)))
+        .collect();
+    let frontier = heads_of(&w1, &genesis_chains(&w1));
+    let mut set = vec![&genesis1];
+    set.extend(roots.iter());
+    let point = point_by_o(&mut w1, 1, None, g, frontier, &set);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w1.log.append(&w1.o, 1, d);
+    let anchor = close.entry_ref.entry_hash;
+    let genesis = next_genesis_of(&w1, &close, &w1.o, 1, genesis_op);
+    let mut w = World::new();
+    w.log = LogBuilder::new(id(SPACE), 2);
+    w.log.advance(&genesis.entry_ref);
+    let mut input = Map::new();
+    input.insert("log_generation".into(), json!(2));
+    input.insert("anchor".into(), hex_of(&anchor));
+    input.insert("base".into(), base_value(&point, &close, &set, &genesis1));
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &genesis1, &[]);
+    earlier.generation_close = Some((anchor, Finality::Final));
+    let pins = Pins::succeeding(&earlier, genesis.entry_ref.entry_hash).expect("pins");
+    input.insert("pins".into(), hex_of(&pins.encode().expect("pins")));
+    (w, genesis, anchor, input)
+}
+
+/// The carry of the stream into the generation of `anchor`, by `signer`.
+fn carry_draft(manifest_hash: [u8; 32], anchor: &[u8; 32]) -> Draft {
+    let mut d = Draft::ordinary(manifest_hash, id(STREAM), vec![]);
+    d.content_kind = entry::KIND_SNAPSHOT;
+    d.op_id = Some(state::carry_op_id(anchor, &id(STREAM)));
+    d
+}
+
+/// The scenarios of a generation's base (2b «Перенос потока»): the base
+/// holds `m`'s roots as the branches of the stream.
+fn carry_scenario_cases() -> Vec<Value> {
+    let mut cases = Vec::new();
+    cases.extend(next_generation_base_op_id_conflict());
+    cases.extend(next_generation_stream_carry());
+    cases.extend(next_generation_edit_over_all_base_branches());
+    cases.extend(next_generation_edit_over_some_base_branches());
+    cases.extend(next_generation_two_carries());
+    cases.extend(next_generation_carry_by_non_owner());
+    cases.extend(next_generation_checkpoint_counts_the_base());
+    cases
+}
+
+fn next_generation_base_op_id_conflict() -> Vec<Value> {
+    let (mut w, genesis, _, input) = generation_2(&[0xA01], 0xA00);
+    let mh = genesis.entry_ref.entry_hash;
+    let again = w.log.append(&w.m, 1, op_draft(mh, 0xA01));
+    let mut s = Scenario::new(
+        "next_generation_base_op_id_conflict",
+        "an entry of generation 2 whose device_id and op_id are those of a branch of the base: the server refuses it with log_op_id_conflict, and so does the client",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&again, "rejected:log_op_id_conflict", "log_op_id_conflict");
+    s.cases("ok")
+}
+
+fn next_generation_stream_carry() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA11], 0xA10);
+    let mh = genesis.entry_ref.entry_hash;
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let mut s = Scenario::new(
+        "next_generation_stream_carry",
+        "the owner's carry of the stream into generation 2: a snapshot without parents with the op id carry_op_id(anchor, stream_id), taken by both",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+/// `m`'s parents over the base's branches `ops`.
+fn base_parents(w: &World, ops: &[u128]) -> Vec<OpRef> {
+    let mut parents: Vec<OpRef> = ops.iter().map(|&op| op_ref(&w.m, op)).collect();
+    parents.sort();
+    parents
+}
+
+fn next_generation_edit_over_all_base_branches() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA21, 0xA22], 0xA20);
+    let mh = genesis.entry_ref.entry_hash;
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA23, base_parents(&w, &[0xA21, 0xA22])),
+    );
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let mut s = Scenario::new(
+        "next_generation_edit_over_all_base_branches",
+        "an edit of generation 2 over every branch of the stream in the base waits for the carry, then stands on it: both are applied; the server takes both and does not read the graph",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&edit, WAITING, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    s.settle(&edit, APPLIED);
+    s.cases("ok")
+}
+
+fn next_generation_edit_over_some_base_branches() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA31, 0xA32], 0xA30);
+    let mh = genesis.entry_ref.entry_hash;
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA33, base_parents(&w, &[0xA31])),
+    );
+    let mut s = Scenario::new(
+        "next_generation_edit_over_some_base_branches",
+        "an edit of generation 2 over one of the two branches of the stream in the base is not placed: blocked-causal-history at once; the server takes it",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    // Blocked on arrival: no change to report of an entry not seen before.
+    s.entry(&edit, "blocked_causal_history", ACCEPTED);
+    s.cases("ok")
+}
+
+fn next_generation_two_carries() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA41, 0xA42], 0xA40);
+    let mh = genesis.entry_ref.entry_hash;
+    let by_o = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let by_p = w.log.append(&w.p, 1, carry_draft(mh, &anchor));
+    let (smaller, larger) = if by_o.entry_ref.entry_hash < by_p.entry_ref.entry_hash {
+        (by_o, by_p)
+    } else {
+        (by_p, by_o)
+    };
+    // The edit with a hash above both carries, the carries in hash order:
+    // the given order is the order of the stream, nothing is ordered again.
+    let edit = (0xA43..)
+        .map(|op| {
+            w.log.sign(
+                &w.m,
+                1,
+                in_stream(mh, STREAM, op, base_parents(&w, &[0xA41, 0xA42])),
+            )
+        })
+        .find(|e| e.entry_ref.entry_hash > larger.entry_ref.entry_hash)
+        .expect("an edit");
+    w.log.advance(&edit.entry_ref);
+    let mut s = Scenario::new(
+        "next_generation_two_carries",
+        "two owners' devices each carry the stream: the one with the smaller entry_hash is the carry the edit over every base branch stands on, the other a plain root; all applied",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&smaller, APPLIED, ACCEPTED);
+    s.entry(&larger, APPLIED, ACCEPTED);
+    s.entry(&edit, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn next_generation_carry_by_non_owner() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA51, 0xA52], 0xA50);
+    let mh = genesis.entry_ref.entry_hash;
+    let by_m = w.log.append(&w.m, 1, carry_draft(mh, &anchor));
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA53, base_parents(&w, &[0xA51, 0xA52])),
+    );
+    let mut s = Scenario::new(
+        "next_generation_carry_by_non_owner",
+        "an editor's entry of the carry's shape is a plain root of the stream, not its carry: the server takes it; an edit over every base branch waits, and past the server's head it is blocked",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&by_m, APPLIED, ACCEPTED);
+    s.entry(&edit, WAITING, ACCEPTED);
+    s.reached_server_head();
+    s.settle(&edit, "blocked_causal_history");
+    s.changes = Some(json!({
+        "rolled_back": [],
+        "blocked": refs(&[&edit]),
+        "reordered_streams": [],
+    }));
+    s.cases("ok")
+}
+
+fn next_generation_checkpoint_counts_the_base() -> Vec<Value> {
+    let (mut w, genesis, anchor, mut input) = generation_2(&[0xA61, 0xA62], 0xA60);
+    let mh = genesis.entry_ref.entry_hash;
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA63, base_parents(&w, &[0xA61, 0xA62])),
+    );
+    // The state over the base: the edit stands on the carry.
+    let base = state_base(&input);
+    let owners = [w.o.device_id(), w.p.device_id()];
+    let owner = |e: &entry::LogEntry| owners.contains(&e.chain.device_id);
+    let view = state::BaseView {
+        anchor: &anchor,
+        state: &base,
+        owner_signed: &owner,
+    };
+    let list = vec![
+        (carry.entry_ref, &carry.entry),
+        (edit.entry_ref, &edit.entry),
+    ];
+    let with_base = state::compute_state(&list, Some(&view));
+    assert_ne!(with_base, state::compute_state(&list, None));
+    let bytes = with_base.encode().expect("a state");
+    let section = CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: checkpoint::checkpoint_genesis(&id(SPACE), 2),
+        frontier: heads_of(&w, &genesis_chains(&w)),
+        replaces_prefix: checkpoint::REPLACES_PREFIX_NONE,
+        state_len: bytes.len() as u64,
+        state_sha256: kdf::sha256(&bytes),
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut s = Scenario::new(
+        "next_generation_checkpoint_counts_the_base",
+        "the first checkpoint of generation 2 signs the state over the base: the edit over every base branch stands on the carry; the server and the client count it so and take it",
+        &w,
+    );
+    input.insert("state_limit".into(), json!(CHECKPOINT_LIMIT));
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    s.entry(&edit, APPLIED, ACCEPTED);
+    s.entry(&point, APPLIED, ACCEPTED);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+/// The state of the base in a scenario's input.
+fn state_base(input: &Map<String, Value>) -> checkpoint::CheckpointState {
+    let hex = input["base"]["state"].as_str().expect("the base state");
+    checkpoint::CheckpointState::parse(&hex::decode(hex).expect("hex")).expect("a state")
+}
+
+/// The state limit of a scenario whose checkpoint the size counts.
+const CHECKPOINT_LIMIT: u64 = 1 << 20;
+
 /// The pins of generation 1 that trust `genesis`, from `source`, with
 /// `heads` read: the bytes of the input.
 fn pins_of(source: GenesisSource, genesis: &Signed, heads: &[EntryRef]) -> Pins {
@@ -2433,6 +2697,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(generation_close_replayed());
     cases.extend(p08_cases());
     cases.extend(next_generation_genesis());
+    cases.extend(carry_scenario_cases());
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
     cases.extend(unknown_certificate_waits_then_withheld());

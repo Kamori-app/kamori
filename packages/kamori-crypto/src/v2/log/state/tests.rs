@@ -86,7 +86,7 @@ fn kahn_ties_by_entry_hash() {
         mk(0x01, STREAM, 2, 0x30, &[(7, 1)]),
         mk(0x01, STREAM, 1, 0x40, &[]),
     ];
-    let order = order_stream(&pairs(&set));
+    let order = order_stream(&pairs(&set), None);
     assert_eq!(hashes(&order.placed), vec![0x40, 0x20, 0x30, 0x10]);
     assert!(order.blocked.is_empty());
 }
@@ -99,7 +99,7 @@ fn missing_parent_blocks_descendants() {
         mk(0x01, STREAM, 3, 0x30, &[(7, 2)]),
         mk(0x01, STREAM, 4, 0x40, &[(7, 1)]),
     ];
-    let order = order_stream(&pairs(&set));
+    let order = order_stream(&pairs(&set), None);
     assert_eq!(hashes(&order.placed), vec![0x10, 0x40]);
     assert_eq!(hashes(&order.blocked), vec![0x20, 0x30]);
 }
@@ -111,11 +111,11 @@ fn cross_stream_parent_blocks() {
         mk(0x01, STREAM, 2, 0x20, &[(7, 1)]),
         mk(0x01, STREAM, 3, 0x30, &[]),
     ];
-    let order = order_stream(&pairs(&set[1..]));
+    let order = order_stream(&pairs(&set[1..]), None);
     assert_eq!(hashes(&order.placed), vec![0x30]);
     assert_eq!(hashes(&order.blocked), vec![0x20]);
     // Given the other stream's entry too, it is still not a parent here.
-    let order = order_stream(&pairs(&set));
+    let order = order_stream(&pairs(&set), None);
     assert_eq!(hashes(&order.blocked), vec![0x20]);
 }
 
@@ -127,7 +127,7 @@ fn cycle_blocks() {
         mk(0x01, STREAM, 3, 0x30, &[(7, 3)]),
         mk(0x01, STREAM, 4, 0x40, &[]),
     ];
-    let order = order_stream(&pairs(&set));
+    let order = order_stream(&pairs(&set), None);
     assert_eq!(hashes(&order.placed), vec![0x40]);
     assert_eq!(hashes(&order.blocked), vec![0x10, 0x20, 0x30]);
 }
@@ -138,7 +138,7 @@ fn other_kinds_are_not_in_the_graph() {
         mk(0x01, STREAM, 1, 0x10, &[]),
         mk(0x02, STREAM, 2, 0x20, &[(7, 1)]),
     ];
-    let order = order_stream(&pairs(&set));
+    let order = order_stream(&pairs(&set), None);
     assert_eq!(hashes(&order.placed), vec![0x10]);
     assert!(order.blocked.is_empty());
 }
@@ -146,7 +146,7 @@ fn other_kinds_are_not_in_the_graph() {
 // State.
 
 fn streams(set: &[(EntryRef, LogEntry)]) -> Vec<StreamState> {
-    compute_state(&pairs(set)).streams
+    compute_state(&pairs(set), None).streams
 }
 
 fn branch(r: &(EntryRef, LogEntry)) -> Branch {
@@ -223,7 +223,10 @@ fn other_kind_switches_representation_only() {
     assert!(matches!(state[0].view, StreamView::VersionVector { .. }));
     assert!(matches!(state[1].view, StreamView::Graph { .. }));
     // The order of the stream does not change: it is the same graph.
-    assert_eq!(hashes(&order_stream(&pairs(&set[..2])).placed), vec![0x10]);
+    assert_eq!(
+        hashes(&order_stream(&pairs(&set[..2]), None).placed),
+        vec![0x10]
+    );
 }
 
 #[test]
@@ -283,11 +286,11 @@ fn same_set_any_order_same_state() {
         mk(0x01, STREAM, 5, 0x50, &[(7, 8)]),
         mk(0x02, OTHER, 6, 0x40, &[]),
     ];
-    let expected = compute_state(&pairs(&set));
+    let expected = compute_state(&pairs(&set), None);
     let all = permutations(&set);
     assert_eq!(all.len(), 720);
     for permuted in all {
-        assert_eq!(compute_state(&pairs(&permuted)), expected);
+        assert_eq!(compute_state(&pairs(&permuted), None), expected);
     }
 }
 
@@ -308,8 +311,11 @@ fn state_size_matches_encoding() {
         CheckpointState::default().encode().unwrap().len() as u64
     );
     for n in 1..=set.len() {
-        let total = size.add(set[n - 1].0, &set[n - 1].1);
-        let encoded = compute_state(&pairs(&set[..n])).encode().unwrap().len() as u64;
+        let total = size.add(set[n - 1].0, &set[n - 1].1, false);
+        let encoded = compute_state(&pairs(&set[..n]), None)
+            .encode()
+            .unwrap()
+            .len() as u64;
         assert_eq!(
             (total, size.total()),
             (encoded, encoded),
@@ -333,7 +339,7 @@ fn a_second_entry_of_one_operation_is_not_placed() {
     let mut again = first.1.clone();
     again.position = 9;
     let set = vec![first.clone(), (at(&again, 0x10), again)];
-    let order = order_stream(&pairs(&set));
+    let order = order_stream(&pairs(&set), None);
     assert_eq!(hashes(&order.placed), vec![0x10]);
     assert_eq!(hashes(&order.blocked), vec![0x20]);
 }
@@ -342,7 +348,7 @@ fn a_second_entry_of_one_operation_is_not_placed() {
 fn the_same_entry_given_twice_is_placed_once() {
     let one = mk(0x01, STREAM, 1, 0x10, &[]);
     let set = vec![one.clone(), one];
-    let order = order_stream(&pairs(&set));
+    let order = order_stream(&pairs(&set), None);
     assert_eq!(hashes(&order.placed), vec![0x10]);
     assert!(order.blocked.is_empty());
 }
@@ -361,7 +367,7 @@ fn version_vector_heads_any_order() {
         e(8, 2, 3, 0x50),
         e(8, 2, 4, 0x20),
     ];
-    let expected = compute_state(&pairs(&set));
+    let expected = compute_state(&pairs(&set), None);
     assert_eq!(
         expected.streams[0].view,
         StreamView::VersionVector {
@@ -369,7 +375,7 @@ fn version_vector_heads_any_order() {
         }
     );
     for permuted in permutations(&set) {
-        assert_eq!(compute_state(&pairs(&permuted)), expected);
+        assert_eq!(compute_state(&pairs(&permuted), None), expected);
     }
 }
 
@@ -395,8 +401,8 @@ fn state_size_matches_encoding_in_any_order() {
     for permuted in permutations(&set) {
         let mut size = StateSize::default();
         for n in 1..=permuted.len() {
-            let total = size.add(permuted[n - 1].0, &permuted[n - 1].1);
-            let encoded = compute_state(&pairs(&permuted[..n]))
+            let total = size.add(permuted[n - 1].0, &permuted[n - 1].1, false);
+            let encoded = compute_state(&pairs(&permuted[..n]), None)
                 .encode()
                 .unwrap()
                 .len() as u64;
@@ -416,8 +422,11 @@ fn state_size_matches_encoding_in_any_order() {
         mk(0x02, STREAM, 3, 0x30, &[]),
     ];
     for n in 1..=switch.len() {
-        let total = size.add(switch[n - 1].0, &switch[n - 1].1);
-        let encoded = compute_state(&pairs(&switch[..n])).encode().unwrap().len() as u64;
+        let total = size.add(switch[n - 1].0, &switch[n - 1].1, false);
+        let encoded = compute_state(&pairs(&switch[..n]), None)
+            .encode()
+            .unwrap()
+            .len() as u64;
         assert_eq!(total, encoded);
     }
 }
@@ -436,33 +445,37 @@ fn add_within_refuses_past_the_limit_and_forgets_the_entry() {
     for skip in 0..set.len() {
         let mut before = StateSize::default();
         for (r, e) in &set[..skip] {
-            before.add(*r, e);
+            before.add(*r, e, false);
         }
         let mut alone = StateSize::default();
         for (r, e) in &set[..skip] {
-            alone.add(*r, e);
+            alone.add(*r, e, false);
         }
         let would = {
             let mut probe = StateSize::default();
             for (r, e) in &set[..=skip] {
-                probe.add(*r, e);
+                probe.add(*r, e, false);
             }
             probe.total()
         };
         let (r, e) = &set[skip];
         assert_eq!(
-            before.add_within(*r, e, would - 1),
+            before.add_within(*r, e, false, would - 1),
             Err(ErrorCode::SpaceStateFull)
         );
         assert_eq!(before.total(), alone.total());
         for (r, e) in &set[skip + 1..] {
-            assert_eq!(before.add(*r, e), alone.add(*r, e), "after refusing {skip}");
+            assert_eq!(
+                before.add(*r, e, false),
+                alone.add(*r, e, false),
+                "after refusing {skip}"
+            );
         }
         let mut exact = StateSize::default();
         for (r, e) in &set[..skip] {
-            exact.add(*r, e);
+            exact.add(*r, e, false);
         }
-        assert_eq!(exact.add_within(*r, e, would), Ok(would));
+        assert_eq!(exact.add_within(*r, e, false, would), Ok(would));
     }
 }
 
@@ -512,4 +525,340 @@ fn an_entry_of_another_aead_suite_makes_its_stream_a_version_vector() {
         }
     );
     assert!(matches!(state[1].view, StreamView::Graph { .. }));
+}
+
+// The stream carry and the base of a generation (2b «Перенос потока»).
+
+const ANCHOR: [u8; 32] = [0x11; 32];
+/// The device of the generation before, whose ops are the base's branches.
+const BEFORE: u128 = 9;
+/// A device without the owner role.
+const NOT_OWNER: u128 = 8;
+
+#[test]
+fn carry_op_id_is_the_first_16_bytes_of_the_labelled_hash() {
+    let (anchor, stream) = ([0x11; 32], Uuid::from_u128(0x50));
+    let mut input = anchor.to_vec();
+    input.extend_from_slice(stream.as_bytes());
+    let hash = crate::v2::kdf::h(crate::labels::HASH_GENERATION_CARRY, &input);
+    assert_eq!(carry_op_id(&anchor, &stream).as_bytes(), &hash[..16]);
+    assert_ne!(
+        carry_op_id(&[0x12; 32], &stream),
+        carry_op_id(&anchor, &stream)
+    );
+}
+
+fn before(op: u128) -> OpRef {
+    OpRef {
+        device_id: Uuid::from_u128(BEFORE),
+        op_id: Uuid::from_u128(op),
+    }
+}
+
+/// A base whose stream `STREAM` is a graph with the ops `branches` of the
+/// device before, and whose stream `OTHER` has one branch.
+fn base_with(branches: &[u128]) -> CheckpointState {
+    let branch = |k: usize, op: u128| Branch {
+        op: before(op),
+        entry: EntryRef {
+            chain: ChainId {
+                device_id: Uuid::from_u128(BEFORE),
+                chain_segment: 1,
+            },
+            position: k as u64 + 1,
+            entry_hash: [0xE0 + k as u8; 32],
+        },
+    };
+    CheckpointState {
+        streams: vec![
+            StreamState {
+                stream_id: STREAM,
+                view: StreamView::Graph {
+                    branches: branches
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &op)| branch(k, op))
+                        .collect(),
+                    snapshot: None,
+                },
+            },
+            StreamState {
+                stream_id: OTHER,
+                view: StreamView::Graph {
+                    branches: vec![branch(7, 0xB7)],
+                    snapshot: None,
+                },
+            },
+        ],
+        ext: Tlv::default(),
+    }
+}
+
+fn owner(e: &LogEntry) -> bool {
+    e.chain.device_id != Uuid::from_u128(NOT_OWNER)
+}
+
+fn view_of(state: &CheckpointState) -> BaseView<'_> {
+    BaseView {
+        anchor: &ANCHOR,
+        state,
+        owner_signed: &owner,
+    }
+}
+
+/// The carry of `stream` written by `device`, with `hash`.
+fn carry(stream: Uuid, device: u128, hash: u8) -> (EntryRef, LogEntry) {
+    let op = carry_op_id(&ANCHOR, &stream).as_u128();
+    let e = op_entry(entry::KIND_SNAPSHOT, stream, device, 1, op, &[]);
+    (at(&e, hash), e)
+}
+
+/// An edit of device 7 over the base branches `over` and the ops `parents`.
+fn edit(op: u128, hash: u8, over: &[u128], parents: &[(u128, u128)]) -> (EntryRef, LogEntry) {
+    let mut all: Vec<(u128, u128)> = over.iter().map(|&o| (BEFORE, o)).collect();
+    all.extend_from_slice(parents);
+    let e = op_entry(0x01, STREAM, 7, op as u64 + 1, op, &all);
+    (at(&e, hash), e)
+}
+
+fn graph_of(state: &CheckpointState, stream: Uuid) -> (Vec<OpRef>, Option<EntryRef>) {
+    let s = state
+        .streams
+        .iter()
+        .find(|s| s.stream_id == stream)
+        .expect("the stream");
+    match &s.view {
+        StreamView::Graph { branches, snapshot } => {
+            (branches.iter().map(|b| b.op).collect(), *snapshot)
+        }
+        other => panic!("a graph, not {other:?}"),
+    }
+}
+
+#[test]
+fn an_edit_over_every_base_branch_is_placed_after_the_carry() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let set = vec![edit(2, 0x10, &[0xB1, 0xB2], &[]), carry(STREAM, 6, 0x40)];
+    let order = order_stream(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(hashes(&order.placed), vec![0x40, 0x10]);
+    assert!(order.blocked.is_empty());
+    let state = compute_state(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(
+        graph_of(&state, STREAM),
+        (vec![op_of(&set[0].1)], Some(set[1].0))
+    );
+    // Without the base the parents are of no generation here.
+    let order = order_stream(&pairs(&set), None);
+    assert_eq!(hashes(&order.blocked), vec![0x10]);
+}
+
+#[test]
+fn an_edit_over_some_base_branches_is_blocked() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let set = vec![edit(2, 0x10, &[0xB1], &[]), carry(STREAM, 6, 0x40)];
+    let order = order_stream(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(hashes(&order.placed), vec![0x40]);
+    assert_eq!(hashes(&order.blocked), vec![0x10]);
+    let state = compute_state(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(
+        graph_of(&state, STREAM),
+        (vec![op_of(&set[1].1)], Some(set[1].0))
+    );
+    // A base branch named beside an op of this generation: blocked all the
+    // same.
+    let set = vec![
+        edit(3, 0x20, &[0xB2], &[(7, 1)]),
+        mk(0x01, STREAM, 1, 0x30, &[]),
+        carry(STREAM, 6, 0x40),
+    ];
+    let order = order_stream(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(hashes(&order.blocked), vec![0x20]);
+}
+
+#[test]
+fn an_edit_waits_for_the_carry() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let waiting = vec![
+        edit(2, 0x10, &[0xB1, 0xB2], &[]),
+        mk(0x01, STREAM, 5, 0x20, &[]),
+    ];
+    let order = order_stream(&pairs(&waiting), Some(&view_of(&base)));
+    assert_eq!(hashes(&order.placed), vec![0x20]);
+    assert_eq!(hashes(&order.blocked), vec![0x10]);
+    let mut set = waiting.clone();
+    set.push(carry(STREAM, 6, 0x40));
+    for permuted in permutations(&set) {
+        let order = order_stream(&pairs(&permuted), Some(&view_of(&base)));
+        assert_eq!(hashes(&order.placed), vec![0x20, 0x40, 0x10]);
+        assert!(order.blocked.is_empty());
+    }
+}
+
+#[test]
+fn of_two_carries_the_smaller_hash_is_the_carry() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let set = vec![
+        carry(STREAM, 7, 0x50),
+        edit(2, 0x10, &[0xB1, 0xB2], &[]),
+        carry(STREAM, 6, 0x30),
+    ];
+    let expected = compute_state(&pairs(&set), Some(&view_of(&base)));
+    // The edge comes from the smaller carry; the other is a root branch.
+    let (branches, snapshot) = graph_of(&expected, STREAM);
+    let mut want = vec![op_of(&set[1].1), op_of(&set[0].1)];
+    want.sort();
+    assert_eq!(branches, want);
+    assert_eq!(snapshot, Some(set[0].0), "the last placed snapshot");
+    for permuted in permutations(&set) {
+        let order = order_stream(&pairs(&permuted), Some(&view_of(&base)));
+        assert_eq!(hashes(&order.placed), vec![0x30, 0x10, 0x50]);
+        assert_eq!(
+            compute_state(&pairs(&permuted), Some(&view_of(&base))),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_carry_by_a_non_owner_is_a_plain_branch() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let set = vec![
+        edit(2, 0x10, &[0xB1, 0xB2], &[]),
+        carry(STREAM, NOT_OWNER, 0x40),
+    ];
+    let order = order_stream(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(hashes(&order.placed), vec![0x40]);
+    assert_eq!(hashes(&order.blocked), vec![0x10]);
+    let state = compute_state(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(
+        graph_of(&state, STREAM),
+        (vec![op_of(&set[1].1)], Some(set[1].0))
+    );
+}
+
+#[test]
+fn a_base_stream_without_branches_resolves_no_parent() {
+    let set = vec![edit(2, 0x10, &[0xB1], &[]), carry(STREAM, 6, 0x40)];
+    let unresolved = order_stream(&pairs(&set), None);
+    assert_eq!(hashes(&unresolved.blocked), vec![0x10]);
+    // A base stream of mode 0x02, and a graph reduced to a snapshot.
+    let mut vector = base_with(&[]);
+    vector.streams[0].view = StreamView::VersionVector {
+        heads: vec![EntryRef {
+            chain: ChainId {
+                device_id: Uuid::from_u128(BEFORE),
+                chain_segment: 1,
+            },
+            position: 1,
+            entry_hash: [0xE0; 32],
+        }],
+    };
+    let mut snapshot = base_with(&[]);
+    snapshot.streams[0].view = StreamView::Graph {
+        branches: vec![],
+        snapshot: Some(EntryRef {
+            chain: ChainId {
+                device_id: Uuid::from_u128(BEFORE),
+                chain_segment: 1,
+            },
+            position: 1,
+            entry_hash: [0xE0; 32],
+        }),
+    };
+    for base in [vector, snapshot] {
+        // The parent of the generation before is not resolved by the base:
+        // the edit waits for it as in 2a, no edge comes from the carry.
+        let order = order_stream(&pairs(&set), Some(&view_of(&base)));
+        assert_eq!(order, unresolved);
+        assert_eq!(
+            compute_state(&pairs(&set), Some(&view_of(&base))),
+            compute_state(&pairs(&set), None)
+        );
+    }
+}
+
+#[test]
+fn a_base_stream_without_a_carry_is_absent() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let set = vec![mk(0x01, OTHER, 1, 0x10, &[])];
+    let state = compute_state(&pairs(&set), Some(&view_of(&base)));
+    assert_eq!(
+        state
+            .streams
+            .iter()
+            .map(|s| s.stream_id)
+            .collect::<Vec<_>>(),
+        vec![OTHER]
+    );
+    assert_eq!(
+        compute_state(&[], Some(&view_of(&base))),
+        CheckpointState::default()
+    );
+}
+
+/// Six entries over a base of two branches: two carries, a carry by a
+/// device without the role, an edit over every base branch, one over a part
+/// of them, and a child of the first edit.
+fn carried_set() -> Vec<(EntryRef, LogEntry)> {
+    vec![
+        carry(STREAM, 7, 0x50),
+        edit(2, 0x10, &[0xB1, 0xB2], &[]),
+        carry(STREAM, 6, 0x30),
+        carry(STREAM, NOT_OWNER, 0x60),
+        edit(3, 0x20, &[0xB2], &[]),
+        mk(0x01, STREAM, 4, 0x40, &[(7, 2)]),
+    ]
+}
+
+#[test]
+fn state_size_with_a_base_matches_the_encoding() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let view = view_of(&base);
+    let set = carried_set();
+    let all = permutations(&set);
+    assert_eq!(all.len(), 720);
+    for permuted in all {
+        let mut size = StateSize::with_base(ANCHOR, &base);
+        for n in 1..=permuted.len() {
+            let (r, e) = &permuted[n - 1];
+            let total = size.add(*r, e, owner(e));
+            let encoded = compute_state(&pairs(&permuted[..n]), Some(&view))
+                .encode()
+                .unwrap()
+                .len() as u64;
+            assert_eq!(
+                total,
+                encoded,
+                "{:?}",
+                hashes(&permuted[..n].iter().map(|p| p.0).collect::<Vec<_>>())
+            );
+        }
+    }
+}
+
+#[test]
+fn the_same_set_and_base_give_the_same_state_in_any_order() {
+    let base = base_with(&[0xB1, 0xB2]);
+    let view = view_of(&base);
+    let set = carried_set();
+    let expected = compute_state(&pairs(&set), Some(&view));
+    let (branches, snapshot) = graph_of(&expected, STREAM);
+    // The child of the edit over the carry, the larger carry and the one
+    // without the role; the partial edit is not placed.
+    let mut want = vec![op_of(&set[5].1), op_of(&set[0].1), op_of(&set[3].1)];
+    want.sort();
+    assert_eq!(branches, want);
+    assert!(snapshot.is_some());
+    for permuted in permutations(&set) {
+        assert_eq!(compute_state(&pairs(&permuted), Some(&view)), expected);
+    }
+}
+
+#[test]
+fn a_base_op_is_one_of_the_base_branches() {
+    let base = base_with(&[0xB1, 0xB2]);
+    assert!(is_base_op(&base, &before(0xB1)));
+    assert!(is_base_op(&base, &before(0xB7)));
+    assert!(!is_base_op(&base, &before(0xB3)));
+    assert!(!is_base_op(&CheckpointState::default(), &before(0xB1)));
 }

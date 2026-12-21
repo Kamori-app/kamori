@@ -15,7 +15,7 @@ use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key};
 use super::manifest::{self, Closed, ManifestSection};
 use super::rights::{self, ManifestHistory, PrevCheckpoint};
-use super::state::StateSize;
+use super::state::{BaseBranches, BaseView, StateSize};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
 use crate::v2::error::ErrorCode;
 use crate::v2::tlv::Tlv;
@@ -72,6 +72,9 @@ pub struct ServerSpace {
     anchor: [u8; 32],
     /// The base of a generation after the first.
     base: Option<GenerationBase>,
+    /// The branches of the base: their op ids are taken (2b «Перенос
+    /// потока»).
+    base_branches: Option<BaseBranches>,
     state_limit: u64,
     entries: Vec<(EntryRef, LogEntry)>,
     by_hash: Keys,
@@ -172,21 +175,40 @@ impl EntryLookup for WithEvidence<'_> {
 impl ServerSpace {
     /// A space before its manifest of `seq 1`. `anchor` is the one
     /// `manifest_genesis` takes; `base` that of the generation before, from
-    /// generation 2 on;
-    /// `state_limit` bounds the state of the next checkpoint
-    /// (`CHECKPOINT_STATE_MAX_BYTES` in service, smaller in scenarios).
+    /// generation 2 on; `state_limit` bounds the state of the next
+    /// checkpoint (`CHECKPOINT_STATE_MAX_BYTES` in service, smaller in
+    /// scenarios). `Err` from generation 2 on without a base
+    /// (`log_reference_unknown`), or with a base of another anchor, space or
+    /// generation (`checkpoint_mismatch`), as `SpaceView::new`.
     pub fn genesis(
         space_id: Uuid,
         log_generation: u32,
         anchor: [u8; 32],
         base: Option<GenerationBase>,
         state_limit: u64,
-    ) -> ServerSpace {
-        ServerSpace {
+    ) -> Result<ServerSpace, ErrorCode> {
+        match &base {
+            None if log_generation > 1 => return Err(ErrorCode::LogReferenceUnknown),
+            Some(b)
+                if b.anchor != anchor
+                    || b.close.space_id != space_id
+                    || b.close.log_generation.checked_add(1) != Some(log_generation) =>
+            {
+                return Err(ErrorCode::CheckpointMismatch);
+            }
+            _ => {}
+        }
+        let base_branches = base.as_ref().map(|b| BaseBranches::new(b.anchor, &b.state));
+        let state = match &base {
+            Some(b) => StateSize::with_base(b.anchor, &b.state),
+            None => StateSize::default(),
+        };
+        Ok(ServerSpace {
             space_id,
             log_generation,
             anchor,
             base,
+            base_branches,
             state_limit,
             entries: Vec::new(),
             by_hash: Keys::default(),
@@ -198,14 +220,14 @@ impl ServerSpace {
             manifest_index: Keys::default(),
             checkpoints: Vec::new(),
             checkpoint_index: Keys::default(),
-            state: StateSize::default(),
+            state,
             closed: false,
             next_genesis: None,
             closure_index: Keys::default(),
             closure_lists: Vec::new(),
             history_index: Keys::default(),
             history: Vec::new(),
-        }
+        })
     }
 
     /// The head of `chain`, for P08: `None` before its first entry.
@@ -371,7 +393,9 @@ impl ServerSpace {
             .iter()
             .find(|c| c.entry_hash == k.entry_hash)
             .ok_or(ErrorCode::CheckpointMismatch)?;
-        let state = rights::checkpoint_state(&accepted.set, self, self)?;
+        let owner = |e: &LogEntry| rights::owner_signed(self, e);
+        let state =
+            rights::checkpoint_state(&accepted.set, self, self, self.base_view(&owner).as_ref())?;
         let entry_of = |hash: &[u8; 32]| {
             self.by_hash(hash)
                 .cloned()
@@ -395,12 +419,22 @@ impl ServerSpace {
             x.entry_hash,
             Some(base),
             self.state_limit,
-        );
+        )?;
         match next.append(&[next_genesis], &[], certificates, ciphertexts)[..] {
             [Ok(_)] => Ok(next),
             [Err(code)] => Err(code),
             _ => Err(ErrorCode::CheckpointMismatch),
         }
+    }
+
+    /// The base as the state of a checkpoint reads it, with `owner` for the
+    /// role of an entry's author.
+    fn base_view<'a>(&'a self, owner: &'a dyn Fn(&LogEntry) -> bool) -> Option<BaseView<'a>> {
+        self.base.as_ref().map(|b| BaseView {
+            anchor: &b.anchor,
+            state: &b.state,
+            owner_signed: owner,
+        })
     }
 
     fn current(&self) -> Option<&([u8; 32], ManifestSection)> {
@@ -548,6 +582,17 @@ impl ServerSpace {
         if self.by_op.get(&op).is_some() {
             return Err(ErrorCode::LogOpIdConflict);
         }
+        // An op id of a branch of the base would be resolved twice: as an
+        // entry of this generation and as the edge from the carry (2b
+        // «Перенос потока», «Что проверяет сервер» 6).
+        if self.base_branches.as_ref().is_some_and(|b| {
+            b.is_op(&OpRef {
+                device_id: entry.chain.device_id,
+                op_id: entry.op_id,
+            })
+        }) {
+            return Err(ErrorCode::LogOpIdConflict);
+        }
         // 8. A kind this server takes.
         entry::server_accepts_kind(entry.content_kind)?;
         // 9 and 10.
@@ -579,7 +624,15 @@ impl ServerSpace {
                     section: &c.section,
                     set: &c.set,
                 });
-                set = Some(rights::check_checkpoint(&entry, section, prev, self, self)?);
+                let owner = |e: &LogEntry| rights::owner_signed(self, e);
+                set = Some(rights::check_checkpoint(
+                    &entry,
+                    section,
+                    prev,
+                    self,
+                    self,
+                    self.base_view(&owner).as_ref(),
+                )?);
             }
             Section::GenerationClose => match pair {
                 // Right after its checkpoint, in the same chain. The frontier
@@ -599,7 +652,9 @@ impl ServerSpace {
         // The state of the next checkpoint: the only check that changes
         // something, so the last.
         if matches!(entry.section, Section::Ordinary(_)) {
-            self.state.add_within(entry_ref, &entry, self.state_limit)?;
+            let owner = rights::owner_signed(self, &entry);
+            self.state
+                .add_within(entry_ref, &entry, owner, self.state_limit)?;
         }
         self.commit(entry_ref, entry, op, checkpoint_seq, before, set);
         if let Some(state) = rebuilt {
@@ -726,12 +781,15 @@ impl ServerSpace {
             space: self,
             added: &added,
         };
-        let mut state = StateSize::default();
+        let mut state = match &self.base {
+            Some(b) => StateSize::with_base(b.anchor, &b.state),
+            None => StateSize::default(),
+        };
         for (entry_ref, e) in &self.entries {
             if matches!(e.section, Section::Ordinary(_))
                 && rights::check_entry_rights(e, &with, self).is_ok()
             {
-                state.add(*entry_ref, e);
+                state.add(*entry_ref, e, rights::owner_signed(self, e));
             }
         }
         if state.total() > self.state_limit {

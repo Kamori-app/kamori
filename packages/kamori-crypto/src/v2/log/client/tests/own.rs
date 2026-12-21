@@ -131,7 +131,7 @@ pub(super) fn pt(
 ) -> CpS {
     let list: Vec<(EntryRef, &LogEntry)> =
         admitted.iter().map(|s| (s.entry_ref, &s.entry)).collect();
-    let state = crate::v2::log::state::compute_state(&list)
+    let state = crate::v2::log::state::compute_state(&list, None)
         .encode()
         .expect("a state");
     let mut frontier: Vec<EntryRef> = chains.iter().map(|c| log.head(c)).collect();
