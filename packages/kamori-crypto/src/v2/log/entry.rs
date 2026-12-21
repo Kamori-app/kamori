@@ -132,6 +132,9 @@ pub enum Section {
     Manifest(ManifestSection),
     /// `0x82`: the checkpoint.
     Checkpoint(CheckpointSection),
+    /// `0x85`: the own store's chain seal (2b «Печать цепочки»): the
+    /// `entry_ref` of the generation close it acknowledges, then `ext`.
+    ChainSeal(EntryRef),
     /// A control kind this version does not define: the rest of the body after
     /// `seen_heads`, kept as it came.
     UnknownControl(Vec<u8>),
@@ -211,6 +214,7 @@ impl LogEntry {
             Section::GenerationClose => {}
             Section::Manifest(section) => section.write(&mut w),
             Section::Checkpoint(section) => section.write(&mut w),
+            Section::ChainSeal(close) => close.write(&mut w),
             Section::UnknownControl(rest) => {
                 // The rest already ends with the entry's `ext`.
                 w.fixed(rest);
@@ -227,7 +231,14 @@ impl LogEntry {
             Section::GenerationClose => self.content_kind == KIND_GENERATION_CLOSE,
             Section::Manifest(_) => self.content_kind == KIND_MANIFEST,
             Section::Checkpoint(_) => self.content_kind == KIND_CHECKPOINT,
-            Section::UnknownControl(_) => self.content_kind > KIND_CHECKPOINT,
+            Section::ChainSeal(close) => {
+                self.content_kind == KIND_CHAIN_SEAL
+                    && !close.chain.device_id.is_nil()
+                    && close.chain.chain_segment != 0
+            }
+            Section::UnknownControl(_) => {
+                self.content_kind > KIND_CHECKPOINT && self.content_kind != KIND_CHAIN_SEAL
+            }
         };
         if !kind_matches || self.space_id.is_nil() || self.op_id.is_nil() {
             return Err(ErrorCode::EncodingNonCanonical);
@@ -327,6 +338,10 @@ impl LogEntry {
             ),
             KIND_CHECKPOINT => (
                 Section::Checkpoint(CheckpointSection::read(&mut r)?),
+                r.ext_keeping_critical()?,
+            ),
+            KIND_CHAIN_SEAL => (
+                Section::ChainSeal(EntryRef::read(&mut r)?),
                 r.ext_keeping_critical()?,
             ),
             _ => {
@@ -644,6 +659,72 @@ mod tests {
         assert_eq!(entry(true, 2, 3).encode().unwrap().len(), 391 + 64 + 64);
     }
 
+    fn key() -> SigningKey {
+        SigningKey::from_seed(&[9; 32])
+    }
+
+    /// The generation close a seal names.
+    fn close_ref() -> EntryRef {
+        head(2, 1, 4)
+    }
+
+    /// A chain seal of another device naming `close`, with the close's
+    /// checkpoint reference and no `seen_heads`.
+    fn seal(close: EntryRef) -> LogEntry {
+        LogEntry {
+            content_kind: KIND_CHAIN_SEAL,
+            chain: chain(3, 1),
+            section: Section::ChainSeal(close),
+            ..entry(true, 0, 0)
+        }
+    }
+
+    #[test]
+    fn chain_seal_sizes() {
+        let body = seal(close_ref()).encode().unwrap(); // checkpoint_ref есть, seen_heads пуст
+        assert_eq!(body.len(), 274);
+        let signature = log_kind::sign(&key(), SigAlg::Hybrid, &body)
+            .unwrap()
+            .to_bytes();
+        assert_eq!(body.len() + signature.len(), 3_649);
+        assert_eq!(
+            LogEntry::parse(&body).unwrap().section,
+            Section::ChainSeal(close_ref())
+        );
+        assert_eq!(
+            log_kind::sign(&key(), SigAlg::Ed25519, &body),
+            Err(ErrorCode::SignatureAlgorithmTooWeak)
+        );
+    }
+
+    #[test]
+    fn a_chain_seal_refuses_what_no_reference_holds() {
+        // A nil device or segment 0 in the reference: refused by encode and
+        // by parse alike; a trailing byte after `ext` too.
+        let body = seal(close_ref()).encode().unwrap();
+        let at = body.len() - 4 - 64;
+        for (patch, width) in [(at, 16), (at + 16, 8)] {
+            assert_eq!(
+                LogEntry::parse(&patched(&seal(close_ref()), patch, &vec![0; width])),
+                Err(ErrorCode::EncodingNonCanonical),
+                "{patch}"
+            );
+        }
+        let mut nil = close_ref();
+        nil.chain.device_id = Uuid::nil();
+        assert_eq!(seal(nil).encode(), Err(ErrorCode::EncodingNonCanonical));
+        let mut longer = body.clone();
+        longer.push(0);
+        assert!(LogEntry::parse(&longer).is_err());
+        // The seal's section under another kind is no entry.
+        let wrong = LogEntry {
+            content_kind: 0x87,
+            ..seal(close_ref())
+        };
+        assert_eq!(wrong.encode(), Err(ErrorCode::EncodingNonCanonical));
+        assert_eq!(LogEntry::parse(&body), Ok(seal(close_ref())));
+    }
+
     #[test]
     fn round_trip_every_section() {
         for e in [
@@ -840,7 +921,7 @@ mod tests {
         assert_eq!(e.encode(), Err(ErrorCode::EncodingLengthExceeded));
         // An unknown control kind keeps its `ext` inside the rest.
         let mut e = LogEntry {
-            content_kind: 0x85,
+            content_kind: 0x87,
             section: Section::UnknownControl(vec![0, 0, 0, 0]),
             ..generation_close()
         };
@@ -912,7 +993,7 @@ mod tests {
     #[test]
     fn unknown_control_kind_parses_header() {
         let close = generation_close().encode().unwrap();
-        for kind in [0x83, 0x84, 0x85, 0xFF] {
+        for kind in [0x83, 0x84, 0x87, 0xFF] {
             let mut body = close.clone();
             body[0] = kind;
             body.extend_from_slice(&[1, 2, 3]);

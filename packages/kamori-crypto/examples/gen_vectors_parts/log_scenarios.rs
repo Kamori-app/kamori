@@ -181,6 +181,8 @@ struct Scenario {
     rebase: Option<ManifestSection>,
     /// `final.next_genesis`: the genesis of `g + 1` the view takes.
     next_genesis: Option<[u8; 32]>,
+    /// The own store's close at the end is final: every chain sealed it.
+    close_final: bool,
 }
 
 impl Scenario {
@@ -215,6 +217,7 @@ impl Scenario {
             write: None,
             rebase: None,
             next_genesis: None,
+            close_final: false,
         }
     }
 
@@ -382,9 +385,14 @@ impl Scenario {
             (Some(_), Value::Null) => self.write.unwrap_or("open"),
             (Some(_), _) => "alarm",
         };
-        let changes = self.changes.clone().unwrap_or_else(
+        let mut changes = self.changes.clone().unwrap_or_else(
             || json!({ "rolled_back": [], "blocked": [], "reordered_streams": [] }),
         );
+        // A reopened generation is the own store's, and only a case that
+        // lifts a pinned preliminary close says so.
+        if changes.get("generation_reopened").is_none() {
+            changes["generation_reopened"] = json!(false);
+        }
         let pins = match start {
             None => Value::Null,
             Some(_) if self.pins_held => input["pins"].clone(),
@@ -414,9 +422,20 @@ impl Scenario {
                     }
                 }
                 let finality = match profile {
-                    Profile::Cloud => Finality::Final,
-                    Profile::OwnStore => Finality::Preliminary,
+                    Profile::OwnStore if !self.close_final => Finality::Preliminary,
+                    _ => Finality::Final,
                 };
+                // The own store keeps the heads it read before.
+                if profile == Profile::OwnStore {
+                    for pinned in &start.chain_heads {
+                        match heads.iter_mut().find(|h| h.chain == pinned.chain) {
+                            Some(h) if h.position >= pinned.position => {}
+                            Some(h) => *h = *pinned,
+                            None => heads.push(*pinned),
+                        }
+                    }
+                    heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+                }
                 let mut acknowledged = start.acknowledged.clone();
                 acknowledged.extend(&self.acknowledged);
                 acknowledged.sort();
@@ -766,6 +785,10 @@ fn server_kind(
         let mut d = Draft::ordinary(mh, id(STREAM), vec![]);
         d.content_kind = kind;
         d
+    } else if kind == entry::KIND_CHAIN_SEAL {
+        // A seal of the genesis' place: the cloud refuses it by its kind
+        // alone, whatever it names.
+        Draft::control(kind, mh, Section::ChainSeal(genesis.entry_ref))
     } else {
         Draft::control(kind, mh, Section::UnknownControl(vec![]))
     };
@@ -965,23 +988,28 @@ pub fn log_scenario_cases() -> Vec<Value> {
             "stopped_until_update",
         ));
     }
-    // 2b: the chain seal (any device of the manifest) and the object release
-    // (a device that may write) are known kinds the server of version 2 does
-    // not take; this client does not apply them yet.
-    for (name, kind, owner) in [
-        ("server_kinds_85", entry::KIND_CHAIN_SEAL, true),
-        ("server_kinds_86", entry::KIND_OBJECT_RELEASE, false),
-    ] {
-        cases.extend(server_kind(
-            name,
-            "a control kind of document 2b the server does not take; the client of this layer does not know it yet and stops the space",
-            kind,
-            owner,
-            WAITING,
-            "log_kind_not_accepted",
-            "stopped_until_update",
-        ));
-    }
+    // 2b: the chain seal is the own store's; the cloud does not use it, so
+    // one the server served is an integrity error.
+    cases.extend(server_kind(
+        "server_kinds_85",
+        "a chain seal (0x85) the server does not take; served to the cloud client, it is an integrity error",
+        entry::KIND_CHAIN_SEAL,
+        true,
+        "rejected:log_kind_not_accepted",
+        "log_kind_not_accepted",
+        "integrity_error:log_kind_not_accepted",
+    ));
+    // The object release (a device that may write) is a known kind the
+    // server of version 2 does not take; this client does not apply it yet.
+    cases.extend(server_kind(
+        "server_kinds_86",
+        "a control kind of document 2b the server does not take; the client of this layer does not know it yet and stops the space",
+        entry::KIND_OBJECT_RELEASE,
+        false,
+        WAITING,
+        "log_kind_not_accepted",
+        "stopped_until_update",
+    ));
     cases.extend(checkpoint_replaces_prefix_1());
     cases.extend(ext_noncritical_tag_applies());
     cases.extend(ordinary_needs_newer_version_is_kept());
@@ -4137,6 +4165,14 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_stopped_applies_the_same_in_any_order());
     cases.extend(own_store_missing_pinned_candidate_no_head_covers());
     cases.extend(own_store_f6_rebase_pending());
+    cases.extend(own_store_close_preliminary());
+    cases.extend(own_store_close_final_by_seals());
+    cases.extend(own_store_seal_before_genesis_inert());
+    cases.extend(own_store_entry_past_seal());
+    cases.extend(own_store_unsealed_device_closed_above_a_seal());
+    cases.extend(own_store_two_closes());
+    cases.extend(own_store_preliminary_close_lifted_reopens());
+    cases.extend(own_store_final_close_lifted_integrity());
     cases.extend(own_store_f6_rebase_device_addition());
     cases.extend(own_store_f6_empty_difference());
     cases.extend(own_store_inherited_closure_below_signer_seen());
@@ -4349,4 +4385,329 @@ fn p08_cases() -> Vec<Value> {
         .case(),
     );
     cases
+}
+
+// The chain seal and the finality of a close (2b «Печать цепочки»).
+
+/// Generation 1 of the own world up to a close by `o` over a checkpoint of
+/// the three chains: the genesis, an entry of `c`, the checkpoint `k` and
+/// the close `x`, with the genesis of generation 2 by `o`.
+struct OwnClosed {
+    w: World,
+    b: Signer,
+    c: Signer,
+    genesis: Signed,
+    c1: Signed,
+    k: Signed,
+    x: Signed,
+    next: Signed,
+    frontier: Vec<EntryRef>,
+}
+
+fn own_closed(op: u128) -> OwnClosed {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, op));
+    let frontier = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    let k = point_by(
+        &mut w.log,
+        &w.o,
+        1,
+        None,
+        g,
+        frontier.clone(),
+        &[&genesis, &c1],
+    );
+    let x = close_over(&mut w.log, &w.o, g, &k);
+    let next = next_genesis_of(&w, &x, &w.o, 1, op + 1);
+    OwnClosed {
+        w,
+        b,
+        c,
+        genesis,
+        c1,
+        k,
+        x,
+        next,
+        frontier,
+    }
+}
+
+/// Two rival closes: `o`'s over `k` and `b`'s over its own checkpoint of
+/// the same frontier and state. Each stands right after its checkpoint.
+struct Rivals {
+    /// The checkpoint and close that apply (the smaller close), its author.
+    win: (Signed, Signed),
+    lose: (Signed, Signed),
+    win_by_o: bool,
+}
+
+fn rivals(o: &mut OwnClosed) -> Rivals {
+    let g = o.g();
+    let kb = point_by(
+        &mut o.w.log,
+        &o.b,
+        1,
+        None,
+        g,
+        o.frontier.clone(),
+        &[&o.genesis, &o.c1],
+    );
+    let y = close_over(&mut o.w.log, &o.b, g, &kb);
+    let ours = (o.k.clone(), o.x.clone());
+    let theirs = (kb, y);
+    let win_by_o = ours.1.entry_ref.entry_hash < theirs.1.entry_ref.entry_hash;
+    let (win, lose) = if win_by_o {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    Rivals {
+        win,
+        lose,
+        win_by_o,
+    }
+}
+
+/// A generation close by `signer` over the checkpoint `k`.
+fn close_over(log: &mut LogBuilder, signer: &Signer, g: [u8; 32], k: &Signed) -> Signed {
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(k.entry_ref.entry_hash);
+    log.append(signer, 1, d)
+}
+
+/// `signer`'s seal of `close`.
+fn seal_by(log: &mut LogBuilder, signer: &Signer, g: [u8; 32], close: &Signed) -> Signed {
+    log.append(signer, 1, Draft::seal(g, close))
+}
+
+/// The manifest after the genesis with the checkpoint `k` that closes the
+/// chain of `slot` (of the one member) at `at` and takes the device out.
+fn closing(o: &OwnClosed, slot: usize, at: &EntryRef) -> Draft {
+    let mut d = after(&o.w, &o.genesis, |next| {
+        let gone = next.members[0].devices.remove(slot).chain();
+        next.closed_chains.push(plain_closure(gone, at));
+    });
+    d.checkpoint_ref = Some(o.k.entry_ref.entry_hash);
+    d
+}
+
+impl OwnClosed {
+    fn scenario(&self, name: &'static str, description: &'static str) -> Scenario {
+        let mut s = own_scenario(name, description, &self.w, &[&self.b, &self.c]);
+        s.states.insert("1".into(), state_hash(&self.k));
+        s
+    }
+
+    fn g(&self) -> [u8; 32] {
+        self.genesis.entry_ref.entry_hash
+    }
+
+    /// The first entries, all applied.
+    fn base(&self, s: &mut Scenario) {
+        s.entry(&self.genesis, APPLIED, NOT_SENT);
+        s.entry(&self.c1, APPLIED, NOT_SENT);
+        s.entry(&self.k, APPLIED, NOT_SENT);
+    }
+}
+
+fn own_store_close_preliminary() -> Vec<Value> {
+    let o = own_closed(0x9E0);
+    let mut s = o.scenario(
+        "own_store_close_preliminary",
+        "an applied close with the genesis of the next generation stays preliminary while a chain open in its checkpoint's manifest has not sealed it",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.cases("ok")
+}
+
+fn own_store_close_final_by_seals() -> Vec<Value> {
+    let mut o = own_closed(0x9E2);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = o.scenario(
+        "own_store_close_final_by_seals",
+        "every chain open in the manifest of the close's checkpoint, the close's author's excepted, seals the close: with the genesis of the next generation the close is final",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+fn own_store_seal_before_genesis_inert() -> Vec<Value> {
+    let mut o = own_closed(0x9E4);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = o.scenario(
+        "own_store_seal_before_genesis_inert",
+        "seals of every chain without the genesis of the next generation: they apply, but the close stays preliminary",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.cases("ok")
+}
+
+fn own_store_entry_past_seal() -> Vec<Value> {
+    let mut o = own_closed(0x9E6);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    // b closes the close's author above its own seal: no closing manifest.
+    let d = closing(&o, 0, &o.x.entry_ref);
+    let mb = o.w.log.append(&o.b, 1, d);
+    let mut s = o.scenario(
+        "own_store_entry_past_seal",
+        "above an acting seal of its chain only a closing manifest stands: a manifest that closes the close's author is cut, the close applies",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&mb, AFTER_CUT, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.cases("ok")
+}
+
+fn own_store_unsealed_device_closed_above_a_seal() -> Vec<Value> {
+    let mut o = own_closed(0x9E8);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    // b closes c, which does not seal, at its last entry.
+    let d = closing(&o, 2, &o.c1.entry_ref);
+    let mb = o.w.log.append(&o.b, 1, d);
+    let mut s = o.scenario(
+        "own_store_unsealed_device_closed_above_a_seal",
+        "a device that does not seal is closed by a closing manifest above another device's seal: the manifest applies past the frontier, and with the genesis of the next generation the close is final",
+    );
+    s.own(&o.b);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&mb, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+fn own_store_two_closes() -> Vec<Value> {
+    let mut o = own_closed(0x9EA);
+    let g = o.g();
+    let r = rivals(&mut o);
+    let (winner, loser) = if r.win_by_o {
+        (&o.w.o, &o.b)
+    } else {
+        (&o.b, &o.w.o)
+    };
+    let next = next_genesis_of(&o.w, &r.win.1, winner, 1, 0x9EB);
+    // The author of the losing close seals the winner, as does c.
+    let sl = o.w.log.append(loser, 1, Draft::seal(g, &r.win.1));
+    let sc = seal_by(&mut o.w.log, &o.c, g, &r.win.1);
+    let mut s = o.scenario(
+        "own_store_two_closes",
+        "two closes over two checkpoints of seq 1: the smaller close applies with its checkpoint, the other close is refused without refusing its chain, whose author seals the winner; with every seal the winner is final",
+    );
+    s.states.insert("1".into(), state_hash(&r.win.0));
+    s.own(&o.c);
+    s.entry(&o.genesis, APPLIED, NOT_SENT);
+    s.entry(&o.c1, APPLIED, NOT_SENT);
+    s.entry(&r.win.0, APPLIED, NOT_SENT);
+    s.entry(&r.win.1, APPLIED, NOT_SENT);
+    s.entry(&r.lose.0, DISCARDED, NOT_SENT);
+    s.entry(&r.lose.1, "rejected:checkpoint_mismatch", NOT_SENT);
+    s.entry(&sl, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.next_genesis(&next, NOT_SENT, 1);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+/// Two rival closes: the earlier session read the losing one and pinned it
+/// with `finality`; the whole read applies the smaller one.
+fn own_lifted(
+    name: &'static str,
+    description: &'static str,
+    finality: Finality,
+    op: u128,
+) -> (Scenario, OwnClosed, Rivals) {
+    let mut o = own_closed(op);
+    let r = rivals(&mut o);
+    let mut s = o.scenario(name, description);
+    s.states.insert("1".into(), state_hash(&r.win.0));
+    s.own(&o.c);
+    // The heads the earlier session read: the genesis, c's entry and the
+    // losing checkpoint and close.
+    let mut heads = vec![o.c1.entry_ref, r.lose.1.entry_ref];
+    if r.win_by_o {
+        heads.push(o.genesis.entry_ref);
+    }
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &o.genesis, &heads);
+    earlier.checkpoint = Some((1, r.lose.0.entry_ref.entry_hash));
+    earlier.generation_close = Some((r.lose.1.entry_ref.entry_hash, finality));
+    s.input
+        .insert("pins".into(), hex_of(&earlier.encode().expect("pins")));
+    s.entry(&o.genesis, APPLIED, NOT_SENT);
+    s.entry(&o.c1, APPLIED, NOT_SENT);
+    s.entry(&r.lose.0, APPLIED, NOT_SENT);
+    s.entry(&r.lose.1, APPLIED, NOT_SENT);
+    s.entry(&r.win.0, DISCARDED, NOT_SENT);
+    (s, o, r)
+}
+
+fn own_store_preliminary_close_lifted_reopens() -> Vec<Value> {
+    let (mut s, _, r) = own_lifted(
+        "own_store_preliminary_close_lifted_reopens",
+        "the earlier session pinned a preliminary close the whole read does not apply (a close with a smaller hash): the generation reopens, the pins take the close that applies, no error",
+        Finality::Preliminary,
+        0x9EC,
+    );
+    // The smaller close holds its checkpoint against the pinned one.
+    s.entry(&r.win.1, APPLIED, NOT_SENT);
+    s.settle(&r.win.0, APPLIED);
+    s.settle(&r.lose.0, DISCARDED);
+    s.settle(&r.lose.1, "rejected:checkpoint_mismatch");
+    s.reached_server_head();
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&r.lose.0, &r.lose.1]),
+        "blocked": [],
+        "reordered_streams": [],
+        "generation_reopened": true,
+    }));
+    s.cases("ok")
+}
+
+fn own_store_final_close_lifted_integrity() -> Vec<Value> {
+    let (mut s, _, r) = own_lifted(
+        "own_store_final_close_lifted_integrity",
+        "the earlier session pinned a final close the whole read does not apply: an integrity error, the pins stay",
+        Finality::Final,
+        0x9EE,
+    );
+    // The smaller close lifts the pinned final one: the space stops with
+    // what it had.
+    s.entry(&r.win.1, "rejected:checkpoint_mismatch", NOT_SENT);
+    s.reached_server_head();
+    s.pins_held = true;
+    s.order_sensitive = true;
+    s.cases("integrity_error:checkpoint_mismatch")
 }

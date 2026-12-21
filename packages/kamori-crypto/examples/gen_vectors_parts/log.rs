@@ -368,11 +368,11 @@ pub fn log_entry_cases() -> Vec<Value> {
 
     // Kinds this version stores without applying.
     let mut unknown = close.body.clone();
-    unknown[0] = 0x85;
+    unknown[0] = 0x87;
     unknown.extend_from_slice(&[0xEE, 0xFF]);
     cases.push(parse_case(
         "log-entry-009",
-        "an unknown control kind (0x85): the header parses, the rest is kept whole",
+        "an unknown control kind (0x87): the header parses, the rest is kept whole",
         &unknown,
     ));
     let mut other = plain.body.clone();
@@ -498,6 +498,27 @@ pub fn log_entry_cases() -> Vec<Value> {
         "a manifest with the tags 0x0007 and 0x8007 in its ext: it parses; the client stops the space until an update",
         &tagged.encode().expect("a body"),
     ));
+
+    // The own store's chain seal (2b): the close it names, with the close's
+    // checkpoint; 274 bytes without seen_heads, 3 649 with the hybrid
+    // signature. An Ed25519 signature (0x0001) is refused before it is read.
+    let seal = log.append(&member, 1, Draft::seal(manifest_hash, &close));
+    assert_eq!(seal.body.len(), 274);
+    assert_eq!(seal.body.len() + seal.signature.len(), 3_649);
+    cases.push(verify_case(
+        "log-entry-018",
+        "a chain seal (0x85) naming the generation close, with the close's checkpoint and no seen_heads: 274 bytes, 3 649 with the hybrid signature",
+        &seal,
+        &member,
+    ));
+    let mut weak = verify_case("log-entry-019", "", &seal, &member);
+    let mut ed25519 = vec![0x00, 0x01];
+    ed25519.extend_from_slice(&[0x5E; 64]);
+    weak["description"] =
+        "a chain seal under an Ed25519 signature (0x0001): a control kind, too weak".into();
+    weak["input"]["signature"] = hex_of(&ed25519);
+    weak["expect"] = json!({ "error": "signature_algorithm_too_weak" });
+    cases.push(weak);
 
     cases.extend(negative_entry_cases(&first, &typical, &second, &point));
     cases.extend(hash_cases());

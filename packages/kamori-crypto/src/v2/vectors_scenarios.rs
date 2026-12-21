@@ -407,6 +407,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
                     .iter()
                     .map(|id| Value::String(id.to_string()))
                     .collect::<Vec<_>>(),
+                "generation_reopened": changes.generation_reopened,
             },
             "states": states,
             "pins": pins,

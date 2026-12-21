@@ -581,13 +581,27 @@ fn kinds_from_table() {
     let draft = Draft::control(0x83, w.mh, Section::UnknownControl(vec![]));
     let cascade = w.sign(Who::O, draft);
     assert_eq!(w.send(&cascade), Err(LogControlKindUnknown));
-    for (kind, who) in [
-        (entry::KIND_CHAIN_SEAL, Who::O),
-        (entry::KIND_OBJECT_RELEASE, Who::M),
-    ] {
-        let draft = Draft::control(kind, w.mh, Section::UnknownControl(vec![]));
-        let known = w.sign(who, draft);
-        assert_eq!(w.send(&known), Err(LogKindNotAccepted), "{kind}");
+    let draft = Draft::control(
+        entry::KIND_OBJECT_RELEASE,
+        w.mh,
+        Section::UnknownControl(vec![]),
+    );
+    let known = w.sign(Who::M, draft);
+    assert_eq!(w.send(&known), Err(LogKindNotAccepted));
+    // The chain seal passes rules 2 and 3 like any entry (any role) and is
+    // refused by check 8: the cloud does not use it.
+    let genesis = entry::EntryRef {
+        chain: entry::ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        },
+        position: 1,
+        entry_hash: w.mh,
+    };
+    for who in [Who::O, Who::M, Who::R] {
+        let draft = Draft::control(entry::KIND_CHAIN_SEAL, w.mh, Section::ChainSeal(genesis));
+        let seal = w.sign(who, draft);
+        assert_eq!(w.send(&seal), Err(LogKindNotAccepted));
     }
     let snapshot = {
         let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);

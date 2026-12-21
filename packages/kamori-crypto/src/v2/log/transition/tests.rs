@@ -1525,3 +1525,73 @@ fn a_closed_segment_is_not_opened_again() {
     member_of(&mut n, ACCOUNT_C).devices = vec![slot(&w.r, 1)];
     assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
 }
+
+// The closing manifest (2b «Печать цепочки»): above a seal only a manifest
+// that closes other devices' segments, the close author's excepted.
+
+#[test]
+fn closing_manifest_shape() {
+    let w = world();
+    let p = prev(&w);
+    let author = chain(&w.o, 1);
+    // Closes `r`'s segment and takes its device out: closing.
+    let closing = |p: &ManifestSection| {
+        let mut n = next_of(p);
+        member_of(&mut n, ACCOUNT_C).devices.clear();
+        n.closed_chains
+            .push(plain_closure(chain(&w.r, 1), 4, [0x44; 32]));
+        sort(&mut n);
+        n
+    };
+    let n = closing(&p);
+    assert!(is_closing_manifest(&p, &n, &author));
+    // Two other devices at once: still closing.
+    let mut two = n.clone();
+    member_of(&mut two, ACCOUNT_B).devices.clear();
+    two.closed_chains
+        .push(plain_closure(chain(&w.m, 2), 0, [0x45; 32]));
+    sort(&mut two);
+    assert!(is_closing_manifest(&p, &two, &author));
+    // Closes the segment of the close's author.
+    let mut of_author = next_of(&p);
+    member_of(&mut of_author, ACCOUNT_A).devices.clear();
+    of_author
+        .closed_chains
+        .push(plain_closure(author, 7, [0x46; 32]));
+    sort(&mut of_author);
+    assert!(!is_closing_manifest(&p, &of_author, &author));
+    // Adds a device.
+    let mut adds = n.clone();
+    let seq = adds.manifest_seq;
+    member_of(&mut adds, ACCOUNT_A)
+        .devices
+        .push(slot(&w.d, seq));
+    assert!(!is_closing_manifest(&p, &adds, &author));
+    // Changes a role.
+    let mut role = n.clone();
+    member_of(&mut role, ACCOUNT_B).sources = vec![direct(Role::Reader)];
+    assert!(!is_closing_manifest(&p, &role, &author));
+    // Changes the epoch.
+    let mut epoch = n.clone();
+    epoch.key_epoch += 1;
+    assert!(!is_closing_manifest(&p, &epoch, &author));
+    // Takes away a closure of the manifest before.
+    let mut earlier = p.clone();
+    earlier
+        .closed_chains
+        .push(plain_closure(chain(&w.n, 1), 2, [0x47; 32]));
+    sort(&mut earlier);
+    let kept = closing(&earlier);
+    assert!(is_closing_manifest(&earlier, &kept, &author));
+    let mut dropped = kept.clone();
+    dropped.closed_chains.retain(|c| c.chain != chain(&w.n, 1));
+    assert!(!is_closing_manifest(&earlier, &dropped, &author));
+    // Closes nothing: no closing manifest.
+    assert!(!is_closing_manifest(&p, &next_of(&p), &author));
+    // Keeps the closed device in its members.
+    let mut stays = next_of(&p);
+    stays
+        .closed_chains
+        .push(plain_closure(chain(&w.r, 1), 4, [0x44; 32]));
+    assert!(!is_closing_manifest(&p, &stays, &author));
+}

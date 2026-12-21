@@ -98,6 +98,9 @@ pub fn check_entry_rights(
         // What a manifest may change is `check_transition`'s to decide.
         entry::KIND_MANIFEST => true,
         entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE => member.role() == Role::Owner,
+        // The own store's chain seal: any device with its open segment (2b
+        // «Печать цепочки»); the cloud refuses it by its kind.
+        entry::KIND_CHAIN_SEAL => true,
         // Unknown: decided after rule 3, so one past a cut is after the cut.
         _ => true,
     };
@@ -108,7 +111,10 @@ pub fn check_entry_rights(
             && (entry.needs_newer_version()
                 || !matches!(
                     entry.content_kind,
-                    entry::KIND_MANIFEST | entry::KIND_CHECKPOINT | entry::KIND_GENERATION_CLOSE
+                    entry::KIND_MANIFEST
+                        | entry::KIND_CHECKPOINT
+                        | entry::KIND_GENERATION_CLOSE
+                        | entry::KIND_CHAIN_SEAL
                 ))
         {
             Err(ErrorCode::LogControlKindUnknown)

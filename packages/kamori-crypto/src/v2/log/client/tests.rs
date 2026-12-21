@@ -406,7 +406,7 @@ fn an_unknown_control_kind_past_a_cut_is_after_the_cut() {
     let unknown = w.log.append(
         &w.m,
         1,
-        Draft::control(0x85, mh, Section::UnknownControl(vec![])),
+        Draft::control(0x87, mh, Section::UnknownControl(vec![])),
     );
     let m2 = closing_m(&mut w, &first);
     let mut v = view(&w);
@@ -1254,6 +1254,7 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
 }
 mod alarm;
 mod own;
+mod seal;
 
 #[test]
 fn a_closure_with_an_unknown_anchor_before_the_pinned_heads_are_back_keeps_what_was_applied() {
@@ -1538,6 +1539,28 @@ fn a_cloud_close_is_final_at_once() {
     assert_eq!(
         v.pins().unwrap().generation_close,
         Some((close.entry_ref.entry_hash, Finality::Final))
+    );
+}
+
+/// The cloud does not use the seal: the server must refuse it, so one it
+/// served is an integrity error (2b «Печать цепочки»).
+#[test]
+fn a_seal_served_by_the_cloud_is_an_integrity_error() {
+    let mut w = world();
+    let (op, point, close, _) = closed_first_generation(&mut w);
+    let mh = w.genesis.entry_ref.entry_hash;
+    let seal = w.log.append(&w.p, 1, Draft::seal(mh, &close));
+    let mut v = view(&w);
+    for s in [&w.genesis.clone(), &op, &point, &close, &seal] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(
+        v.outcome(&seal.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogKindNotAccepted))
+    );
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::LogKindNotAccepted)
     );
 }
 

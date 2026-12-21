@@ -500,8 +500,9 @@ impl ServerSpace {
         // and module.
         if let Some((_, manifest)) = current {
             match rights::check_entry_rights(&entry, self, self) {
-                // A control kind 2b defines but this server does not take
-                // (`0x85`, `0x86`) gets check 8's answer.
+                // The reserved control kind `0x86`, which 2b names but this
+                // server does not take, gets check 8's answer; the chain seal
+                // `0x85` passes rules 2 and 3 and gets it there.
                 Err(ErrorCode::LogControlKindUnknown) => {
                     entry::server_accepts_kind(entry.content_kind)?
                 }
@@ -591,6 +592,8 @@ impl ServerSpace {
                 }
                 _ => return Err(ErrorCode::CheckpointMismatch),
             },
+            // Refused by check 8 already: the cloud does not use the seal.
+            Section::ChainSeal(_) => return Err(ErrorCode::LogKindNotAccepted),
             Section::UnknownControl(_) => return Err(ErrorCode::LogControlKindUnknown),
         }
         // The state of the next checkpoint: the only check that changes

@@ -100,6 +100,7 @@ pub fn log_entry_json(e: &LogEntry) -> Value {
                 "state_sha256": hex_of(&c.state_sha256),
             }
         }),
+        Section::ChainSeal(close) => json!({ "chain_seal": entry_ref_json(close) }),
         Section::UnknownControl(rest) => json!({ "unknown_control": hex_of(rest) }),
     };
     json!({

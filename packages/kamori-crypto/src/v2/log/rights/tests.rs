@@ -261,8 +261,22 @@ fn rights_rule_2_role_and_kind() {
     };
     let manifest = as_kind(entry::KIND_MANIFEST, Section::Manifest(m.clone()));
     assert_eq!(w.rights(&manifest), Ok(()));
-    let unknown = as_kind(0x85, Section::UnknownControl(vec![]));
+    let unknown = as_kind(0x87, Section::UnknownControl(vec![]));
     assert_eq!(w.rights(&unknown), Err(LogControlKindUnknown));
+    // The chain seal: any device of the manifest with its open segment, the
+    // role does not matter (2b «Печать цепочки»).
+    let sealed = as_kind(
+        entry::KIND_CHAIN_SEAL,
+        Section::ChainSeal(w.manifest.entry_ref),
+    );
+    assert_eq!(w.rights(&sealed), Ok(()));
+    let read = w.write(Who::R);
+    let reader_seal = LogEntry {
+        content_kind: entry::KIND_CHAIN_SEAL,
+        section: Section::ChainSeal(w.manifest.entry_ref),
+        ..read.entry.clone()
+    };
+    assert_eq!(w.rights(&reader_seal), Ok(()));
     // The owner may sign a checkpoint.
     let owner_point = LogEntry {
         chain: w.manifest.entry.chain,
