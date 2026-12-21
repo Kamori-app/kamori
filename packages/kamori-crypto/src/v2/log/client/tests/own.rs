@@ -131,7 +131,7 @@ pub(super) fn pt(
 ) -> CpS {
     let list: Vec<(EntryRef, &LogEntry)> =
         admitted.iter().map(|s| (s.entry_ref, &s.entry)).collect();
-    let state = crate::v2::log::state::compute_state(&list)
+    let state = crate::v2::log::state::compute_state(&list, None)
         .encode()
         .expect("a state");
     let mut frontier: Vec<EntryRef> = chains.iter().map(|c| log.head(c)).collect();
@@ -817,7 +817,7 @@ pub(super) fn cpd(mh: [u8; 32], s: CpS, cref: Option<[u8; 32]>) -> Draft {
     d
 }
 
-fn closed(mh: [u8; 32], cp: &Signed) -> Draft {
+pub(super) fn closed(mh: [u8; 32], cp: &Signed) -> Draft {
     let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
     d.checkpoint_ref = Some(cp.entry_ref.entry_hash);
     d
@@ -1476,7 +1476,7 @@ fn a_manifest_after_an_entry_the_main_branch_refuses_is_still_a_candidate() {
 
 /// Two checkpoints of one level, each sealed by its author's generation
 /// close; `a`'s checkpoint has the smaller hash.
-fn two_closes(close_a_smaller: bool) -> (Ow, [Signed; 5]) {
+pub(super) fn two_closes(close_a_smaller: bool) -> (Ow, [Signed; 5]) {
     let mut w = ow();
     let g = w.g.clone();
     let mh = g.entry_ref.entry_hash;
@@ -1548,16 +1548,18 @@ fn a_generation_close_with_a_smaller_hash_wins_and_stops_who_held_the_other() {
     }
     assert_eq!(ends[0], ends[1]);
     // The device that went on with b's close in its pins does not change it
-    // silently.
+    // silently once that close is final (a preliminary one reopens the
+    // generation: `seal::a_smaller_close_replaces_a_pinned_preliminary_one`).
     let mut v = ov(None, None);
     for e in [&g, &cpa, &cpb, &close_b] {
         gv(&mut v, &w, e);
     }
-    let pins = v.pins().unwrap();
+    let mut pins = v.pins().unwrap();
     assert_eq!(
         pins.generation_close,
         Some((close_b.entry_ref.entry_hash, Finality::Preliminary))
     );
+    pins.generation_close = Some((close_b.entry_ref.entry_hash, Finality::Final));
     let mut again = ov(None, Some(pins.clone()));
     for e in [&g, &cpa, &cpb, &close_b] {
         gv(&mut again, &w, e);
@@ -1912,19 +1914,11 @@ fn revocation_race_in_every_order(variants: std::ops::Range<u32>) {
                 }
                 assert_eq!(run(&order, None), want, "variant {variant}");
                 let got = run(&order, Some(round % all.len()));
-                if got.3 {
-                    // It went on with a close in its pins that the whole set
-                    // does not keep: an error, never a silent change.
-                    assert_eq!(
-                        got.0,
-                        SpaceHealth::IntegrityError(ErrorCode::CheckpointMismatch),
-                        "variant {variant}"
-                    );
-                } else {
-                    // The pins keep the earlier session's heads; the rest
-                    // is the same.
-                    assert_eq!((got.0, &got.1), (want.0, &want.1), "variant {variant}");
-                }
+                // The pins keep the earlier session's heads; the rest is the
+                // same. A preliminary close in them that the whole set does
+                // not keep is no error: the generation reopens at the end of
+                // the read (2b «Печать цепочки»).
+                assert_eq!((got.0, &got.1), (want.0, &want.1), "variant {variant}");
             }
         }
     }
@@ -2207,11 +2201,14 @@ fn a_pinned_close_is_judged_only_once_the_pinned_heads_are_back() {
         gv(&mut v, &w, e);
     }
     assert!(sound(&v), "{:?}", v.health());
-    let pins = v.pins().unwrap();
+    let mut pins = v.pins().unwrap();
     assert_eq!(
         pins.generation_close,
         Some((close_h.entry_ref.entry_hash, Finality::Preliminary))
     );
+    // Final: only a final close lifted stops the device (2b «Печать
+    // цепочки»), so only then does the moment of the judgement matter.
+    pins.generation_close = Some((close_h.entry_ref.entry_hash, Finality::Final));
     let mut again = ov(None, Some(pins));
     for e in [&g, &v1, &cpv, &close_v, &cph, &close_h, &m2] {
         gv(&mut again, &w, e);

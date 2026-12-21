@@ -406,7 +406,7 @@ fn an_unknown_control_kind_past_a_cut_is_after_the_cut() {
     let unknown = w.log.append(
         &w.m,
         1,
-        Draft::control(0x85, mh, Section::UnknownControl(vec![])),
+        Draft::control(0x87, mh, Section::UnknownControl(vec![])),
     );
     let m2 = closing_m(&mut w, &first);
     let mut v = view(&w);
@@ -574,7 +574,7 @@ fn an_ordinary_entry_that_needs_a_newer_version_is_kept_and_the_chain_goes_on() 
         assert_eq!(v.outcome(&next.entry_ref), Some(EntryOutcome::Applied));
         assert_eq!(v.health(), SpaceHealth::Ok);
         let applied = [&newer, &next].map(|s| (s.entry_ref, &s.entry));
-        let order = order_stream(&applied);
+        let order = order_stream(&applied, None);
         assert_eq!(order.placed, vec![next.entry_ref]);
         assert!(order.blocked.is_empty());
     }
@@ -945,7 +945,7 @@ fn only_ancestors_of_a_pinned_head_pass_an_unknown_anchor() {
 /// The first checkpoint over the genesis heads, with nothing but the
 /// genesis manifest in its set.
 fn first_point(w: &World) -> crate::v2::log::checkpoint::CheckpointSection {
-    let state = crate::v2::log::state::compute_state(&[])
+    let state = crate::v2::log::state::compute_state(&[], None)
         .encode()
         .expect("a state");
     let mut frontier: Vec<EntryRef> = [&w.o, &w.p, &w.m, &w.r]
@@ -978,7 +978,7 @@ fn chain_of(s: &Signer) -> ChainId {
 fn point_over(w: &World, seq: u64, prev: Option<[u8; 32]>, admitted: &[&Signed]) -> CpS {
     let list: Vec<(EntryRef, &LogEntry)> =
         admitted.iter().map(|s| (s.entry_ref, &s.entry)).collect();
-    let state = crate::v2::log::state::compute_state(&list)
+    let state = crate::v2::log::state::compute_state(&list, None)
         .encode()
         .expect("a state");
     let mut frontier: Vec<EntryRef> = [&w.o, &w.p, &w.m, &w.r]
@@ -1178,7 +1178,7 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
     let close = w.log.append(&w.o, 1, d);
     let all = vec![g, a1, cp1, a2, cp2, m2, a3, cp3, close];
     // the honest server takes it
-    let mut s = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24);
+    let mut s = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
     for e in &all[..7] {
         let r = s.append(&[(&e.body[..], &e.signature[..])], &[], &w.certs, &|_| {
             Some(64)
@@ -1254,6 +1254,8 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
 }
 mod alarm;
 mod own;
+mod review;
+mod seal;
 
 #[test]
 fn a_closure_with_an_unknown_anchor_before_the_pinned_heads_are_back_keeps_what_was_applied() {
@@ -1494,7 +1496,7 @@ fn entries_under_a_manifest_on_a_newer_writers_manifest_wait_for_an_update() {
 fn closed_first_generation(w: &mut World) -> (Signed, Signed, Signed, Vec<u8>) {
     let mh = w.genesis.entry_ref.entry_hash;
     let op = w.log.append(&w.m, 1, opd(mh, 0x7801, vec![]));
-    let state = crate::v2::log::state::compute_state(&[(op.entry_ref, &op.entry)])
+    let state = crate::v2::log::state::compute_state(&[(op.entry_ref, &op.entry)], None)
         .encode()
         .expect("a state");
     let section = point_over(w, 1, None, &[&op]);
@@ -1538,6 +1540,28 @@ fn a_cloud_close_is_final_at_once() {
     assert_eq!(
         v.pins().unwrap().generation_close,
         Some((close.entry_ref.entry_hash, Finality::Final))
+    );
+}
+
+/// The cloud does not use the seal: the server must refuse it, so one it
+/// served is an integrity error (2b «Печать цепочки»).
+#[test]
+fn a_seal_served_by_the_cloud_is_an_integrity_error() {
+    let mut w = world();
+    let (op, point, close, _) = closed_first_generation(&mut w);
+    let mh = w.genesis.entry_ref.entry_hash;
+    let seal = w.log.append(&w.p, 1, Draft::seal(mh, &close));
+    let mut v = view(&w);
+    for s in [&w.genesis.clone(), &op, &point, &close, &seal] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(
+        v.outcome(&seal.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogKindNotAccepted))
+    );
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::LogKindNotAccepted)
     );
 }
 
@@ -1613,7 +1637,7 @@ fn two_geneses_of_one_close_are_no_fork() {
     let mh = g.entry_ref.entry_hash;
     let chains = [own::ch(&w.a, 1), own::ch(&w.b, 1), own::ch(&w.c, 1)];
     let section = own::pt(&w.log, &chains, 1, None, &[]);
-    let state = crate::v2::log::state::compute_state(&[])
+    let state = crate::v2::log::state::compute_state(&[], None)
         .encode()
         .expect("a state");
     let point = w.log.append(&w.a, 1, own::cpd(mh, section, None));
@@ -1699,4 +1723,211 @@ fn two_geneses_of_one_close_are_no_fork() {
             own_account: true,
         }]
     );
+}
+
+// The stream carry and the base of a generation (2b «Перенос потока»).
+
+/// Generation 1 of the cloud closed over `m`'s roots `ops`: the view of
+/// generation 2 from its base with its genesis given, a builder past the
+/// genesis, the genesis and the anchor.
+fn cloud_generation_2(w: &mut World, ops: &[u128]) -> (SpaceView, LogBuilder, Signed, [u8; 32]) {
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let roots: Vec<Signed> = ops
+        .iter()
+        .map(|&op| w.log.append(&w.m, 1, opd(mh, op, vec![])))
+        .collect();
+    let admitted: Vec<&Signed> = roots.iter().collect();
+    let list: Vec<(EntryRef, &LogEntry)> = roots.iter().map(|s| (s.entry_ref, &s.entry)).collect();
+    let state = crate::v2::log::state::compute_state(&list, None)
+        .encode()
+        .expect("a state");
+    let section = point_over(w, 1, None, &admitted);
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let mut v = view(w);
+    for s in [&g, &point, &close] {
+        give(&mut v, w, s);
+    }
+    for s in &roots {
+        give(&mut v, w, s);
+    }
+    v.reached_server_head();
+    let anchor = close.entry_ref.entry_hash;
+    let genesis = next_genesis_of(&g, &close, &w.o, 0x7290);
+    v.ingest_next_genesis(&genesis.body, &genesis.signature, &w.certs)
+        .unwrap();
+    let pins = Pins::succeeding(&v.pins().unwrap(), genesis.entry_ref.entry_hash).unwrap();
+    let base = GenerationBase::verify(
+        &anchor,
+        (&close.body, &close.signature),
+        (&point.body, &point.signature),
+        &state,
+        &[&g.body],
+        None,
+        &w.certs,
+    )
+    .unwrap();
+    let mut next = SpaceView::new(
+        Profile::Cloud,
+        SPACE,
+        2,
+        anchor,
+        Some(base),
+        None,
+        Some(pins),
+    )
+    .unwrap();
+    give(&mut next, w, &genesis);
+    let mut log = LogBuilder::new(SPACE, 2);
+    log.advance(&genesis.entry_ref);
+    (next, log, genesis, anchor)
+}
+
+#[test]
+fn an_op_id_of_a_base_branch_is_rejected_or_discarded() {
+    // The cloud: the server had to refuse it.
+    let mut w = world();
+    let (mut v, mut log, genesis, _) = cloud_generation_2(&mut w, &[0x7201]);
+    let again = log.append(&w.m, 1, opd(genesis.entry_ref.entry_hash, 0x7201, vec![]));
+    give(&mut v, &w, &again);
+    v.reached_server_head();
+    assert_eq!(
+        v.outcome(&again.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogOpIdConflict))
+    );
+    // The own store: discarded, and the chain goes on past it.
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let first = w.log.append(&w.b, 1, opd(mh, 0x7202, vec![]));
+    let chains = [own::ch(&w.a, 1), own::ch(&w.b, 1), own::ch(&w.c, 1)];
+    let section = own::pt(&w.log, &chains, 1, None, &[&first]);
+    let state = crate::v2::log::state::compute_state(&[(first.entry_ref, &first.entry)], None)
+        .encode()
+        .expect("a state");
+    let point = w.log.append(&w.a, 1, own::cpd(mh, section, None));
+    let close = w.log.append(&w.a, 1, own::closed(mh, &point));
+    let anchor = close.entry_ref.entry_hash;
+    let genesis = next_genesis_of(&g, &close, &w.a, 0x7203);
+    let mut v1 = own::ov(Some(w.c.device_id()), None);
+    for s in [&g, &first, &point, &close] {
+        own::gv(&mut v1, &w, s);
+    }
+    v1.ingest_next_genesis(&genesis.body, &genesis.signature, &w.certs)
+        .unwrap();
+    v1.reached_server_head();
+    let pins = Pins::succeeding(&v1.pins().unwrap(), genesis.entry_ref.entry_hash).unwrap();
+    let base = GenerationBase::verify(
+        &anchor,
+        (&close.body, &close.signature),
+        (&point.body, &point.signature),
+        &state,
+        &[&g.body],
+        None,
+        &w.certs,
+    )
+    .unwrap();
+    let own = OwnIdentity {
+        device_id: w.c.device_id(),
+        account_identity_hash: w.c.certificate.account_identity_hash,
+    };
+    let mut v = SpaceView::new(
+        Profile::OwnStore,
+        SPACE,
+        2,
+        anchor,
+        Some(base),
+        Some(own),
+        Some(pins),
+    )
+    .unwrap();
+    let mut log = LogBuilder::new(SPACE, 2);
+    log.advance(&genesis.entry_ref);
+    let mh = genesis.entry_ref.entry_hash;
+    let again = log.append(&w.b, 1, opd(mh, 0x7202, vec![]));
+    let then = log.append(&w.b, 1, opd(mh, 0x7204, vec![]));
+    for s in [&genesis, &again, &then] {
+        own::gv(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&again.entry_ref), Some(EntryOutcome::Discarded));
+    assert_eq!(v.outcome(&then.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn a_partly_based_edit_is_blocked_at_once() {
+    let mut w = world();
+    let (mut v, mut log, genesis, anchor) = cloud_generation_2(&mut w, &[0x7301, 0x7302]);
+    let mh = genesis.entry_ref.entry_hash;
+    let part = log.append(&w.m, 1, opd(mh, 0x7303, vec![opref(&w.m, 0x7301)]));
+    let whole = log.append(
+        &w.m,
+        1,
+        opd(mh, 0x7304, vec![opref(&w.m, 0x7301), opref(&w.m, 0x7302)]),
+    );
+    give(&mut v, &w, &part);
+    give(&mut v, &w, &whole);
+    // Before the server's head: a part of the base is blocked at once, the
+    // whole of it waits for the carry.
+    assert_eq!(
+        v.outcome(&part.entry_ref),
+        Some(EntryOutcome::BlockedCausalHistory)
+    );
+    assert_eq!(v.outcome(&whole.entry_ref), Some(EntryOutcome::Waiting));
+    let mut d = opd(mh, 0, vec![]);
+    d.content_kind = entry::KIND_SNAPSHOT;
+    d.op_id = Some(crate::v2::log::state::carry_op_id(&anchor, &STREAM));
+    let carry = log.append(&w.o, 1, d);
+    give(&mut v, &w, &carry);
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&carry.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&whole.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(
+        v.outcome(&part.entry_ref),
+        Some(EntryOutcome::BlockedCausalHistory)
+    );
+}
+
+/// (security review of the second attempt of a generation): in the cloud a
+/// served manifest of seq 1 on another anchor is a second start of the
+/// generation, which the server refuses: an integrity error, not an entry
+/// that waits or is passed over. What stands on it takes no place.
+#[test]
+fn a_served_genesis_of_another_anchor_is_an_integrity_error() {
+    let mut w = world();
+    let (mut v, mut log, genesis, _) = cloud_generation_2(&mut w, &[0x7401]);
+    let Section::Manifest(mut section) = genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &[0xEE; 32]);
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.op_id = Some(Uuid::from_u128(0x7402));
+    let other = log.append(&w.p, 1, d);
+    let under = log.append(&w.m, 1, opd(other.entry_ref.entry_hash, 0x7403, vec![]));
+    give(&mut v, &w, &other);
+    give(&mut v, &w, &under);
+    v.reached_server_head();
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    assert_eq!(
+        v.outcome(&other.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::ManifestFork))
+    );
+    assert_ne!(v.outcome(&under.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&genesis.entry_ref), Some(EntryOutcome::Applied));
 }

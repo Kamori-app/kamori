@@ -10,13 +10,14 @@ use kamori_crypto::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
 use kamori_crypto::v2::log::checkpoint::{
     self, CheckpointSection, REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET,
 };
+use kamori_crypto::v2::log::checkpoint::{CheckpointState, StreamView};
 use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
 };
 use kamori_crypto::v2::log::rebase;
 use kamori_crypto::v2::log::rights;
-use kamori_crypto::v2::log::state::{StateSize, compute_state};
+use kamori_crypto::v2::log::state::{BaseView, StateSize, carry_op_id, compute_state};
 use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
 use kamori_crypto::v2::log::transition::{
     self, CertificateLookup, EntryLookup, Profile, TransitionContext,
@@ -599,19 +600,53 @@ fn transition_cases() -> Vec<Value> {
 // The state.
 
 fn state_case(n: u32, description: &str, entries: &[&Signed]) -> Value {
+    state_case_over(n, description, entries, None)
+}
+
+/// The base of a generation for `compute_state`: its anchor, the state of
+/// its checkpoint and the devices whose entries an owner signed.
+struct Base<'a> {
+    anchor: [u8; 32],
+    state: &'a CheckpointState,
+    owners: &'a [Uuid],
+}
+
+fn state_case_over(
+    n: u32,
+    description: &str,
+    entries: &[&Signed],
+    base: Option<&Base<'_>>,
+) -> Value {
     let set: Vec<(EntryRef, &LogEntry)> = entries.iter().map(|s| (s.entry_ref, &s.entry)).collect();
-    let state = compute_state(&set);
+    let owner = |e: &LogEntry| base.is_some_and(|b| b.owners.contains(&e.chain.device_id));
+    let view = base.map(|b| BaseView {
+        anchor: &b.anchor,
+        state: b.state,
+        owner_signed: &owner,
+    });
+    let state = compute_state(&set, view.as_ref());
     let bytes = state.encode().expect("a state within the limit");
-    let mut size = StateSize::default();
+    let mut size = match base {
+        Some(b) => StateSize::with_base(b.anchor, b.state),
+        None => StateSize::default(),
+    };
     for (r, e) in &set {
-        size.add(*r, e);
+        size.add(*r, e, owner(e));
     }
     assert_eq!(size.total(), bytes.len() as u64, "log-entry-{}", 600 + n);
+    let mut input = json!({ "fn": "compute_state", "entries": bodies(entries) });
+    if let Some(b) = base {
+        input["base"] = json!({
+            "anchor": hex::encode(b.anchor),
+            "state": hex::encode(b.state.encode().expect("a state")),
+            "owners": b.owners.iter().map(|d| hex::encode(d.as_bytes())).collect::<Vec<_>>(),
+        });
+    }
     case(
         format!("log-entry-{}", 600 + n),
         "deterministic",
         description,
-        json!({ "fn": "compute_state", "entries": bodies(entries) }),
+        input,
         json!({ "ok": {
             "streams": log_state_json(&state),
             "state_len": bytes.len(),
@@ -728,6 +763,106 @@ fn state_cases() -> Vec<Value> {
             &[&suite.0, &suite.1, &suite.2, &elsewhere],
         ),
     ]
+    .into_iter()
+    .chain(base_state_cases())
+    .collect()
+}
+
+/// The state of generation 2 over the base of generation 1 (2b «Перенос
+/// потока»): the base holds two roots of one stream as its branches.
+fn base_state_cases() -> Vec<Value> {
+    let (owner, member) = (owner(), member());
+    let stream = id(0x59);
+    let mut before = LogBuilder::new(id(SPACE), 1);
+    let roots: Vec<Signed> = [0x130, 0x131]
+        .iter()
+        .map(|&op_id| {
+            let mut draft = Draft::ordinary([0x5A; 32], stream, vec![]);
+            draft.op_id = Some(id(op_id));
+            before.append(&member, 1, draft)
+        })
+        .collect();
+    let pairs: Vec<(EntryRef, &LogEntry)> = roots.iter().map(|s| (s.entry_ref, &s.entry)).collect();
+    let state = compute_state(&pairs, None);
+    let anchor = [0xA7; 32];
+    let mut log = LogBuilder::new(id(SPACE), 2);
+    let mh = [0x5B; 32];
+    let mut write = |signer: &Signer, kind: u8, op_id: Uuid, parents: Vec<OpRef>| {
+        let mut parents = parents;
+        parents.sort();
+        let mut draft = Draft::ordinary(mh, stream, parents);
+        draft.content_kind = kind;
+        draft.op_id = Some(op_id);
+        log.append(signer, 1, draft)
+    };
+    let carry = write(
+        &owner,
+        entry::KIND_SNAPSHOT,
+        carry_op_id(&anchor, &stream),
+        vec![],
+    );
+    let by_member = write(
+        &member,
+        entry::KIND_SNAPSHOT,
+        carry_op_id(&anchor, &stream),
+        vec![],
+    );
+    let all = write(
+        &member,
+        0x01,
+        id(0x132),
+        vec![op(&member, id(0x130)), op(&member, id(0x131))],
+    );
+    let part = write(&member, 0x01, id(0x133), vec![op(&member, id(0x131))]);
+    let base = Base {
+        anchor,
+        state: &state,
+        owners: &[owner.device_id()],
+    };
+    // What 2b says the state is, checked before it is written.
+    let graph = |entries: &[&Signed]| {
+        let set: Vec<(EntryRef, &LogEntry)> =
+            entries.iter().map(|s| (s.entry_ref, &s.entry)).collect();
+        let owner_of = |e: &LogEntry| e.chain.device_id == owner.device_id();
+        let view = BaseView {
+            anchor: &anchor,
+            state: &state,
+            owner_signed: &owner_of,
+        };
+        match &compute_state(&set, Some(&view)).streams[..] {
+            [s] => match &s.view {
+                StreamView::Graph { branches, snapshot } => (
+                    branches.iter().map(|b| b.entry).collect::<Vec<_>>(),
+                    *snapshot,
+                ),
+                _ => panic!("a graph"),
+            },
+            _ => panic!("one stream"),
+        }
+    };
+    assert_eq!(
+        graph(&[&carry, &all]),
+        (vec![all.entry_ref], Some(carry.entry_ref))
+    );
+    assert_eq!(graph(&[&carry, &part, &by_member]).0, {
+        let mut b = vec![carry.entry_ref, by_member.entry_ref];
+        b.sort_by_key(|r| (r.chain.device_id, r.position));
+        b
+    });
+    vec![
+        state_case_over(
+            9,
+            "generation 2 over a base whose stream has two branches: the owner's carry and an edit over both base branches, which stands on the carry: one branch, the edit; the carry is the snapshot",
+            &[&carry, &all],
+            Some(&base),
+        ),
+        state_case_over(
+            10,
+            "generation 2 over a base whose stream has two branches: an edit over one of them is not placed; an entry of the carry's shape by a member without the owner role is a plain root branch",
+            &[&carry, &part, &by_member],
+            Some(&base),
+        ),
+    ]
 }
 
 // The checkpoint.
@@ -759,6 +894,7 @@ fn checkpoint_case(
         prev,
         &known,
         &known,
+        None,
     );
     assert_eq!(
         result.as_ref().err(),
@@ -800,7 +936,7 @@ fn section_over(
     set: &[&Signed],
 ) -> CheckpointSection {
     let pairs: Vec<(EntryRef, &LogEntry)> = set.iter().map(|s| (s.entry_ref, &s.entry)).collect();
-    let state = compute_state(&pairs)
+    let state = compute_state(&pairs, None)
         .encode()
         .expect("a state within the limit");
     let mut frontier = frontier;

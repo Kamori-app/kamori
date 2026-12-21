@@ -185,6 +185,56 @@ pub fn check_transition(
     check_devices_known(next, ctx)
 }
 
+/// Whether `next` after `prev` is a closing manifest of the own store (2b
+/// «Печать цепочки»): it only closes segments of devices other than the
+/// close's author `close_author`, at least one, and takes those devices out.
+/// Members, roles, sources, the epoch, the module and the closures of `prev`
+/// stay as they are; it adds no device. Only such a manifest stands above an
+/// acting seal.
+pub fn is_closing_manifest(
+    prev: &ManifestSection,
+    next: &ManifestSection,
+    close_author: &ChainId,
+) -> bool {
+    if next.module_id != prev.module_id
+        || next.key_epoch != prev.key_epoch
+        || next.members.len() != prev.members.len()
+        || !prev
+            .closed_chains
+            .iter()
+            .all(|c| next.closed_chains.contains(c))
+    {
+        return false;
+    }
+    let added: Vec<&Closed> = next
+        .closed_chains
+        .iter()
+        .filter(|c| !prev.closed_chains.contains(c))
+        .collect();
+    if added.is_empty()
+        || added
+            .iter()
+            .any(|c| c.chain.device_id == close_author.device_id)
+    {
+        return false;
+    }
+    prev.members
+        .iter()
+        .zip(&next.members)
+        .all(|(before, after)| {
+            let kept: Vec<&DeviceSlot> = before
+                .devices
+                .iter()
+                .filter(|slot| !added.iter().any(|c| c.chain == slot.chain()))
+                .collect();
+            before.account_identity_hash == after.account_identity_hash
+                && before.identity_generation == after.identity_generation
+                && before.sources == after.sources
+                && kept.len() == after.devices.len()
+                && kept.iter().zip(&after.devices).all(|(a, b)| **a == *b)
+        })
+}
+
 /// The recipients of a manifest: its devices plus its members (2a
 /// «Получатели»). At most `ROTATION_PACKAGE_MAX_COUNT`.
 pub fn recipients(section: &ManifestSection) -> usize {

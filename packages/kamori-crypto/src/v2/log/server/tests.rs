@@ -118,7 +118,7 @@ fn world_with(state_limit: u64) -> World {
         n,
         log: LogBuilder::new(SPACE, 1),
         certs,
-        space: ServerSpace::genesis(SPACE, 1, [0; 32], None, state_limit),
+        space: ServerSpace::genesis(SPACE, 1, [0; 32], None, state_limit).unwrap(),
         genesis: genesis.clone(),
         mh: [0; 32],
     };
@@ -276,7 +276,7 @@ impl World {
                     && rights::check_entry_rights(e, &self.space, &self.space).is_ok()
             })
             .collect();
-        let state = compute_state(&admitted).encode().unwrap();
+        let state = compute_state(&admitted, None).encode().unwrap();
         let section = CheckpointSection {
             checkpoint_seq: seq,
             prev_checkpoint_hash: prev.map_or(checkpoint::checkpoint_genesis(&SPACE, 1), |p| p.0),
@@ -345,7 +345,8 @@ fn genesis_manifest_opens_the_space() {
 #[test]
 fn nothing_but_the_manifest_of_seq_1_opens_it() {
     let o = Signer::new(1, [0xA1; 32], Uuid::from_u128(0x10), &["pim"]);
-    let mut space = ServerSpace::genesis(SPACE, 1, [0; 32], None, CHECKPOINT_STATE_MAX_BYTES);
+    let mut space =
+        ServerSpace::genesis(SPACE, 1, [0; 32], None, CHECKPOINT_STATE_MAX_BYTES).unwrap();
     let mut log = LogBuilder::new(SPACE, 1);
     let op = log.sign(&o, 1, Draft::ordinary([0x11; 32], STREAM, vec![]));
     let certs = Certs(vec![o.certificate.clone()]);
@@ -581,13 +582,27 @@ fn kinds_from_table() {
     let draft = Draft::control(0x83, w.mh, Section::UnknownControl(vec![]));
     let cascade = w.sign(Who::O, draft);
     assert_eq!(w.send(&cascade), Err(LogControlKindUnknown));
-    for (kind, who) in [
-        (entry::KIND_CHAIN_SEAL, Who::O),
-        (entry::KIND_OBJECT_RELEASE, Who::M),
-    ] {
-        let draft = Draft::control(kind, w.mh, Section::UnknownControl(vec![]));
-        let known = w.sign(who, draft);
-        assert_eq!(w.send(&known), Err(LogKindNotAccepted), "{kind}");
+    let draft = Draft::control(
+        entry::KIND_OBJECT_RELEASE,
+        w.mh,
+        Section::UnknownControl(vec![]),
+    );
+    let known = w.sign(Who::M, draft);
+    assert_eq!(w.send(&known), Err(LogKindNotAccepted));
+    // The chain seal passes rules 2 and 3 like any entry (any role) and is
+    // refused by check 8: the cloud does not use it.
+    let genesis = entry::EntryRef {
+        chain: entry::ChainId {
+            device_id: w.o.device_id(),
+            chain_segment: 1,
+        },
+        position: 1,
+        entry_hash: w.mh,
+    };
+    for who in [Who::O, Who::M, Who::R] {
+        let draft = Draft::control(entry::KIND_CHAIN_SEAL, w.mh, Section::ChainSeal(genesis));
+        let seal = w.sign(who, draft);
+        assert_eq!(w.send(&seal), Err(LogKindNotAccepted));
     }
     let snapshot = {
         let mut draft = Draft::ordinary(w.mh, STREAM, vec![]);
@@ -1162,7 +1177,7 @@ fn a_frontier_below_a_self_closure_leaves_the_closing_manifest_out_of_the_set() 
             e.content_kind < 0x80 && rights::check_entry_rights(e, &w.space, &w.space).is_ok()
         })
         .collect();
-    let state = compute_state(&admitted).encode().unwrap();
+    let state = compute_state(&admitted, None).encode().unwrap();
     let section = CheckpointSection {
         checkpoint_seq: 1,
         prev_checkpoint_hash: checkpoint::checkpoint_genesis(&SPACE, 1),
@@ -1598,5 +1613,72 @@ fn a_closed_generation_answers_its_own_close_as_a_replay() {
     assert_eq!(
         w.close_generation(&point, &close, &other).err(),
         Some(GenerationClosed)
+    );
+}
+
+/// Generation 1 closed over `m`'s operation `op`: the space of generation 2,
+/// a builder past its genesis, the genesis and the operation.
+fn second_generation(w: &mut World, op: u128) -> (ServerSpace, LogBuilder, Signed, Signed) {
+    let mut d = Draft::ordinary(w.mh, STREAM, vec![]);
+    d.op_id = Some(Uuid::from_u128(op));
+    let first = w.sign(Who::M, d);
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    let genesis = w.next_genesis(&close, Who::O);
+    let Ok(Closing::Opened(next)) = w.close_generation(&point, &close, &genesis) else {
+        panic!("generation 2 is opened");
+    };
+    let mut log = LogBuilder::new(SPACE, 2);
+    log.advance(&genesis.entry_ref);
+    (*next, log, genesis, first)
+}
+
+#[test]
+fn an_op_id_of_a_base_branch_is_refused() {
+    let mut w = world();
+    let (mut next, mut log, genesis, first) = second_generation(&mut w, 0x7101);
+    let mh = genesis.entry_ref.entry_hash;
+    let send = |next: &mut ServerSpace, s: &Signed| {
+        next.append(&[(&s.body, &s.signature)], &[], &w.certs, &|_| Some(64))
+    };
+    // `m`'s operation is a branch of the base: its op id is taken.
+    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    d.op_id = Some(first.entry.op_id);
+    let again = log.sign(&w.m, 1, d);
+    assert_eq!(send(&mut next, &again), vec![Err(LogOpIdConflict)]);
+    // The op id of the carry, from a member without the owner role: a plain
+    // root of the stream, taken.
+    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    d.content_kind = entry::KIND_SNAPSHOT;
+    d.op_id = Some(crate::v2::log::state::carry_op_id(
+        &next.base.as_ref().unwrap().anchor(),
+        &STREAM,
+    ));
+    let carry = log.append(&w.m, 1, d);
+    assert_eq!(send(&mut next, &carry), vec![Ok(carry.entry_ref)]);
+}
+
+#[test]
+fn a_base_of_another_anchor_opens_no_space() {
+    let mut w = world();
+    let (next, _, _, _) = second_generation(&mut w, 0x7102);
+    let base = next.base.clone().unwrap();
+    assert!(ServerSpace::genesis(SPACE, 2, base.anchor(), Some(base.clone()), 1 << 20).is_ok());
+    assert_eq!(
+        ServerSpace::genesis(SPACE, 2, [0x42; 32], Some(base.clone()), 1 << 20).err(),
+        Some(CheckpointMismatch)
+    );
+    assert_eq!(
+        ServerSpace::genesis(SPACE, 3, base.anchor(), Some(base.clone()), 1 << 20).err(),
+        Some(CheckpointMismatch)
+    );
+    assert_eq!(
+        ServerSpace::genesis(Uuid::from_u128(9), 2, base.anchor(), Some(base), 1 << 20).err(),
+        Some(CheckpointMismatch)
+    );
+    assert_eq!(
+        ServerSpace::genesis(SPACE, 2, [0x42; 32], None, 1 << 20).err(),
+        Some(LogReferenceUnknown)
     );
 }

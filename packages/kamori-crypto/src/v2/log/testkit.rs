@@ -127,6 +127,21 @@ impl Draft {
     }
 }
 
+impl Draft {
+    /// A chain seal (`0x85`) of the generation close `close`: its section
+    /// names the close, its header the close's checkpoint (2b «Печать
+    /// цепочки»).
+    pub fn seal(manifest_hash: [u8; 32], close: &Signed) -> Draft {
+        let mut d = Draft::control(
+            entry::KIND_CHAIN_SEAL,
+            manifest_hash,
+            Section::ChainSeal(close.entry_ref),
+        );
+        d.checkpoint_ref = close.entry.checkpoint_ref;
+        d
+    }
+}
+
 /// Keeps the head of every chain and appends signed entries to them.
 #[derive(Clone)]
 pub struct LogBuilder {

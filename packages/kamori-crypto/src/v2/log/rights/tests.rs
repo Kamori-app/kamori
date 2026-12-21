@@ -261,8 +261,22 @@ fn rights_rule_2_role_and_kind() {
     };
     let manifest = as_kind(entry::KIND_MANIFEST, Section::Manifest(m.clone()));
     assert_eq!(w.rights(&manifest), Ok(()));
-    let unknown = as_kind(0x85, Section::UnknownControl(vec![]));
+    let unknown = as_kind(0x87, Section::UnknownControl(vec![]));
     assert_eq!(w.rights(&unknown), Err(LogControlKindUnknown));
+    // The chain seal: any device of the manifest with its open segment, the
+    // role does not matter (2b «Печать цепочки»).
+    let sealed = as_kind(
+        entry::KIND_CHAIN_SEAL,
+        Section::ChainSeal(w.manifest.entry_ref),
+    );
+    assert_eq!(w.rights(&sealed), Ok(()));
+    let read = w.write(Who::R);
+    let reader_seal = LogEntry {
+        content_kind: entry::KIND_CHAIN_SEAL,
+        section: Section::ChainSeal(w.manifest.entry_ref),
+        ..read.entry.clone()
+    };
+    assert_eq!(w.rights(&reader_seal), Ok(()));
     // The owner may sign a checkpoint.
     let owner_point = LogEntry {
         chain: w.manifest.entry.chain,
@@ -487,7 +501,7 @@ fn state_over(w: &World, set: &[EntryRef]) -> Vec<u8> {
         .map(|r| (*r, w.store.by_hash(&r.entry_hash).unwrap()))
         .filter(|(_, e)| e.content_kind < 0x80 && w.rights(e).is_ok())
         .collect();
-    compute_state(&resolved).encode().unwrap()
+    compute_state(&resolved, None).encode().unwrap()
 }
 
 /// The checkpoint of `seq` after `prev` over the current heads, signed by
@@ -531,7 +545,7 @@ fn check_with(
     section: &CheckpointSection,
     prev: Option<PrevCheckpoint<'_>>,
 ) -> Result<(), ErrorCode> {
-    check_checkpoint(entry, section, prev, &w.store, &w.store).map(|_| ())
+    check_checkpoint(entry, section, prev, &w.store, &w.store, None).map(|_| ())
 }
 
 fn check(w: &World, p: &Point, section: &CheckpointSection) -> Result<(), ErrorCode> {
@@ -549,7 +563,7 @@ fn checkpoint_set_takes_every_entry_up_to_the_frontier() {
     assert_eq!(later, Ok(p.set.clone()));
     // What `check_checkpoint` accepts is the set it gives.
     assert_eq!(
-        check_checkpoint(&p.entry, &p.section, None, &w.store, &w.store),
+        check_checkpoint(&p.entry, &p.section, None, &w.store, &w.store, None),
         Ok(p.set)
     );
 }
@@ -762,7 +776,7 @@ fn second_checkpoint_accepted() {
         section: &first.section,
         set: &first.set,
     };
-    let set = check_checkpoint(&q.entry, &q.section, Some(prev), &w.store, &w.store);
+    let set = check_checkpoint(&q.entry, &q.section, Some(prev), &w.store, &w.store, None);
     // The set grew by the first checkpoint and m's third entry.
     assert_eq!(set.map(|s| s.len()), Ok(5));
 }
@@ -921,7 +935,7 @@ fn inadmissible_entries_are_not_in_the_state() {
         .iter()
         .map(|r| (*r, w.store.by_hash(&r.entry_hash).unwrap()))
         .collect();
-    let state = compute_state(&all).encode().unwrap();
+    let state = compute_state(&all, None).encode().unwrap();
     let mut s = p.section.clone();
     s.state_len = state.len() as u64;
     s.state_sha256 = kdf::sha256(&state);
@@ -947,4 +961,85 @@ fn state_too_large() {
     let mut s = p.section.clone();
     s.state_len = CHECKPOINT_STATE_MAX_BYTES + 1;
     assert_eq!(check(&w, &p, &s), Err(CheckpointStateTooLarge));
+}
+
+#[test]
+fn a_checkpoint_of_the_next_generation_counts_the_base() {
+    use crate::v2::log::checkpoint::{Branch, CheckpointState, StreamState, StreamView};
+    use crate::v2::log::entry::OpRef;
+    use crate::v2::log::state::{BaseView, carry_op_id};
+
+    let mut w = world();
+    let anchor = [0x11; 32];
+    let earlier = |op: u128| OpRef {
+        device_id: Uuid::from_u128(0x99),
+        op_id: Uuid::from_u128(op),
+    };
+    let branch = |op: u128| Branch {
+        op: earlier(op),
+        entry: EntryRef {
+            chain: ChainId {
+                device_id: Uuid::from_u128(0x99),
+                chain_segment: 1,
+            },
+            position: op as u64,
+            entry_hash: [op as u8; 32],
+        },
+    };
+    let base = CheckpointState {
+        streams: vec![StreamState {
+            stream_id: STREAM,
+            view: StreamView::Graph {
+                branches: vec![branch(1), branch(2)],
+                snapshot: None,
+            },
+        }],
+        ext: Tlv::default(),
+    };
+    // The owner's carry, and the editor's edit over both base branches.
+    let mut d = Draft::ordinary(w.mh(), STREAM, vec![]);
+    d.content_kind = entry::KIND_SNAPSHOT;
+    d.op_id = Some(carry_op_id(&anchor, &STREAM));
+    w.append(Who::O, d);
+    let mut d = Draft::ordinary(w.mh(), STREAM, vec![earlier(1), earlier(2)]);
+    d.op_id = Some(Uuid::from_u128(0x7001));
+    w.append(Who::M, d);
+    let owner = |e: &LogEntry| owner_signed(&w.store, e);
+    let view = BaseView {
+        anchor: &anchor,
+        state: &base,
+        owner_signed: &owner,
+    };
+    let frontier = frontier_of(&w);
+    let set = checkpoint_set(&[], &frontier, &w.store).unwrap();
+    let admitted: Vec<(EntryRef, &LogEntry)> = set
+        .iter()
+        .map(|r| (*r, w.store.by_hash(&r.entry_hash).unwrap()))
+        .filter(|(_, e)| e.content_kind < 0x80)
+        .collect();
+    let state = crate::v2::log::state::compute_state(&admitted, Some(&view))
+        .encode()
+        .unwrap();
+    let section = CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: checkpoint::checkpoint_genesis(&SPACE, 1),
+        frontier,
+        replaces_prefix: REPLACES_PREFIX_NONE,
+        state_len: state.len() as u64,
+        state_sha256: kdf::sha256(&state),
+    };
+    let draft = Draft::control(
+        entry::KIND_CHECKPOINT,
+        w.mh(),
+        Section::Checkpoint(section.clone()),
+    );
+    let point = w.log.sign(&w.o, 1, draft).entry;
+    assert_eq!(
+        check_checkpoint(&point, &section, None, &w.store, &w.store, Some(&view)),
+        Ok(set)
+    );
+    assert_eq!(
+        check_checkpoint(&point, &section, None, &w.store, &w.store, None),
+        Err(CheckpointMismatch)
+    );
 }

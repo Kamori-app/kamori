@@ -15,7 +15,7 @@ use crate::v2::log::manifest::{self, Closed, ManifestSection};
 use crate::v2::log::pins::Pins;
 use crate::v2::log::rebase;
 use crate::v2::log::rights;
-use crate::v2::log::state::{StateSize, compute_state};
+use crate::v2::log::state::{BaseView, StateSize, carry_op_id, compute_state};
 use crate::v2::log::transition::{
     self, CertificateLookup, EntryLookup, Profile, TransitionContext,
 };
@@ -100,6 +100,7 @@ pub fn log_entry_json(e: &LogEntry) -> Value {
                 "state_sha256": hex_of(&c.state_sha256),
             }
         }),
+        Section::ChainSeal(close) => json!({ "chain_seal": entry_ref_json(close) }),
         Section::UnknownControl(rest) => json!({ "unknown_control": hex_of(rest) }),
     };
     json!({
@@ -336,14 +337,42 @@ fn transition_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
 }
 
 /// The state over the listed entries, and the size `StateSize` keeps for it.
+/// With `base` (`anchor`, `state`, `owners`: the devices whose entries an
+/// owner signed), the state of a generation after the first.
 fn state_case(input: &Input<'_>) -> Result<Vec<(&'static str, Value)>, ErrorCode> {
     let known = known(input)?;
-    let mut size = StateSize::default();
+    let base = match input.0.get("base") {
+        None => None,
+        Some(Value::Object(b)) => {
+            let b = Input(b);
+            let state = CheckpointState::parse(&b.hex("state")?)?;
+            let mut owners = Vec::new();
+            for hex in bodies(&b, "owners")? {
+                let bytes: [u8; 16] = hex.try_into().map_err(|_| ErrorCode::VectorFileMalformed)?;
+                owners.push(Uuid::from_bytes(bytes));
+            }
+            Some((b.hex32("anchor")?, state, owners))
+        }
+        Some(_) => return Err(ErrorCode::VectorFileMalformed),
+    };
+    let owner = |e: &LogEntry| {
+        base.as_ref()
+            .is_some_and(|(_, _, owners)| owners.contains(&e.chain.device_id))
+    };
+    let view = base.as_ref().map(|(anchor, state, _)| BaseView {
+        anchor,
+        state,
+        owner_signed: &owner,
+    });
+    let mut size = match &base {
+        Some((anchor, state, _)) => StateSize::with_base(*anchor, state),
+        None => StateSize::default(),
+    };
     for (r, e) in &known.entries {
-        size.add(*r, e);
+        size.add(*r, e, owner(e));
     }
     let set: Vec<(EntryRef, &LogEntry)> = known.entries.iter().map(|(r, e)| (*r, e)).collect();
-    let state = compute_state(&set);
+    let state = compute_state(&set, view.as_ref());
     let bytes = state.encode()?;
     Ok(vec![
         ("streams", log_state_json(&state)),
@@ -379,7 +408,7 @@ fn checkpoint_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
         }),
     };
     Ok(
-        rights::check_checkpoint(&e, checkpoint_of(&e)?, prev, &known, &known)
+        rights::check_checkpoint(&e, checkpoint_of(&e)?, prev, &known, &known, None)
             .map(|set| vec![("set_len", Value::from(set.len() as u64))]),
     )
 }
@@ -471,6 +500,10 @@ pub(super) fn log_entry_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
                 input.counter("log_generation")?,
             );
             fields(Ok(vec![("hash", hex_of(&hash))]))
+        }
+        "carry_op_id" => {
+            let id = carry_op_id(&input.hex32("anchor")?, &uuid_input(input, "stream_id")?);
+            fields(Ok(vec![("op_id", uuid_of(&id))]))
         }
         "derived_stream_id" => {
             let id = entry::derived_stream_id(

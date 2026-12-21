@@ -181,6 +181,10 @@ struct Scenario {
     rebase: Option<ManifestSection>,
     /// `final.next_genesis`: the genesis of `g + 1` the view takes.
     next_genesis: Option<[u8; 32]>,
+    /// The own store's close at the end is final: every chain sealed it.
+    close_final: bool,
+    /// The close of the input's pins is lifted and none takes its place.
+    close_lifted: bool,
 }
 
 impl Scenario {
@@ -215,6 +219,8 @@ impl Scenario {
             write: None,
             rebase: None,
             next_genesis: None,
+            close_final: false,
+            close_lifted: false,
         }
     }
 
@@ -382,9 +388,14 @@ impl Scenario {
             (Some(_), Value::Null) => self.write.unwrap_or("open"),
             (Some(_), _) => "alarm",
         };
-        let changes = self.changes.clone().unwrap_or_else(
+        let mut changes = self.changes.clone().unwrap_or_else(
             || json!({ "rolled_back": [], "blocked": [], "reordered_streams": [] }),
         );
+        // A reopened generation is the own store's, and only a case that
+        // lifts a pinned preliminary close says so.
+        if changes.get("generation_reopened").is_none() {
+            changes["generation_reopened"] = json!(false);
+        }
         let pins = match start {
             None => Value::Null,
             Some(_) if self.pins_held => input["pins"].clone(),
@@ -414,9 +425,20 @@ impl Scenario {
                     }
                 }
                 let finality = match profile {
-                    Profile::Cloud => Finality::Final,
-                    Profile::OwnStore => Finality::Preliminary,
+                    Profile::OwnStore if !self.close_final => Finality::Preliminary,
+                    _ => Finality::Final,
                 };
+                // The own store keeps the heads it read before.
+                if profile == Profile::OwnStore {
+                    for pinned in &start.chain_heads {
+                        match heads.iter_mut().find(|h| h.chain == pinned.chain) {
+                            Some(h) if h.position >= pinned.position => {}
+                            Some(h) => *h = *pinned,
+                            None => heads.push(*pinned),
+                        }
+                    }
+                    heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+                }
                 let mut acknowledged = start.acknowledged.clone();
                 acknowledged.extend(&self.acknowledged);
                 acknowledged.sort();
@@ -426,7 +448,9 @@ impl Scenario {
                     acknowledged,
                     chain_heads: heads,
                     checkpoint: point.or(start.checkpoint),
-                    generation_close: close.map(|h| (h, finality)).or(start.generation_close),
+                    generation_close: close
+                        .map(|h| (h, finality))
+                        .or(start.generation_close.filter(|_| !self.close_lifted)),
                     ..start
                 };
                 hex_of(&end.encode().expect("pins"))
@@ -766,6 +790,10 @@ fn server_kind(
         let mut d = Draft::ordinary(mh, id(STREAM), vec![]);
         d.content_kind = kind;
         d
+    } else if kind == entry::KIND_CHAIN_SEAL {
+        // A seal of the genesis' place: the cloud refuses it by its kind
+        // alone, whatever it names.
+        Draft::control(kind, mh, Section::ChainSeal(genesis.entry_ref))
     } else {
         Draft::control(kind, mh, Section::UnknownControl(vec![]))
     };
@@ -965,23 +993,28 @@ pub fn log_scenario_cases() -> Vec<Value> {
             "stopped_until_update",
         ));
     }
-    // 2b: the chain seal (any device of the manifest) and the object release
-    // (a device that may write) are known kinds the server of version 2 does
-    // not take; this client does not apply them yet.
-    for (name, kind, owner) in [
-        ("server_kinds_85", entry::KIND_CHAIN_SEAL, true),
-        ("server_kinds_86", entry::KIND_OBJECT_RELEASE, false),
-    ] {
-        cases.extend(server_kind(
-            name,
-            "a control kind of document 2b the server does not take; the client of this layer does not know it yet and stops the space",
-            kind,
-            owner,
-            WAITING,
-            "log_kind_not_accepted",
-            "stopped_until_update",
-        ));
-    }
+    // 2b: the chain seal is the own store's; the cloud does not use it, so
+    // one the server served is an integrity error.
+    cases.extend(server_kind(
+        "server_kinds_85",
+        "a chain seal (0x85) the server does not take; served to the cloud client, it is an integrity error",
+        entry::KIND_CHAIN_SEAL,
+        true,
+        "rejected:log_kind_not_accepted",
+        "log_kind_not_accepted",
+        "integrity_error:log_kind_not_accepted",
+    ));
+    // The object release (a device that may write) is a known kind the
+    // server of version 2 does not take; this client does not apply it yet.
+    cases.extend(server_kind(
+        "server_kinds_86",
+        "a control kind of document 2b the server does not take; the client of this layer does not know it yet and stops the space",
+        entry::KIND_OBJECT_RELEASE,
+        false,
+        WAITING,
+        "log_kind_not_accepted",
+        "stopped_until_update",
+    ));
     cases.extend(checkpoint_replaces_prefix_1());
     cases.extend(ext_noncritical_tag_applies());
     cases.extend(ordinary_needs_newer_version_is_kept());
@@ -1581,7 +1614,7 @@ fn state_of(set: &[&Signed]) -> Vec<u8> {
         .map(|s| (s.entry_ref, &s.entry))
         .collect();
     list.sort_by_key(|(r, _)| (r.chain.device_id, r.chain.chain_segment, r.position));
-    state::compute_state(&list).encode().expect("a state")
+    state::compute_state(&list, None).encode().expect("a state")
 }
 
 /// A checkpoint by `o` after `prev` (its hash), naming `manifest_hash`, over
@@ -2264,6 +2297,270 @@ fn next_generation_genesis() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// Generation 1 closed over `m`'s roots of the stream with the op ids `ops`
+/// (the branches of the base): the world of generation 2 past its genesis,
+/// signed by the close's author `o`, the genesis, the anchor and the input of
+/// a view of generation 2 (generation, anchor, base, pins).
+fn generation_2(ops: &[u128], genesis_op: u128) -> (World, Signed, [u8; 32], Map<String, Value>) {
+    let mut w1 = World::new();
+    let genesis1 = w1.genesis();
+    let g = genesis1.entry_ref.entry_hash;
+    let roots: Vec<Signed> = ops
+        .iter()
+        .map(|&op| w1.log.append(&w1.m, 1, op_draft(g, op)))
+        .collect();
+    let frontier = heads_of(&w1, &genesis_chains(&w1));
+    let mut set = vec![&genesis1];
+    set.extend(roots.iter());
+    let point = point_by_o(&mut w1, 1, None, g, frontier, &set);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w1.log.append(&w1.o, 1, d);
+    let anchor = close.entry_ref.entry_hash;
+    let genesis = next_genesis_of(&w1, &close, &w1.o, 1, genesis_op);
+    let mut w = World::new();
+    w.log = LogBuilder::new(id(SPACE), 2);
+    w.log.advance(&genesis.entry_ref);
+    let mut input = Map::new();
+    input.insert("log_generation".into(), json!(2));
+    input.insert("anchor".into(), hex_of(&anchor));
+    input.insert("base".into(), base_value(&point, &close, &set, &genesis1));
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &genesis1, &[]);
+    earlier.generation_close = Some((anchor, Finality::Final));
+    let pins = Pins::succeeding(&earlier, genesis.entry_ref.entry_hash).expect("pins");
+    input.insert("pins".into(), hex_of(&pins.encode().expect("pins")));
+    (w, genesis, anchor, input)
+}
+
+/// The carry of the stream into the generation of `anchor`, by `signer`.
+fn carry_draft(manifest_hash: [u8; 32], anchor: &[u8; 32]) -> Draft {
+    let mut d = Draft::ordinary(manifest_hash, id(STREAM), vec![]);
+    d.content_kind = entry::KIND_SNAPSHOT;
+    d.op_id = Some(state::carry_op_id(anchor, &id(STREAM)));
+    d
+}
+
+/// The scenarios of a generation's base (2b «Перенос потока»): the base
+/// holds `m`'s roots as the branches of the stream.
+fn carry_scenario_cases() -> Vec<Value> {
+    let mut cases = Vec::new();
+    cases.extend(next_generation_base_op_id_conflict());
+    cases.extend(next_generation_stream_carry());
+    cases.extend(next_generation_edit_over_all_base_branches());
+    cases.extend(next_generation_edit_over_some_base_branches());
+    cases.extend(next_generation_two_carries());
+    cases.extend(next_generation_carry_by_non_owner());
+    cases.extend(next_generation_checkpoint_counts_the_base());
+    cases
+}
+
+fn next_generation_base_op_id_conflict() -> Vec<Value> {
+    let (mut w, genesis, _, input) = generation_2(&[0xA01], 0xA00);
+    let mh = genesis.entry_ref.entry_hash;
+    let again = w.log.append(&w.m, 1, op_draft(mh, 0xA01));
+    let mut s = Scenario::new(
+        "next_generation_base_op_id_conflict",
+        "an entry of generation 2 whose device_id and op_id are those of a branch of the base: the server refuses it with log_op_id_conflict, and so does the client",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&again, "rejected:log_op_id_conflict", "log_op_id_conflict");
+    s.cases("ok")
+}
+
+fn next_generation_stream_carry() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA11], 0xA10);
+    let mh = genesis.entry_ref.entry_hash;
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let mut s = Scenario::new(
+        "next_generation_stream_carry",
+        "the owner's carry of the stream into generation 2: a snapshot without parents with the op id carry_op_id(anchor, stream_id), taken by both",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+/// `m`'s parents over the base's branches `ops`.
+fn base_parents(w: &World, ops: &[u128]) -> Vec<OpRef> {
+    let mut parents: Vec<OpRef> = ops.iter().map(|&op| op_ref(&w.m, op)).collect();
+    parents.sort();
+    parents
+}
+
+fn next_generation_edit_over_all_base_branches() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA21, 0xA22], 0xA20);
+    let mh = genesis.entry_ref.entry_hash;
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA23, base_parents(&w, &[0xA21, 0xA22])),
+    );
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let mut s = Scenario::new(
+        "next_generation_edit_over_all_base_branches",
+        "an edit of generation 2 over every branch of the stream in the base waits for the carry, then stands on it: both are applied; the server takes both and does not read the graph",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&edit, WAITING, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    s.settle(&edit, APPLIED);
+    s.cases("ok")
+}
+
+fn next_generation_edit_over_some_base_branches() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA31, 0xA32], 0xA30);
+    let mh = genesis.entry_ref.entry_hash;
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA33, base_parents(&w, &[0xA31])),
+    );
+    let mut s = Scenario::new(
+        "next_generation_edit_over_some_base_branches",
+        "an edit of generation 2 over one of the two branches of the stream in the base is not placed: blocked-causal-history at once; the server takes it",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    // Blocked on arrival: no change to report of an entry not seen before.
+    s.entry(&edit, "blocked_causal_history", ACCEPTED);
+    s.cases("ok")
+}
+
+fn next_generation_two_carries() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA41, 0xA42], 0xA40);
+    let mh = genesis.entry_ref.entry_hash;
+    let by_o = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let by_p = w.log.append(&w.p, 1, carry_draft(mh, &anchor));
+    let (smaller, larger) = if by_o.entry_ref.entry_hash < by_p.entry_ref.entry_hash {
+        (by_o, by_p)
+    } else {
+        (by_p, by_o)
+    };
+    // The edit with a hash above both carries, the carries in hash order:
+    // the given order is the order of the stream, nothing is ordered again.
+    let edit = (0xA43..)
+        .map(|op| {
+            w.log.sign(
+                &w.m,
+                1,
+                in_stream(mh, STREAM, op, base_parents(&w, &[0xA41, 0xA42])),
+            )
+        })
+        .find(|e| e.entry_ref.entry_hash > larger.entry_ref.entry_hash)
+        .expect("an edit");
+    w.log.advance(&edit.entry_ref);
+    let mut s = Scenario::new(
+        "next_generation_two_carries",
+        "two owners' devices each carry the stream: the one with the smaller entry_hash is the carry the edit over every base branch stands on, the other a plain root; all applied",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&smaller, APPLIED, ACCEPTED);
+    s.entry(&larger, APPLIED, ACCEPTED);
+    s.entry(&edit, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn next_generation_carry_by_non_owner() -> Vec<Value> {
+    let (mut w, genesis, anchor, input) = generation_2(&[0xA51, 0xA52], 0xA50);
+    let mh = genesis.entry_ref.entry_hash;
+    let by_m = w.log.append(&w.m, 1, carry_draft(mh, &anchor));
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA53, base_parents(&w, &[0xA51, 0xA52])),
+    );
+    let mut s = Scenario::new(
+        "next_generation_carry_by_non_owner",
+        "an editor's entry of the carry's shape is a plain root of the stream, not its carry: the server takes it; an edit over every base branch waits, and past the server's head it is blocked",
+        &w,
+    );
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&by_m, APPLIED, ACCEPTED);
+    s.entry(&edit, WAITING, ACCEPTED);
+    s.reached_server_head();
+    s.settle(&edit, "blocked_causal_history");
+    s.changes = Some(json!({
+        "rolled_back": [],
+        "blocked": refs(&[&edit]),
+        "reordered_streams": [],
+    }));
+    s.cases("ok")
+}
+
+fn next_generation_checkpoint_counts_the_base() -> Vec<Value> {
+    let (mut w, genesis, anchor, mut input) = generation_2(&[0xA61, 0xA62], 0xA60);
+    let mh = genesis.entry_ref.entry_hash;
+    let carry = w.log.append(&w.o, 1, carry_draft(mh, &anchor));
+    let edit = w.log.append(
+        &w.m,
+        1,
+        in_stream(mh, STREAM, 0xA63, base_parents(&w, &[0xA61, 0xA62])),
+    );
+    // The state over the base: the edit stands on the carry.
+    let base = state_base(&input);
+    let owners = [w.o.device_id(), w.p.device_id()];
+    let owner = |e: &entry::LogEntry| owners.contains(&e.chain.device_id);
+    let view = state::BaseView {
+        anchor: &anchor,
+        state: &base,
+        owner_signed: &owner,
+    };
+    let list = vec![
+        (carry.entry_ref, &carry.entry),
+        (edit.entry_ref, &edit.entry),
+    ];
+    let with_base = state::compute_state(&list, Some(&view));
+    assert_ne!(with_base, state::compute_state(&list, None));
+    let bytes = with_base.encode().expect("a state");
+    let section = CheckpointSection {
+        checkpoint_seq: 1,
+        prev_checkpoint_hash: checkpoint::checkpoint_genesis(&id(SPACE), 2),
+        frontier: heads_of(&w, &genesis_chains(&w)),
+        replaces_prefix: checkpoint::REPLACES_PREFIX_NONE,
+        state_len: bytes.len() as u64,
+        state_sha256: kdf::sha256(&bytes),
+    };
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut s = Scenario::new(
+        "next_generation_checkpoint_counts_the_base",
+        "the first checkpoint of generation 2 signs the state over the base: the edit over every base branch stands on the carry; the server and the client count it so and take it",
+        &w,
+    );
+    input.insert("state_limit".into(), json!(CHECKPOINT_LIMIT));
+    s.input = input;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&carry, APPLIED, ACCEPTED);
+    s.entry(&edit, APPLIED, ACCEPTED);
+    s.entry(&point, APPLIED, ACCEPTED);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+/// The state of the base in a scenario's input.
+fn state_base(input: &Map<String, Value>) -> checkpoint::CheckpointState {
+    let hex = input["base"]["state"].as_str().expect("the base state");
+    checkpoint::CheckpointState::parse(&hex::decode(hex).expect("hex")).expect("a state")
+}
+
+/// The state limit of a scenario whose checkpoint the size counts.
+const CHECKPOINT_LIMIT: u64 = 1 << 20;
+
 /// The pins of generation 1 that trust `genesis`, from `source`, with
 /// `heads` read: the bytes of the input.
 fn pins_of(source: GenesisSource, genesis: &Signed, heads: &[EntryRef]) -> Pins {
@@ -2385,6 +2682,30 @@ fn cloud_second_genesis_is_integrity_error() -> Vec<Value> {
     s.cases("integrity_error:manifest_fork")
 }
 
+fn cloud_genesis_of_another_anchor_is_integrity_error() -> Vec<Value> {
+    let (mut w, genesis, _, input) = generation_2(&[0xA51], 0xA50);
+    let mut section = w.genesis_section.clone();
+    section.prev_manifest_hash = manifest::manifest_genesis(&id(SPACE), 2, &[0xEE; 32]);
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.op_id = Some(id(0xA52));
+    let other = w.log.append(&w.p, 1, d);
+    let mut s = Scenario::new(
+        "cloud_genesis_of_another_anchor_is_integrity_error",
+        "in generation 2 the server serves a manifest of seq 1 on another anchor, the start of another attempt of the generation: an integrity error; the server refuses it",
+        &w,
+    );
+    s.input = input;
+    // Given first, the stop comes before the genesis applies.
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&other, "rejected:manifest_fork", SERVER_SECOND_GENESIS);
+    s.cases("integrity_error:manifest_fork")
+}
+
 fn point_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(checkpoint_state_full());
@@ -2405,10 +2726,12 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(generation_close_replayed());
     cases.extend(p08_cases());
     cases.extend(next_generation_genesis());
+    cases.extend(carry_scenario_cases());
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
     cases.extend(unknown_certificate_waits_then_withheld());
     cases.extend(cloud_second_genesis_is_integrity_error());
+    cases.extend(cloud_genesis_of_another_anchor_is_integrity_error());
     cases
 }
 
@@ -4137,6 +4460,20 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_stopped_applies_the_same_in_any_order());
     cases.extend(own_store_missing_pinned_candidate_no_head_covers());
     cases.extend(own_store_f6_rebase_pending());
+    cases.extend(own_store_close_preliminary());
+    cases.extend(own_store_close_final_by_seals());
+    cases.extend(own_store_seal_before_genesis_inert());
+    cases.extend(own_store_entry_past_seal());
+    cases.extend(own_store_unsealed_device_closed_above_a_seal());
+    cases.extend(own_store_two_closes());
+    cases.extend(own_store_preliminary_close_lifted_reopens());
+    cases.extend(own_store_final_close_lifted_integrity());
+    cases.extend(own_store_close_author_gone_before_genesis());
+    cases.extend(own_store_closing_manifest_before_late_seal());
+    cases.extend(own_store_reopened_generation_second_attempt_no_fork());
+    cases.extend(own_store_preliminary_close_lifted_by_closure_resend());
+    cases.extend(own_store_sealed_device_cannot_lift_close());
+    cases.extend(own_store_next_genesis_of_another_account_ignored());
     cases.extend(own_store_f6_rebase_device_addition());
     cases.extend(own_store_f6_empty_difference());
     cases.extend(own_store_inherited_closure_below_signer_seen());
@@ -4349,4 +4686,597 @@ fn p08_cases() -> Vec<Value> {
         .case(),
     );
     cases
+}
+
+// The chain seal and the finality of a close (2b «Печать цепочки»).
+
+/// Generation 1 of the own world up to a close by `o` over a checkpoint of
+/// the three chains: the genesis, an entry of `c`, the checkpoint `k` and
+/// the close `x`, with the genesis of generation 2 by `o`.
+struct OwnClosed {
+    w: World,
+    b: Signer,
+    c: Signer,
+    genesis: Signed,
+    c1: Signed,
+    k: Signed,
+    x: Signed,
+    next: Signed,
+    frontier: Vec<EntryRef>,
+}
+
+fn own_closed(op: u128) -> OwnClosed {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, op));
+    let frontier = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    let k = point_by(
+        &mut w.log,
+        &w.o,
+        1,
+        None,
+        g,
+        frontier.clone(),
+        &[&genesis, &c1],
+    );
+    let x = close_over(&mut w.log, &w.o, g, &k);
+    let next = next_genesis_of(&w, &x, &w.o, 1, op + 1);
+    OwnClosed {
+        w,
+        b,
+        c,
+        genesis,
+        c1,
+        k,
+        x,
+        next,
+        frontier,
+    }
+}
+
+/// Two rival closes: `o`'s over `k` and `b`'s over its own checkpoint of
+/// the same frontier and state. Each stands right after its checkpoint.
+struct Rivals {
+    /// The checkpoint and close that apply (the smaller close), its author.
+    win: (Signed, Signed),
+    lose: (Signed, Signed),
+    win_by_o: bool,
+}
+
+fn rivals(o: &mut OwnClosed) -> Rivals {
+    let g = o.g();
+    let kb = point_by(
+        &mut o.w.log,
+        &o.b,
+        1,
+        None,
+        g,
+        o.frontier.clone(),
+        &[&o.genesis, &o.c1],
+    );
+    let y = close_over(&mut o.w.log, &o.b, g, &kb);
+    let ours = (o.k.clone(), o.x.clone());
+    let theirs = (kb, y);
+    let win_by_o = ours.1.entry_ref.entry_hash < theirs.1.entry_ref.entry_hash;
+    let (win, lose) = if win_by_o {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    Rivals {
+        win,
+        lose,
+        win_by_o,
+    }
+}
+
+/// A generation close by `signer` over the checkpoint `k`.
+fn close_over(log: &mut LogBuilder, signer: &Signer, g: [u8; 32], k: &Signed) -> Signed {
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(k.entry_ref.entry_hash);
+    log.append(signer, 1, d)
+}
+
+/// `signer`'s seal of `close`.
+fn seal_by(log: &mut LogBuilder, signer: &Signer, g: [u8; 32], close: &Signed) -> Signed {
+    log.append(signer, 1, Draft::seal(g, close))
+}
+
+/// The manifest after the genesis with the checkpoint `k` that closes the
+/// chain of `slot` (of the one member) at `at` and takes the device out.
+fn closing(o: &OwnClosed, slot: usize, at: &EntryRef) -> Draft {
+    let mut d = after(&o.w, &o.genesis, |next| {
+        let gone = next.members[0].devices.remove(slot).chain();
+        next.closed_chains.push(plain_closure(gone, at));
+    });
+    d.checkpoint_ref = Some(o.k.entry_ref.entry_hash);
+    d
+}
+
+impl OwnClosed {
+    fn scenario(&self, name: &'static str, description: &'static str) -> Scenario {
+        let mut s = own_scenario(name, description, &self.w, &[&self.b, &self.c]);
+        s.states.insert("1".into(), state_hash(&self.k));
+        s
+    }
+
+    fn g(&self) -> [u8; 32] {
+        self.genesis.entry_ref.entry_hash
+    }
+
+    /// The first entries, all applied.
+    fn base(&self, s: &mut Scenario) {
+        s.entry(&self.genesis, APPLIED, NOT_SENT);
+        s.entry(&self.c1, APPLIED, NOT_SENT);
+        s.entry(&self.k, APPLIED, NOT_SENT);
+    }
+}
+
+fn own_store_close_preliminary() -> Vec<Value> {
+    let o = own_closed(0x9E0);
+    let mut s = o.scenario(
+        "own_store_close_preliminary",
+        "an applied close with the genesis of the next generation stays preliminary while a chain open in its checkpoint's manifest has not sealed it",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.cases("ok")
+}
+
+fn own_store_close_final_by_seals() -> Vec<Value> {
+    let mut o = own_closed(0x9E2);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = o.scenario(
+        "own_store_close_final_by_seals",
+        "every chain open in the manifest of the close's checkpoint, the close's author's excepted, seals the close: with the genesis of the next generation the close is final",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+fn own_store_seal_before_genesis_inert() -> Vec<Value> {
+    let mut o = own_closed(0x9E4);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = o.scenario(
+        "own_store_seal_before_genesis_inert",
+        "seals of every chain without the genesis of the next generation: they apply, but the close stays preliminary",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.cases("ok")
+}
+
+fn own_store_entry_past_seal() -> Vec<Value> {
+    let mut o = own_closed(0x9E6);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    // b closes the close's author above its own seal: no closing manifest.
+    let d = closing(&o, 0, &o.x.entry_ref);
+    let mb = o.w.log.append(&o.b, 1, d);
+    let mut s = o.scenario(
+        "own_store_entry_past_seal",
+        "above an acting seal of its chain only a closing manifest stands: a manifest that closes the close's author is cut, the close applies",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&mb, AFTER_CUT, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.cases("ok")
+}
+
+fn own_store_unsealed_device_closed_above_a_seal() -> Vec<Value> {
+    let mut o = own_closed(0x9E8);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    // b closes c, which does not seal, at its last entry.
+    let d = closing(&o, 2, &o.c1.entry_ref);
+    let mb = o.w.log.append(&o.b, 1, d);
+    let mut s = o.scenario(
+        "own_store_unsealed_device_closed_above_a_seal",
+        "a device that does not seal is closed by a closing manifest above another device's seal: the manifest applies past the frontier, and with the genesis of the next generation the close is final",
+    );
+    s.own(&o.b);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&mb, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+fn own_store_two_closes() -> Vec<Value> {
+    let mut o = own_closed(0x9EA);
+    let g = o.g();
+    let r = rivals(&mut o);
+    let (winner, loser) = if r.win_by_o {
+        (&o.w.o, &o.b)
+    } else {
+        (&o.b, &o.w.o)
+    };
+    let next = next_genesis_of(&o.w, &r.win.1, winner, 1, 0x9EB);
+    // The author of the losing close seals the winner, as does c.
+    let sl = o.w.log.append(loser, 1, Draft::seal(g, &r.win.1));
+    let sc = seal_by(&mut o.w.log, &o.c, g, &r.win.1);
+    let mut s = o.scenario(
+        "own_store_two_closes",
+        "two closes over two checkpoints of seq 1: the smaller close applies with its checkpoint, the other close is refused without refusing its chain, whose author seals the winner; with every seal the winner is final",
+    );
+    s.states.insert("1".into(), state_hash(&r.win.0));
+    s.own(&o.c);
+    s.entry(&o.genesis, APPLIED, NOT_SENT);
+    s.entry(&o.c1, APPLIED, NOT_SENT);
+    s.entry(&r.win.0, APPLIED, NOT_SENT);
+    s.entry(&r.win.1, APPLIED, NOT_SENT);
+    s.entry(&r.lose.0, DISCARDED, NOT_SENT);
+    s.entry(&r.lose.1, "rejected:checkpoint_mismatch", NOT_SENT);
+    s.entry(&sl, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.next_genesis(&next, NOT_SENT, 1);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+/// Two rival closes: the earlier session read the losing one and pinned it
+/// with `finality`; the whole read applies the smaller one.
+fn own_lifted(
+    name: &'static str,
+    description: &'static str,
+    finality: Finality,
+    op: u128,
+) -> (Scenario, OwnClosed, Rivals) {
+    let mut o = own_closed(op);
+    let r = rivals(&mut o);
+    let mut s = o.scenario(name, description);
+    s.states.insert("1".into(), state_hash(&r.win.0));
+    s.own(&o.c);
+    // The heads the earlier session read: the genesis, c's entry and the
+    // losing checkpoint and close.
+    let mut heads = vec![o.c1.entry_ref, r.lose.1.entry_ref];
+    if r.win_by_o {
+        heads.push(o.genesis.entry_ref);
+    }
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &o.genesis, &heads);
+    earlier.checkpoint = Some((1, r.lose.0.entry_ref.entry_hash));
+    earlier.generation_close = Some((r.lose.1.entry_ref.entry_hash, finality));
+    s.input
+        .insert("pins".into(), hex_of(&earlier.encode().expect("pins")));
+    s.entry(&o.genesis, APPLIED, NOT_SENT);
+    s.entry(&o.c1, APPLIED, NOT_SENT);
+    s.entry(&r.lose.0, APPLIED, NOT_SENT);
+    s.entry(&r.lose.1, APPLIED, NOT_SENT);
+    s.entry(&r.win.0, DISCARDED, NOT_SENT);
+    (s, o, r)
+}
+
+fn own_store_preliminary_close_lifted_reopens() -> Vec<Value> {
+    let (mut s, _, r) = own_lifted(
+        "own_store_preliminary_close_lifted_reopens",
+        "the earlier session pinned a preliminary close the whole read does not apply (a close with a smaller hash): the generation reopens, the pins take the close that applies, no error",
+        Finality::Preliminary,
+        0x9EC,
+    );
+    // The smaller close holds its checkpoint against the pinned one.
+    s.entry(&r.win.1, APPLIED, NOT_SENT);
+    s.settle(&r.win.0, APPLIED);
+    s.settle(&r.lose.0, DISCARDED);
+    s.settle(&r.lose.1, "rejected:checkpoint_mismatch");
+    s.reached_server_head();
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&r.lose.0, &r.lose.1]),
+        "blocked": [],
+        "reordered_streams": [],
+        "generation_reopened": true,
+    }));
+    s.cases("ok")
+}
+
+fn own_store_final_close_lifted_integrity() -> Vec<Value> {
+    let (mut s, _, r) = own_lifted(
+        "own_store_final_close_lifted_integrity",
+        "the earlier session pinned a final close the whole read does not apply: an integrity error, the pins stay",
+        Finality::Final,
+        0x9EE,
+    );
+    // The smaller close lifts the pinned final one: the space stops with
+    // what it had.
+    s.entry(&r.win.1, "rejected:checkpoint_mismatch", NOT_SENT);
+    s.reached_server_head();
+    s.pins_held = true;
+    s.order_sensitive = true;
+    s.cases("integrity_error:checkpoint_mismatch")
+}
+
+/// Appends `d` by `signer` (segment 1) with op ids from `op` on until
+/// `pred` holds.
+fn grind_by(
+    log: &mut LogBuilder,
+    signer: &Signer,
+    d: &Draft,
+    op: u128,
+    pred: impl Fn(&Signed) -> bool,
+) -> Signed {
+    for k in 0..10_000u128 {
+        let mut d = d.clone();
+        d.op_id = Some(id(op + k));
+        let e = log.sign(signer, 1, d);
+        if pred(&e) {
+            log.advance(&e.entry_ref);
+            return e;
+        }
+    }
+    panic!("no hash");
+}
+
+fn own_store_close_author_gone_before_genesis() -> Vec<Value> {
+    let mut o = own_closed(0x9F0);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    // The close's author is gone before the genesis of the next generation:
+    // b closes its chain at the checkpoint, above its own inert seal, and
+    // goes on under that manifest.
+    let d = closing(&o, 0, &o.k.entry_ref);
+    let ma = o.w.log.append(&o.b, 1, d);
+    let mut d = op_draft(ma.entry_ref.entry_hash, 0x9F1);
+    d.checkpoint_ref = Some(o.k.entry_ref.entry_hash);
+    let ob = o.w.log.append(&o.b, 1, d);
+    let mut s = o.scenario(
+        "own_store_close_author_gone_before_genesis",
+        "the close's author is gone before the genesis of the next generation: every seal is inert without it, so a device that sealed closes the author's chain at the checkpoint and goes on over its seal; the close is lifted and nothing is pinned as the generation's close",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.entry(&ma, APPLIED, NOT_SENT);
+    s.settle(&o.x, AFTER_CUT);
+    s.entry(&ob, APPLIED, NOT_SENT);
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&o.x]),
+        "blocked": [],
+        "reordered_streams": [],
+    }));
+    s.cases("ok")
+}
+
+fn own_store_closing_manifest_before_late_seal() -> Vec<Value> {
+    let mut o = own_closed(0x9F2);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    // b closes c at its last entry before c's seal comes.
+    let d = closing(&o, 2, &o.c1.entry_ref);
+    let mc = o.w.log.append(&o.b, 1, d);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = o.scenario(
+        "own_store_closing_manifest_before_late_seal",
+        "a closing manifest closes c at its last entry, and c's seal comes later above the closure: the seal is cut, no alarm, and with the genesis of the next generation the close is final",
+    );
+    s.own(&o.b);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&mc, APPLIED, NOT_SENT);
+    s.entry(&sc, AFTER_CUT, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+fn own_store_reopened_generation_second_attempt_no_fork() -> Vec<Value> {
+    let mut o = own_closed(0x9F4);
+    let r = rivals(&mut o);
+    let (winner, loser) = if r.win_by_o {
+        (&o.w.o, &o.b)
+    } else {
+        (&o.b, &o.w.o)
+    };
+    // The first attempt of generation 2 stood on the losing close, the
+    // second stands on the winner: their files take the same places.
+    let gen_lose = next_genesis_of(&o.w, &r.lose.1, loser, 1, 0x9F5);
+    let gen_win = next_genesis_of(&o.w, &r.win.1, winner, 1, 0x9F6);
+    let (hl, hw) = (gen_lose.entry_ref.entry_hash, gen_win.entry_ref.entry_hash);
+    let mut first = LogBuilder::new(id(SPACE), 2);
+    first.advance(&gen_lose.entry_ref);
+    let w_old = first.append(winner, 1, op_draft(hl, 0x9F7));
+    let c_old = first.append(&o.c, 1, op_draft(hl, 0x9F8));
+    let mut second = LogBuilder::new(id(SPACE), 2);
+    second.advance(&gen_win.entry_ref);
+    let l_new = second.append(loser, 1, op_draft(hw, 0x9F9));
+    // c sends its entry of the first attempt again with the same op id.
+    let c_new = second.append(&o.c, 1, op_draft(hw, 0x9F8));
+    let anchor = r.win.1.entry_ref.entry_hash;
+    let mut s = own_scenario(
+        "own_store_reopened_generation_second_attempt_no_fork",
+        "the second attempt of generation 2 after the generation reopened, with the files of the first attempt at the same places: no fork, the first attempt's genesis and entries take no place, and the entry sent again with the same op id applies",
+        &o.w,
+        &[&o.b, &o.c],
+    );
+    s.own(&o.c);
+    s.input.insert("log_generation".into(), json!(2));
+    s.input.insert("anchor".into(), hex_of(&anchor));
+    s.input.insert(
+        "base".into(),
+        base_value(&r.win.0, &r.win.1, &[&o.genesis, &o.c1], &o.genesis),
+    );
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &o.genesis, &[]);
+    earlier.generation_close = Some((anchor, Finality::Preliminary));
+    let pins = Pins::succeeding(&earlier, hw).expect("pins");
+    s.input
+        .insert("pins".into(), hex_of(&pins.encode().expect("pins")));
+    s.entry(&gen_win, APPLIED, NOT_SENT);
+    s.entry(&gen_lose, DISCARDED, NOT_SENT);
+    s.entry(&w_old, DISCARDED, NOT_SENT);
+    s.entry(&c_old, DISCARDED, NOT_SENT);
+    s.entry(&l_new, APPLIED, NOT_SENT);
+    s.entry(&c_new, APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.changes = Some(json!({
+        "rolled_back": [],
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.cases("ok")
+}
+
+fn own_store_preliminary_close_lifted_by_closure_resend() -> Vec<Value> {
+    let mut o = own_closed(0x9FA);
+    // The earlier session of c read the close and its genesis: preliminary.
+    let heads = [o.x.entry_ref, o.c1.entry_ref];
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &o.genesis, &heads);
+    earlier.checkpoint = Some((1, o.k.entry_ref.entry_hash));
+    earlier.generation_close = Some((o.x.entry_ref.entry_hash, Finality::Preliminary));
+    // b never saw the close and closes its author at the checkpoint.
+    let mut d = closing(&o, 0, &o.k.entry_ref);
+    d.checkpoint_ref = None;
+    let ma = o.w.log.append(&o.b, 1, d);
+    // c sends again, into generation 1, what it wrote to the lifted
+    // generation 2, with the same op id.
+    let op = 0x9FB;
+    let mut gen2 = LogBuilder::new(id(SPACE), 2);
+    gen2.advance(&o.next.entry_ref);
+    let sent = gen2.append(&o.c, 1, op_draft(o.next.entry_ref.entry_hash, op));
+    let again =
+        o.w.log
+            .append(&o.c, 1, op_draft(ma.entry_ref.entry_hash, op));
+    assert_eq!(sent.entry.op_id, again.entry.op_id);
+    let mut s = o.scenario(
+        "own_store_preliminary_close_lifted_by_closure_resend",
+        "the earlier session pinned a preliminary close; a manifest that closes the close's author at the checkpoint lifts it: the generation reopens without an error, the genesis of the next generation is not taken, and the entry sent again into this generation with its op id of the next one applies",
+    );
+    s.own(&o.c);
+    s.input
+        .insert("pins".into(), hex_of(&earlier.encode().expect("pins")));
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.entry(&ma, APPLIED, NOT_SENT);
+    s.settle(&o.x, AFTER_CUT);
+    s.entry(&again, APPLIED, NOT_SENT);
+    s.reached_server_head();
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&o.x]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+        "generation_reopened": true,
+    }));
+    s.close_lifted = true;
+    s.cases("ok")
+}
+
+fn own_store_sealed_device_cannot_lift_close() -> Vec<Value> {
+    let mut o = own_closed(0x9FC);
+    let g = o.g();
+    let hx = o.x.entry_ref.entry_hash;
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    // b, above its seal: the next checkpoint over k and a close of its own
+    // with a smaller hash, and the genesis of its generation 2.
+    let frontier: Vec<EntryRef> = own_chains(&o.w, &o.b, &o.c)
+        .iter()
+        .map(|ch| {
+            if *ch == chain(&o.w.o, 1) {
+                o.k.entry_ref
+            } else {
+                o.w.log.head(ch)
+            }
+        })
+        .collect();
+    let k2 = point_by(
+        &mut o.w.log,
+        &o.b,
+        2,
+        Some(o.k.entry_ref.entry_hash),
+        g,
+        frontier,
+        &[&o.genesis, &o.c1],
+    );
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(k2.entry_ref.entry_hash);
+    let x2 = grind_by(&mut o.w.log, &o.b, &d, 0x9FD_0000, |e| {
+        e.entry_ref.entry_hash < hx
+    });
+    let gen_b = next_genesis_of(&o.w, &x2, &o.b, 1, 0x9FE);
+    let mut s = o.scenario(
+        "own_store_sealed_device_cannot_lift_close",
+        "a device that sealed the close writes above its acting seal a checkpoint and a rival close with a smaller hash, and the genesis of its own generation 2: neither acts, the sealed close stays final with its genesis",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.next_genesis(&o.next, NOT_SENT, 1);
+    s.entry(&k2, AFTER_CUT, NOT_SENT);
+    // A close above its author's seal of a close that holds does not act.
+    s.entry(&x2, "rejected:checkpoint_mismatch", NOT_SENT);
+    s.next_genesis(&gen_b, NOT_SENT, 2);
+    s.reached_server_head();
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+fn own_store_next_genesis_of_another_account_ignored() -> Vec<Value> {
+    let mut o = own_closed(0x9FF);
+    // The close's author's device id and key under another account's
+    // certificate, the one owner of a genesis of generation 2.
+    let taken = Signer::new(0x41, [0xB2; 32], o.w.o.device_id(), &["pim"]);
+    let mut section = o.w.genesis_section.clone();
+    section.prev_manifest_hash =
+        manifest::manifest_genesis(&id(SPACE), 2, &o.x.entry_ref.entry_hash);
+    section.members = vec![member([0xB2; 32], Role::Owner, vec![slot(&taken, 1)])];
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.op_id = Some(id(0xA00));
+    let foreign = LogBuilder::new(id(SPACE), 2).append(&taken, 1, d);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = own_scenario(
+        "own_store_next_genesis_of_another_account_ignored",
+        "a genesis of generation 2 by the close's author's device id and key, whose one owner is another account: the own store does not take it, so the seals stay inert and the close preliminary",
+        &o.w,
+        &[&o.b, &o.c, &taken],
+    );
+    s.states.insert("1".into(), state_hash(&o.k));
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.next_genesis(&foreign, NOT_SENT, 1);
+    s.reached_server_head();
+    s.cases("ok")
 }
