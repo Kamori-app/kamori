@@ -2682,6 +2682,30 @@ fn cloud_second_genesis_is_integrity_error() -> Vec<Value> {
     s.cases("integrity_error:manifest_fork")
 }
 
+fn cloud_genesis_of_another_anchor_is_integrity_error() -> Vec<Value> {
+    let (mut w, genesis, _, input) = generation_2(&[0xA51], 0xA50);
+    let mut section = w.genesis_section.clone();
+    section.prev_manifest_hash = manifest::manifest_genesis(&id(SPACE), 2, &[0xEE; 32]);
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.op_id = Some(id(0xA52));
+    let other = w.log.append(&w.p, 1, d);
+    let mut s = Scenario::new(
+        "cloud_genesis_of_another_anchor_is_integrity_error",
+        "in generation 2 the server serves a manifest of seq 1 on another anchor, the start of another attempt of the generation: an integrity error; the server refuses it",
+        &w,
+    );
+    s.input = input;
+    // Given first, the stop comes before the genesis applies.
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&other, "rejected:manifest_fork", SERVER_SECOND_GENESIS);
+    s.cases("integrity_error:manifest_fork")
+}
+
 fn point_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(checkpoint_state_full());
@@ -2707,6 +2731,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(pin_different_content());
     cases.extend(unknown_certificate_waits_then_withheld());
     cases.extend(cloud_second_genesis_is_integrity_error());
+    cases.extend(cloud_genesis_of_another_anchor_is_integrity_error());
     cases
 }
 

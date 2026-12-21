@@ -1896,3 +1896,38 @@ fn a_partly_based_edit_is_blocked_at_once() {
         Some(EntryOutcome::BlockedCausalHistory)
     );
 }
+
+/// (security review of the second attempt of a generation): in the cloud a
+/// served manifest of seq 1 on another anchor is a second start of the
+/// generation, which the server refuses: an integrity error, not an entry
+/// that waits or is passed over. What stands on it takes no place.
+#[test]
+fn a_served_genesis_of_another_anchor_is_an_integrity_error() {
+    let mut w = world();
+    let (mut v, mut log, genesis, _) = cloud_generation_2(&mut w, &[0x7401]);
+    let Section::Manifest(mut section) = genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &[0xEE; 32]);
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.op_id = Some(Uuid::from_u128(0x7402));
+    let other = log.append(&w.p, 1, d);
+    let under = log.append(&w.m, 1, opd(other.entry_ref.entry_hash, 0x7403, vec![]));
+    give(&mut v, &w, &other);
+    give(&mut v, &w, &under);
+    v.reached_server_head();
+    assert_eq!(
+        v.health(),
+        SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
+    );
+    assert_eq!(
+        v.outcome(&other.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::ManifestFork))
+    );
+    assert_ne!(v.outcome(&under.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&genesis.entry_ref), Some(EntryOutcome::Applied));
+}

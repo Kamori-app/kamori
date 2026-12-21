@@ -2159,13 +2159,18 @@ impl SpaceView {
                     continue;
                 }
                 // Another genesis, or what stands on one: in the cloud the
-                // server served another start, an integrity error; in the
-                // own store it is discarded. It takes no place, but a signed
-                // equivocation of a segment key proves a fork whatever
-                // manifest its entries name (2a), so it stays a proof.
+                // server served another start, an integrity error, whatever
+                // anchor the start names (the server refuses a manifest of
+                // seq 1 on another anchor too); in the own store it is
+                // discarded. It takes no place, but a signed equivocation of
+                // a segment key proves a fork whatever manifest its entries
+                // name (2a), so it stays a proof.
                 Status::Verified if lineages[i] == Lineage::Foreign => {
+                    let start = self.is_seq_one(&item.entry)
+                        || matches!(&item.entry.section,
+                            Section::Manifest(m) if m.manifest_seq == 1);
                     match self.profile {
-                        Profile::Cloud if self.is_seq_one(&item.entry) => {
+                        Profile::Cloud if start => {
                             ix.out[i] = EntryOutcome::Rejected(ErrorCode::ManifestFork);
                             ix.integrity.get_or_insert(ErrorCode::ManifestFork);
                         }
