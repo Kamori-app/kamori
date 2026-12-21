@@ -179,6 +179,8 @@ struct Scenario {
     write: Option<&'static str>,
     /// `final.rebase`: the own device's manifest to carry, if any.
     rebase: Option<ManifestSection>,
+    /// `final.next_genesis`: the genesis of `g + 1` the view takes.
+    next_genesis: Option<[u8; 32]>,
 }
 
 impl Scenario {
@@ -212,6 +214,7 @@ impl Scenario {
             pins_held: false,
             write: None,
             rebase: None,
+            next_genesis: None,
         }
     }
 
@@ -257,6 +260,18 @@ impl Scenario {
                 self.outcomes.push(outcome.into());
             }
         }
+    }
+
+    /// The genesis of generation `g + 1` `s`, given to the view of `g`; the
+    /// server takes it in one request with the checkpoint and the close of
+    /// `batch`.
+    fn next_genesis(&mut self, s: &Signed, server: &str, batch: u64) {
+        self.steps.push(json!({
+            "next_genesis": { "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) },
+            "batch": batch,
+        }));
+        self.client_after.push(Value::Null);
+        self.server_after.push(Value::String(server.into()));
     }
 
     fn reached_server_head(&mut self) {
@@ -436,6 +451,7 @@ impl Scenario {
                         "restore": self.restore.iter().map(|r| hex_of(&r.encode())).collect::<Vec<_>>(),
                         "write": write,
                         "rebase": self.rebase.as_ref().map(|m| hex_of(&m.encode().expect("a section"))),
+                        "next_genesis": self.next_genesis.map(|h| hex_of(&h)),
                     },
                 }}),
             ),
@@ -2000,54 +2016,174 @@ fn closed_generation() -> (World, Signed, Signed, Signed, Signed, Signed) {
     (w, genesis, m1, point, close, late)
 }
 
+/// The genesis of generation 2 after `close`: the members of the world's
+/// genesis at `epoch`, signed by `signer` with the op id `op`.
+fn next_genesis_of(w: &World, close: &Signed, signer: &Signer, epoch: u32, op: u128) -> Signed {
+    let mut section = w.genesis_section.clone();
+    section.prev_manifest_hash =
+        manifest::manifest_genesis(&id(SPACE), 2, &close.entry_ref.entry_hash);
+    section.key_epoch = epoch;
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.key_epoch = epoch;
+    d.op_id = Some(id(op));
+    LogBuilder::new(id(SPACE), 2).append(signer, 1, d)
+}
+
+/// The steps of generation 1 up to its close, with `next` in the close's
+/// request.
+fn close_steps(
+    s: &mut Scenario,
+    genesis: &Signed,
+    m1: &Signed,
+    point: &Signed,
+    close: &Signed,
+    next: &Signed,
+    server: &str,
+) {
+    s.entry(genesis, APPLIED, ACCEPTED);
+    s.entry(m1, APPLIED, ACCEPTED);
+    s.entry_in(point, APPLIED, server, 1);
+    s.entry_in(close, APPLIED, server, 1);
+    s.next_genesis(next, server, 1);
+    s.states.insert("1".into(), state_hash(point));
+}
+
 fn generation_close() -> Vec<Value> {
-    let (w, genesis, m1, point, close, late) = closed_generation();
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C0);
     let mut s = Scenario::new(
         "generation_close",
-        "the last checkpoint and the generation close, sent together: nothing past the checkpoint's frontier counts in this generation",
+        "the last checkpoint, the generation close and the genesis of the next generation by the close's author, sent together: the server takes all three at once, nothing past the checkpoint's frontier counts in this generation, and the view names the genesis it takes",
         &w,
     );
-    s.entry(&genesis, APPLIED, ACCEPTED);
-    s.entry(&m1, APPLIED, ACCEPTED);
-    s.entry_in(&point, APPLIED, ACCEPTED, 1);
-    s.entry_in(&close, APPLIED, ACCEPTED, 1);
-    s.states.insert("1".into(), state_hash(&point));
-    let _ = late;
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
     s.cases("ok")
 }
 
 fn entry_past_generation_close_served() -> Vec<Value> {
     let (w, genesis, m1, point, close, late) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C1);
     let mut s = Scenario::new(
         "entry_past_generation_close_served",
         "an entry past the final checkpoint's frontier, which the server refused as of a closed generation, served anyway: the rules would admit it, and an honest server holds nothing past the frontier, an integrity error",
         &w,
     );
     s.order_sensitive = true;
-    s.entry(&genesis, APPLIED, ACCEPTED);
-    s.entry(&m1, APPLIED, ACCEPTED);
-    s.entry_in(&point, APPLIED, ACCEPTED, 1);
-    s.entry_in(&close, APPLIED, ACCEPTED, 1);
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
     s.entry(&late, AFTER_CUT, "generation_closed");
-    s.states.insert("1".into(), state_hash(&point));
     s.pins_from = Some(vec![genesis, m1, point, close]);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
     s.cases("integrity_error:checkpoint_mismatch")
 }
 
-fn next_generation_genesis() -> Vec<Value> {
-    let (w1, genesis1, ..) = closed_generation();
-    let (_, _, _, _, close, _) = closed_generation();
-    let anchor = close.entry_ref.entry_hash;
-    let mut w = World::new();
-    w.log = LogBuilder::new(id(SPACE), 2);
+fn generation_close_without_genesis_refused_cloud() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let mut s = Scenario::new(
+        "generation_close_without_genesis_refused_cloud",
+        "the last checkpoint and the generation close without the genesis of the next generation: the server refuses both, a closed generation without the next one does not exist; the view, which has no genesis either, takes none",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry_in(&point, APPLIED, "checkpoint_mismatch", 1);
+    s.entry_in(&close, APPLIED, "checkpoint_mismatch", 1);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+fn generation_closed_refuses_entries() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x9C2);
+    let mut w = w;
+    // The other owner's manifest after the close, naming the last
+    // checkpoint.
     let mut section = w.genesis_section.clone();
-    section.prev_manifest_hash = manifest::manifest_genesis(&id(SPACE), 2, &anchor);
-    let d = Draft::control(
+    section.manifest_seq = 2;
+    section.prev_manifest_hash = genesis.entry_ref.entry_hash;
+    let mut d = Draft::control(
         entry::KIND_MANIFEST,
-        section.prev_manifest_hash,
+        genesis.entry_ref.entry_hash,
         Section::Manifest(section),
     );
-    let genesis = w.log.append(&w.o, 1, d);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let late = w.log.append(&w.p, 1, d);
+    let mut s = Scenario::new(
+        "generation_closed_refuses_entries",
+        "after the close of a generation the server answers every entry of it with generation_closed, a manifest as well: the device moves to the next generation instead of mending its chain; served anyway, the manifest past the frontier is an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
+    s.entry(&late, AFTER_CUT, "generation_closed");
+    s.pins_from = Some(vec![genesis, m1, point, close]);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.cases("integrity_error:checkpoint_mismatch")
+}
+
+fn next_generation_genesis_not_by_close_author() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.p, 1, 0x9C3);
+    let mut s = Scenario::new(
+        "next_generation_genesis_not_by_close_author",
+        "the genesis of the next generation signed by another owner of the last manifest, not by the close's author: the server refuses all three entries of the request, the view takes no genesis",
+        &w,
+    );
+    close_steps(
+        &mut s,
+        &genesis,
+        &m1,
+        &point,
+        &close,
+        &next,
+        "log_author_not_permitted",
+    );
+    s.cases("ok")
+}
+
+fn next_generation_epoch_out_of_range() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let next = next_genesis_of(&w, &close, &w.o, 3, 0x9C4);
+    let mut s = Scenario::new(
+        "next_generation_epoch_out_of_range",
+        "the genesis of the next generation two key epochs above the last one: it keeps the epoch or adds one, so the server refuses all three entries of the request and the view takes no genesis",
+        &w,
+    );
+    close_steps(
+        &mut s,
+        &genesis,
+        &m1,
+        &point,
+        &close,
+        &next,
+        "manifest_change_not_permitted",
+    );
+    s.cases("ok")
+}
+
+/// The base of generation 2 after `close` and `point`: the state of the
+/// checkpoint over `set` and the manifest the checkpoint names.
+fn base_value(point: &Signed, close: &Signed, set: &[&Signed], named: &Signed) -> Value {
+    let pair = |s: &Signed| json!({ "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) });
+    json!({
+        "close": pair(close),
+        "point": pair(point),
+        "state": hex::encode(state_of(set)),
+        "point_manifests": [hex::encode(&named.body)],
+    })
+}
+
+fn next_generation_genesis() -> Vec<Value> {
+    let (w1, genesis1, m1, point, close, _) = closed_generation();
+    let anchor = close.entry_ref.entry_hash;
+    let genesis = next_genesis_of(&w1, &close, &w1.o, 1, 0x9C5);
+    let mut w = World::new();
+    w.log = LogBuilder::new(id(SPACE), 2);
+    w.log.advance(&genesis.entry_ref);
     let op = w.log.append(
         &w.m,
         1,
@@ -2055,22 +2191,23 @@ fn next_generation_genesis() -> Vec<Value> {
     );
     let mut s = Scenario::new(
         "next_generation_genesis",
-        "the manifest of seq 1 of the next generation names the close of the one before as its anchor and is signed by an owner of its last manifest",
+        "generation 2 starts from its base (the close, its checkpoint, the checkpoint's state and the manifest it names), checked by their hashes: its genesis names the close as its anchor and is signed by the close's author, the pins of the close hand the trust over",
         &w,
     );
     s.input.insert("log_generation".into(), json!(2));
     s.input.insert("anchor".into(), hex_of(&anchor));
+    s.input.insert(
+        "base".into(),
+        base_value(&point, &close, &[&genesis1, &m1], &genesis1),
+    );
     // The pinned close of generation 1 names its successor's genesis.
-    let mut pins = pins_of(GenesisSource::GenerationSuccession, &genesis, &[]);
-    pins.log_generation = 2;
-    pins.anchor = anchor;
+    let mut earlier = pins_of(GenesisSource::OwnCreation, &genesis1, &[]);
+    earlier.generation_close = Some((anchor, Finality::Final));
+    let pins = Pins::succeeding(&earlier, genesis.entry_ref.entry_hash).expect("pins");
     s.input
         .insert("pins".into(), hex_of(&pins.encode().expect("pins")));
-    s.input
-        .insert("previous_generation_last".into(), hex_of(&genesis1.body));
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&op, APPLIED, ACCEPTED);
-    let _ = w1;
     s.cases("ok")
 }
 
@@ -2207,6 +2344,10 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(space_state_full());
     cases.extend(generation_close());
     cases.extend(entry_past_generation_close_served());
+    cases.extend(generation_close_without_genesis_refused_cloud());
+    cases.extend(generation_closed_refuses_entries());
+    cases.extend(next_generation_genesis_not_by_close_author());
+    cases.extend(next_generation_epoch_out_of_range());
     cases.extend(p08_cases());
     cases.extend(next_generation_genesis());
     cases.extend(pin_rollback_below_pin());
@@ -2721,6 +2862,40 @@ fn own_store_generation_close() -> Vec<Value> {
     s.entry(&own_late, REQUEUED, NOT_SENT);
     s.entry(&other_late, AFTER_CUT, NOT_SENT);
     s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+fn own_store_next_generation_two_geneses() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0x9A6));
+    let frontier = own_chains(&w, &b, &c)
+        .iter()
+        .map(|ch| w.log.head(ch))
+        .collect::<Vec<_>>();
+    let point = point_by(&mut w.log, &w.o, 1, None, g, frontier, &[&genesis, &c1]);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let x = next_genesis_of(&w, &close, &w.o, 1, 0x9C6);
+    let y = next_genesis_of(&w, &close, &w.o, 1, 0x9C7);
+    let smaller = x.entry_ref.entry_hash.min(y.entry_ref.entry_hash);
+    let mut s = own_scenario(
+        "own_store_next_generation_two_geneses",
+        "two geneses of the next generation by the close's author, both naming the applied close: no fork, the view takes the smaller hash in any order",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&c);
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&c1, APPLIED, NOT_SENT);
+    s.entry(&point, APPLIED, NOT_SENT);
+    s.entry(&close, APPLIED, NOT_SENT);
+    s.next_genesis(&x, NOT_SENT, 1);
+    s.next_genesis(&y, NOT_SENT, 2);
+    s.states.insert("1".into(), state_hash(&point));
+    s.next_genesis = Some(smaller);
     s.cases("ok")
 }
 
@@ -3832,6 +4007,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_checkpoint_above_branch_closure());
     cases.extend(own_store_single_owner_account());
     cases.extend(own_store_generation_close());
+    cases.extend(own_store_next_generation_two_geneses());
     cases.extend(own_store_no_pins_applies_nothing());
     cases.extend(own_store_second_genesis_own_account_warns());
     cases.extend(own_store_second_genesis_foreign_account_silent());

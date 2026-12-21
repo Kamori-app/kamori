@@ -9,6 +9,7 @@
 
 use uuid::Uuid;
 
+use super::base::GenerationBase;
 use super::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX, PINS_MANIFEST_MAX};
 use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
@@ -431,7 +432,8 @@ pub struct SpaceView {
     space_id: Uuid,
     log_generation: u32,
     anchor: [u8; 32],
-    previous_generation_last: Option<ManifestSection>,
+    /// The base of a generation after the first.
+    base: Option<GenerationBase>,
     own_device: Option<Uuid>,
     own_account: Option<[u8; 32]>,
     /// The pins of the earlier session; without them nothing applies.
@@ -440,6 +442,9 @@ pub struct SpaceView {
     by_body: Keys,
     /// Entries that prove a fork, given beside a manifest; never applied.
     evidence: Vec<Item>,
+    /// Geneses of generation `g + 1` given to this view of `g`; never
+    /// entries of this generation.
+    next_geneses: Vec<Item>,
     /// The certificates of the devices the manifests name, as given.
     certificates: Kept,
     reached_head: bool,
@@ -473,18 +478,33 @@ pub struct SpaceView {
 
 impl SpaceView {
     /// The view of `space_id` in `log_generation` after `anchor`. `Err` for
-    /// pins of another space, generation or profile.
+    /// pins of another space, generation or profile, and from generation 2
+    /// on without the `base` of `anchor` (`log_reference_unknown`) or with
+    /// another one (`checkpoint_mismatch`).
     pub fn new(
         profile: Profile,
         space_id: Uuid,
         log_generation: u32,
         anchor: [u8; 32],
-        previous_generation_last: Option<ManifestSection>,
+        base: Option<GenerationBase>,
         own: Option<OwnIdentity>,
         pins: Option<Pins>,
     ) -> Result<SpaceView, ErrorCode> {
         if let Some(p) = &pins {
             p.check_for(profile, &space_id, log_generation, &anchor)?;
+        }
+        // A generation after the first starts from its base, the base of
+        // the close its anchor names (2b «База поколения»).
+        match &base {
+            None if log_generation > 1 => return Err(ErrorCode::LogReferenceUnknown),
+            Some(b)
+                if b.anchor() != anchor
+                    || b.close.space_id != space_id
+                    || b.close.log_generation.checked_add(1) != Some(log_generation) =>
+            {
+                return Err(ErrorCode::CheckpointMismatch);
+            }
+            _ => {}
         }
         let health = if pins.is_some() {
             SpaceHealth::Ok
@@ -496,13 +516,14 @@ impl SpaceView {
             space_id,
             log_generation,
             anchor,
-            previous_generation_last,
+            base,
             own_device: own.map(|o| o.device_id),
             own_account: own.map(|o| o.account_identity_hash),
             pins,
             items: Vec::new(),
             by_body: Keys::default(),
             evidence: Vec::new(),
+            next_geneses: Vec::new(),
             certificates: Kept::default(),
             reached_head: false,
             outcomes: Vec::new(),
@@ -608,6 +629,113 @@ impl SpaceView {
         });
         self.evaluate();
         Ok(())
+    }
+
+    /// Takes the genesis of generation `g + 1`, given to this view of
+    /// generation `g` (2b «Открытие следующего поколения»). It is never an
+    /// entry of this generation; [`SpaceView::next_genesis`] tells whether it
+    /// is taken.
+    pub fn ingest_next_genesis(
+        &mut self,
+        body: &[u8],
+        signature: &[u8],
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(), ErrorCode> {
+        let entry = LogEntry::parse(body)?;
+        if entry.space_id != self.space_id
+            || Some(entry.log_generation) != self.log_generation.checked_add(1)
+        {
+            return Err(ErrorCode::LogChainMismatch);
+        }
+        let hash = entry::entry_hash(body);
+        match self
+            .next_geneses
+            .iter_mut()
+            .find(|g| g.entry_ref.entry_hash == hash)
+        {
+            // Another signature for one not verified yet.
+            Some(known) => {
+                if !matches!(known.status, Status::Verified) {
+                    known.signatures = vec![signature.to_vec()];
+                    known.status = Status::Unverified;
+                }
+            }
+            None => self.next_geneses.push(Item {
+                body: body.to_vec(),
+                signatures: vec![signature.to_vec()],
+                overflowed: false,
+                entry_ref: entry.entry_ref(hash),
+                entry,
+                status: Status::Unverified,
+            }),
+        }
+        self.verify(certificates);
+        self.evaluate();
+        Ok(())
+    }
+
+    /// The taken genesis of generation `g + 1`: one that names the acting
+    /// `generation-close` as its anchor and is signed by its author, by the
+    /// rules of `seq 1` of `g + 1`; of two, the smaller hash. Two are no
+    /// fork: the other one is a second genesis of `g + 1`.
+    pub fn next_genesis(&self) -> Option<[u8; 32]> {
+        let close = self
+            .items
+            .iter()
+            .zip(&self.outcomes)
+            .filter(|(item, outcome)| {
+                **outcome == EntryOutcome::Applied
+                    && matches!(item.entry.section, Section::GenerationClose)
+            })
+            .map(|(item, _)| item)
+            .min_by_key(|item| item.entry_ref.entry_hash)?;
+        let previous = transition::PreviousClose {
+            close: &close.entry,
+            certificate: self
+                .certificates
+                .certificate(&close.entry.device_certificate_hash)?,
+        };
+        let ctx = TransitionContext {
+            profile: self.profile,
+            space_id: self.space_id,
+            log_generation: self.log_generation.checked_add(1)?,
+            certificates: &self.certificates,
+            entries: &NoEntries,
+            accepted_frontiers: &[],
+            history_positions: &[],
+            signer_seen: &[],
+            server_heads: None,
+            inherited: &[],
+        };
+        self.next_geneses
+            .iter()
+            .filter(|g| matches!(g.status, Status::Verified))
+            .filter(|g| {
+                manifest_section(&g.entry).is_some_and(|m| {
+                    transition::check_genesis_manifest(
+                        &g.entry,
+                        m,
+                        &close.entry_ref.entry_hash,
+                        Some(&previous),
+                        &ctx,
+                    )
+                    .is_ok()
+                })
+            })
+            .map(|g| g.entry_ref.entry_hash)
+            .min()
+    }
+
+    /// The close of the generation before and its author's certificate,
+    /// once that is known: who signs this generation's genesis.
+    fn previous_close(&self) -> Option<transition::PreviousClose<'_>> {
+        let base = self.base.as_ref()?;
+        Some(transition::PreviousClose {
+            close: &base.close,
+            certificate: self
+                .certificates
+                .certificate(&base.close.device_certificate_hash)?,
+        })
     }
 
     /// The client has read the log up to the server's head: what still waits
@@ -1263,7 +1391,7 @@ impl SpaceView {
     }
 
     fn verify(&mut self, certificates: &dyn CertificateLookup) {
-        for item in &self.items {
+        for item in self.items.iter().chain(&self.next_geneses) {
             if let Section::Manifest(m) = &item.entry.section {
                 for slot in m.members.iter().flat_map(|member| &member.devices) {
                     self.certificates
@@ -1271,7 +1399,18 @@ impl SpaceView {
                 }
             }
         }
-        for item in self.items.iter_mut().chain(self.evidence.iter_mut()) {
+        // The author of the close of the generation before signs this
+        // generation's genesis.
+        if let Some(base) = &self.base {
+            self.certificates
+                .keep(&base.close.device_certificate_hash, certificates);
+        }
+        for item in self
+            .items
+            .iter_mut()
+            .chain(self.evidence.iter_mut())
+            .chain(self.next_geneses.iter_mut())
+        {
             if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
                 continue;
             }
@@ -2925,7 +3064,7 @@ impl SpaceView {
                 entry,
                 next,
                 &self.anchor,
-                self.previous_generation_last.as_ref(),
+                self.previous_close().as_ref(),
                 &ctx,
             )
         } else {
@@ -3216,7 +3355,7 @@ impl SpaceView {
                 entry,
                 next,
                 &self.anchor,
-                self.previous_generation_last.as_ref(),
+                self.previous_close().as_ref(),
                 &ctx,
             ),
             Some(_) if next.prev_manifest_hash != entry.manifest_hash => {
@@ -3870,6 +4009,18 @@ fn in_graph(entry: &LogEntry) -> bool {
         entry.content_kind,
         entry::KIND_OPERATION | entry::KIND_SNAPSHOT
     ) && !entry.needs_newer_version()
+}
+
+/// No entries: the genesis of the next generation names none.
+struct NoEntries;
+
+impl EntryLookup for NoEntries {
+    fn at(&self, _: &ChainId, _: u64) -> Option<&LogEntry> {
+        None
+    }
+    fn by_hash(&self, _: &[u8; 32]) -> Option<&LogEntry> {
+        None
+    }
 }
 
 /// Certificates kept by hash.

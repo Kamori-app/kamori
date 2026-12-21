@@ -58,14 +58,22 @@ pub struct TransitionContext<'a> {
     pub inherited: &'a [Closed],
 }
 
+/// The `generation-close` of the generation before and the certificate of
+/// its author: who signs the genesis of the next one (2b «Открытие
+/// следующего поколения»).
+pub struct PreviousClose<'a> {
+    pub close: &'a LogEntry,
+    pub certificate: &'a DeviceCertificate,
+}
+
 /// The manifest of `seq 1` of a generation, checked against its own section
-/// (2a «Проверка `seq 1`»). For a generation after the first, `last` is the
-/// last manifest of the generation before, whose owner signs this one.
+/// (2a «Проверка `seq 1`»). For a generation after the first, `previous` is
+/// the close of the generation before, whose author signs this one.
 pub fn check_genesis_manifest(
     entry: &LogEntry,
     section: &ManifestSection,
     anchor: &[u8; 32],
-    previous_generation_last: Option<&ManifestSection>,
+    previous: Option<&PreviousClose<'_>>,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     section.check()?;
@@ -90,26 +98,32 @@ pub fn check_genesis_manifest(
     {
         return Err(ErrorCode::ManifestChangeNotPermitted);
     }
-    let signer = match section.device(&entry.chain.device_id) {
+    match section.device(&entry.chain.device_id) {
         Some((member, slot))
             if member.role() == Role::Owner
-                && slot.device_certificate_hash == entry.device_certificate_hash =>
-        {
-            member
-        }
+                && slot.device_certificate_hash == entry.device_certificate_hash => {}
         _ => return Err(ErrorCode::LogAuthorNotPermitted),
-    };
+    }
     if ctx.log_generation > 1 {
-        let last = previous_generation_last.ok_or(ErrorCode::LogReferenceUnknown)?;
-        // An open slot there of the same account's owner, with the same
-        // certificate: a device id alone is not an identity (another account
-        // may name it in a certificate of its own).
-        match last.device(&entry.chain.device_id) {
-            Some((member, slot))
-                if member.role() == Role::Owner
-                    && member.account_identity_hash == signer.account_identity_hash
-                    && slot.device_certificate_hash == entry.device_certificate_hash => {}
-            _ => return Err(ErrorCode::LogAuthorNotPermitted),
+        // The author of the close signs (2b «Открытие следующего
+        // поколения»): the same device and signing key, whatever the hash of
+        // its certificate. It was an open owner of the last manifest, or the
+        // close would not stand. The epoch stays or goes up by one.
+        let previous = previous.ok_or(ErrorCode::LogReferenceUnknown)?;
+        let epoch = previous.close.key_epoch;
+        if section.key_epoch != epoch && Some(section.key_epoch) != epoch.checked_add(1) {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
+        let signer = ctx
+            .certificates
+            .certificate(&entry.device_certificate_hash)
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        let author = previous.certificate;
+        if entry.chain.device_id != previous.close.chain.device_id
+            || signer.device_id != author.device_id
+            || signer.sig_public_key.to_bytes() != author.sig_public_key.to_bytes()
+        {
+            return Err(ErrorCode::LogAuthorNotPermitted);
         }
     }
     check_devices_known(section, ctx)

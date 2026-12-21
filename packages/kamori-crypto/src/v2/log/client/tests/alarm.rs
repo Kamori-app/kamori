@@ -3,8 +3,8 @@
 //! return and the limit of candidates.
 
 use super::own::{
-    Ow, applied, ch, created, gen0, grind, gv, main_switch_under_a_dropped_closure, nm, outcomes,
-    ov, ow, revoking, sound, untrusted,
+    Ow, applied, ch, cpd, created, gen0, grind, gv, main_switch_under_a_dropped_closure, nm,
+    outcomes, ov, ow, pt, revoking, sound, untrusted,
 };
 use super::*;
 use crate::v2::log::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX};
@@ -973,4 +973,41 @@ fn the_write_gates_go_in_their_order() {
     assert_eq!(v.write_gate(), WriteGate::Alarm);
     v.continue_after_alarm().unwrap();
     assert_eq!(v.write_gate(), WriteGate::PinsFull);
+}
+
+/// At the limit of candidates the device writes nothing but a generation
+/// close, and that close applies: its checkpoint names the last candidate
+/// and leaves the manifest past the limit out of its set.
+#[test]
+fn a_generation_close_at_the_candidate_limit_is_applied() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.b, 1, nm(&m2, |_| {}));
+    let mut v = ov(Some(w.c.device_id()), None);
+    v.limit_candidates(2);
+    read(&mut v, &w, &[&g, &m2, &m3]);
+    assert_eq!(
+        v.outcome(&m3.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::PinsFull))
+    );
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
+    let mh = m2.entry_ref.entry_hash;
+    let mut section = pt(&w.log, &[ch(&w.a, 1), ch(&w.c, 1)], 1, None, &[]);
+    section.frontier.push(gen0(&ch(&w.b, 1)));
+    section
+        .frontier
+        .sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+    let point = w.log.append(&w.a, 1, cpd(mh, section, None));
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.a, 1, d);
+    read(&mut v, &w, &[&point, &close]);
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(applied(&v, &point) && applied(&v, &close));
+    assert!(!applied(&v, &m3));
+    assert_eq!(
+        v.pins().unwrap().generation_close,
+        Some((close.entry_ref.entry_hash, Finality::Preliminary))
+    );
 }

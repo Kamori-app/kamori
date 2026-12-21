@@ -1185,16 +1185,15 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
         });
         assert!(r.iter().all(|x| x.is_ok()), "{r:?}");
     }
-    let r = s.append(
-        &[
-            (&all[7].body[..], &all[7].signature[..]),
-            (&all[8].body[..], &all[8].signature[..]),
-        ],
-        &[],
+    let genesis = next_genesis_of(&all[0], &all[8], &w.o, 0x7830);
+    let r = s.close_generation(
+        (&all[7].body[..], &all[7].signature[..]),
+        (&all[8].body[..], &all[8].signature[..]),
+        (&genesis.body[..], &genesis.signature[..]),
         &w.certs,
         &|_| Some(64),
     );
-    assert!(r.iter().all(|x| x.is_ok()), "{r:?}");
+    assert!(r.is_ok(), "{:?}", r.err());
     let run = |order: &[usize], prefix: usize| {
         let mut v = view(&w);
         for &k in &order[..prefix] {
@@ -1486,4 +1485,218 @@ fn entries_under_a_manifest_on_a_newer_writers_manifest_wait_for_an_update() {
     }
     v.reached_server_head();
     assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+}
+
+// The next generation (2b «Открытие следующего поколения»).
+
+/// Generation 1 closed by `o`: an operation of `m`, the last checkpoint
+/// over it and the close; the state of the checkpoint.
+fn closed_first_generation(w: &mut World) -> (Signed, Signed, Signed, Vec<u8>) {
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, opd(mh, 0x7801, vec![]));
+    let state = crate::v2::log::state::compute_state(&[(op.entry_ref, &op.entry)])
+        .encode()
+        .expect("a state");
+    let section = point_over(w, 1, None, &[&op]);
+    let point = w.log.append(
+        &w.o,
+        1,
+        Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
+    );
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    (op, point, close, state)
+}
+
+/// The genesis of generation 2 after `close`: the members of `genesis`,
+/// signed by `signer` with `op_id`.
+fn next_genesis_of(genesis: &Signed, close: &Signed, signer: &Signer, op: u128) -> Signed {
+    let Section::Manifest(mut section) = genesis.entry.section.clone() else {
+        unreachable!()
+    };
+    section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
+    let mut d = Draft::control(
+        entry::KIND_MANIFEST,
+        section.prev_manifest_hash,
+        Section::Manifest(section),
+    );
+    d.op_id = Some(Uuid::from_u128(op));
+    LogBuilder::new(SPACE, 2).append(signer, 1, d)
+}
+
+#[test]
+fn a_cloud_close_is_final_at_once() {
+    let mut w = world();
+    let (op, point, close, _) = closed_first_generation(&mut w);
+    let mut v = view(&w);
+    for s in [&w.genesis.clone(), &op, &point, &close] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(
+        v.pins().unwrap().generation_close,
+        Some((close.entry_ref.entry_hash, Finality::Final))
+    );
+}
+
+#[test]
+fn the_next_generation_starts_from_its_base() {
+    let mut w = world();
+    let (op, point, close, state) = closed_first_generation(&mut w);
+    let g = w.genesis.clone();
+    let mut v = view(&w);
+    for s in [&g, &op, &point, &close] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    let anchor = close.entry_ref.entry_hash;
+    let genesis = next_genesis_of(&g, &close, &w.o, 0x7810);
+    v.ingest_next_genesis(&genesis.body, &genesis.signature, &w.certs)
+        .unwrap();
+    assert_eq!(v.next_genesis(), Some(genesis.entry_ref.entry_hash));
+    let mut log = LogBuilder::new(SPACE, 2);
+    log.advance(&genesis.entry_ref);
+    let op2 = log.append(&w.m, 1, opd(genesis.entry_ref.entry_hash, 0x7811, vec![]));
+    let pins = Pins::succeeding(&v.pins().unwrap(), genesis.entry_ref.entry_hash).unwrap();
+    let base = GenerationBase::verify(
+        &anchor,
+        (&close.body, &close.signature),
+        (&point.body, &point.signature),
+        &state,
+        &[&g.body],
+        None,
+        &w.certs,
+    )
+    .unwrap();
+    // Without its base no view of generation 2 is made.
+    assert_eq!(
+        SpaceView::new(
+            Profile::Cloud,
+            SPACE,
+            2,
+            anchor,
+            None,
+            None,
+            Some(pins.clone())
+        )
+        .err(),
+        Some(ErrorCode::LogReferenceUnknown)
+    );
+    let mut next = SpaceView::new(
+        Profile::Cloud,
+        SPACE,
+        2,
+        anchor,
+        Some(base),
+        None,
+        Some(pins),
+    )
+    .unwrap();
+    for s in [&genesis, &op2] {
+        give(&mut next, &w, s);
+    }
+    next.reached_server_head();
+    assert_eq!(next.health(), SpaceHealth::Ok);
+    assert_eq!(
+        next.outcome(&genesis.entry_ref),
+        Some(EntryOutcome::Applied)
+    );
+    assert_eq!(next.outcome(&op2.entry_ref), Some(EntryOutcome::Applied));
+}
+
+#[test]
+fn two_geneses_of_one_close_are_no_fork() {
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = [own::ch(&w.a, 1), own::ch(&w.b, 1), own::ch(&w.c, 1)];
+    let section = own::pt(&w.log, &chains, 1, None, &[]);
+    let state = crate::v2::log::state::compute_state(&[])
+        .encode()
+        .expect("a state");
+    let point = w.log.append(&w.a, 1, own::cpd(mh, section, None));
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.a, 1, d);
+    let anchor = close.entry_ref.entry_hash;
+    let (x, y) = (
+        next_genesis_of(&g, &close, &w.a, 0x7820),
+        next_genesis_of(&g, &close, &w.a, 0x7821),
+    );
+    let (small, large) = if x.entry_ref.entry_hash < y.entry_ref.entry_hash {
+        (x, y)
+    } else {
+        (y, x)
+    };
+    // Generation 1 names the smaller, whatever comes first.
+    let mut ends = Vec::new();
+    for geneses_first in [false, true] {
+        let mut v = own::ov(Some(w.c.device_id()), None);
+        let entries = |v: &mut SpaceView| {
+            for s in [&g, &point, &close] {
+                own::gv(v, &w, s);
+            }
+        };
+        if !geneses_first {
+            entries(&mut v);
+        }
+        for s in [&large, &small] {
+            v.ingest_next_genesis(&s.body, &s.signature, &w.certs)
+                .unwrap();
+        }
+        if geneses_first {
+            entries(&mut v);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert!(own::applied(&v, &close));
+        assert_eq!(v.next_genesis(), Some(small.entry_ref.entry_hash));
+        ends.push(v.pins().unwrap());
+    }
+    assert_eq!(ends[0], ends[1]);
+    // A device that pinned the larger one: no fork, a warning.
+    let pins = Pins::succeeding(&ends[0], large.entry_ref.entry_hash).unwrap();
+    let base = GenerationBase::verify(
+        &anchor,
+        (&close.body, &close.signature),
+        (&point.body, &point.signature),
+        &state,
+        &[&g.body],
+        None,
+        &w.certs,
+    )
+    .unwrap();
+    let own = OwnIdentity {
+        device_id: w.c.device_id(),
+        account_identity_hash: w.c.certificate.account_identity_hash,
+    };
+    let mut next = SpaceView::new(
+        Profile::OwnStore,
+        SPACE,
+        2,
+        anchor,
+        Some(base),
+        Some(own),
+        Some(pins),
+    )
+    .unwrap();
+    for s in [&small, &large] {
+        own::gv(&mut next, &w, s);
+    }
+    next.reached_server_head();
+    assert_eq!(next.health(), SpaceHealth::Ok);
+    assert_eq!(
+        next.outcome(&small.entry_ref),
+        Some(EntryOutcome::Discarded)
+    );
+    assert_eq!(next.outcome(&large.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(
+        next.second_geneses(),
+        vec![SecondGenesis {
+            manifest_hash: small.entry_ref.entry_hash,
+            own_account: true,
+        }]
+    );
 }

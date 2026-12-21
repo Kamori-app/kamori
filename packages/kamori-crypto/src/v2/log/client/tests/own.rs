@@ -2588,7 +2588,11 @@ fn pins_of_another_space_generation_or_profile_are_refused() {
         refused(Profile::OwnStore, 2, [0xA8; 32], second.clone()),
         bad
     );
-    assert!(refused(Profile::OwnStore, 2, [0xA7; 32], second).is_none());
+    // The pins of generation 2 fit; the base of that generation is missing.
+    assert_eq!(
+        refused(Profile::OwnStore, 2, [0xA7; 32], second),
+        Some(ErrorCode::LogReferenceUnknown)
+    );
     // The own store's three candidates, given to a view of the cloud.
     let mut three = own.clone();
     three.manifests.extend([(2, [0x21; 32]), (2, [0x22; 32])]);

@@ -1050,7 +1050,7 @@ fn genesis(
     generation: u32,
     anchor: &[u8; 32],
     e: &LogEntry,
-    last: Option<&ManifestSection>,
+    previous: Option<&PreviousClose<'_>>,
 ) -> Result<(), ErrorCode> {
     let c = Ctx::new();
     let ctx = TransitionContext {
@@ -1068,7 +1068,7 @@ fn genesis(
     let Section::Manifest(section) = &e.section else {
         unreachable!()
     };
-    check_genesis_manifest(e, section, anchor, last, &ctx)
+    check_genesis_manifest(e, section, anchor, previous, &ctx)
 }
 
 #[test]
@@ -1130,22 +1130,46 @@ fn genesis_of_generation_one() {
     );
 }
 
+/// The `generation-close` of generation 1 by `signer`, at `epoch`.
+fn close_by(signer: &Signer, epoch: u32) -> LogEntry {
+    LogEntry {
+        content_kind: entry::KIND_GENERATION_CLOSE,
+        space_id: SPACE,
+        log_generation: 1,
+        chain: chain(signer, 1),
+        position: 7,
+        prev_entry_hash: [0x7C; 32],
+        device_certificate_hash: signer.certificate_hash,
+        op_id: Uuid::from_u128(0x5C1),
+        key_epoch: epoch,
+        manifest_hash: PREV_HASH,
+        checkpoint_ref: Some([0x7D; 32]),
+        seen_heads: vec![],
+        section: Section::GenerationClose,
+        ext: Tlv::default(),
+    }
+}
+
 #[test]
 fn genesis_of_a_later_generation_is_signed_by_an_owner_of_the_last_manifest() {
     let w = world();
     let anchor = [0xC5; 32];
     let s = genesis_section(&w, 2, &anchor);
-    let last = prev(&w);
+    let close = close_by(&w.o, 1);
+    let by_o = PreviousClose {
+        close: &close,
+        certificate: &w.o.certificate,
+    };
     assert_eq!(
-        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&last)),
+        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&by_o)),
         Ok(())
     );
-    // The last manifest is not known.
+    // The close of the generation before is not known.
     assert_eq!(
         genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), None),
         Err(LogReferenceUnknown)
     );
-    // The signer was not an owner there.
+    // The signer did not sign the close.
     let mut owners = s.clone();
     owners.members[1].sources = vec![direct(Role::Owner)];
     assert_eq!(
@@ -1154,16 +1178,18 @@ fn genesis_of_a_later_generation_is_signed_by_an_owner_of_the_last_manifest() {
             2,
             &anchor,
             &genesis_entry(&w.m, 2, &owners),
-            Some(&last)
+            Some(&by_o)
         ),
         Err(LogAuthorNotPermitted)
     );
-    // The signer was an owner there, but closed.
-    let mut closed = last.clone();
-    closed.members[0].devices.clear();
-    closed.closed_chains = vec![plain_closure(chain(&w.o, 1), 9, [9; 32])];
+    // Another device signed the close.
+    let other = close_by(&w.m2, 1);
+    let by_m2 = PreviousClose {
+        close: &other,
+        certificate: &w.m2.certificate,
+    };
     assert_eq!(
-        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&closed)),
+        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&by_m2)),
         Err(LogAuthorNotPermitted)
     );
 }
@@ -1174,7 +1200,7 @@ fn genesis_of_a_later_generation_is_signed_by_an_owner_of_the_last_manifest() {
 fn genesis_signer_must_be_the_same_owner_device_of_the_last_manifest() {
     let w = world();
     let anchor = [0xC5; 32];
-    let last = prev(&w);
+    let close = close_by(&w.o, 1);
     // Account D issues a certificate with the owner's device id and names
     // itself owner of the new generation.
     let thief = Signer::new(9, ACCOUNT_D, w.o.device_id(), &["pim"]);
@@ -1183,15 +1209,117 @@ fn genesis_signer_must_be_the_same_owner_device_of_the_last_manifest() {
         .0
         .insert(thief.certificate_hash, thief.certificate.clone());
     let w = World { certs, ..w };
+    let by_o = PreviousClose {
+        close: &close,
+        certificate: &w.o.certificate,
+    };
     let mut s = genesis_section(&w, 2, &anchor);
     s.members[0] = member(ACCOUNT_A, Role::Reader, vec![]);
     s.members
         .push(member(ACCOUNT_D, Role::Owner, vec![slot(&thief, 1)]));
     sort(&mut s);
     assert_eq!(
-        genesis(&w, 2, &anchor, &genesis_entry(&thief, 2, &s), Some(&last)),
+        genesis(&w, 2, &anchor, &genesis_entry(&thief, 2, &s), Some(&by_o)),
         Err(LogAuthorNotPermitted)
     );
+}
+
+#[test]
+fn the_next_genesis_is_signed_by_the_close_author() {
+    let w = world();
+    let anchor = [0xC5; 32];
+    let close = close_by(&w.o, 1);
+    let author = w.o.certificate.clone();
+    let previous = PreviousClose {
+        close: &close,
+        certificate: &author,
+    };
+    let s = genesis_section(&w, 2, &anchor);
+    // The same device and key.
+    assert_eq!(
+        genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&previous)),
+        Ok(())
+    );
+    // A new certificate of the same device with the same signing key: its
+    // hash is another.
+    let mut renewed = w.o.certificate.clone();
+    renewed.cert_generation = 2;
+    let again = Signer {
+        key: crate::v2::sig::SigningKey::from_seed(&[1; 32]),
+        certificate_hash: renewed.hash(),
+        certificate: renewed,
+    };
+    assert_ne!(again.certificate_hash, w.o.certificate_hash);
+    let mut certs = Certs(w.certs.0.clone());
+    certs
+        .0
+        .insert(again.certificate_hash, again.certificate.clone());
+    let w = World { certs, ..w };
+    let mut t = s.clone();
+    t.members[0].devices = vec![slot(&again, 1)];
+    assert_eq!(
+        genesis(
+            &w,
+            2,
+            &anchor,
+            &genesis_entry(&again, 2, &t),
+            Some(&previous)
+        ),
+        Ok(())
+    );
+    // Another owner of the last manifest.
+    let mut t = s.clone();
+    t.members
+        .push(member(ACCOUNT_D, Role::Owner, vec![slot(&w.d, 1)]));
+    sort(&mut t);
+    assert_eq!(
+        genesis(&w, 2, &anchor, &genesis_entry(&w.d, 2, &t), Some(&previous)),
+        Err(LogAuthorNotPermitted)
+    );
+    // The same device id with another key.
+    let rekeyed = Signer::new(7, ACCOUNT_A, w.o.device_id(), &["pim"]);
+    let mut certs = Certs(w.certs.0.clone());
+    certs
+        .0
+        .insert(rekeyed.certificate_hash, rekeyed.certificate.clone());
+    let w = World { certs, ..w };
+    let mut t = s.clone();
+    t.members[0].devices = vec![slot(&rekeyed, 1)];
+    assert_eq!(
+        genesis(
+            &w,
+            2,
+            &anchor,
+            &genesis_entry(&rekeyed, 2, &t),
+            Some(&previous)
+        ),
+        Err(LogAuthorNotPermitted)
+    );
+}
+
+#[test]
+fn the_next_genesis_keeps_the_epoch_or_adds_one() {
+    let w = world();
+    let anchor = [0xC5; 32];
+    let close = close_by(&w.o, 3);
+    let previous = PreviousClose {
+        close: &close,
+        certificate: &w.o.certificate,
+    };
+    for (epoch, want) in [
+        (3, Ok(())),
+        (4, Ok(())),
+        (2, Err(ManifestChangeNotPermitted)),
+        (5, Err(ManifestChangeNotPermitted)),
+    ] {
+        let mut s = genesis_section(&w, 2, &anchor);
+        s.key_epoch = epoch;
+        assert_eq!(
+            genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&previous)),
+            want,
+            "epoch {epoch}"
+        );
+    }
 }
 
 #[test]

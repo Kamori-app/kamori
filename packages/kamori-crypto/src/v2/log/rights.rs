@@ -356,24 +356,36 @@ pub fn check_checkpoint(
         .collect::<Option<_>>()
         .ok_or(ErrorCode::LogReferenceUnknown)?;
     check_causal_closure(&set, &named, manifests, entries)?;
-    // The state counts the admissible ordinary entries; one that waits makes
-    // the whole check wait, so the state never depends on what is missing.
-    let mut admitted = Vec::with_capacity(set.len());
-    for (r, e) in set.iter().zip(&named) {
-        if e.content_kind >= 0x80 {
-            continue;
-        }
-        match check_entry_rights(e, manifests, entries) {
-            Ok(()) => admitted.push((*r, *e)),
-            Err(ErrorCode::LogReferenceUnknown) => return Err(ErrorCode::LogReferenceUnknown),
-            Err(_) => {}
-        }
-    }
-    let state = compute_state(&admitted).encode()?;
+    let state = checkpoint_state(&set, manifests, entries)?;
     if state.len() as u64 != section.state_len || kdf::sha256(&state) != section.state_sha256 {
         return Err(ErrorCode::CheckpointMismatch);
     }
     Ok(set)
+}
+
+/// The state bytes of a checkpoint's `set`: its admissible ordinary
+/// entries. One that waits makes the whole state wait, so the state never
+/// depends on what is missing.
+pub(crate) fn checkpoint_state(
+    set: &[EntryRef],
+    manifests: &dyn ManifestHistory,
+    entries: &dyn EntryLookup,
+) -> Result<Vec<u8>, ErrorCode> {
+    let mut admitted = Vec::with_capacity(set.len());
+    for r in set {
+        let e = entries
+            .by_hash(&r.entry_hash)
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        if e.content_kind >= 0x80 {
+            continue;
+        }
+        match check_entry_rights(e, manifests, entries) {
+            Ok(()) => admitted.push((*r, e)),
+            Err(ErrorCode::LogReferenceUnknown) => return Err(ErrorCode::LogReferenceUnknown),
+            Err(_) => {}
+        }
+    }
+    compute_state(&admitted).encode()
 }
 
 /// Every manifest, checkpoint and seen head an entry of the set names is in
