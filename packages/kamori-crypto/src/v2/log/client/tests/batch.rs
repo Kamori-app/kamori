@@ -621,6 +621,97 @@ fn a_closure_that_waits_before_and_after_keeps_what_came_before_it_acts() {
     same_after_each_call(view(&w), view(&w), &w.certs, &calls);
 }
 
+/// A stopped space, `call` one by one and in a batch: an entry lets it
+/// go on, so `kept` applies, and the last entry of the call stops it again.
+fn goes_on_inside(
+    w: &World,
+    here: &[&Signed],
+    call: &[&Signed],
+    stops: SpaceHealth,
+    kept: &Signed,
+) -> SpaceView {
+    let [mut one, mut v] = [view(w), view(w)];
+    for x in [&mut one, &mut v] {
+        give(x, w, &w.genesis.clone());
+        x.reached_server_head();
+        here.iter().for_each(|s| give(x, w, s));
+        assert_eq!(x.health(), stops);
+    }
+    call.iter().for_each(|s| give(&mut one, w, s));
+    give_batch(&mut v, &w.certs, &parts(call));
+    assert_eq!(one.outcome(&kept.entry_ref), Some(EntryOutcome::Applied));
+    assert!(!sound(one.health()));
+    assert_eq!(state(&v), state(&one));
+    one
+}
+
+#[test]
+fn an_entry_only_a_seen_head_names_lets_the_space_go_on_inside_a_batch() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0xF01, vec![]));
+    let mut sees = opd(mh, 0xF11, vec![]);
+    sees.seen_heads = vec![m1.entry_ref];
+    let sees = w.log.append(&w.o, 1, sees);
+    let [p1, p2, _gap, p4] =
+        [0xF21, 0xF22, 0xF23, 0xF24].map(|op| w.log.append(&w.p, 1, opd(mh, op, vec![])));
+    let call = [&p1, &m1, &p2, &p4];
+    goes_on_inside(&w, &[&sees], &call, SpaceHealth::Withheld, &p2);
+}
+
+#[test]
+fn an_entry_under_one_of_another_branch_lets_the_space_go_on_inside_a_batch() {
+    // `m`'s second entry follows a first one that is not here; another first
+    // one takes the place below it, and then the second is refused.
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let mut other = w.log.clone();
+    let _first = other.append(&w.m, 1, opd(mh, 0xF01, vec![]));
+    let second = other.append(&w.m, 1, opd(mh, 0xF02, vec![]));
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0xF03, vec![]));
+    let o1 = w.log.append(&w.o, 1, opd(mh, 0xF11, vec![]));
+    let _gap = w.log.append(&w.p, 1, opd(mh, 0xF21, vec![]));
+    let p2 = w.log.append(&w.p, 1, opd(mh, 0xF22, vec![]));
+    let one = goes_on_inside(&w, &[&second], &[&m1, &o1, &p2], SpaceHealth::Withheld, &o1);
+    assert_eq!(
+        one.outcome(&second.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogChainMismatch))
+    );
+}
+
+#[test]
+fn an_operation_that_comes_first_lets_the_space_go_on_inside_a_batch() {
+    // The entry that stops the space names a checkpoint of a later chain, so
+    // it is decided after the first entry of `m`'s next segment. That one
+    // takes its operation, and it is refused instead of stopping the space.
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let point = Section::Checkpoint(first_point(&w));
+    let point = Draft::control(entry::KIND_CHECKPOINT, mh, point);
+    let point = w.log.append(&w.p, 1, point);
+    let mut stop = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    stop.op_id = Some(Uuid::from_u128(0xF01));
+    stop.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let stop = w.log.append(&w.m, 1, stop);
+    let closure = closing_m(&mut w, &stop);
+    let mh = closure.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 2, opd(mh, 0xF01, vec![]));
+    let o2 = w.log.append(&w.o, 1, opd(mh, 0xF11, vec![]));
+    let again = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let again = w.log.append(&w.o, 1, again);
+    let one = goes_on_inside(
+        &w,
+        &[&point, &closure, &stop],
+        &[&first, &o2, &again],
+        SpaceHealth::StoppedUntilUpdate,
+        &o2,
+    );
+    assert_eq!(
+        one.outcome(&stop.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogOpIdConflict))
+    );
+}
+
 #[test]
 fn an_operation_sent_again_does_not_take_the_place_of_one_held_back() {
     // The closure of `m`'s segment stands on an entry that is not here, and

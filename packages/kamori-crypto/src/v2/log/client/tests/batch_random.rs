@@ -3,8 +3,10 @@
 
 use super::batch::{give_batch, parts, state};
 use super::*;
+use crate::v2::log::base::GenerationBase;
 
-/// How many logs; more with `KAMORI_BATCH_LOGS`.
+/// How many logs; more with `KAMORI_BATCH_LOGS`, from the log
+/// `KAMORI_BATCH_FROM` on.
 const LOGS: u64 = 100;
 
 /// A xorshift: the same logs in every run.
@@ -41,6 +43,15 @@ struct Writers {
     forks: Vec<(Signed, Signed)>,
     /// Anchors of closures that come last, or never.
     late: Vec<Signed>,
+    /// What a device that starts here trusts.
+    pins: Pins,
+    /// In generation 2: its base, and the operation the base holds.
+    base: Option<(GenerationBase, OpRef)>,
+    /// Geneses of the generation after.
+    next: Vec<Signed>,
+    /// Has read everything in the order it was written: tells what an honest
+    /// server would take.
+    reader: SpaceView,
 }
 
 fn writers(profile: Profile) -> Writers {
@@ -54,21 +65,77 @@ fn writers(profile: Profile) -> Writers {
             (vec![w.a, w.b, w.c], w.log, w.certs, w.g)
         }
     };
-    Writers {
+    let pins = Pins::created(
+        profile,
+        &genesis.entry,
+        genesis.entry_ref.entry_hash,
+        &signers[0].certificate.account_identity_hash,
+    )
+    .unwrap();
+    let reader = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, Some(pins.clone()));
+    let mut w = Writers {
         profile,
         segments: vec![1; signers.len()],
         signers,
         log,
         certs,
-        all: vec![genesis.clone()],
-        manifest: genesis,
+        all: Vec::new(),
+        manifest: genesis.clone(),
         point: None,
         forks: Vec::new(),
         late: Vec::new(),
-    }
+        pins,
+        base: None,
+        next: Vec::new(),
+        reader: reader.unwrap(),
+    };
+    w.written(genesis);
+    w
+}
+
+/// The slots of `device` in a manifest.
+fn slots(m: &mut ManifestSection, device: Uuid) -> impl Iterator<Item = &mut DeviceSlot> {
+    let all = m.members.iter_mut().flat_map(|member| &mut member.devices);
+    all.filter(move |slot| slot.device_id == device)
 }
 
 impl Writers {
+    /// The space in generation 2: the first one is closed over one operation.
+    fn in_generation_2(mut self) -> Writers {
+        let first = self.manifest.clone();
+        let mh = first.entry_ref.entry_hash;
+        let op = self.sign(1, Draft::ordinary(mh, STREAM, vec![]));
+        self.written(op.clone());
+        let (draft, state) = self.checkpoint_draft(&mut Random::new(0), 0);
+        let point = self.sign(0, draft);
+        self.written(point.clone());
+        let close = self.sign(0, own::closed(mh, &point));
+        self.written(close.clone());
+        self.reader.reached_server_head();
+        let genesis = next_genesis_of(&first, &close, &self.signers[0], 0x7810);
+        let anchor = close.entry_ref.entry_hash;
+        let base = GenerationBase::verify(
+            &anchor,
+            (&close.body, &close.signature),
+            (&point.body, &point.signature),
+            &state,
+            &[&first.body],
+            None,
+            &self.certs,
+        )
+        .unwrap();
+        let before = self.reader.pins().unwrap();
+        self.pins = Pins::succeeding(&before, genesis.entry_ref.entry_hash).unwrap();
+        self.base = Some((base, op_of(&op)));
+        self.log = LogBuilder::new(SPACE, 2);
+        self.log.advance(&genesis.entry_ref);
+        self.reader = self.view(None, self.pins.clone());
+        self.all.clear();
+        self.manifest = genesis.clone();
+        self.written(genesis);
+        self
+    }
+
     fn chain(&self, who: usize) -> ChainId {
         ChainId {
             device_id: self.signers[who].device_id(),
@@ -76,43 +143,97 @@ impl Writers {
         }
     }
 
-    fn append(&mut self, who: usize, mut draft: Draft) -> Signed {
+    /// The next entry of `who`; whether it is given to anybody is the
+    /// caller's to say.
+    fn sign(&mut self, who: usize, mut draft: Draft) -> Signed {
         let point = self.point.as_ref().map(|p| p.entry_ref.entry_hash);
         draft.checkpoint_ref = draft.checkpoint_ref.or(point);
-        let s = self
-            .log
-            .append(&self.signers[who], self.segments[who], draft);
+        self.log
+            .append(&self.signers[who], self.segments[who], draft)
+    }
+
+    fn written(&mut self, s: Signed) {
+        self.reader
+            .ingest(&s.body, &s.signature, &self.certs)
+            .unwrap();
+        self.all.push(s);
+    }
+
+    /// Writes a control entry an honest server would take, and gives it. Of
+    /// the others few are written, and the writers do not go on from them.
+    fn offer(&mut self, r: &mut Random, by: usize, draft: Draft) -> Option<Signed> {
+        let log = self.log.clone();
+        let s = self.sign(by, draft);
+        let before = self.reader.before();
+        self.reader
+            .ingest(&s.body, &s.signature, &self.certs)
+            .unwrap();
+        let taken = own::applied(&self.reader, &s);
+        if !taken && !r.one_in(12) {
+            self.reader.take_back(&before);
+            self.log = log;
+            return None;
+        }
         self.all.push(s.clone());
-        s
+        taken.then_some(s)
     }
 
     fn ordinary(&mut self, r: &mut Random) -> Draft {
         // Mostly the last manifest, or one nobody will give.
-        let manifest = match r.below(20) {
+        let manifest = match r.below(60) {
             0 => [0x77; 32],
-            1 | 2 => self.all[0].entry_ref.entry_hash,
+            1..=3 => self.all[0].entry_ref.entry_hash,
             _ => self.manifest.entry_ref.entry_hash,
         };
-        let earlier = &self.all[r.below(self.all.len())];
-        let parents = match earlier.entry.section {
-            Section::Ordinary(_) if r.one_in(3) => vec![OpRef {
-                device_id: earlier.entry.chain.device_id,
-                op_id: earlier.entry.op_id,
-            }],
-            _ => vec![],
-        };
-        let stream = Uuid::from_u128(0x50 + r.below(2) as u128);
-        Draft::ordinary(manifest, stream, parents)
+        let mut stream = Uuid::from_u128(0x50 + r.below(2) as u128);
+        let mut parents = Vec::new();
+        if r.one_in(3) {
+            let earlier = &self.all[r.below(self.all.len())];
+            if let Section::Ordinary(o) = &earlier.entry.section {
+                parents.push(op_of(earlier));
+                if !r.one_in(6) {
+                    stream = o.stream_id;
+                }
+            }
+        }
+        let mut draft = Draft::ordinary(manifest, stream, parents);
+        if let Some((base, op)) = &self.base
+            && r.one_in(4)
+        {
+            // The carry of a stream of the base, or an edit over its branch.
+            draft = Draft::ordinary(manifest, STREAM, vec![*op]);
+            if r.one_in(2) {
+                draft = Draft::ordinary(manifest, STREAM, vec![]);
+                draft.content_kind = entry::KIND_SNAPSHOT;
+                draft.op_id = Some(crate::v2::log::state::carry_op_id(&base.anchor(), &STREAM));
+            }
+        }
+        draft
     }
 
-    /// The next manifest; one that closes the chain of `who` and opens its
-    /// next segment.
+    /// The manifest the next one stands on: the last, seldom an earlier one.
+    fn under(&self, r: &mut Random) -> Signed {
+        let earlier = &self.all[r.below(self.all.len())];
+        if r.one_in(10) && manifest_section(&earlier.entry).is_some() {
+            return earlier.clone();
+        }
+        self.manifest.clone()
+    }
+
+    /// The next manifest; one that closes the chain of `who`, and opens its
+    /// next segment or takes the device out.
     fn close(&mut self, r: &mut Random, by: usize, who: usize) {
         let chain = self.chain(who);
+        let under = self.under(r);
+        let open = manifest_section(&under.entry).unwrap();
+        let mut open = open.members.iter().flat_map(|m| &m.devices);
+        if !open.any(|slot| slot.chain() == chain) {
+            return;
+        }
         if r.one_in(3) {
             let draft = self.ordinary(r);
-            self.append(who, draft);
-            self.late.extend(self.all.pop());
+            let anchor = self.sign(who, draft);
+            self.late.push(anchor);
         }
         let head = self.log.head(&chain);
         let fork = self
@@ -146,37 +267,91 @@ impl Writers {
             }
         };
         let device = self.signers[who].device_id();
-        let draft = own::nm(&self.manifest, |m| {
-            let slots = m.members.iter_mut().flat_map(|member| &mut member.devices);
-            for slot in slots.filter(|s| s.device_id == device) {
-                slot.chain_segment += 1;
+        let (stays, demoted) = (!r.one_in(4), r.one_in(6));
+        let draft = own::nm(&under, |m| {
+            let seq = m.manifest_seq;
+            slots(m, device).for_each(|slot| slot.chain_segment = seq);
+            for member in &mut m.members {
+                if demoted && member.devices.iter().any(|s| s.device_id == device) {
+                    member.sources[0].role = Role::Reader;
+                }
+                member.devices.retain(|s| stays || s.device_id != device);
             }
-            m.closed_chains = vec![closed];
+            m.closed_chains.push(closed);
+            m.closed_chains.sort_by_key(|c| c.chain);
         });
-        self.manifest = self.append(by, draft);
-        self.segments[who] += 1;
+        if let Some(s) = self.offer(r, by, draft) {
+            if stays {
+                self.segments[who] = manifest_section(&s.entry).unwrap().manifest_seq;
+            }
+            self.manifest = s;
+        }
     }
 
-    fn checkpoint(&mut self, by: usize) {
-        let list: Vec<(EntryRef, &LogEntry)> = self
-            .all
-            .iter()
-            .filter(|s| matches!(s.entry.section, Section::Ordinary(_)))
-            .map(|s| (s.entry_ref, &s.entry))
+    /// The next manifest; one that replaces the certificate of `who`.
+    fn renew(&mut self, r: &mut Random, by: usize, who: usize) {
+        let next = self.signers[who].reissued(|_| {});
+        self.certs.0.push(next.certificate.clone());
+        let draft = own::nm(&self.under(r), |m| {
+            for slot in slots(m, next.device_id()) {
+                slot.device_certificate_hash = next.certificate_hash;
+            }
+        });
+        if let Some(s) = self.offer(r, by, draft) {
+            self.manifest = s;
+            self.signers[who] = next;
+        }
+    }
+
+    /// A checkpoint of `by` over what its reader takes, and its state.
+    fn checkpoint_draft(&self, r: &mut Random, by: usize) -> (Draft, Vec<u8>) {
+        let m = manifest_section(&self.manifest.entry).unwrap();
+        let slots = m.members.iter().flat_map(|member| &member.devices);
+        let mut frontier: Vec<EntryRef> = slots
+            .map(|slot| {
+                // The head, or an entry below it.
+                let chain = slot.chain();
+                let known = self.all.iter().map(|s| s.entry_ref);
+                let known: Vec<EntryRef> = known.filter(|e| e.chain == chain).collect();
+                match known.len() {
+                    n if n > 0 && chain != self.chain(by) && r.one_in(4) => known[r.below(n)],
+                    _ => self.log.head(&chain),
+                }
+            })
+            .chain(m.closed_chains.iter().map(|c| EntryRef {
+                chain: c.chain,
+                position: c.position,
+                entry_hash: c.entry_hash,
+            }))
             .collect();
-        let state = crate::v2::log::state::compute_state(&list, None)
+        frontier.sort_by_key(|e| e.chain);
+        let admitted = self.all.iter().filter(|s| {
+            let e = &s.entry_ref;
+            use EntryOutcome::{Applied, BlockedCausalHistory};
+            matches!(s.entry.section, Section::Ordinary(_))
+                && matches!(self.reader.outcome(e), Some(Applied | BlockedCausalHistory))
+                && frontier
+                    .iter()
+                    .any(|h| h.chain == e.chain && h.position >= e.position)
+        });
+        let list: Vec<(EntryRef, &LogEntry)> = admitted.map(|s| (s.entry_ref, &s.entry)).collect();
+        let owner = |e: &LogEntry| {
+            let mut signers = self.signers.iter().take(2);
+            signers.any(|s| s.device_id() == e.chain.device_id)
+        };
+        let base = self.reader.base_view(&owner);
+        let state = crate::v2::log::state::compute_state(&list, base.as_ref())
             .encode()
             .expect("a state");
-        let mut frontier: Vec<EntryRef> = (0..self.signers.len())
-            .map(|who| self.log.head(&self.chain(who)))
-            .collect();
-        frontier.sort_by_key(|r| r.chain);
         let (seq, prev) = match &self.point {
             Some(p) => {
                 let seq = point_section(&p.entry).expect("a point").checkpoint_seq;
                 (seq + 1, p.entry_ref.entry_hash)
             }
-            None => (1, crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1)),
+            None => (
+                1,
+                crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, self.log.log_generation),
+            ),
         };
         let section = CpS {
             checkpoint_seq: seq,
@@ -187,44 +362,88 @@ impl Writers {
             state_sha256: crate::v2::kdf::sha256(&state),
         };
         let mh = self.manifest.entry_ref.entry_hash;
-        let draft = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section));
-        self.point = Some(self.append(by, draft));
+        (own::cpd(mh, section, None), state)
+    }
+
+    /// The next checkpoint; seldom the generation is closed over it.
+    fn checkpoint(&mut self, r: &mut Random, by: usize) {
+        let (draft, _) = self.checkpoint_draft(r, by);
+        let Some(point) = self.offer(r, by, draft) else {
+            return;
+        };
+        self.point = Some(point.clone());
+        if !r.one_in(5) {
+            return;
+        }
+        let mh = self.manifest.entry_ref.entry_hash;
+        let Some(close) = self.offer(r, by, own::closed(mh, &point)) else {
+            return;
+        };
+        if self.base.is_none() {
+            let genesis = next_genesis_of(&self.all[0], &close, &self.signers[by], 0x7810);
+            self.next.push(genesis);
+        }
+        for who in 0..self.signers.len() {
+            if self.profile == Profile::OwnStore && who != by && r.one_in(2) {
+                self.offer(r, who, Draft::seal(mh, &close));
+            }
+        }
     }
 
     fn write(&mut self, r: &mut Random) {
-        let who = r.below(self.signers.len());
+        // In the cloud the last one is a reader: its entries are refused.
+        let who = match r.below(8) {
+            0 => r.below(self.signers.len()),
+            _ => r.below(3),
+        };
         let owner = r.below(2);
         let mh = self.manifest.entry_ref.entry_hash;
         match r.below(40) {
-            0..=3 => {
-                let closes = r.below(self.signers.len());
-                self.close(r, owner, closes);
+            0..=4 => {
+                // A fork is closed sooner or later; a member may close its own.
+                let who = match self.forks.last() {
+                    Some((a, _)) if !r.one_in(3) => {
+                        let device = a.entry_ref.chain.device_id;
+                        let signers = &self.signers;
+                        let at = signers.iter().position(|s| s.device_id() == device);
+                        at.expect("a signer")
+                    }
+                    _ => r.below(self.signers.len()),
+                };
+                let by = if r.one_in(4) { who } else { owner };
+                self.close(r, by, who);
             }
-            4 => {
-                let draft = own::nm(&self.manifest, |_| {});
-                self.manifest = self.append(owner, draft);
+            5 => {
+                let draft = own::nm(&self.under(r), |_| {});
+                self.manifest = self.offer(r, owner, draft).unwrap_or(self.manifest.clone());
             }
-            5 | 6 => self.checkpoint(owner),
-            7 => {
+            6 => self.renew(r, owner, who),
+            7..=10 => self.checkpoint(r, owner),
+            11 if r.one_in(2) => {
                 let draft = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
-                self.append(owner, draft);
+                let s = self.sign(owner, draft);
+                self.written(s);
             }
-            8 if r.one_in(2) => {
-                let kind = entry::KIND_GENERATION_CLOSE;
-                let draft = Draft::control(kind, mh, Section::GenerationClose);
-                self.append(owner, draft);
-            }
-            9 | 10 => {
+            12 => {
                 // Two entries at one place.
                 let draft = self.ordinary(r);
                 let a = self.log.sign(&self.signers[who], self.segments[who], draft);
                 let draft = self.ordinary(r);
-                let b = self.append(who, draft);
-                self.all.push(a.clone());
-                self.forks.push((a, b));
+                let b = self.sign(who, draft);
+                self.written(b.clone());
+                self.written(a.clone());
+                // Two carries of one stream are one entry.
+                if a.body != b.body {
+                    self.forks.push((a, b));
+                }
             }
             _ => {
                 let mut draft = self.ordinary(r);
+                let earlier = &self.all[r.below(self.all.len())];
+                if r.one_in(4) && earlier.entry.chain.device_id == self.signers[who].device_id() {
+                    // Sent again, in a new segment or not.
+                    draft.op_id = Some(earlier.entry.op_id);
+                }
                 if r.one_in(4) {
                     let other = (who + 1) % self.signers.len();
                     let head = self.log.head(&self.chain(other));
@@ -232,7 +451,8 @@ impl Writers {
                         draft.seen_heads = vec![head];
                     }
                 }
-                self.append(who, draft);
+                let s = self.sign(who, draft);
+                self.written(s);
             }
         }
     }
@@ -241,7 +461,7 @@ impl Writers {
     /// twice or with bad signatures.
     fn arrival(&self, r: &mut Random) -> Vec<Signed> {
         let mut list = self.all.clone();
-        for _ in 0..r.below(4) {
+        for _ in 0..r.below(4).min(list.len() - 1) {
             let at = r.below(list.len());
             if at > 0 || r.one_in(8) {
                 list.remove(at);
@@ -274,23 +494,65 @@ impl Writers {
         list
     }
 
-    fn view(&self, own: Option<usize>, heads: &[EntryRef]) -> SpaceView {
-        let account = |s: &Signer| s.certificate.account_identity_hash;
-        let g = &self.all[0];
-        let mut pins = Pins::created(
-            self.profile,
-            &g.entry,
-            g.entry_ref.entry_hash,
-            &account(&self.signers[0]),
-        )
-        .unwrap();
-        pins.chain_heads = heads.to_vec();
+    fn view(&self, own: Option<usize>, pins: Pins) -> SpaceView {
         let own = own.map(|who| OwnIdentity {
             device_id: self.signers[who].device_id(),
-            account_identity_hash: account(&self.signers[who]),
+            account_identity_hash: self.signers[who].certificate.account_identity_hash,
         });
-        SpaceView::new(self.profile, SPACE, 1, [0; 32], None, own, Some(pins)).unwrap()
+        let base = self.base.as_ref().map(|(base, _)| base.clone());
+        let (generation, anchor) = match &base {
+            Some(base) => (2, base.anchor()),
+            None => (1, [0; 32]),
+        };
+        SpaceView::new(
+            self.profile,
+            SPACE,
+            generation,
+            anchor,
+            base,
+            own,
+            Some(pins),
+        )
+        .unwrap()
     }
+
+    /// The pins the device starts with: those of a new one, or of an earlier
+    /// session that read the first entries, or that saw one entry.
+    fn pins(&self, r: &mut Random) -> Pins {
+        let mut pins = self.pins.clone();
+        match r.below(4) {
+            0 => pins.chain_heads = vec![self.all[r.below(self.all.len())].entry_ref],
+            1 => {
+                let mut v = self.view(None, pins.clone());
+                let read: Vec<&Signed> = self.all[..=r.below(self.all.len())].iter().collect();
+                give_batch(&mut v, &self.certs, &parts(&read));
+                v.reached_server_head();
+                pins = v.pins().unwrap_or(pins);
+            }
+            _ => {}
+        }
+        pins
+    }
+}
+
+/// The operation `s` is.
+fn op_of(s: &Signed) -> OpRef {
+    OpRef {
+        device_id: s.entry.chain.device_id,
+        op_id: s.entry.op_id,
+    }
+}
+
+/// What a view tells beside [`state`].
+fn rest(v: &SpaceView) -> impl PartialEq + core::fmt::Debug {
+    (
+        v.checkpoint_states(),
+        v.accumulated_closures(),
+        v.missing_pinned(),
+        v.next_genesis(),
+        v.seal_target(),
+        v.rebase_pending(),
+    )
 }
 
 /// What the runs came through.
@@ -310,6 +572,12 @@ struct Seen {
     open_anchors: usize,
     evaluations: usize,
     most_evaluations: usize,
+    /// Logs that end with closures of two chains or more, a checkpoint, a
+    /// generation close, an entry of generation 2 applied.
+    closures: usize,
+    points: usize,
+    closes: usize,
+    second: usize,
 }
 
 fn run(seed: u64, limit: usize, seen: &mut Seen) {
@@ -320,18 +588,16 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         Profile::Cloud
     };
     let mut w = writers(profile);
+    if r.one_in(5) {
+        w = w.in_generation_2();
+    }
     for _ in 0..6 + r.below(18) {
         w.write(r);
     }
     let list = w.arrival(r);
     let own = (!r.one_in(3)).then(|| r.below(w.signers.len()));
-    // An earlier session read up to some entry.
-    let heads: Vec<EntryRef> = if r.one_in(4) {
-        vec![w.all[r.below(w.all.len())].entry_ref]
-    } else {
-        vec![]
-    };
-    let [mut one, mut v] = [w.view(own, &heads), w.view(own, &heads)];
+    let pins = w.pins(r);
+    let [mut one, mut v] = [w.view(own, pins.clone()), w.view(own, pins)];
     v.probe_limit = limit;
     let head_at = r.below(list.len() + 1);
     let longest = [3, 8, list.len()][r.below(3)];
@@ -350,6 +616,20 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         }
         let known: Vec<_> = later.extract_if(.., |(from, _)| *from <= at).collect();
         w.certs.0.extend(known.into_iter().map(|(_, c)| c));
+        // Between the calls come the entries of a fork proof and the genesis
+        // of the next generation.
+        for (a, b) in &w.forks {
+            for s in [a, b].into_iter().filter(|_| r.one_in(8)) {
+                for x in [&mut one, &mut v] {
+                    x.ingest_evidence(&s.body, &s.signature, &w.certs).unwrap();
+                }
+            }
+        }
+        for s in w.next.iter().filter(|_| r.one_in(4)) {
+            let answers =
+                [&mut one, &mut v].map(|x| x.ingest_next_genesis(&s.body, &s.signature, &w.certs));
+            assert_eq!(answers[0], answers[1], "log {seed}");
+        }
         let mut to = (at + 1 + r.below(longest)).min(list.len());
         if at < head_at {
             to = to.min(head_at);
@@ -375,22 +655,32 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             seen.cut_short += 1;
             apart = true;
         }
+        assert!(spent <= limit + 1, "{what}: {spent} evaluations");
         if apart && (one.stopped() || !one.open_closures.is_empty()) {
             seen.not_compared += 1;
-            // Cut short, a search leaves the view behind, never ahead.
-            assert_eq!(v.health(), one.health(), "{what}");
-            let applied = EntryOutcome::Applied;
-            for (got, want) in v.outcomes.iter().zip(&one.outcomes) {
-                assert!(*got != applied || *want == applied, "{what}");
+            // Cut short, a search leaves the view where another order would:
+            // it may apply less or more and miss a fork. But where every
+            // closure has its anchor, the health is a function of the set.
+            if one.open_closures.is_empty() && v.open_closures.is_empty() {
+                assert_eq!(v.health(), one.health(), "{what}");
             }
         } else {
             assert_eq!(state(&v), state(&one), "{what}");
+            assert_eq!(rest(&v), rest(&one), "{what}");
             // Equal states before the call and after it: equal changes.
             assert!(apart || was_apart || told[0] == told[1], "{what}: {told:?}");
             apart = false;
         }
         at = to;
     }
+    let applied = |f: fn(&LogEntry) -> bool| {
+        let mut items = one.items.iter().zip(&one.outcomes);
+        usize::from(items.any(|(i, o)| *o == EntryOutcome::Applied && f(&i.entry)))
+    };
+    seen.closures += applied(|e| manifest_section(e).is_some_and(|m| m.closed_chains.len() > 1));
+    seen.points += applied(|e| point_section(e).is_some());
+    seen.closes += applied(|e| matches!(e.section, Section::GenerationClose));
+    seen.second += applied(|e| e.log_generation == 2 && matches!(e.section, Section::Ordinary(_)));
     if apart {
         // What was missing comes: the anchors too.
         w.certs.0.extend(later.into_iter().map(|(_, c)| c));
@@ -411,22 +701,28 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
 
 #[test]
 fn a_batch_leaves_the_view_as_its_entries_one_by_one_do() {
-    let logs = std::env::var("KAMORI_BATCH_LOGS")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(LOGS);
+    let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let logs = number("KAMORI_BATCH_LOGS").unwrap_or(LOGS);
+    let from = number("KAMORI_BATCH_FROM").unwrap_or(0);
     let mut seen = Seen::default();
-    for seed in 0..logs {
+    for seed in from..from + logs {
         run(seed, BATCH_PROBES_MAX, &mut seen);
     }
-    // The material reaches what the search is for.
     if logs != LOGS {
         println!("{seen:?}");
     }
+    if logs < LOGS {
+        return;
+    }
+    // The material reaches what the search is for, and every kind of entry
+    // the rules know is applied somewhere.
     assert!(seen.stopped * 5 > seen.calls, "{seen:?}");
     assert!(seen.given_to_a_stopped * 10 > seen.calls, "{seen:?}");
     assert!(seen.open_anchors * 40 > seen.calls, "{seen:?}");
     assert!(seen.not_compared * 100 <= seen.calls, "{seen:?}");
+    let [closures, points] = [seen.closures, seen.points].map(|n| n as u64);
+    assert!(closures * 25 > logs && points * 10 > logs, "{seen:?}");
+    assert!(seen.closes > 0 && seen.second > 0, "{seen:?}");
 }
 
 #[test]

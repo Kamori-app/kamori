@@ -4845,7 +4845,8 @@ impl Here {
     /// - its place is above every place taken in its chain. That it follows
     ///   no entry here (`prev_entry_hash`) is not enough: it could take the
     ///   place under an entry of another branch;
-    /// - its `device_id ‖ op_id` is new.
+    /// - its `device_id ‖ op_id` is new. In a later segment it could be
+    ///   applied before an entry here, which would then be refused.
     ///
     /// Its parents do not matter: past the server's head an entry without
     /// them is blocked, which stops nothing.

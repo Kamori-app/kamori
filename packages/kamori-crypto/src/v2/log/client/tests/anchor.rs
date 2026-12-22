@@ -13,11 +13,11 @@ fn point_of_p(w: &mut World) -> Signed {
     w.log.append(&w.p, 1, draft)
 }
 
-/// `o`'s manifest that names `point` and closes `p`'s chain right after it,
-/// on the entry `anchor`.
-fn closed_past(w: &mut World, point: &Signed, anchor: [u8; 32]) -> Signed {
-    let mut draft = next_manifest(w, &w.genesis, |m| {
-        m.members[3].devices[0].chain_segment = 2;
+/// `o`'s manifest after `prev` that names `point` and closes `p`'s chain
+/// right after it, on the entry `anchor`.
+fn closed_past(w: &mut World, prev: &Signed, point: &Signed, anchor: [u8; 32]) -> Signed {
+    let mut draft = next_manifest(w, prev, |m| {
+        m.members[3].devices[0].chain_segment = m.manifest_seq;
         m.closed_chains = vec![Closed {
             chain: point.entry_ref.chain,
             position: 2,
@@ -76,7 +76,7 @@ fn a_fork_at_a_closure_is_told_before_the_anchor_comes() {
     };
     let anchor = w.log.sign(&w.p, 1, after(0xF01));
     let second = w.log.append(&w.p, 1, after(0xF02));
-    let close = closed_past(&mut w, &point, anchor.entry_ref.entry_hash);
+    let close = closed_past(&mut w, &g, &point, anchor.entry_ref.entry_hash);
     let wrong = wrong_point(&mut w, &point);
     let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);
     // Only one of the two runs gets as far as the fork; in the second log it
@@ -97,11 +97,80 @@ fn a_fork_at_a_closure_is_told_before_the_anchor_comes() {
 }
 
 #[test]
+fn a_fork_seen_only_after_its_closure_is_told_before_the_anchor_comes() {
+    // `o` signs two manifests on `p`'s checkpoint, the second closes `p`'s
+    // chain on an entry that is not here. What `p` signed there instead
+    // stands on the first manifest, so it is decided after both.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let point = point_of_p(&mut w);
+    let named = Some(point.entry_ref.entry_hash);
+    let mut first = next_manifest(&w, &g, |_| {});
+    first.checkpoint_ref = named;
+    let first = w.log.append(&w.o, 1, first);
+    let mut other = opd(first.entry_ref.entry_hash, 0xF01, vec![]);
+    other.checkpoint_ref = named;
+    let other = w.log.append(&w.p, 1, other);
+    let close = closed_past(&mut w, &first, &point, [0x66; 32]);
+    let mut v = view(&w);
+    for s in [&g, &first, &close, &point, &other] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Waiting));
+    assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+    stays_the_same_with_more_manifests(&mut v, &w);
+}
+
+#[test]
+fn a_fork_at_the_place_of_the_closing_manifest_is_told_before_the_anchor_comes() {
+    // `p` closes its own chain before its manifest, and `o`'s past the
+    // checkpoint that manifest names. Another entry of `p` in its place is a
+    // fork only where the manifest is applied: in one of the two runs.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let section = Section::Checkpoint(first_point(&w));
+    let point = Draft::control(entry::KIND_CHECKPOINT, mh, section);
+    let point = w.log.append(&w.o, 1, point);
+    let named = Some(point.entry_ref.entry_hash);
+    let p1 = w.log.append(&w.p, 1, opd(mh, 0xF01, vec![]));
+    let mut close = next_manifest(&w, &g, |m| {
+        let closed = |at: &Signed, position, entry_hash| Closed {
+            chain: at.entry_ref.chain,
+            position,
+            entry_hash,
+            fork: None,
+        };
+        m.members[0].devices[0].chain_segment = 2;
+        m.members[3].devices[0].chain_segment = 2;
+        m.closed_chains = vec![
+            closed(&point, 3, [0x66; 32]),
+            closed(&p1, 1, p1.entry_ref.entry_hash),
+        ];
+    });
+    close.checkpoint_ref = named;
+    let close = w.log.sign(&w.p, 1, close);
+    // Whichever of the two the place goes to.
+    for op in 0xF11..0xF19 {
+        let mut other = opd(mh, op, vec![]);
+        other.checkpoint_ref = named;
+        let other = w.log.sign(&w.p, 1, other);
+        let mut v = view(&w);
+        for s in [&g, &p1, &close, &other, &point] {
+            give(&mut v, &w, s);
+        }
+        assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+        stays_the_same_with_more_manifests(&mut v, &w);
+    }
+}
+
+#[test]
 fn what_one_of_two_runs_finds_waits_for_the_anchor() {
     let mut w = world();
     let g = w.genesis.clone();
     let point = point_of_p(&mut w);
-    let close = closed_past(&mut w, &point, [0x66; 32]);
+    let close = closed_past(&mut w, &g, &point, [0x66; 32]);
     let wrong = wrong_point(&mut w, &point);
     let mut v = view(&w);
     for s in [&g, &close, &point, &wrong] {
