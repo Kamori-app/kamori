@@ -391,6 +391,8 @@ fn transition_case(
         signer_seen: &[],
         server_heads: heads.as_deref(),
         inherited: &[],
+        device_accounts: &[],
+        last_certificates: &[],
     };
     let next = manifest_of(&c.entry.entry);
     let result =

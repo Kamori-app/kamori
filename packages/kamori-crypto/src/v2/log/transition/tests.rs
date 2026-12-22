@@ -168,6 +168,7 @@ struct Ctx {
     seen: Vec<(ChainId, u64)>,
     heads: Option<Vec<EntryRef>>,
     inherited: Vec<Closed>,
+    listed: LineDevices,
 }
 
 impl Ctx {
@@ -179,6 +180,7 @@ impl Ctx {
             seen: Vec::new(),
             heads: None,
             inherited: Vec::new(),
+            listed: LineDevices::default(),
         }
     }
 }
@@ -196,6 +198,8 @@ fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result
         signer_seen: &c.seen,
         server_heads: c.heads.as_deref(),
         inherited: &c.inherited,
+        device_accounts: &c.listed.accounts,
+        last_certificates: &c.listed.certificates,
     };
     let Section::Manifest(next) = &entry.section else {
         unreachable!()
@@ -929,27 +933,53 @@ fn member_may_close_a_fork_of_its_own_device() {
 
 // Limits and the module (invariant 7, Э4).
 
+/// `section` with members that have no device, up to `count` recipients.
+fn filled(mut section: ManifestSection, count: usize) -> ManifestSection {
+    for i in 0..(count - recipients(&section)) as u128 {
+        let mut account = [0xE0; 32];
+        account[16..].copy_from_slice(&i.to_be_bytes());
+        section.members.push(member(account, Role::Reader, vec![]));
+    }
+    sort(&mut section);
+    section
+}
+
 #[test]
-fn recipient_limit_2048() {
+fn recipients_at_the_limit_and_one_over() {
     let w = world();
     let p = prev(&w);
-    let fill = |extra: u128| {
-        let mut n = next_of(&p);
-        for i in 0..extra {
-            let mut account = [0xE0; 32];
-            account[16..].copy_from_slice(&i.to_be_bytes());
-            n.members.push(member(account, Role::Reader, vec![]));
-        }
-        sort(&mut n);
-        n
-    };
-    // Three members with three devices: 6 recipients before the fill.
-    assert_eq!(recipients(&p), 6);
-    let n = fill(2042);
-    assert_eq!(recipients(&n), 2048);
+    // Members and devices together: the members alone fit in both.
+    let n = filled(next_of(&p), 2048);
     assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
-    let n = fill(2043);
-    assert_eq!(run(&w, &w.o, &p, &n), Err(EncodingLengthExceeded));
+    let n = filled(next_of(&p), 2049);
+    assert!(n.members.len() < 2048);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(SpaceRecipientLimit));
+    // An editor adds its device: the rule is the same.
+    for (before, want) in [(2047, Ok(())), (2048, Err(SpaceRecipientLimit))] {
+        let p = filled(prev(&w), before);
+        let mut n = next_of(&p);
+        member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.m2, 3));
+        assert_eq!(run(&w, &w.m, &p, &n), want);
+    }
+    // The manifest of seq 1.
+    let zero = [0; 32];
+    for (count, want) in [(2048, Ok(())), (2049, Err(SpaceRecipientLimit))] {
+        let s = filled(genesis_section(&w, 1, &zero), count);
+        let e = genesis_entry(&w.o, 1, &s);
+        assert_eq!(genesis(&w, 1, &zero, &e, None), want);
+    }
+}
+
+#[test]
+fn the_recipient_limit_comes_before_an_unknown_certificate() {
+    let mut w = world();
+    w.certs.0.remove(&w.m2.certificate_hash);
+    let p = filled(prev(&w), 2048);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.m2, 3));
+    for signer in [&w.o, &w.m] {
+        assert_eq!(run(&w, signer, &p, &n), Err(SpaceRecipientLimit));
+    }
 }
 
 #[test]
@@ -1178,6 +1208,139 @@ fn a_fork_proof_under_an_earlier_certificate_of_the_segment_holds() {
     assert_eq!(check(&w, &c, &p, &e), Err(LogReferenceUnknown));
 }
 
+// The devices the line of manifests listed before (invariant 9 and «Откат
+// сертификата запрещён»).
+
+/// Checks `n` after `line`, whose last manifest is the one before it.
+fn run_after(
+    w: &World,
+    signer: &Signer,
+    line: &[&ManifestSection],
+    n: &ManifestSection,
+) -> Result<(), ErrorCode> {
+    let p = line.last().expect("a manifest before");
+    let mut c = Ctx::new();
+    c.listed = devices_of_line(line, n);
+    check(w, &c, p, &entry_by(signer, p, n))
+}
+
+#[test]
+fn a_reopened_segment_names_no_older_certificate() {
+    let mut w = world();
+    let m = reissue(&mut w.certs, &w.m, |_| {});
+    let newer = reissue(&mut w.certs, &m, |_| {});
+    let first = prev(&w);
+    let mut p = first.clone();
+    member_of(&mut p, ACCOUNT_B).devices = vec![slot(&m, 2)];
+    let reopened = |with: &Signer| {
+        let mut n = next_of(&p);
+        member_of(&mut n, ACCOUNT_B).devices = vec![slot(with, 3)];
+        n.closed_chains = vec![plain_closure(chain(&w.m, 2), 4, [0x44; 32])];
+        n
+    };
+    let after = |with: &Signer| run_after(&w, &w.o, &[&first, &p], &reopened(with));
+    assert_eq!(after(&w.m), Err(ManifestChangeNotPermitted));
+    assert_eq!(after(&m), Ok(()));
+    assert_eq!(after(&newer), Ok(()));
+}
+
+#[test]
+fn a_returned_device_names_no_older_certificate() {
+    let mut w = world();
+    let m = reissue(&mut w.certs, &w.m, |_| {});
+    let newer = reissue(&mut w.certs, &m, |_| {});
+    let rekeyed = reissue(&mut w.certs, &m, |c| {
+        c.sig_public_key = w.r.certificate.sig_public_key.clone();
+    });
+    // The device with its first certificate, then with the next one, then
+    // gone: the last certificate is the one it left with.
+    let first = prev(&w);
+    let mut second = first.clone();
+    member_of(&mut second, ACCOUNT_B).devices = vec![slot(&m, 2)];
+    let mut p = first.clone();
+    member_of(&mut p, ACCOUNT_B).devices.clear();
+    let line = [&first, &second, &p];
+    let returned = |with: &Signer| {
+        let mut n = next_of(&p);
+        member_of(&mut n, ACCOUNT_B).devices = vec![slot(with, 3)];
+        n
+    };
+    let after = |with: &Signer| run_after(&w, &w.o, &line, &returned(with));
+    assert_eq!(after(&w.m), Err(ManifestChangeNotPermitted));
+    assert_eq!(after(&rekeyed), Err(ManifestChangeNotPermitted));
+    assert_eq!(after(&m), Ok(()));
+    assert_eq!(after(&newer), Ok(()));
+}
+
+#[test]
+fn a_returned_device_waits_for_its_last_certificate_after_every_refusal() {
+    let mut w = world();
+    let newer = reissue(&mut w.certs, &w.m, |_| {});
+    let first = prev(&w);
+    let mut p = first.clone();
+    member_of(&mut p, ACCOUNT_B).devices.clear();
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices = vec![slot(&newer, 3)];
+    w.certs.0.remove(&w.m.certificate_hash);
+    let line = [&first, &p];
+    assert_eq!(run_after(&w, &w.o, &line, &n), Err(LogReferenceUnknown));
+    // A device after it whose certificate lacks the module: refused.
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&w.n, 3));
+    assert_eq!(
+        run_after(&w, &w.o, &line, &n),
+        Err(ManifestChangeNotPermitted)
+    );
+    // The same certificate needs no other to be compared with.
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices = vec![slot(&w.m2, 3)];
+    let mut had = first.clone();
+    member_of(&mut had, ACCOUNT_B).devices = vec![slot(&w.m2, 2)];
+    assert_eq!(run_after(&w, &w.o, &[&had, &p], &n), Ok(()));
+}
+
+#[test]
+fn a_device_id_of_a_removed_member_cannot_join_another_account() {
+    let mut w = world();
+    let taken = Signer::new(9, ACCOUNT_B, w.d.device_id(), &["pim"]);
+    w.certs
+        .0
+        .insert(taken.certificate_hash, taken.certificate.clone());
+    // `d` of account D in the manifest 1, gone from 2 on, back in 4.
+    let mut first = prev(&w);
+    first.manifest_seq = 1;
+    first
+        .members
+        .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 1)]));
+    let second = prev(&w);
+    let mut p = prev(&w);
+    p.manifest_seq = 3;
+    let line = [&first, &second, &p];
+    let mut n = next_of(&p);
+    n.manifest_seq = 4;
+    let mut joined = n.clone();
+    member_of(&mut joined, ACCOUNT_B)
+        .devices
+        .push(slot(&taken, 4));
+    for signer in [&w.o, &w.m] {
+        assert_eq!(
+            run_after(&w, signer, &line, &joined),
+            Err(ManifestChangeNotPermitted)
+        );
+    }
+    // It needs no certificate to be refused by the owner.
+    let mut certs = Certs(w.certs.0.clone());
+    certs.0.remove(&taken.certificate_hash);
+    let bare = World { certs, ..world() };
+    assert_eq!(
+        run_after(&bare, &bare.o, &line, &joined),
+        Err(ManifestChangeNotPermitted)
+    );
+    let mut back = n;
+    back.members
+        .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 4)]));
+    assert_eq!(run_after(&w, &w.o, &line, &back), Ok(()));
+}
+
 // The manifest of seq 1.
 
 fn genesis_section(w: &World, generation: u32, anchor: &[u8; 32]) -> ManifestSection {
@@ -1232,6 +1395,8 @@ fn genesis(
         signer_seen: &c.seen,
         server_heads: None,
         inherited: &[],
+        device_accounts: &c.listed.accounts,
+        last_certificates: &c.listed.certificates,
     };
     let Section::Manifest(section) = &e.section else {
         unreachable!()

@@ -743,6 +743,8 @@ impl ServerSpace {
             .map(|c| c.section.frontier.as_slice())
             .into_iter()
             .collect();
+        let line: Vec<&ManifestSection> = self.manifests.iter().map(|(_, m)| m).collect();
+        let listed = transition::devices_of_line(&line, next);
         let ctx = TransitionContext {
             profile: Profile::Cloud,
             space_id: self.space_id,
@@ -754,6 +756,8 @@ impl ServerSpace {
             signer_seen: &seen,
             server_heads: Some(&heads),
             inherited: &[],
+            device_accounts: &listed.accounts,
+            last_certificates: &listed.certificates,
         };
         let Some(current) = current else {
             // From generation 2 on, the author of the close of the

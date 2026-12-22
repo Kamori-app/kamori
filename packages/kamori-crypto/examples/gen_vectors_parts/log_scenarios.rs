@@ -5289,6 +5289,8 @@ pub fn keys_scenario_cases() -> Vec<Value> {
     cases.extend(certificate_replaced_by_manifest());
     cases.extend(certificate_replaced_without_module());
     cases.extend(fork_closed_after_certificate_replaced());
+    cases.extend(device_id_at_another_account());
+    cases.extend(certificate_rollback_by_a_new_segment());
     cases
 }
 
@@ -5396,4 +5398,75 @@ fn fork_closed_after_certificate_replaced() -> Vec<Value> {
         "reordered_streams": [id(STREAM).to_string()],
     }));
     s.cases("ok")
+}
+
+fn device_id_at_another_account() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let before = w
+        .log
+        .append(&w.m, 1, op_draft(genesis.entry_ref.entry_hash, 0x720));
+    let draft = after(&w, &genesis, |next| {
+        next.members.remove(1);
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &before.entry_ref)];
+    });
+    let second = w.log.append(&w.o, 1, draft);
+    // The reader's account certifies a device of its own under the id of the
+    // removed editor's.
+    let taken = Signer::new(0x45, [0xC3; 32], w.m.device_id(), &["pim"]);
+    let draft = after(&w, &second, |next| {
+        next.members[1].devices.insert(0, slot(&taken, 3));
+    });
+    let third = w.log.append(&w.r, 1, draft);
+    let mut s = Scenario::new(
+        "device_id_at_another_account",
+        "a member adds a device under the id a removed member's device had in this generation: the id stays with its first account, so the server refuses the manifest; one it served is an integrity error",
+        &w,
+    );
+    s.world_certificates
+        .push(hex_of(&taken.certificate.encode_body()));
+    // The stop holds back whatever comes after it, so the outcomes depend on
+    // the order of arrival.
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&before, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, ACCEPTED);
+    s.entry(
+        &third,
+        "rejected:manifest_change_not_permitted",
+        "manifest_change_not_permitted",
+    );
+    s.cases("integrity_error:manifest_change_not_permitted")
+}
+
+fn certificate_rollback_by_a_new_segment() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let renewed = w.m.reissued(|_| {});
+    let second = replaces_certificate(&mut w, &genesis, &renewed);
+    // The owner closes the segment and opens the device again under the
+    // certificate it had before.
+    let draft = after(&w, &second, |next| {
+        next.members[1].devices = vec![slot(&w.m, 3)];
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &second.entry_ref)];
+    });
+    let third = w.log.append(&w.o, 1, draft);
+    let mut s = Scenario::new(
+        "certificate_rollback_by_a_new_segment",
+        "a device whose certificate was replaced is closed and opened in a new segment under the old certificate: a new segment names the last certificate or its successor, so the server refuses the manifest; one it served is an integrity error",
+        &w,
+    );
+    s.world_certificates
+        .push(hex_of(&renewed.certificate.encode_body()));
+    // The stop holds back whatever comes after it, so the outcomes depend on
+    // the order of arrival.
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, ACCEPTED);
+    s.entry(
+        &third,
+        "rejected:manifest_change_not_permitted",
+        "manifest_change_not_permitted",
+    );
+    s.cases("integrity_error:manifest_change_not_permitted")
 }

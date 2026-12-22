@@ -729,6 +729,8 @@ impl SpaceView {
             signer_seen: &[],
             server_heads: None,
             inherited: &[],
+            device_accounts: &[],
+            last_certificates: &[],
         };
         self.next_geneses
             .iter()
@@ -1214,10 +1216,12 @@ impl SpaceView {
     /// The own device's manifest to sign on top of the main branch's tip:
     /// the change of its first candidate off the main branch, in the order
     /// of the levels, that still carries something (`rebase_manifest`), with
-    /// only the closures that manifest can write (`accumulated_closures`).
-    /// `None` when there is none, before a whole sound read (the list of
-    /// files read to its end, `reached_server_head`), or while the
-    /// device may not write (`write_gate`, its own segment closed).
+    /// only the closures that manifest can write (`accumulated_closures`) and
+    /// without the devices whose certificate it would roll back
+    /// (`rebase::drop_rollbacks`). `None` when there is none, before a whole
+    /// sound read (the list of files read to its end, `reached_server_head`),
+    /// or while the device may not write (`write_gate`, its own segment
+    /// closed).
     pub fn rebase_pending(&self) -> Option<ManifestSection> {
         let own = self.own_device?;
         // The list of files read to its end: a part of them may lack the
@@ -1235,6 +1239,7 @@ impl SpaceView {
         tip.device(&own)?;
         let (_, writable) = self.writable_closures()?;
         let accumulated = self.accumulated_closures();
+        let line = self.sections(&main);
         self.level_candidates
             .iter()
             .filter(|&&i| self.items[i].entry.chain.device_id == own && !main.contains(&i))
@@ -1247,6 +1252,7 @@ impl SpaceView {
                     .and_then(|&j| manifest_section(&self.items[j].entry))?;
                 let mut lost = manifest_section(entry)?.clone();
                 lost.closed_chains.retain(|c| writable.passes(c));
+                rebase::drop_rollbacks(&mut lost, &line, &self.certificates);
                 rebase::rebase_manifest(prev, &lost, &tip_hash, tip, &accumulated)
             })
     }
@@ -3571,6 +3577,7 @@ impl SpaceView {
             .filter_map(|&p| point_section(&self.items[p].entry))
             .map(|c| c.frontier.as_slice())
             .collect();
+        let listed = self.listed_devices(run.manifests, next);
         let proofs = Proofs {
             run,
             evidence: &self.evidence,
@@ -3586,6 +3593,8 @@ impl SpaceView {
             signer_seen: &seen,
             server_heads: None,
             inherited: &[],
+            device_accounts: &listed.accounts,
+            last_certificates: &listed.certificates,
         };
         let checked = if is_genesis {
             transition::check_genesis_manifest(
@@ -3861,6 +3870,7 @@ impl SpaceView {
             .filter(|m| m.manifest_seq < next.manifest_seq)
             .flat_map(|m| m.closed_chains.iter().copied())
             .collect();
+        let listed = self.listed_devices(&lineage, next);
         let proofs = Proofs {
             run,
             evidence: &self.evidence,
@@ -3876,6 +3886,8 @@ impl SpaceView {
             signer_seen: &seen,
             server_heads: None,
             inherited: &inherited,
+            device_accounts: &listed.accounts,
+            last_certificates: &listed.certificates,
         };
         match prev {
             None => transition::check_genesis_manifest(
@@ -4267,6 +4279,21 @@ impl SpaceView {
             }
             seq += 1;
         }
+    }
+
+    /// What the manifests `line` (items, by level) say of the devices `next`
+    /// opens (invariant 9 and the last certificates). In the cloud every
+    /// accepted manifest; in the own store the branch `next` builds on, and
+    /// no other candidate.
+    fn listed_devices(&self, line: &[usize], next: &ManifestSection) -> transition::LineDevices {
+        transition::devices_of_line(&self.sections(line), next)
+    }
+
+    /// The sections of the manifests `line` (items).
+    fn sections(&self, line: &[usize]) -> Vec<&ManifestSection> {
+        line.iter()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .collect()
     }
 
     /// Invariant 5, second condition: the highest position of each chain

@@ -56,6 +56,57 @@ pub struct TransitionContext<'a> {
     /// manifest checked (2b «Унаследованное закрытие и инвариант 5»); empty
     /// in the cloud and on the server.
     pub inherited: &'a [Closed],
+    /// The account of each device the manifests before this one in its line
+    /// listed, one pair per device (invariant 9): in the own store its own
+    /// branch, or a late file would change whether a candidate is valid. Only
+    /// the devices the manifest opens in a new segment matter
+    /// (`devices_of_line`). For the genesis of a generation both lists are
+    /// empty: nothing stands before it in its line.
+    pub device_accounts: &'a [(Uuid, [u8; 32])],
+    /// The device, account and certificate hash of the slot each of those
+    /// devices held in the most recent manifest of the line that listed it
+    /// (2b «Откат сертификата запрещён»).
+    pub last_certificates: &'a [(Uuid, [u8; 32], [u8; 32])],
+}
+
+/// `device_accounts` and `last_certificates` of a `TransitionContext`.
+#[derive(Default)]
+pub(crate) struct LineDevices {
+    pub accounts: Vec<(Uuid, [u8; 32])>,
+    pub certificates: Vec<(Uuid, [u8; 32], [u8; 32])>,
+}
+
+/// What the manifests `line`, oldest first, say of the devices `next` opens
+/// in a new segment (its `seq`): any other device `next` holds stands in the
+/// manifest right before it, which the transition compares anyway. One pass
+/// over the line, and none when `next` opens nothing.
+pub(crate) fn devices_of_line(line: &[&ManifestSection], next: &ManifestSection) -> LineDevices {
+    let mut opened = Keys::default();
+    for slot in next.members.iter().flat_map(|m| &m.devices) {
+        if slot.chain_segment == next.manifest_seq {
+            opened.insert(uuid_key(&slot.device_id), usize::MAX);
+        }
+    }
+    let mut found = LineDevices::default();
+    if opened.len() == 0 {
+        return found;
+    }
+    for member in line.iter().flat_map(|m| &m.members) {
+        let account = member.account_identity_hash;
+        for slot in &member.devices {
+            let last = (slot.device_id, account, slot.device_certificate_hash);
+            match opened.get(slot.device_id.as_bytes()) {
+                None => {}
+                Some(usize::MAX) => {
+                    opened.insert(uuid_key(&slot.device_id), found.accounts.len());
+                    found.accounts.push((slot.device_id, account));
+                    found.certificates.push(last);
+                }
+                Some(i) => found.certificates[i] = last,
+            }
+        }
+    }
+    found
 }
 
 /// The `generation-close` of the generation before and the certificate of
@@ -77,6 +128,7 @@ pub fn check_genesis_manifest(
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     section.check()?;
+    check_recipients(section)?;
     check_place(entry, ctx)?;
     let genesis = manifest::manifest_genesis(&ctx.space_id, ctx.log_generation, anchor);
     if section.manifest_seq != 1
@@ -139,6 +191,7 @@ pub fn check_transition(
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     next.check()?;
+    check_recipients(next)?;
     check_place(entry, ctx)?;
     // Invariant 1.
     if prev.manifest_seq.checked_add(1) != Some(next.manifest_seq)
@@ -167,6 +220,7 @@ pub fn check_transition(
     if signer.role() != Role::Owner {
         check_member_rights(prev, next, signer, ctx)?;
     }
+    check_accounts(next, ctx)?;
     check_devices(prev, next)?;
     // An owner keeps an open device: without one nobody signs a checkpoint,
     // a generation close or a manifest again (2a «Кто меняет состав»). Before
@@ -246,6 +300,77 @@ pub fn recipients(section: &ManifestSection) -> usize {
             .sum::<usize>()
 }
 
+/// The recipients fit (invariant 7, 2b «Допуск»), whoever adds one: before
+/// any certificate, which may be unknown.
+pub fn check_recipients(section: &ManifestSection) -> Result<(), ErrorCode> {
+    if recipients(section) > ROTATION_PACKAGE_MAX_COUNT {
+        return Err(ErrorCode::SpaceRecipientLimit);
+    }
+    Ok(())
+}
+
+/// Invariant 9: a device id stays with the account it had in the line of
+/// manifests, removed or not (2b «Допуск»).
+fn check_accounts(next: &ManifestSection, ctx: &TransitionContext<'_>) -> Result<(), ErrorCode> {
+    let index = index_of(ctx.device_accounts.iter().map(|(device, _)| device));
+    for member in &next.members {
+        for slot in &member.devices {
+            if let Some(i) = index.get(slot.device_id.as_bytes())
+                && ctx.device_accounts[i].1 != member.account_identity_hash
+            {
+                return Err(ErrorCode::ManifestChangeNotPermitted);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A device the line of manifests listed names its last certificate or a
+/// successor of it, in a new segment too (2b «Откат сертификата запрещён»).
+/// Under another account the rule does not apply: that is document 3's.
+fn check_no_rollback(
+    section: &ManifestSection,
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    let index = index_of(ctx.last_certificates.iter().map(|(device, _, _)| device));
+    for member in &section.members {
+        for slot in &member.devices {
+            let Some(i) = index.get(slot.device_id.as_bytes()) else {
+                continue;
+            };
+            let (_, account, last) = &ctx.last_certificates[i];
+            if *account == member.account_identity_hash {
+                check_follows(last, &slot.device_certificate_hash, ctx.certificates)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The certificate `new` is `old` or succeeds it; while one of two different
+/// ones is unknown the check waits.
+pub(crate) fn check_follows(
+    old: &[u8; 32],
+    new: &[u8; 32],
+    certificates: &dyn CertificateLookup,
+) -> Result<(), ErrorCode> {
+    if old == new {
+        return Ok(());
+    }
+    let (old, new) = (known(old, certificates)?, known(new, certificates)?);
+    identity::check_certificate_succession(old, new)
+        .map_err(|_| ErrorCode::ManifestChangeNotPermitted)
+}
+
+/// The places of `devices` by device id: a lookup per device, not a scan.
+fn index_of<'a>(devices: impl Iterator<Item = &'a Uuid>) -> Keys {
+    let mut index = Keys::default();
+    for (i, device) in devices.enumerate() {
+        index.insert(uuid_key(device), i);
+    }
+    index
+}
+
 /// The entry belongs to this space and generation.
 fn check_place(entry: &LogEntry, ctx: &TransitionContext<'_>) -> Result<(), ErrorCode> {
     if entry.space_id != ctx.space_id || entry.log_generation != ctx.log_generation {
@@ -255,21 +380,18 @@ fn check_place(entry: &LogEntry, ctx: &TransitionContext<'_>) -> Result<(), Erro
 }
 
 /// Every device of `section` has a known certificate of its member's account
-/// that serves the space's module (Э4); the recipients fit (invariant 7). A
-/// certificate replaced in the same segment since `prev` succeeds the one
-/// before (2b «Замена сертификата в составе»).
+/// that serves the space's module (Э4). A certificate replaced in the same
+/// segment since `prev` succeeds the one before (2b «Замена сертификата в
+/// составе»), and last, no new segment rolls a certificate back.
 fn check_devices_known(
     prev: Option<&ManifestSection>,
     section: &ManifestSection,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
-    if recipients(section) > ROTATION_PACKAGE_MAX_COUNT {
-        return Err(ErrorCode::EncodingLengthExceeded);
-    }
     let before = prev.map(devices_of);
     for member in &section.members {
         for slot in &member.devices {
-            let certificate = known(&slot.device_certificate_hash, ctx)?;
+            let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
             if certificate.device_id != slot.device_id
                 || certificate.account_identity_hash != member.account_identity_hash
                 || !certificate.device_modules.contains(&section.module_id)
@@ -282,26 +404,25 @@ fn check_devices_known(
                     let i = index.get(&uuid_key(&slot.device_id))?;
                     Some(devices[i].1)
                 })
-                .filter(|old| {
-                    old.chain_segment == slot.chain_segment
-                        && old.device_certificate_hash != slot.device_certificate_hash
-                });
+                .filter(|old| old.chain_segment == slot.chain_segment);
             if let Some(old) = replaced {
-                let old = known(&old.device_certificate_hash, ctx)?;
-                identity::check_certificate_succession(old, certificate)
-                    .map_err(|_| ErrorCode::ManifestChangeNotPermitted)?;
+                check_follows(
+                    &old.device_certificate_hash,
+                    &slot.device_certificate_hash,
+                    ctx.certificates,
+                )?;
             }
         }
     }
-    Ok(())
+    check_no_rollback(section, ctx)
 }
 
 /// The certificate with `hash`; while it is unknown the check waits.
 fn known<'a>(
     hash: &[u8; 32],
-    ctx: &TransitionContext<'a>,
+    certificates: &'a dyn CertificateLookup,
 ) -> Result<&'a DeviceCertificate, ErrorCode> {
-    ctx.certificates
+    certificates
         .certificate(hash)
         .ok_or(ErrorCode::LogReferenceUnknown)
 }
@@ -366,7 +487,7 @@ fn check_member_rights(
                 None if full => return Err(ErrorCode::ManifestChangeNotPermitted),
                 None => {}
             }
-            let certificate = known(&slot.device_certificate_hash, ctx)?;
+            let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
             if certificate.account_identity_hash != account {
                 return Err(ErrorCode::ManifestChangeNotPermitted);
             }
@@ -610,7 +731,10 @@ fn check_segment_key(
     if hash == own {
         return Ok(());
     }
-    let (signer, own) = (known(hash, ctx)?, known(own, ctx)?);
+    let (signer, own) = (
+        known(hash, ctx.certificates)?,
+        known(own, ctx.certificates)?,
+    );
     if signer.device_id != own.device_id
         || signer.account_identity_hash != own.account_identity_hash
         || signer.sig_public_key != own.sig_public_key

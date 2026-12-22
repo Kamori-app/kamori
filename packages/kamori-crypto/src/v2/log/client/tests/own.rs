@@ -3863,3 +3863,170 @@ fn a_draft_that_adds_a_new_device_is_checked() {
         Err(ErrorCode::ManifestChangeNotPermitted)
     );
 }
+
+// No certificate rolled back by a new segment (2b «Откат сертификата
+// запрещён»).
+
+/// The device of `new` in its slot with `new`'s certificate in `segment`.
+fn with_slot(m: &mut ManifestSection, new: &Signer, segment: u64) {
+    let devices = &mut m.members[0].devices;
+    devices.retain(|d| d.device_id != new.device_id());
+    let at = devices.partition_point(|d| d.device_id < new.device_id());
+    devices.insert(at, slot_of(new, segment));
+}
+
+/// `c` closed before its first entry and opened again in `segment` with
+/// `new`'s certificate.
+fn reopening(prev: &Signed, new: &Signer, segment: u64) -> Draft {
+    let c = ch(new, 1);
+    nm(prev, |m| {
+        with_slot(m, new, segment);
+        m.closed_chains = vec![Closed {
+            chain: c,
+            position: 0,
+            entry_hash: gen0(&c).entry_hash,
+            fork: None,
+        }];
+    })
+}
+
+/// The branch that renewed `c` may not open it again under the older
+/// certificate; the branch that never renewed it may, and the renewal beside
+/// it, given first or last, does not change that.
+#[test]
+fn a_rollback_is_judged_by_the_branch_of_the_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let renewed = w.c.reissued(|_| {});
+    w.certs.0.push(renewed.certificate.clone());
+    let renewal = w.log.append(&w.b, 1, nm(&g, |m| with_slot(m, &renewed, 1)));
+    let beside = w.log.append(&w.a, 1, reopening(&g, &w.c, 2));
+    let rollback = w.log.append(&w.b, 1, reopening(&renewal, &w.c, 3));
+    let all = [&g, &renewal, &beside, &rollback];
+    for order in [[0, 1, 2, 3], [0, 2, 1, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {
+        let mut v = ov(None, None);
+        for i in order {
+            gv(&mut v, &w, all[i]);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok, "{order:?}");
+        let candidates = candidate_hashes(&v);
+        for s in [&renewal, &beside] {
+            assert!(candidates.contains(&s.entry_ref.entry_hash), "{order:?}");
+        }
+        assert_eq!(
+            v.outcome(&rollback.entry_ref),
+            Some(EntryOutcome::Discarded),
+            "{order:?}"
+        );
+    }
+}
+
+/// `b`'s losing manifest opens `c` again under its old certificate and admits
+/// `d`; the tip renewed `c`.
+#[test]
+fn a_rebase_leaves_out_an_addition_that_rolls_the_tips_certificate_back() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    let renewed = w.c.reissued(|_| {});
+    for s in [&d, &renewed] {
+        w.certs.0.push(s.certificate.clone());
+    }
+    let mut lost = reopening(&g, &w.c, 2);
+    let Section::Manifest(m) = &mut lost.section else {
+        unreachable!()
+    };
+    with_slot(m, &d, 2);
+    let m2b = w.log.append(&w.b, 1, lost);
+    let hb = m2b.entry_ref.entry_hash;
+    let m2a = grind(
+        &mut w.log,
+        &w.a,
+        1,
+        &nm(&g, |m| with_slot(m, &renewed, 1)),
+        |s| s.entry_ref.entry_hash < hb,
+    );
+    let mut vb = ov(Some(w.b.device_id()), None);
+    for s in [&g, &m2b, &m2a] {
+        gv(&mut vb, &w, s);
+    }
+    vb.reached_server_head();
+    assert_eq!(main_tip(&vb), m2a.entry_ref.entry_hash);
+    let section = vb.rebase_pending().expect("the admission of d is carried");
+    // The closure is never lost; the device waits for a person.
+    assert_eq!(section.closed_chains.len(), 1);
+    assert_eq!(section.device(&w.c.device_id()), None);
+    assert!(section.device(&d.device_id()).is_some());
+    let all = [g, m2b, m2a];
+    assert!(rebase_drafts_pass(&w, &all, &w.b) > 0);
+}
+
+/// The main branch admitted `d` under its newer certificate, revoked it and
+/// dropped the covered closure: the tip does not name `d` at all, its line
+/// does. `b`'s losing manifest admits `d` under the older certificate, and
+/// another device.
+#[test]
+fn a_rebase_leaves_out_an_addition_that_rolls_the_lines_certificate_back() {
+    for older in [true, false] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+        let e = Signer::new(8, ACC, Uuid::from_u128(0x50), &["pim"]);
+        let renewed = d.reissued(|_| {});
+        for s in [&d, &e, &renewed] {
+            w.certs.0.push(s.certificate.clone());
+        }
+        let lost = if older { &d } else { &renewed };
+        let m2b = w.log.append(
+            &w.b,
+            1,
+            nm(&g, |m| {
+                with_slot(m, lost, 2);
+                with_slot(m, &e, 2);
+            }),
+        );
+        let hb = m2b.entry_ref.entry_hash;
+        let m2a = grind(
+            &mut w.log,
+            &w.a,
+            1,
+            &nm(&g, |m| with_slot(m, &renewed, 2)),
+            |s| s.entry_ref.entry_hash < hb,
+        );
+        let dc = ch(&d, 2);
+        let m3a = w.log.append(&w.a, 1, revoking(&m2a, dc, gen0(&dc)));
+        let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1), dc];
+        let mut section = pt(&w.log, &chains, 1, None, &[]);
+        // The checkpoint's signer has not seen the losing manifest.
+        for head in &mut section.frontier {
+            if head.chain == ch(&w.b, 1) {
+                *head = gen0(&head.chain);
+            }
+        }
+        let k = w.log.append(
+            &w.a,
+            1,
+            Draft::control(
+                entry::KIND_CHECKPOINT,
+                m3a.entry_ref.entry_hash,
+                Section::Checkpoint(section),
+            ),
+        );
+        let mut dropping = nm(&m3a, |m| m.closed_chains.clear());
+        dropping.checkpoint_ref = Some(k.entry_ref.entry_hash);
+        let m4a = w.log.append(&w.a, 1, dropping);
+        let all = [g, m2b, m2a, m3a, k, m4a];
+        let mut vb = ov(Some(w.b.device_id()), None);
+        for s in &all {
+            gv(&mut vb, &w, s);
+        }
+        vb.reached_server_head();
+        assert_eq!(vb.health(), SpaceHealth::Ok);
+        assert_eq!(main_tip(&vb), all[5].entry_ref.entry_hash);
+        let section = vb.rebase_pending().expect("the admission of e is carried");
+        assert!(section.device(&e.device_id()).is_some());
+        assert_eq!(section.device(&d.device_id()).is_none(), older);
+        assert!(rebase_drafts_pass(&w, &all, &w.b) > 0);
+    }
+}
