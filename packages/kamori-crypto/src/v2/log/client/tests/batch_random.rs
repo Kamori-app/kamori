@@ -293,38 +293,6 @@ impl Writers {
     }
 }
 
-/// `got` of a batch leads where `one` of its entries does: it names every
-/// entry and stream that the call left otherwise than it found, and nothing
-/// that `one` does not.
-fn leads_to_the_same(
-    (got, one): (&Changes, &Changes),
-    before: &[EntryOutcome],
-    orders_before: &[(Uuid, Vec<[u8; 32]>)],
-    v: &SpaceView,
-) -> bool {
-    use EntryOutcome::{Applied, BlockedCausalHistory as Blocked};
-    let named = before.iter().enumerate().all(|(i, was)| {
-        let (now, r) = (v.outcomes[i], &v.items[i].entry_ref);
-        let left = *was == Applied && now != Applied && now != Blocked;
-        (now != Blocked || *was == Blocked || got.blocked.contains(r))
-            && (!left || got.rolled_back.contains(r))
-    });
-    let reordered = orders_before.iter().all(|(id, was)| {
-        let now = v.orders.iter().find(|(x, _)| x == id).map(|(_, o)| o);
-        now.map_or(was.is_empty(), |o| o.starts_with(was)) || got.reordered_streams.contains(id)
-    });
-    let known = |r: &EntryRef| one.rolled_back.contains(r) || one.blocked.contains(r);
-    named
-        && reordered
-        && got.rolled_back.iter().all(known)
-        && got.blocked.iter().all(|r| one.blocked.contains(r))
-        && got
-            .reordered_streams
-            .iter()
-            .all(|id| one.reordered_streams.contains(id))
-        && got.generation_reopened == one.generation_reopened
-}
-
 /// What the runs came through.
 #[derive(Debug, Default)]
 struct Seen {
@@ -387,11 +355,8 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             to = to.min(head_at);
         }
         let call: Vec<&Signed> = list[at..to].iter().collect();
-        let (was, orders) = (v.outcomes.clone(), v.orders.clone());
         let evaluations = v.evaluations;
         seen.given_to_a_stopped += usize::from(v.stopped());
-        one.take_changes();
-        v.take_changes();
         for s in &call {
             one.ingest(&s.body, &s.signature, &w.certs).unwrap();
         }
@@ -404,6 +369,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         seen.most_evaluations = seen.most_evaluations.max(spent);
         let what = format!("log {seed}, limit {limit}, entries {at}..{to}");
         let was_apart = apart;
+        let told = [one.take_changes(), v.take_changes()];
         if v.limited > limited {
             limited = v.limited;
             seen.cut_short += 1;
@@ -419,11 +385,8 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             }
         } else {
             assert_eq!(state(&v), state(&one), "{what}");
-            let changes = (&v.changes, &one.changes);
-            assert!(
-                apart || was_apart || leads_to_the_same(changes, &was, &orders, &v),
-                "{what}: {changes:?}"
-            );
+            // Equal states before the call and after it: equal changes.
+            assert!(apart || was_apart || told[0] == told[1], "{what}: {told:?}");
             apart = false;
         }
         at = to;

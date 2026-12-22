@@ -92,7 +92,7 @@ fn a_stopping_entry_keeps_the_good_prefix_of_its_batch() {
     );
     assert_eq!(v.outcome(&all[4].entry_ref), Some(EntryOutcome::Applied));
     // What was taken back is not reported.
-    assert_eq!(v.changes.blocked, vec![]);
+    assert_eq!(v.take_changes().blocked, vec![]);
     // Stopped before the call: one evaluation, whatever the batch.
     let before = v.evaluations;
     let more: Vec<Signed> = (0..4)
@@ -153,13 +153,14 @@ fn an_empty_batch_changes_nothing() {
     let all = history(&mut w);
     let mut v = view(&w);
     give_batch(&mut v, &w.certs, &parts(&all.iter().collect::<Vec<_>>()));
-    let (pins, changes) = (v.pins(), v.changes.clone());
+    let pins = v.pins();
+    v.take_changes();
     assert_eq!(give_batch(&mut v, &w.certs, &[]), vec![]);
     // Nothing but bytes that are no entry is no entry either.
     let broken = give_batch(&mut v, &w.certs, &[(vec![1], vec![])]);
     assert!(matches!(broken[..], [Err(_)]));
     assert_eq!(v.evaluations, 1);
-    assert_eq!((v.pins(), v.changes.clone()), (pins, changes));
+    assert_eq!((v.pins(), v.take_changes()), (pins, Changes::default()));
     assert_eq!(v.items.len(), all.len());
 }
 
@@ -612,4 +613,71 @@ fn a_closure_that_waits_before_and_after_keeps_what_came_before_it_acts() {
     let (close, filler) = a_closure_behind_a_gap(&mut w, Some(&point));
     let calls: [&[&Signed]; 2] = [&[&g, &close], &[&point, &filler]];
     same_after_each_call(view(&w), view(&w), &w.certs, &calls);
+}
+
+/// Gives `calls` to two equal views, one by one and in batches; what the
+/// changes of the last call tell of each.
+fn told_after(
+    [mut one, mut v]: [SpaceView; 2],
+    certs: &Certs,
+    calls: [&[&Signed]; 2],
+) -> [(SpaceView, Changes); 2] {
+    for call in calls {
+        one.take_changes();
+        v.take_changes();
+        for s in call {
+            one.ingest(&s.body, &s.signature, certs).unwrap();
+        }
+        give_batch(&mut v, certs, &parts(call));
+    }
+    assert_eq!(state(&v), state(&one));
+    [one, v].map(|mut x| {
+        let told = x.take_changes();
+        (x, told)
+    })
+}
+
+#[test]
+fn an_entry_blocked_and_then_held_back_is_told_as_rolled_back() {
+    // A closure takes the parent of `p`'s entry away, so that it is blocked;
+    // the next entry stops the space, and what is not applied then waits.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0xC01, vec![]));
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0xC02, vec![]));
+    let parents = vec![opref(&w.m, 0xC02)];
+    let child = w.log.append(&w.p, 1, opd(mh, 0xC03, parents));
+    let closure = closing_m(&mut w, &m1);
+    let unknown = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.o, 1, unknown);
+    let calls: [&[&Signed]; 2] = [&[&g, &m1, &m2, &child], &[&closure, &unknown]];
+    for (v, told) in told_after([view(&w), view(&w)], &w.certs, calls) {
+        assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+        assert_eq!(v.outcome(&child.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(told.rolled_back, vec![m2.entry_ref, child.entry_ref]);
+        assert_eq!(told.blocked, vec![]);
+        assert_eq!(told.reordered_streams, vec![STREAM]);
+    }
+}
+
+#[test]
+fn an_entry_applied_again_is_not_told_as_rolled_back() {
+    // The own store: an unknown control entry stops the space, and only what
+    // the pins cover stays; the closure below that entry lets it go on.
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let b1 = w.log.append(&w.b, 1, opd(mh, 0xC01, vec![]));
+    let unknown = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.b, 1, unknown);
+    let closure = own::revoking(&g, b1.entry_ref.chain, b1.entry_ref);
+    let closure = w.log.append(&w.a, 1, closure);
+    let calls: [&[&Signed]; 2] = [&[&g, &b1], &[&unknown, &closure]];
+    let views = [own::ov(None, None), own::ov(None, None)];
+    for (v, told) in told_after(views, &w.certs, calls) {
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(v.outcome(&b1.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(told, Changes::default());
+    }
 }

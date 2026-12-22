@@ -4,7 +4,7 @@
 //! stops, and the client accepts what the server accepts.
 #![cfg(feature = "vectors")]
 
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use kamori_crypto::v2::log::entry;
 use kamori_crypto::v2::log::pins::Pins;
@@ -101,41 +101,6 @@ fn client_permutations() {
     }
 }
 
-/// The entries or streams of one list of the changes of `state`, as a set.
-fn change_set(state: &Value, name: &str) -> BTreeSet<String> {
-    let list = state["changes"][name].as_array().expect("a list");
-    list.iter().map(Value::to_string).collect()
-}
-
-/// Whether the changes a batch tells in `got` lead from `before` where those
-/// of its entries one by one do. It names every entry the call left otherwise
-/// than it found it, and nothing `one` does not; what came and went inside
-/// the call it does not tell.
-fn changes_lead_to_the_same(before: &Value, got: &Value, one: &Value) -> bool {
-    let of = |name| (change_set(got, name), change_set(one, name));
-    let (rolled_back, one_rolled_back) = of("rolled_back");
-    let (blocked, one_blocked) = of("blocked");
-    let (reordered, one_reordered) = of("reordered_streams");
-    // An entry ref is written as the hex of its bytes, its hash among them.
-    let named = |set: &BTreeSet<String>, hash: &str| set.iter().any(|r| r.contains(hash));
-    let outcomes = before["outcomes"].as_object();
-    let told = outcomes.into_iter().flatten().all(|(hash, was)| {
-        let now = &got["outcomes"][hash];
-        now == was
-            || if now == "blocked_causal_history" {
-                named(&blocked, hash)
-            } else {
-                was != "applied" || named(&rolled_back, hash)
-            }
-    });
-    told && rolled_back
-        .iter()
-        .all(|r| one_rolled_back.contains(r) || one_blocked.contains(r))
-        && blocked.is_subset(&one_blocked)
-        && reordered.is_subset(&one_reordered)
-        && got["changes"]["generation_reopened"] == one["changes"]["generation_reopened"]
-}
-
 /// `order` cut into calls at random; in every second round up to three entry
 /// steps are missing and the events come at random places.
 fn calls(input: &Map<String, Value>, order: &[usize], seed: u64) -> Vec<Vec<usize>> {
@@ -176,16 +141,11 @@ fn a_batch_equals_the_entries_one_by_one() {
             let calls = calls(&input, &order, (n * 16 + k) as u64);
             let one = run_client_calls(&input, &calls, false).expect("a scenario");
             let got = run_client_calls(&input, &calls, true).expect("a scenario");
-            let mut before = &Value::Null;
             for (at, (got, one)) in got.iter().zip(&one).enumerate() {
                 let what = format!("{name}, order {k}, call {at} of {calls:?}");
                 for (field, want) in one.as_object().expect("a state") {
-                    if field != "changes" {
-                        assert_eq!(got[field], *want, "{what}: {field}");
-                    }
+                    assert_eq!(got[field], *want, "{what}: {field}");
                 }
-                assert!(changes_lead_to_the_same(before, got, one), "{what}");
-                before = got;
             }
         }
     }

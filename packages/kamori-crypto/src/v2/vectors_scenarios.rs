@@ -10,8 +10,8 @@ use super::{Case, ErrorCode, Expect};
 use crate::v2::identity::DeviceCertificate;
 use crate::v2::log::base::GenerationBase;
 use crate::v2::log::client::{
-    ALARM_CANDIDATE_LOST, ALARM_CLOSURE_LOST, ALARM_LATE_MANIFEST, EntryOutcome, OwnIdentity, Pins,
-    SpaceHealth, SpaceView, WriteGate,
+    ALARM_CANDIDATE_LOST, ALARM_CLOSURE_LOST, ALARM_LATE_MANIFEST, Changes, EntryOutcome,
+    OwnIdentity, Pins, SpaceHealth, SpaceView, WriteGate,
 };
 use crate::v2::log::entry::{self, EntryRef, LogEntry};
 use crate::v2::log::p08::{
@@ -358,14 +358,29 @@ fn client_step(
     })
 }
 
-/// What `view` tells of `entries` and of the space; takes its changes.
-fn client_state(view: &mut SpaceView, entries: &[EntryRef]) -> Result<Value, ErrorCode> {
+/// Adds `next` to what the changes told so far.
+fn add_changes(told: &mut Changes, next: Changes) {
+    told.rolled_back.extend(next.rolled_back);
+    told.blocked.extend(next.blocked);
+    for id in next.reordered_streams {
+        if !told.reordered_streams.contains(&id) {
+            told.reordered_streams.push(id);
+        }
+    }
+    told.generation_reopened |= next.generation_reopened;
+}
+
+/// What `view` tells of `entries` and of the space, and `changes`.
+fn client_state(
+    view: &SpaceView,
+    entries: &[EntryRef],
+    changes: &Changes,
+) -> Result<Value, ErrorCode> {
     let mut outcomes = Map::new();
     for r in entries {
         let outcome = view.outcome(r).ok_or(MALFORMED)?;
         outcomes.insert(hex::encode(r.entry_hash), outcome_name(outcome).into());
     }
-    let changes = view.take_changes();
     let mut states = Map::new();
     for (seq, hash) in view.checkpoint_states() {
         states.insert(seq.to_string(), Value::String(hex::encode(hash)));
@@ -434,9 +449,12 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
     let mut view = client_view(&s)?;
     let mut after = Vec::with_capacity(order.len());
     let mut entries: Vec<EntryRef> = Vec::new();
+    // The changes of every step.
+    let mut changes = Changes::default();
     for &k in order {
         let step = s.steps.get(k).ok_or(MALFORMED)?;
         after.push(client_step(&mut view, step, &s.certificates)?);
+        add_changes(&mut changes, view.take_changes());
         if let Step::Entry { body, .. } = step {
             let r = entry_ref_of(body)?;
             if !entries.contains(&r) {
@@ -444,7 +462,7 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             }
         }
     }
-    let last = client_state(&mut view, &entries)?;
+    let last = client_state(&view, &entries, &changes)?;
     Ok(json!({ "after_step": after, "final": last }))
 }
 
@@ -482,7 +500,8 @@ pub fn run_client_calls(
             client_step(&mut view, step, &s.certificates)?;
         }
         view.ingest_batch(&batch, &s.certificates);
-        states.push(client_state(&mut view, &entries)?);
+        let changes = view.take_changes();
+        states.push(client_state(&view, &entries, &changes)?);
     }
     Ok(states)
 }

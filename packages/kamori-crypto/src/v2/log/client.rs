@@ -105,11 +105,19 @@ pub enum WriteGate {
     PinsFull,
 }
 
-/// What changed for the engine since the last `take_changes`.
+/// What changed for the engine since the last `take_changes`: the state then
+/// against the state now. What came and went in between is not told, so it
+/// does not matter in how many calls the entries came. Any other change of an
+/// outcome (an entry that is new, applies now, or waits after it was blocked)
+/// is in no list: the engine asks for the outcome.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
+    /// Applied then; now neither applied nor blocked.
     pub rolled_back: Vec<EntryRef>,
+    /// `BlockedCausalHistory` now and not then. One that was applied is to be
+    /// undone like one rolled back.
     pub blocked: Vec<EntryRef>,
+    /// Streams whose order then is not the start of their order now.
     pub reordered_streams: Vec<Uuid>,
     /// The own store's pinned preliminary close is taken away by the whole
     /// read, or replaced by another: the close the device went to `g + 1`
@@ -457,7 +465,6 @@ struct Before {
     manifests: Vec<usize>,
     level_candidates: Vec<usize>,
     orders: Vec<(Uuid, Vec<[u8; 32]>)>,
-    changes: Changes,
     pins_full: bool,
     sealed: Option<usize>,
     close_lifted: bool,
@@ -505,7 +512,11 @@ pub struct SpaceView {
     level_candidates: Vec<usize>,
     /// The placed order of each stream, for `reordered_streams`.
     orders: Vec<(Uuid, Vec<[u8; 32]>)>,
-    changes: Changes,
+    /// `outcomes` and `orders` at the last `take_changes`.
+    told_outcomes: Vec<EntryOutcome>,
+    told_orders: Vec<(Uuid, Vec<[u8; 32]>)>,
+    /// [`Changes::generation_reopened`], not told yet.
+    generation_reopened: bool,
     /// The own store's alarm of the last whole read; it stands until a
     /// whole read without it, or «continue».
     alarm: Option<Alarm>,
@@ -601,7 +612,9 @@ impl SpaceView {
             manifests: Vec::new(),
             level_candidates: Vec::new(),
             orders: Vec::new(),
-            changes: Changes::default(),
+            told_outcomes: Vec::new(),
+            told_orders: Vec::new(),
+            generation_reopened: false,
             alarm: None,
             candidate_limit: PINS_MANIFEST_MAX,
             pins_full: false,
@@ -931,7 +944,6 @@ impl SpaceView {
             manifests: self.manifests.clone(),
             level_candidates: self.level_candidates.clone(),
             orders: self.orders.clone(),
-            changes: self.changes.clone(),
             pins_full: self.pins_full,
             sealed: self.sealed,
             close_lifted: self.close_lifted,
@@ -963,7 +975,6 @@ impl SpaceView {
         self.manifests = before.manifests.clone();
         self.level_candidates = before.level_candidates.clone();
         self.orders = before.orders.clone();
-        self.changes = before.changes.clone();
         self.pins_full = before.pins_full;
         self.sealed = before.sealed;
         self.close_lifted = before.close_lifted;
@@ -1308,7 +1319,7 @@ impl SpaceView {
         if let Some((h, Finality::Preliminary)) = before
             && now != Some(h)
         {
-            self.changes.generation_reopened = true;
+            self.generation_reopened = true;
         }
     }
 
@@ -2060,7 +2071,31 @@ impl SpaceView {
     }
 
     pub fn take_changes(&mut self) -> Changes {
-        core::mem::take(&mut self.changes)
+        let mut changes = Changes {
+            generation_reopened: core::mem::take(&mut self.generation_reopened),
+            ..Changes::default()
+        };
+        for (i, before) in self.told_outcomes.iter().enumerate() {
+            let now = self.outcomes[i];
+            if now == *before {
+                continue;
+            }
+            if now == EntryOutcome::BlockedCausalHistory {
+                changes.blocked.push(self.items[i].entry_ref);
+            } else if *before == EntryOutcome::Applied {
+                changes.rolled_back.push(self.items[i].entry_ref);
+            }
+        }
+        for (stream_id, before) in &self.told_orders {
+            // A stream with nothing placed any more has no order.
+            let now = self.orders.iter().find(|(id, _)| id == stream_id);
+            if !now.map_or(before.is_empty(), |(_, order)| order.starts_with(before)) {
+                changes.reordered_streams.push(*stream_id);
+            }
+        }
+        self.told_outcomes = self.outcomes.clone();
+        self.told_orders = self.orders.clone();
+        changes
     }
 
     fn verify(&mut self, certificates: &dyn CertificateLookup) {
@@ -2162,7 +2197,6 @@ impl SpaceView {
             self.frozen = Some(frozen);
             pass
         };
-        self.record_changes(&pass.out, &pass.orders);
         self.outcomes = pass.out;
         self.admitted = admitted;
         self.health = health;
@@ -4739,51 +4773,6 @@ impl SpaceView {
             }
         }
         list
-    }
-
-    fn record_changes(&mut self, out: &[EntryOutcome], orders: &[(Uuid, Vec<[u8; 32]>)]) {
-        for (i, before) in self.outcomes.iter().enumerate() {
-            let now = out[i];
-            let entry_ref = self.items[i].entry_ref;
-            // Whatever leaves the applied: the engine undoes it.
-            if *before == EntryOutcome::Applied
-                && now != EntryOutcome::Applied
-                && now != EntryOutcome::BlockedCausalHistory
-            {
-                self.changes.rolled_back.push(entry_ref);
-            }
-            if now == EntryOutcome::BlockedCausalHistory && *before != now {
-                self.changes.blocked.push(entry_ref);
-            }
-        }
-        // A stream the rollback emptied is ordered again too.
-        for (stream_id, before) in &self.orders {
-            if !before.is_empty()
-                && !orders.iter().any(|(id, _)| id == stream_id)
-                && !self.changes.reordered_streams.contains(stream_id)
-            {
-                self.changes.reordered_streams.push(*stream_id);
-            }
-        }
-        for (stream_id, order) in orders {
-            let Some((_, before)) = self.orders.iter().find(|(id, _)| id == stream_id) else {
-                continue;
-            };
-            let mut earlier = Keys::default();
-            for hash in before {
-                earlier.insert(hash.to_vec(), 0);
-            }
-            let kept: Vec<&[u8; 32]> = order
-                .iter()
-                .filter(|h| earlier.get(h.as_slice()).is_some())
-                .collect();
-            let reordered = kept.len() != before.len()
-                || kept.iter().zip(before).any(|(a, b)| *a != b)
-                || order.iter().take(before.len()).ne(before.iter());
-            if reordered && !self.changes.reordered_streams.contains(stream_id) {
-                self.changes.reordered_streams.push(*stream_id);
-            }
-        }
     }
 }
 
