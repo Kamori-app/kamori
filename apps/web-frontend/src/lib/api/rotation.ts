@@ -55,6 +55,8 @@ export const ROTATION_UNSNAPSHOTTED_STREAM_MAX_COUNT = 65_536;
 export const ROTATION_MANIFEST_MAX_BYTES = 262_144;
 export const ROTATION_COMMITMENT_MAX_BYTES = 16_384;
 export const SPACE_RECIPIENT_WARNING_COUNT = 1_638;
+/** The largest rotation request of version 2: the manifest, the commitment and the packages. */
+export const ROTATION_REQUEST_MAX_BYTES = 4_194_304;
 
 /**
  * What one rotation may carry: snapshots, their ciphertext together, and the body.

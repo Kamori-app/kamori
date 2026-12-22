@@ -224,9 +224,9 @@ fn tampered_cases_are_reported_failed() {
             "/expect/ok/device_certificate_hash",
         ),
         (
-            "device-certificate.json",
+            "certificate-succession.json",
             "renewal-001",
-            "/input/new_signature",
+            "/input/new/signature",
         ),
         (
             "transcript.json",
@@ -290,7 +290,7 @@ fn tampered_cases_are_reported_failed() {
         ("sig-hybrid.json", "sig-neg-001"),
         ("sig-hybrid.json", "sig-log-001"),
         ("routing-binding.json", "server-neg-001"),
-        ("device-certificate.json", "renewal-neg-001"),
+        ("certificate-succession.json", "renewal-neg-001"),
         ("routing-binding.json", "server-neg-009"),
         ("device-certificate.json", "certificate-field-006"),
         ("key-package.json", "package-neg-001"),

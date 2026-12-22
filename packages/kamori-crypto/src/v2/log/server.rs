@@ -479,10 +479,10 @@ impl ServerSpace {
         }
         let entry_ref = entry.entry_ref(hash);
         // 2. This space, an open generation, the current key epoch.
-        // The request's route names the space: an entry of another one does
-        // not fit it, and rereading a head would not help.
+        // An entry of another space or generation is on no chain here (M-6):
+        // unlike a lagging position, reading the head again does not help it.
         if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
-            return Err(ErrorCode::OuterFieldMismatch);
+            return Err(ErrorCode::LogChainMismatch);
         }
         if self.closed {
             return Err(ErrorCode::GenerationClosed);
@@ -665,10 +665,12 @@ impl ServerSpace {
 
     /// Check 10 for a manifest: `seq 1`, or the transition from the current
     /// one. A fork closure proves with entries the server has or the request
-    /// carries as evidence; without them it is `fork_proof_invalid`. A new
-    /// fork closure below the head takes entries out of the next
-    /// checkpoint's state: the size counted again comes back, and a manifest
-    /// after which it would pass the limit is refused (`space_state_full`).
+    /// carries as evidence; without them it is `fork_proof_invalid`, and
+    /// evidence under a certificate the server does not know is
+    /// `log_reference_unknown`. A new fork closure below the head takes
+    /// entries out of the next checkpoint's state: the size counted again
+    /// comes back, and a manifest after which it would pass the limit is
+    /// refused (`space_state_full`).
     fn check_manifest(
         &self,
         entry: &LogEntry,
@@ -699,7 +701,7 @@ impl ServerSpace {
             let parsed = LogEntry::parse(body).map_err(|_| ErrorCode::ForkProofInvalid)?;
             let certificate = certificates
                 .certificate(&parsed.device_certificate_hash)
-                .ok_or(ErrorCode::ForkProofInvalid)?;
+                .ok_or(ErrorCode::LogReferenceUnknown)?;
             let e = entry::verify_entry(&certificate.sig_public_key, body, signature)
                 .map_err(|_| ErrorCode::ForkProofInvalid)?;
             // The same check as for the log's own entries.
@@ -741,6 +743,8 @@ impl ServerSpace {
             .map(|c| c.section.frontier.as_slice())
             .into_iter()
             .collect();
+        let line: Vec<&ManifestSection> = self.manifests.iter().map(|(_, m)| m).collect();
+        let listed = transition::devices_of_line(&line, next);
         let ctx = TransitionContext {
             profile: Profile::Cloud,
             space_id: self.space_id,
@@ -752,6 +756,8 @@ impl ServerSpace {
             signer_seen: &seen,
             server_heads: Some(&heads),
             inherited: &[],
+            device_accounts: &listed.accounts,
+            last_certificates: &listed.certificates,
         };
         let Some(current) = current else {
             // From generation 2 on, the author of the close of the

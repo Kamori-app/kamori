@@ -459,7 +459,8 @@ pub struct SpaceView {
     /// Geneses of generation `g + 1` given to this view of `g`; never
     /// entries of this generation.
     next_geneses: Vec<Item>,
-    /// The certificates of the devices the manifests name, as given.
+    /// The certificates of the devices the manifests name and of the entries
+    /// verified, as given.
     certificates: Kept,
     reached_head: bool,
     outcomes: Vec<EntryOutcome>,
@@ -597,13 +598,10 @@ impl SpaceView {
                     signature.len(),
                     crate::v2::sig::SIGNATURE_ED25519_LEN | crate::v2::sig::SIGNATURE_HYBRID_LEN
                 );
-                // A refusal for the entry's content is its author's: final.
-                let open = match known.status {
-                    Status::Verified => false,
-                    Status::Invalid(code) => code != ErrorCode::EncodingNonCanonical,
-                    Status::Unverified => true,
-                };
-                if possible && open && !known.signatures.iter().any(|s| s == signature) {
+                if possible
+                    && !matches!(known.status, Status::Verified)
+                    && !known.signatures.iter().any(|s| s == signature)
+                {
                     if known.signatures.len() >= MAX_SIGNATURES {
                         known.signatures.remove(0);
                         known.overflowed = true;
@@ -635,24 +633,15 @@ impl SpaceView {
         if self.evidence.iter().any(|e| e.entry_ref.entry_hash == hash) {
             return Ok(());
         }
-        let status = match certificates.certificate(&entry.device_certificate_hash) {
-            Some(c) if c.device_id != entry.chain.device_id => {
-                Status::Invalid(ErrorCode::LogAuthorNotPermitted)
-            }
-            Some(c) => match entry::verify_entry(&c.sig_public_key, body, signature) {
-                Ok(_) => Status::Verified,
-                Err(code) => Status::Invalid(code),
-            },
-            None => Status::Unverified,
-        };
         self.evidence.push(Item {
             body: body.to_vec(),
             signatures: vec![signature.to_vec()],
             overflowed: false,
             entry_ref: entry.entry_ref(hash),
             entry,
-            status,
+            status: Status::Unverified,
         });
+        self.verify(certificates);
         self.evaluate();
         Ok(())
     }
@@ -740,6 +729,8 @@ impl SpaceView {
             signer_seen: &[],
             server_heads: None,
             inherited: &[],
+            device_accounts: &[],
+            last_certificates: &[],
         };
         self.next_geneses
             .iter()
@@ -1225,10 +1216,12 @@ impl SpaceView {
     /// The own device's manifest to sign on top of the main branch's tip:
     /// the change of its first candidate off the main branch, in the order
     /// of the levels, that still carries something (`rebase_manifest`), with
-    /// only the closures that manifest can write (`accumulated_closures`).
-    /// `None` when there is none, before a whole sound read (the list of
-    /// files read to its end, `reached_server_head`), or while the
-    /// device may not write (`write_gate`, its own segment closed).
+    /// only the closures that manifest can write (`accumulated_closures`) and
+    /// without the devices whose certificate it would roll back
+    /// (`rebase::drop_rollbacks`). `None` when there is none, before a whole
+    /// sound read (the list of files read to its end, `reached_server_head`),
+    /// or while the device may not write (`write_gate`, its own segment
+    /// closed).
     pub fn rebase_pending(&self) -> Option<ManifestSection> {
         let own = self.own_device?;
         // The list of files read to its end: a part of them may lack the
@@ -1246,6 +1239,7 @@ impl SpaceView {
         tip.device(&own)?;
         let (_, writable) = self.writable_closures()?;
         let accumulated = self.accumulated_closures();
+        let line = self.sections(&main);
         self.level_candidates
             .iter()
             .filter(|&&i| self.items[i].entry.chain.device_id == own && !main.contains(&i))
@@ -1258,6 +1252,7 @@ impl SpaceView {
                     .and_then(|&j| manifest_section(&self.items[j].entry))?;
                 let mut lost = manifest_section(entry)?.clone();
                 lost.closed_chains.retain(|c| writable.passes(c));
+                rebase::drop_rollbacks(&mut lost, &line, &self.certificates);
                 rebase::rebase_manifest(prev, &lost, &tip_hash, tip, &accumulated)
             })
     }
@@ -1267,8 +1262,13 @@ impl SpaceView {
     /// the builder calls it before it signs (2b F6). `manifest_stale` for a
     /// manifest that names anything else (in the cloud there is no main
     /// branch: the server checks there); `log_reference_unknown` while
-    /// something it needs is not here, or without a trusted genesis.
-    pub fn check_draft_manifest(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
+    /// something it needs is not here, or without a trusted genesis. A new
+    /// certificate no manifest given names yet comes in `certificates`.
+    pub fn check_draft_manifest(
+        &self,
+        entry: &LogEntry,
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(), ErrorCode> {
         let Section::Manifest(next) = &entry.section else {
             return Err(ErrorCode::LogKindNotAccepted);
         };
@@ -1331,7 +1331,11 @@ impl SpaceView {
             prefer: &none,
             close: CloseRule::Unsealed,
         };
-        self.own_rules(&run, &ix, entry, next, &before)
+        let certificates = Beside {
+            kept: &self.certificates,
+            given: certificates,
+        };
+        self.own_rules(&run, &ix, entry, next, &before, &certificates)
     }
 
     /// The pins to keep: in an integrity error or withheld, in the cloud the
@@ -1687,6 +1691,11 @@ impl SpaceView {
                 match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
                     Ok(_) => {
                         status = Status::Verified;
+                        // An entry of a fork proof may name a certificate
+                        // no manifest given names (2b «Замена сертификата в
+                        // составе»).
+                        self.certificates
+                            .keep(&item.entry.device_certificate_hash, certificates);
                         break;
                     }
                     Err(code) => status = Status::Invalid(code),
@@ -2126,7 +2135,6 @@ impl SpaceView {
             by_hash: Keys::default(),
             places: Keys::default(),
             proof_only: Keys::default(),
-            bad: Keys::default(),
             chains: Vec::new(),
             chain_index: Keys::default(),
             integrity: None,
@@ -2137,18 +2145,12 @@ impl SpaceView {
             let place = place_key(&r.chain, r.position);
             match item.status {
                 Status::Unverified => continue,
+                // An entry its verification refused (its signature, its bytes
+                // or another device's certificate) speaks for no one: it takes
+                // no place.
                 Status::Invalid(code) => {
                     ix.out[i] = EntryOutcome::Rejected(code);
-                    // Signed by its author and refused for its content: it
-                    // takes its place, and the rest of the chain goes with it
-                    // (rule 1). A bad signature speaks for no one.
-                    if code != ErrorCode::EncodingNonCanonical
-                        || item.entry.space_id != self.space_id
-                        || item.entry.log_generation != self.log_generation
-                    {
-                        continue;
-                    }
-                    ix.bad.insert(place, i);
+                    continue;
                 }
                 Status::Verified
                     if item.entry.space_id != self.space_id
@@ -2556,18 +2558,6 @@ impl SpaceView {
                 while !halted[c] && stop_at[c].is_none() {
                     let place = place_key(&chains[c], next[c]);
                     let Some(i) = ix.places.get(&place) else {
-                        // An entry of its author refused on its own, right
-                        // after the entry before it.
-                        if let Some(i) = ix.bad.get(&place)
-                            && self.continues(ix, &chains[c], next[c], i)
-                        {
-                            if let EntryOutcome::Rejected(code) = ix.out[i] {
-                                refused[c].get_or_insert(code);
-                            }
-                            next[c] += 1;
-                            moved = true;
-                            continue;
-                        }
                         break;
                     };
                     let run = Run {
@@ -3095,19 +3085,6 @@ impl SpaceView {
         None
     }
 
-    /// Whether entry `i` at `position` follows the entry before it in `chain`.
-    fn continues(&self, ix: &Index, chain: &ChainId, position: u64, i: usize) -> bool {
-        let prev = &self.items[i].entry.prev_entry_hash;
-        if position == 1 {
-            return *prev == entry::chain_genesis(&self.space_id, self.log_generation, chain);
-        }
-        let before = place_key(chain, position - 1);
-        ix.places
-            .get(&before)
-            .or_else(|| ix.bad.get(&before))
-            .is_some_and(|j| self.items[j].entry_ref.entry_hash == *prev)
-    }
-
     /// The pinned generation close, when it is here and the run `out`
     /// neither applies it nor waits for it. Judged once every pinned head is
     /// back: while the files are read again, what is missing may still take
@@ -3600,6 +3577,7 @@ impl SpaceView {
             .filter_map(|&p| point_section(&self.items[p].entry))
             .map(|c| c.frontier.as_slice())
             .collect();
+        let listed = self.listed_devices(run.manifests, next);
         let proofs = Proofs {
             run,
             evidence: &self.evidence,
@@ -3615,6 +3593,8 @@ impl SpaceView {
             signer_seen: &seen,
             server_heads: None,
             inherited: &[],
+            device_accounts: &listed.accounts,
+            last_certificates: &listed.certificates,
         };
         let checked = if is_genesis {
             transition::check_genesis_manifest(
@@ -3759,7 +3739,7 @@ impl SpaceView {
         if seals.cut(entry, run.manifest(&entry.manifest_hash), next) {
             return Verdict::Refused(ErrorCode::LogAfterCut);
         }
-        match self.own_rules(run, ix, entry, next, &before) {
+        match self.own_rules(run, ix, entry, next, &before, &self.certificates) {
             Ok(()) => Verdict::Candidate,
             Err(ErrorCode::LogReferenceUnknown) => Verdict::Waits,
             Err(code @ (ErrorCode::LogAfterCut | ErrorCode::LogOpIdConflict)) => {
@@ -3812,6 +3792,7 @@ impl SpaceView {
         entry: &LogEntry,
         next: &ManifestSection,
         before: &[usize],
+        certificates: &dyn CertificateLookup,
     ) -> Result<(), ErrorCode> {
         // Only the trusted genesis is here of all the manifests of seq 1:
         // the index left out every other (2b «Доверие к составу `seq 1`»).
@@ -3889,6 +3870,7 @@ impl SpaceView {
             .filter(|m| m.manifest_seq < next.manifest_seq)
             .flat_map(|m| m.closed_chains.iter().copied())
             .collect();
+        let listed = self.listed_devices(&lineage, next);
         let proofs = Proofs {
             run,
             evidence: &self.evidence,
@@ -3897,13 +3879,15 @@ impl SpaceView {
             profile: self.profile,
             space_id: self.space_id,
             log_generation: self.log_generation,
-            certificates: &self.certificates,
+            certificates,
             entries: &proofs,
             accepted_frontiers: &frontiers,
             history_positions: &history,
             signer_seen: &seen,
             server_heads: None,
             inherited: &inherited,
+            device_accounts: &listed.accounts,
+            last_certificates: &listed.certificates,
         };
         match prev {
             None => transition::check_genesis_manifest(
@@ -3936,7 +3920,6 @@ impl SpaceView {
         while at.position > 1 {
             let (chain, position) = (at.chain, at.position - 1);
             let prev = &at.prev_entry_hash;
-            let place = place_key(&chain, position);
             match ix.by_hash.get(prev) {
                 Some(j)
                     if self.items[j].entry_ref.chain == chain
@@ -3946,18 +3929,11 @@ impl SpaceView {
                     at = &self.items[j].entry;
                 }
                 Some(_) => return Err(Verdict::Refused(ErrorCode::LogChainMismatch)),
-                // An entry of its author refused on its own holds the place,
-                // and the rest of the chain goes with it.
+                // Another entry holds the place, or none is here yet.
                 None => {
-                    return Err(match (ix.bad.get(&place), ix.places.get(&place)) {
-                        (Some(j), _) if self.items[j].entry_ref.entry_hash == *prev => {
-                            match ix.out[j] {
-                                EntryOutcome::Rejected(code) => Verdict::Refused(code),
-                                _ => Verdict::Waits,
-                            }
-                        }
-                        (_, Some(_)) => Verdict::Refused(ErrorCode::LogChainMismatch),
-                        _ => Verdict::Waits,
+                    return Err(match ix.places.get(&place_key(&chain, position)) {
+                        Some(_) => Verdict::Refused(ErrorCode::LogChainMismatch),
+                        None => Verdict::Waits,
                     });
                 }
             }
@@ -4305,6 +4281,21 @@ impl SpaceView {
         }
     }
 
+    /// What the manifests `line` (items, by level) say of the devices `next`
+    /// opens (invariant 9 and the last certificates). In the cloud every
+    /// accepted manifest; in the own store the branch `next` builds on, and
+    /// no other candidate.
+    fn listed_devices(&self, line: &[usize], next: &ManifestSection) -> transition::LineDevices {
+        transition::devices_of_line(&self.sections(line), next)
+    }
+
+    /// The sections of the manifests `line` (items).
+    fn sections(&self, line: &[usize]) -> Vec<&ManifestSection> {
+        line.iter()
+            .filter_map(|&i| manifest_section(&self.items[i].entry))
+            .collect()
+    }
+
     /// Invariant 5, second condition: the highest position of each chain
     /// that the linear history names: the places of the manifests `history`
     /// and their closures, the places of the checkpoints `points` and their
@@ -4441,8 +4432,6 @@ struct Index {
     /// another genesis): no place, but a signed equivocation among them
     /// still proves a fork whatever manifest it names.
     proof_only: Keys,
-    /// Places held by an entry of its author refused on its own.
-    bad: Keys,
     chains: Vec<ChainId>,
     chain_index: Keys,
     integrity: Option<ErrorCode>,
@@ -4678,6 +4667,20 @@ impl Kept {
 impl CertificateLookup for Kept {
     fn certificate(&self, hash: &[u8; 32]) -> Option<&crate::v2::identity::DeviceCertificate> {
         self.index.get(hash).map(|i| &self.list[i])
+    }
+}
+
+/// The view's certificates, then those given beside a draft.
+struct Beside<'a> {
+    kept: &'a Kept,
+    given: &'a dyn CertificateLookup,
+}
+
+impl CertificateLookup for Beside<'_> {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&crate::v2::identity::DeviceCertificate> {
+        self.kept
+            .certificate(hash)
+            .or_else(|| self.given.certificate(hash))
     }
 }
 

@@ -214,6 +214,33 @@ fn an_entry_under_another_devices_certificate_is_refused_alone() {
 }
 
 #[test]
+fn an_entry_of_another_space_or_generation_is_a_chain_mismatch() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let real = w.log.sign(&w.m, 1, Draft::ordinary(mh, STREAM, vec![]));
+    let mut other_space = real.entry.clone();
+    other_space.space_id = Uuid::from_u128(2);
+    let mut other_generation = real.entry.clone();
+    other_generation.log_generation = 2;
+    for entry in [other_space, other_generation] {
+        let body = entry.encode().unwrap();
+        let signature = crate::v2::log::testkit::sign_body(&w.m.key, &body);
+        let entry_ref = entry.entry_ref(entry::entry_hash(&body));
+        let mut v = view(&w);
+        give(&mut v, &w, &w.genesis.clone());
+        v.ingest(&body, &signature, &w.certs).unwrap();
+        assert_eq!(
+            v.outcome(&entry_ref),
+            Some(EntryOutcome::Rejected(ErrorCode::LogChainMismatch))
+        );
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::LogChainMismatch)
+        );
+    }
+}
+
+#[test]
 fn a_checkpoint_is_not_applied_before_it_is_checked() {
     let mut w = world();
     let mh = w.genesis.entry_ref.entry_hash;

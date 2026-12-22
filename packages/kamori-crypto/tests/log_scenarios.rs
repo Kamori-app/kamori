@@ -1,7 +1,7 @@
-//! The scenarios of log-scenarios.json beyond their own order (document 2a
-//! «Порядок и причинная история»): the client gives the same result in any
-//! order of arrival, the server refuses what the client stops, and the client
-//! accepts what the server accepts.
+//! The scenarios of log-scenarios.json and keys-scenarios.json beyond their
+//! own order (document 2a «Порядок и причинная история»): the client gives
+//! the same result in any order of arrival, the server refuses what the client
+//! stops, and the client accepts what the server accepts.
 #![cfg(feature = "vectors")]
 
 use std::{fs, path::PathBuf};
@@ -15,13 +15,13 @@ use serde_json::{Map, Value, json};
 type Scenario = (String, Map<String, Value>, Map<String, Value>);
 
 fn scenarios() -> Vec<Scenario> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/v2/log-scenarios.json");
-    let file: Value =
-        serde_json::from_slice(&fs::read(path).expect("log-scenarios.json")).expect("a JSON file");
-    file["cases"]
-        .as_array()
-        .expect("cases")
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors/v2");
+    let files = ["log-scenarios.json", "keys-scenarios.json"].map(|name| -> Value {
+        serde_json::from_slice(&fs::read(dir.join(name)).expect(name)).expect("a JSON file")
+    });
+    files
         .iter()
+        .flat_map(|file| file["cases"].as_array().expect("cases"))
         .map(|case| {
             (
                 case["id"].as_str().expect("id").to_owned(),

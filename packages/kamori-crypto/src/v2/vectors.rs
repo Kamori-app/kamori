@@ -14,7 +14,7 @@ use super::account;
 use super::codec::{self, Reader, Writer};
 use super::epoch;
 use super::error::ErrorCode;
-use super::identity::{self, AccountIdentity};
+use super::identity::{self, AccountIdentity, DeviceCertificate};
 #[cfg(feature = "vectors-account")]
 use super::invite_secret::InviteSecret;
 use super::kdf;
@@ -159,6 +159,11 @@ const FILES: &[FileKind] = &[
         run_case: |case| structure_case(case).map(Verdict::from),
     },
     FileKind {
+        name: "certificate-succession",
+        classes: &[Class::Deterministic],
+        run_case: |case| structure_case(case).map(Verdict::from),
+    },
+    FileKind {
         name: "log-entry",
         classes: &[Class::Deterministic],
         run_case: |case| log_cases::log_entry_case(case).map(Verdict::from),
@@ -171,12 +176,12 @@ const FILES: &[FileKind] = &[
     FileKind {
         name: "log-scenarios",
         classes: &[Class::Deterministic],
-        run_case: |case| {
-            log_scenarios::log_scenarios_case(case).map(|passed| match passed {
-                Some(passed) => Verdict::from(passed),
-                None => Verdict::Skip,
-            })
-        },
+        run_case: log_scenario_case,
+    },
+    FileKind {
+        name: "keys-scenarios",
+        classes: &[Class::Deterministic],
+        run_case: log_scenario_case,
     },
     FileKind {
         name: "sig-hybrid",
@@ -395,7 +400,9 @@ pub fn run(file: &[u8]) -> Result<VectorReport, ErrorCode> {
                 report.skipped += 1
             }
             // A server case of a log scenario, in a build without the server.
-            Verdict::Skip if kind.name == "log-scenarios" && !cfg!(feature = "log-server") => {
+            Verdict::Skip
+                if SCENARIO_FILES.contains(&kind.name) && !cfg!(feature = "log-server") =>
+            {
                 report.skipped += 1
             }
             Verdict::Skip => return Err(malformed),
@@ -921,6 +928,28 @@ fn context_identity(input: &Input<'_>, build_scope: &str) -> Result<AccountIdent
     .map_err(|_| ErrorCode::VectorFileMalformed)
 }
 
+/// The certificate in the object `name` of a succession case, verified with
+/// its own identity and scope: a refusal of the certificate itself is the inner
+/// result.
+fn certificate_of(
+    input: &Input<'_>,
+    name: &str,
+) -> Result<Result<DeviceCertificate, ErrorCode>, ErrorCode> {
+    let side = input
+        .0
+        .get(name)
+        .and_then(Value::as_object)
+        .map(Input)
+        .ok_or(ErrorCode::VectorFileMalformed)?;
+    let scope = side.str("build_scope")?;
+    Ok(identity::verify_device_certificate(
+        &side.hex("body")?,
+        &side.hex("signature")?,
+        &context_identity(&side, scope)?,
+        scope,
+    ))
+}
+
 fn compare_fields(
     expect: &Map<String, Value>,
     actual: &[(&str, Value)],
@@ -937,8 +966,17 @@ fn compare_fields(
     Ok(true)
 }
 
+/// The files whose cases are log scenarios (`log_scenarios`).
+const SCENARIO_FILES: [&str; 2] = ["log-scenarios", "keys-scenarios"];
+
+fn log_scenario_case(case: &Case<'_>) -> Result<Verdict, ErrorCode> {
+    log_scenarios::log_scenarios_case(case)
+        .map(|passed| passed.map_or(Verdict::Skip, Verdict::from))
+}
+
 /// The cases of account-identity.json, routing-binding.json,
-/// device-certificate.json, and the structure cases of transcript.json.
+/// device-certificate.json, certificate-succession.json, and the structure
+/// cases of transcript.json.
 fn structure_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
     let malformed = ErrorCode::VectorFileMalformed;
     let input = &case.input;
@@ -1042,24 +1080,11 @@ fn structure_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
                 ]
             }))
         }
-        "kem_renewal" => {
-            let scope = input.str("build_scope")?;
-            let identity = context_identity(input, scope)?;
+        "certificate_succession" => {
             // The previous certificate is context; the new one is under test.
-            let old = identity::verify_device_certificate(
-                &input.hex("old_body")?,
-                &input.hex("old_signature")?,
-                &identity,
-                scope,
-            )
-            .map_err(|_| malformed)?;
-            let result = identity::verify_device_certificate(
-                &input.hex("new_body")?,
-                &input.hex("new_signature")?,
-                &identity,
-                scope,
-            )
-            .and_then(|new| identity::check_kem_renewal(&old, &new));
+            let old = certificate_of(input, "old")?.map_err(|_| malformed)?;
+            let result = certificate_of(input, "new")?
+                .and_then(|new| identity::check_certificate_succession(&old, &new));
             outcome(&case.expect, result)
         }
         "device_enrollment" => outcome(

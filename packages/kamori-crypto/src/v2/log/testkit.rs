@@ -18,6 +18,7 @@ pub const SCOPE: &str = "https://api.kamori.app";
 
 /// A device with a key from a fixed seed and its certificate.
 pub struct Signer {
+    seed: u8,
     pub key: SigningKey,
     pub certificate: DeviceCertificate,
     pub certificate_hash: [u8; 32],
@@ -42,6 +43,7 @@ impl Signer {
         };
         let certificate_hash = certificate.hash();
         Signer {
+            seed,
             key,
             certificate,
             certificate_hash,
@@ -50,6 +52,20 @@ impl Signer {
 
     pub fn device_id(&self) -> Uuid {
         self.certificate.device_id
+    }
+
+    /// The same device and key with its next certificate, `edit` applied.
+    pub fn reissued(&self, edit: impl FnOnce(&mut DeviceCertificate)) -> Signer {
+        let mut certificate = self.certificate.clone();
+        certificate.cert_generation += 1;
+        edit(&mut certificate);
+        let certificate_hash = certificate.hash();
+        Signer {
+            seed: self.seed,
+            key: SigningKey::from_seed(&[self.seed; 32]),
+            certificate,
+            certificate_hash,
+        }
     }
 }
 

@@ -418,12 +418,17 @@ fn check_2_key_epoch_is_the_current_one() {
 }
 
 #[test]
-fn check_2_other_space() {
+fn an_entry_of_another_space_or_generation_is_a_chain_mismatch() {
     let mut w = world();
-    let mut entry = w.op(Who::M).entry;
-    entry.space_id = Uuid::from_u128(2);
-    let signed = resign(&w.m, &entry);
-    assert_eq!(w.send(&signed), Err(OuterFieldMismatch));
+    let entry = w.op(Who::M).entry;
+    let mut other_space = entry.clone();
+    other_space.space_id = Uuid::from_u128(2);
+    let mut other_generation = entry;
+    other_generation.log_generation = 2;
+    for entry in [other_space, other_generation] {
+        let signed = resign(&w.m, &entry);
+        assert_eq!(w.send(&signed), Err(LogChainMismatch));
+    }
 }
 
 // 3. The current manifest.
@@ -724,6 +729,31 @@ fn check_10_fork_closure_needs_its_evidence() {
 }
 
 // 10. Checkpoints.
+
+#[test]
+fn check_10_evidence_under_an_unknown_certificate_is_an_unknown_reference() {
+    let mut w = world();
+    let mine = w.write(Who::M);
+    // The rival is signed with the segment's key under a certificate of the
+    // device the server has not seen.
+    let renewed = w.m.reissued(|_| {});
+    let mut draft = Draft::ordinary(w.mh, OTHER, vec![]);
+    draft.op_id = Some(Uuid::from_u128(0x998));
+    let rival = LogBuilder::new(SPACE, 1).sign(&renewed, 1, draft);
+    let start = entry::chain_genesis(&SPACE, 1, &chain(&w.m));
+    let closing = fork_closing(&mut w, 0, start, [&mine, &rival]);
+    // No evidence at all is still no proof.
+    assert_eq!(w.send(&closing), Err(ForkProofInvalid));
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Err(LogReferenceUnknown)]
+    );
+    w.certs.0.push(renewed.certificate.clone());
+    assert_eq!(
+        w.send_with(&[&closing], &[&rival], &|_| Some(64)),
+        vec![Ok(closing.entry_ref)]
+    );
+}
 
 #[test]
 fn check_10_checkpoint() {

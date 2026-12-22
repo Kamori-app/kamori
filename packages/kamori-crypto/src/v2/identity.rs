@@ -352,27 +352,30 @@ pub fn verify_device_certificate(
     Ok(certificate)
 }
 
-/// A new certificate of the same device that renews its KEM key: same account,
-/// same `device_id`, same signing key, and both generations higher.
-///
-/// This checks only the refusals of the `renewal-*` vectors; it is not the
-/// general succession rule of a device's certificates. Document 2 writes that
-/// rule (`check_certificate_succession`: a re-issue that changes only the
-/// modules, same key exactly when same `kem_generation`, `identity_generation`
-/// not lower), and document 3 decides what a certificate re-issued after the
-/// master key is replaced (another account identity hash) succeeds.
-pub fn check_kem_renewal(
+/// Whether `new` succeeds `old` as the certificate of one device (document 2b
+/// «Преемство сертификатов»); both are verified already. The account hash
+/// covers the identity generation. The modules and the date change freely.
+/// What succeeds a certificate after the account's master key is replaced
+/// (another account hash) is document 3's to decide: here it is refused.
+pub fn check_certificate_succession(
     old: &DeviceCertificate,
     new: &DeviceCertificate,
 ) -> Result<(), ErrorCode> {
-    if old.device_id != new.device_id || old.account_identity_hash != new.account_identity_hash {
+    if new.device_id != old.device_id
+        || new.account_identity_hash != old.account_identity_hash
+        || new.service_scope != old.service_scope
+    {
         return Err(ErrorCode::IdentityMismatch);
     }
-    if old.sig_public_key != new.sig_public_key {
+    if new.sig_public_key != old.sig_public_key {
         return Err(ErrorCode::DeviceKeyChanged);
     }
-    if new.kem_generation <= old.kem_generation || new.cert_generation <= old.cert_generation {
+    if new.cert_generation <= old.cert_generation || new.kem_generation < old.kem_generation {
         return Err(ErrorCode::GenerationNotIncreasing);
+    }
+    // The same KEM key exactly when the same generation.
+    if (new.kem_generation == old.kem_generation) != (new.kem_public_key == old.kem_public_key) {
+        return Err(ErrorCode::KemGenerationMismatch);
     }
     Ok(())
 }
@@ -912,42 +915,71 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn kem_renewal() {
-        let f = fixture();
-        let old = f.certificate.clone();
-        let renewed = DeviceCertificate {
-            cert_generation: 2,
-            kem_generation: 2,
-            kem_public_key: KemPublicKey::from_private_seed(&[5; 32]),
+    fn certificate_succession_follows_the_table() {
+        let old = DeviceCertificate {
+            cert_generation: 4,
+            kem_generation: 4,
+            ..fixture().certificate
+        };
+        let other_kem = KemPublicKey::from_private_seed(&[5; 32]);
+        // The modules and the date alone.
+        let reissued = DeviceCertificate {
+            cert_generation: 5,
+            device_modules: vec!["drive".into()],
+            issued_at: 1,
             ..old.clone()
         };
-        assert_eq!(check_kem_renewal(&old, &renewed), Ok(()));
-        let other_key = DeviceCertificate {
-            sig_public_key: SigningKey::from_seed(&[9; 32]).public_key(),
+        let renewed = DeviceCertificate {
+            cert_generation: 5,
+            kem_generation: 5,
+            kem_public_key: other_kem.clone(),
+            ..old.clone()
+        };
+        let skipped = DeviceCertificate {
+            cert_generation: 9,
+            kem_generation: 9,
             ..renewed.clone()
         };
+        for new in [&reissued, &renewed, &skipped] {
+            assert_eq!(check_certificate_succession(&old, new), Ok(()));
+        }
+        let check = |edit: &dyn Fn(&mut DeviceCertificate)| {
+            let mut new = renewed.clone();
+            edit(&mut new);
+            check_certificate_succession(&old, &new)
+        };
+        // Row 1.
+        for edit in [
+            &(|c: &mut DeviceCertificate| c.device_id = Uuid::from_u128(5))
+                as &dyn Fn(&mut DeviceCertificate),
+            &|c| c.account_identity_hash = [7; 32],
+            &|c| c.service_scope = "https://api.example.org".into(),
+        ] {
+            assert_eq!(check(edit), Err(ErrorCode::IdentityMismatch));
+        }
+        // Row 2.
+        let other_key = SigningKey::from_seed(&[9; 32]).public_key();
         assert_eq!(
-            check_kem_renewal(&old, &other_key),
+            check(&|c| c.sig_public_key = other_key.clone()),
             Err(ErrorCode::DeviceKeyChanged)
         );
-        for (cert_generation, kem_generation) in [(1, 2), (2, 1), (1, 1)] {
-            let stale = DeviceCertificate {
-                cert_generation,
-                kem_generation,
-                ..renewed.clone()
-            };
-            assert_eq!(
-                check_kem_renewal(&old, &stale),
-                Err(ErrorCode::GenerationNotIncreasing)
-            );
+        // Rows 3 and 4.
+        for edit in [
+            &(|c: &mut DeviceCertificate| c.cert_generation = 4) as &dyn Fn(&mut DeviceCertificate),
+            &|c| c.cert_generation = 3,
+            &|c| c.kem_generation = 3,
+        ] {
+            assert_eq!(check(edit), Err(ErrorCode::GenerationNotIncreasing));
         }
-        let other_device = DeviceCertificate {
-            device_id: Uuid::from_u128(5),
-            ..renewed
-        };
+        // Row 5: another key of the same generation, the same key of a
+        // higher one.
         assert_eq!(
-            check_kem_renewal(&old, &other_device),
-            Err(ErrorCode::IdentityMismatch)
+            check(&|c| c.kem_generation = 4),
+            Err(ErrorCode::KemGenerationMismatch)
+        );
+        assert_eq!(
+            check(&|c| c.kem_public_key = old.kem_public_key.clone()),
+            Err(ErrorCode::KemGenerationMismatch)
         );
     }
 

@@ -1921,6 +1921,223 @@
         "fn": "h",
         "label": "kamori/v2/hash/generation-carry"
       }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/rotation-commitment",
+      "expect": {
+        "ok": {
+          "okm": "74a8e7a5412a0c9f0c58a1df507199323d4c0d0887201f2a1662962627a088c3"
+        }
+      },
+      "id": "kdf-derive-063",
+      "input": {
+        "context": "",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/rotation-commitment"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/rotation-commitment",
+      "expect": {
+        "ok": {
+          "hash": "ef1aebccfaeb93e00b270db6c147ef20bbd4e6dffa3a425414258cf9d83ed6f2"
+        }
+      },
+      "id": "kdf-h-063",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/rotation-commitment"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/invite-grant",
+      "expect": {
+        "ok": {
+          "okm": "0a2cd55864fb70718250ab331e6620976e472203b9cf5bc9b5ed477dcaae47cf"
+        }
+      },
+      "id": "kdf-derive-064",
+      "input": {
+        "context": "a0a1a2a3a4a5a6a7",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/invite-grant"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/invite-grant",
+      "expect": {
+        "ok": {
+          "hash": "31b5442d675c60b26fdc4b3991cb0ca5a9f3dea9ad45192ad266ec6684529c92"
+        }
+      },
+      "id": "kdf-h-064",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/invite-grant"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/object/part-key",
+      "expect": {
+        "ok": {
+          "okm": "f3db40209c489cdac754e4b0673d5d32184b6f552c99bfbca3b3fb04449f2c47"
+        }
+      },
+      "id": "kdf-derive-065",
+      "input": {
+        "context": "",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/object/part-key"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/object/part-key",
+      "expect": {
+        "ok": {
+          "hash": "439c974b89d39aebd53731325805c8d5d1314b1cc9bcd6c4ffe18255e1c0a1a6"
+        }
+      },
+      "id": "kdf-h-065",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/object/part-key"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/object/part-nonce",
+      "expect": {
+        "ok": {
+          "okm": "ba90f993b1cf434beba21210ece49c61498afa611fcd1cda3594080d10e1d4f9"
+        }
+      },
+      "id": "kdf-derive-066",
+      "input": {
+        "context": "a0a1a2a3a4a5a6a7",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/object/part-nonce"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/object/part-nonce",
+      "expect": {
+        "ok": {
+          "hash": "a404fc43a92e1556e08d4671ff4cd4fbacd8604449fd33742dd1f153154af1ce"
+        }
+      },
+      "id": "kdf-h-066",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/object/part-nonce"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/object",
+      "expect": {
+        "ok": {
+          "okm": "658d0b4da3cfe8b8a4dceed8f677a37267eca4601ab86dd937073f4d05eacdcd"
+        }
+      },
+      "id": "kdf-derive-067",
+      "input": {
+        "context": "",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/object"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/object",
+      "expect": {
+        "ok": {
+          "hash": "d491f0764aaf8cfe587a28d95c11a67164f2c9a81fb4a4660926f868f6a0236e"
+        }
+      },
+      "id": "kdf-h-067",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/object"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/hash/object-part",
+      "expect": {
+        "ok": {
+          "okm": "c58e733a0b37f256f497ee1076f1c8fbd763bba815df72b14f5a9c75defd7b42"
+        }
+      },
+      "id": "kdf-derive-068",
+      "input": {
+        "context": "a0a1a2a3a4a5a6a7",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/hash/object-part"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/hash/object-part",
+      "expect": {
+        "ok": {
+          "hash": "e2e45fb5b642b354031019655770fa0bdf35f4906bec857c3a75dacbf49900e2"
+        }
+      },
+      "id": "kdf-h-068",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/hash/object-part"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "derive with kamori/v2/aead/object-part",
+      "expect": {
+        "ok": {
+          "okm": "3d883706925b53ce996344a3a170f5beedb2289a0f7e637624f11ec42c205d1e"
+        }
+      },
+      "id": "kdf-derive-069",
+      "input": {
+        "context": "",
+        "fn": "derive",
+        "ikm": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "label": "kamori/v2/aead/object-part"
+      }
+    },
+    {
+      "class": "deterministic",
+      "description": "H with kamori/v2/aead/object-part",
+      "expect": {
+        "ok": {
+          "hash": "01e29f52ef7e88ba9d35fef03589c39edfe3046202172fbbfcae53ff0be882b2"
+        }
+      },
+      "id": "kdf-h-069",
+      "input": {
+        "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+        "fn": "h",
+        "label": "kamori/v2/aead/object-part"
+      }
     }
   ],
   "file": "kdf",

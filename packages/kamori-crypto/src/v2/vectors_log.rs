@@ -324,6 +324,8 @@ fn transition_case(input: &Input<'_>) -> Result<Checked, ErrorCode> {
         signer_seen: &[],
         server_heads: heads.as_deref(),
         inherited: &[],
+        device_accounts: &[],
+        last_certificates: &[],
     };
     let next = manifest_of(&e)?;
     Ok(

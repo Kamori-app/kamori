@@ -3,6 +3,30 @@
 //! change: that part is document 2b's plan B.
 
 use super::manifest::{Closed, DeviceSlot, ManifestSection};
+use super::transition::{self, CertificateLookup};
+
+/// Takes out of the losing manifest `lost` the devices it opened in a new
+/// segment under a certificate older than the last one the main branch
+/// `main` (oldest first) listed them with: carried, they would roll it back
+/// (2b «Откат сертификата запрещён»). The tip alone does not tell: the
+/// branch may have removed the device and dropped its closure since.
+pub(crate) fn drop_rollbacks(
+    lost: &mut ManifestSection,
+    main: &[&ManifestSection],
+    certificates: &dyn CertificateLookup,
+) {
+    let listed = transition::devices_of_line(main, lost).certificates;
+    for member in &mut lost.members {
+        let account = member.account_identity_hash;
+        member.devices.retain(|slot| {
+            !listed.iter().any(|(device, of, last)| {
+                (*device, *of) == (slot.device_id, account)
+                    && transition::check_follows(last, &slot.device_certificate_hash, certificates)
+                        .is_err()
+            })
+        });
+    }
+}
 
 /// The section of a manifest on top of the main branch's tip `tip` (hash
 /// `tip_hash`) that carries the change of the losing manifest `lost` against
@@ -22,6 +46,8 @@ use super::manifest::{Closed, DeviceSlot, ManifestSection};
 /// is written as it is (position, hash, kind, proof), the lower of two of
 /// one segment, and the segment leaves the devices. What does not apply to
 /// `tip` is dropped; the members and their roles stay `tip`'s.
+/// The caller takes the certificate rollbacks out of `lost` first
+/// (`drop_rollbacks`).
 pub fn rebase_manifest(
     lost_prev: &ManifestSection,
     lost: &ManifestSection,
