@@ -1,8 +1,9 @@
 //! The cases of `log-scenarios.json` (document 2a «Роли и закрытие»,
 //! «Порядок и причинная история», «Обнаружение сокрытия», «Что проверяет
-//! сервер»): each scenario as `<name>/client` and `<name>/server`. The
-//! outcomes and the server's answers are written here by hand from 2a; the
-//! runner of this build has to agree with them.
+//! сервер») and `keys-scenarios.json` (document 2b, part B): each scenario as
+//! `<name>/client` and `<name>/server`. The outcomes and the server's answers
+//! are written here by hand from the documents; the runner of this build has
+//! to agree with them.
 
 use kamori_crypto::v2::kdf;
 use kamori_crypto::v2::log::checkpoint::{self, CheckpointSection, REPLACES_PREFIX_SET};
@@ -5279,4 +5280,75 @@ fn own_store_next_genesis_of_another_account_ignored() -> Vec<Value> {
     s.next_genesis(&foreign, NOT_SENT, 1);
     s.reached_server_head();
     s.cases("ok")
+}
+
+// keys-scenarios.json: keys and membership (document 2b, part B).
+
+pub fn keys_scenario_cases() -> Vec<Value> {
+    let mut cases = Vec::new();
+    cases.extend(certificate_replaced_by_manifest());
+    cases.extend(certificate_replaced_without_module());
+    cases
+}
+
+/// The manifest after `genesis` in which the editor `m` of the world puts its
+/// certificate `renewed` in place of its own, signed by `m` itself.
+fn replaces_certificate(w: &mut World, genesis: &Signed, renewed: &Signer) -> Signed {
+    let draft = after(w, genesis, |next| {
+        next.members[1].devices = vec![slot(renewed, 1)];
+    });
+    w.log.append(&w.m, 1, draft)
+}
+
+fn certificate_replaced_by_manifest() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let first = genesis.entry_ref.entry_hash;
+    let renewed = w.m.reissued(|_| {});
+    let before = w.log.append(&w.m, 1, op_draft(first, 0x701));
+    let second = replaces_certificate(&mut w, &genesis, &renewed);
+    let mh = second.entry_ref.entry_hash;
+    let next = w.log.append(&renewed, 1, op_draft(mh, 0x702));
+    let stale = w.log.sign(&w.m, 1, op_draft(mh, 0x703));
+    let mut s = Scenario::new(
+        "certificate_replaced_by_manifest",
+        "a member replaces its certificate in the same segment: the entry under the manifest before and the manifest itself name the old certificate, the entry under the new manifest the new one; the old one no longer signs under it",
+        &w,
+    );
+    s.world_certificates
+        .push(hex_of(&renewed.certificate.encode_body()));
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&before, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, ACCEPTED);
+    s.entry(&next, APPLIED, ACCEPTED);
+    s.entry(
+        &stale,
+        "rejected:log_author_not_permitted",
+        "log_author_not_permitted",
+    );
+    s.reached_server_head();
+    s.cases("ok")
+}
+
+fn certificate_replaced_without_module() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let renewed = w.m.reissued(|c| c.device_modules = vec!["notes".into()]);
+    let second = replaces_certificate(&mut w, &genesis, &renewed);
+    let mut s = Scenario::new(
+        "certificate_replaced_without_module",
+        "a replacement certificate that does not serve the space's module: the server refuses the manifest; one it served is an integrity error",
+        &w,
+    );
+    s.world_certificates
+        .push(hex_of(&renewed.certificate.encode_body()));
+    // The stop keeps the pins of the last sound state.
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(
+        &second,
+        "rejected:manifest_change_not_permitted",
+        "manifest_change_not_permitted",
+    );
+    s.cases("integrity_error:manifest_change_not_permitted")
 }

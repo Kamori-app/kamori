@@ -3316,7 +3316,7 @@ fn the_loser_rebases_and_its_device_resends_in_the_new_segment() {
     assert_eq!(section.prev_manifest_hash, ha);
     let draft = Draft::control(entry::KIND_MANIFEST, ha, Section::Manifest(section));
     assert_eq!(
-        vb.check_draft_manifest(&w.log.sign(&w.b, 1, draft.clone()).entry),
+        vb.check_draft_manifest(&w.log.sign(&w.b, 1, draft.clone()).entry, &w.certs),
         Ok(())
     );
     let m3b = w.log.append(&w.b, 1, draft);
@@ -3452,7 +3452,7 @@ fn a_draft_is_checked_before_it_is_signed() {
     // Below what `a` saw of `c`, but inherited.
     let carry = writing(closed);
     assert_eq!(
-        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry.clone()).entry),
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry.clone()).entry, &w.certs),
         Ok(())
     );
     // The same place with another hash is no inherited closure.
@@ -3461,13 +3461,13 @@ fn a_draft_is_checked_before_it_is_signed() {
         ..closed
     };
     assert_eq!(
-        va.check_draft_manifest(&w.log.sign(&w.a, 1, writing(other)).entry),
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, writing(other)).entry, &w.certs),
         Err(ErrorCode::CutBelowHistory)
     );
     // An epoch change waits for plan B.
     let epoch = nm(&m2a, |m| m.key_epoch += 1);
     assert_eq!(
-        va.check_draft_manifest(&w.log.sign(&w.a, 1, epoch).entry),
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, epoch).entry, &w.certs),
         Err(ErrorCode::ManifestChangeNotPermitted)
     );
     // Signed and read, it is the main branch's tip, and nothing is left.
@@ -3547,7 +3547,7 @@ fn an_accumulated_closure_of_the_same_level_is_written_by_the_next_manifest() {
         m.closed_chains.push(closed);
     });
     assert_eq!(
-        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry).entry),
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry).entry, &w.certs),
         Err(ErrorCode::CutBelowHistory)
     );
     // ...and the core's own check lets the manifest without it sign.
@@ -3561,7 +3561,7 @@ fn an_accumulated_closure_of_the_same_level_is_written_by_the_next_manifest() {
         m.closed_chains.push(closed);
     });
     assert_eq!(
-        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry).entry),
+        va.check_draft_manifest(&w.log.sign(&w.a, 1, carry).entry, &w.certs),
         Ok(())
     );
 }
@@ -3618,7 +3618,7 @@ fn rebase_drafts_pass(w: &Ow, all: &[Signed], own: &Signer) -> usize {
             Section::Manifest(section),
         );
         assert_eq!(
-            v.check_draft_manifest(&w.log.clone().sign(own, segment, draft).entry),
+            v.check_draft_manifest(&w.log.clone().sign(own, segment, draft).entry, &w.certs),
             Ok(()),
             "{order:?}"
         );
@@ -3708,4 +3708,158 @@ fn every_rebased_section_passes_the_draft_check() {
     assert!(loser > 0, "the loser carries its change");
     given += loser + rebase_drafts_pass(&w, &all, &w.a);
     assert!(given > 0);
+}
+
+// The certificate of a device replaced by a manifest (2b «Замена сертификата
+// в составе»).
+
+/// `c` renews `b`'s certificate by a manifest that loses to `a`'s of the same
+/// level; `b` forks its chain under the renewed certificate, and `a`'s
+/// manifest closes that fork. Gives the genesis, the renewal, the two entries
+/// of the fork and the closing manifest.
+fn renewal_beside_a_fork() -> (Ow, [Signed; 5]) {
+    let mut w = ow();
+    let g = w.g.clone();
+    let renewed = w.b.reissued(|_| {});
+    w.certs.0.push(renewed.certificate.clone());
+    let bid = w.b.device_id();
+    let renewal = w.log.append(
+        &w.c,
+        1,
+        nm(&g, |m| {
+            m.members[0]
+                .devices
+                .iter_mut()
+                .filter(|d| d.device_id == bid)
+                .for_each(|d| *d = slot_of(&renewed, 1));
+        }),
+    );
+    let hr = renewal.entry_ref.entry_hash;
+    let x = w.log.sign(&renewed, 1, opd(hr, 0x7f51, vec![]));
+    let y = w.log.sign(&renewed, 1, opd(hr, 0x7f52, vec![]));
+    let bc = ch(&w.b, 1);
+    let b2 = slot_of(&w.b, 2);
+    let closing = nm(&g, |m| {
+        m.members[0]
+            .devices
+            .iter_mut()
+            .filter(|d| d.device_id == bid)
+            .for_each(|d| *d = b2);
+        m.closed_chains = vec![fork_closed(bc, 0, gen0(&bc).entry_hash, &x, &y)];
+    });
+    let closing = grind(&mut w.log, &w.a, 1, &closing, |s| {
+        s.entry_ref.entry_hash < hr
+    });
+    (w, [g, renewal, x, y, closing])
+}
+
+#[test]
+fn a_fork_is_closed_beside_a_losing_renewal() {
+    let (w, all) = renewal_beside_a_fork();
+    let [_, renewal, x, y, closing] = &all;
+    let mut ends = Vec::new();
+    for permutation in 0..120 {
+        // The permutation of the five by its number.
+        let mut rest: Vec<usize> = (0..5).collect();
+        let mut order = Vec::new();
+        let mut k = permutation;
+        for n in (1..=5).rev() {
+            order.push(rest.remove(k % n));
+            k /= n;
+        }
+        let mut v = ov(Some(w.b.device_id()), None);
+        for &i in &order {
+            gv(&mut v, &w, &all[i]);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok, "{order:?}");
+        assert_eq!(v.alarm(), None, "{order:?}");
+        assert_eq!(main_tip(&v), closing.entry_ref.entry_hash, "{order:?}");
+        assert!(applied(&v, renewal) && applied(&v, closing), "{order:?}");
+        assert!(!applied(&v, x) && !applied(&v, y), "{order:?}");
+        ends.push((outcomes(&v, &all.each_ref()), v.pins()));
+    }
+    assert!(ends.iter().all(|end| *end == ends[0]));
+}
+
+#[test]
+fn a_fork_proof_needs_no_manifest_that_names_its_certificate() {
+    let (w, [g, renewal, x, y, closing]) = renewal_beside_a_fork();
+    // The losing renewal has not come: the entries of the proof, or the
+    // evidence, bring the certificate they are signed under.
+    for evidence in [false, true] {
+        let mut v = ov(None, None);
+        gv(&mut v, &w, &g);
+        for s in [&x, &y] {
+            if evidence {
+                v.ingest_evidence(&s.body, &s.signature, &w.certs).unwrap();
+            } else {
+                gv(&mut v, &w, s);
+            }
+        }
+        gv(&mut v, &w, &closing);
+        assert!(applied(&v, &closing), "evidence {evidence}");
+        gv(&mut v, &w, &renewal);
+        assert!(applied(&v, &closing) && applied(&v, &renewal));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+    }
+    // Evidence whose certificate comes later is verified then.
+    let unknown = Certs(vec![w.a.certificate.clone()]);
+    let mut v = ov(None, None);
+    gv(&mut v, &w, &g);
+    for s in [&x, &y] {
+        v.ingest_evidence(&s.body, &s.signature, &unknown).unwrap();
+    }
+    v.ingest(&closing.body, &closing.signature, &unknown)
+        .unwrap();
+    assert!(!applied(&v, &closing));
+    gv(&mut v, &w, &g);
+    assert!(applied(&v, &closing));
+}
+
+#[test]
+fn a_draft_that_adds_a_new_device_is_checked() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let gh = g.entry_ref.entry_hash;
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    let renewed = w.a.reissued(|_| {});
+    let mut v = ov(Some(w.a.device_id()), None);
+    gv(&mut v, &w, &g);
+    v.reached_server_head();
+    let aid = w.a.device_id();
+    // No manifest given names either certificate: only the caller has them.
+    let drafts = [
+        (nm(&g, |m| m.members[0].devices.push(slot_of(&d, 2))), &d),
+        (
+            nm(&g, |m| {
+                m.members[0]
+                    .devices
+                    .iter_mut()
+                    .filter(|x| x.device_id == aid)
+                    .for_each(|x| *x = slot_of(&renewed, 1));
+            }),
+            &renewed,
+        ),
+    ];
+    for (draft, new) in drafts {
+        assert_eq!(draft.manifest_hash, gh);
+        let draft = w.log.sign(&w.a, 1, draft);
+        assert_eq!(
+            v.check_draft_manifest(&draft.entry, &w.certs),
+            Err(ErrorCode::LogReferenceUnknown)
+        );
+        // The new certificate alone: the view knows the others.
+        let given = Certs(vec![new.certificate.clone()]);
+        assert_eq!(v.check_draft_manifest(&draft.entry, &given), Ok(()));
+    }
+    // A certificate given beside the draft is judged as any other.
+    let stranger = d.reissued(|c| c.device_modules = vec!["notes".into()]);
+    let draft = nm(&g, |m| m.members[0].devices.push(slot_of(&stranger, 2)));
+    let draft = w.log.sign(&w.a, 1, draft);
+    let given = Certs(vec![stranger.certificate.clone()]);
+    assert_eq!(
+        v.check_draft_manifest(&draft.entry, &given),
+        Err(ErrorCode::ManifestChangeNotPermitted)
+    );
 }

@@ -10,7 +10,7 @@ use super::keys::{Keys, uuid_key};
 use super::manifest::{self, Closed, DeviceSlot, ForkProof, ManifestSection, Member, Role};
 use crate::rotation_bounds::ROTATION_PACKAGE_MAX_COUNT;
 use crate::v2::error::ErrorCode;
-use crate::v2::identity::DeviceCertificate;
+use crate::v2::identity::{self, DeviceCertificate};
 
 /// The device certificates a check may name: only verified ones.
 pub trait CertificateLookup {
@@ -126,7 +126,7 @@ pub fn check_genesis_manifest(
             return Err(ErrorCode::LogAuthorNotPermitted);
         }
     }
-    check_devices_known(section, ctx)
+    check_devices_known(None, section, ctx)
 }
 
 /// The manifest `next`, carried by `entry`, against the manifest `prev` that
@@ -182,7 +182,7 @@ pub fn check_transition(
     check_closures(prev, entry, next, ctx)?;
     // Last: an unknown certificate makes the check wait, so every refusal
     // that does not need one comes first.
-    check_devices_known(next, ctx)
+    check_devices_known(Some(prev), next, ctx)
 }
 
 /// Whether `next` after `prev` is a closing manifest of the own store (2b
@@ -255,29 +255,55 @@ fn check_place(entry: &LogEntry, ctx: &TransitionContext<'_>) -> Result<(), Erro
 }
 
 /// Every device of `section` has a known certificate of its member's account
-/// that serves the space's module (Э4); the recipients fit (invariant 7).
+/// that serves the space's module (Э4); the recipients fit (invariant 7). A
+/// certificate replaced in the same segment since `prev` succeeds the one
+/// before (2b «Замена сертификата в составе»).
 fn check_devices_known(
+    prev: Option<&ManifestSection>,
     section: &ManifestSection,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     if recipients(section) > ROTATION_PACKAGE_MAX_COUNT {
         return Err(ErrorCode::EncodingLengthExceeded);
     }
+    let before = prev.map(devices_of);
     for member in &section.members {
         for slot in &member.devices {
-            let certificate = ctx
-                .certificates
-                .certificate(&slot.device_certificate_hash)
-                .ok_or(ErrorCode::LogReferenceUnknown)?;
+            let certificate = known(&slot.device_certificate_hash, ctx)?;
             if certificate.device_id != slot.device_id
                 || certificate.account_identity_hash != member.account_identity_hash
                 || !certificate.device_modules.contains(&section.module_id)
             {
                 return Err(ErrorCode::ManifestChangeNotPermitted);
             }
+            let replaced = before
+                .as_ref()
+                .and_then(|(devices, index)| {
+                    let i = index.get(&uuid_key(&slot.device_id))?;
+                    Some(devices[i].1)
+                })
+                .filter(|old| {
+                    old.chain_segment == slot.chain_segment
+                        && old.device_certificate_hash != slot.device_certificate_hash
+                });
+            if let Some(old) = replaced {
+                let old = known(&old.device_certificate_hash, ctx)?;
+                identity::check_certificate_succession(old, certificate)
+                    .map_err(|_| ErrorCode::ManifestChangeNotPermitted)?;
+            }
         }
     }
     Ok(())
+}
+
+/// The certificate with `hash`; while it is unknown the check waits.
+fn known<'a>(
+    hash: &[u8; 32],
+    ctx: &TransitionContext<'a>,
+) -> Result<&'a DeviceCertificate, ErrorCode> {
+    ctx.certificates
+        .certificate(hash)
+        .ok_or(ErrorCode::LogReferenceUnknown)
 }
 
 /// What a member that is not an owner may change: for its own account only,
@@ -340,10 +366,7 @@ fn check_member_rights(
                 None if full => return Err(ErrorCode::ManifestChangeNotPermitted),
                 None => {}
             }
-            let certificate = ctx
-                .certificates
-                .certificate(&slot.device_certificate_hash)
-                .ok_or(ErrorCode::LogReferenceUnknown)?;
+            let certificate = known(&slot.device_certificate_hash, ctx)?;
             if certificate.account_identity_hash != account {
                 return Err(ErrorCode::ManifestChangeNotPermitted);
             }
@@ -353,8 +376,9 @@ fn check_member_rights(
 }
 
 /// Invariants 4 and 6: a device keeps its segment unless it is closed, a new
-/// segment is `seq`, a lower role or a removed device closes the segment, and
-/// a certificate does not change without document 2b.
+/// segment is `seq`, a lower role or a removed device closes the segment. A
+/// certificate replaced in the same segment is `check_devices_known`'s to
+/// judge: it needs both certificates.
 fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), ErrorCode> {
     let refused = Err(ErrorCode::ManifestChangeNotPermitted);
     let (before, before_index) = devices_of(prev);
@@ -373,10 +397,7 @@ fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), E
                 return refused;
             }
             Some((next_member, next_slot)) if next_slot.chain_segment == slot.chain_segment => {
-                if closed
-                    || next_slot.device_certificate_hash != slot.device_certificate_hash
-                    || next_member.role() < member.role()
-                {
+                if closed || next_member.role() < member.role() {
                     return refused;
                 }
             }
@@ -531,10 +552,8 @@ fn check_plain_closure(
 
 /// A fork closure stands right before the fork, and both entries of its proof
 /// are of the closed segment at `fork_position`, after the closure's hash,
-/// signed with the segment's certificate: a certificate is the key of one
-/// device of one account, and only the segment's own names its device (a
-/// device id alone is not an identity). Until 2b a segment keeps its
-/// certificate.
+/// signed with the segment's key (`check_segment_key`). The lookup holds only
+/// entries whose signature is verified under the certificate they name.
 fn check_fork_closure(
     closed: &Closed,
     proof: &ForkProof,
@@ -561,10 +580,10 @@ fn check_fork_closure(
             || forked.chain != closed.chain
             || forked.position != proof.fork_position
             || forked.prev_entry_hash != closed.entry_hash
-            || forked.device_certificate_hash != *certificate_hash
         {
             return Err(ErrorCode::ForkProofInvalid);
         }
+        check_segment_key(&forked.device_certificate_hash, certificate_hash, ctx)?;
     }
     // The anchor is an entry of the chain at the closure's position: an
     // unknown one could never be covered, and would hold every check below
@@ -575,6 +594,28 @@ fn check_fork_closure(
             Some(_) => return Err(ErrorCode::ForkProofInvalid),
             None => return Err(ErrorCode::LogReferenceUnknown),
         }
+    }
+    Ok(())
+}
+
+/// The certificate `hash` of a fork proof's entry is the one `own` of the
+/// segment, or another known one of the same device, account and signing key:
+/// a replaced one, or one of a manifest that lost (2b «Замена сертификата в
+/// составе»). A device id alone is not an identity.
+fn check_segment_key(
+    hash: &[u8; 32],
+    own: &[u8; 32],
+    ctx: &TransitionContext<'_>,
+) -> Result<(), ErrorCode> {
+    if hash == own {
+        return Ok(());
+    }
+    let (signer, own) = (known(hash, ctx)?, known(own, ctx)?);
+    if signer.device_id != own.device_id
+        || signer.account_identity_hash != own.account_identity_hash
+        || signer.sig_public_key != own.sig_public_key
+    {
+        return Err(ErrorCode::ForkProofInvalid);
     }
     Ok(())
 }

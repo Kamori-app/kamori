@@ -1,6 +1,7 @@
-//! The cases of log-scenarios.json: each scenario twice, as `<name>/client`
-//! (a `SpaceView` takes the steps) and `<name>/server` (a `ServerSpace` takes
-//! them, only with the `log-server` feature).
+//! The cases of log-scenarios.json and keys-scenarios.json: each scenario
+//! twice, as `<name>/client` (a `SpaceView` takes the steps) and
+//! `<name>/server` (a `ServerSpace` takes them, only with the `log-server`
+//! feature).
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -631,7 +632,7 @@ fn p08_case(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
     Ok(got)
 }
 
-/// One case of log-scenarios.json.
+/// One case of log-scenarios.json or keys-scenarios.json.
 pub(super) fn log_scenarios_case(case: &Case<'_>) -> Result<Option<bool>, ErrorCode> {
     let Expect::Ok(expect) = case.expect else {
         return Err(MALFORMED);

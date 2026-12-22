@@ -459,7 +459,8 @@ pub struct SpaceView {
     /// Geneses of generation `g + 1` given to this view of `g`; never
     /// entries of this generation.
     next_geneses: Vec<Item>,
-    /// The certificates of the devices the manifests name, as given.
+    /// The certificates of the devices the manifests name and of the entries
+    /// verified, as given.
     certificates: Kept,
     reached_head: bool,
     outcomes: Vec<EntryOutcome>,
@@ -632,24 +633,15 @@ impl SpaceView {
         if self.evidence.iter().any(|e| e.entry_ref.entry_hash == hash) {
             return Ok(());
         }
-        let status = match certificates.certificate(&entry.device_certificate_hash) {
-            Some(c) if c.device_id != entry.chain.device_id => {
-                Status::Invalid(ErrorCode::LogAuthorNotPermitted)
-            }
-            Some(c) => match entry::verify_entry(&c.sig_public_key, body, signature) {
-                Ok(_) => Status::Verified,
-                Err(code) => Status::Invalid(code),
-            },
-            None => Status::Unverified,
-        };
         self.evidence.push(Item {
             body: body.to_vec(),
             signatures: vec![signature.to_vec()],
             overflowed: false,
             entry_ref: entry.entry_ref(hash),
             entry,
-            status,
+            status: Status::Unverified,
         });
+        self.verify(certificates);
         self.evaluate();
         Ok(())
     }
@@ -1264,8 +1256,13 @@ impl SpaceView {
     /// the builder calls it before it signs (2b F6). `manifest_stale` for a
     /// manifest that names anything else (in the cloud there is no main
     /// branch: the server checks there); `log_reference_unknown` while
-    /// something it needs is not here, or without a trusted genesis.
-    pub fn check_draft_manifest(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
+    /// something it needs is not here, or without a trusted genesis. A new
+    /// certificate no manifest given names yet comes in `certificates`.
+    pub fn check_draft_manifest(
+        &self,
+        entry: &LogEntry,
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(), ErrorCode> {
         let Section::Manifest(next) = &entry.section else {
             return Err(ErrorCode::LogKindNotAccepted);
         };
@@ -1328,7 +1325,11 @@ impl SpaceView {
             prefer: &none,
             close: CloseRule::Unsealed,
         };
-        self.own_rules(&run, &ix, entry, next, &before)
+        let certificates = Beside {
+            kept: &self.certificates,
+            given: certificates,
+        };
+        self.own_rules(&run, &ix, entry, next, &before, &certificates)
     }
 
     /// The pins to keep: in an integrity error or withheld, in the cloud the
@@ -1684,6 +1685,11 @@ impl SpaceView {
                 match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
                     Ok(_) => {
                         status = Status::Verified;
+                        // An entry of a fork proof may name a certificate
+                        // no manifest given names (2b «Замена сертификата в
+                        // составе»).
+                        self.certificates
+                            .keep(&item.entry.device_certificate_hash, certificates);
                         break;
                     }
                     Err(code) => status = Status::Invalid(code),
@@ -3724,7 +3730,7 @@ impl SpaceView {
         if seals.cut(entry, run.manifest(&entry.manifest_hash), next) {
             return Verdict::Refused(ErrorCode::LogAfterCut);
         }
-        match self.own_rules(run, ix, entry, next, &before) {
+        match self.own_rules(run, ix, entry, next, &before, &self.certificates) {
             Ok(()) => Verdict::Candidate,
             Err(ErrorCode::LogReferenceUnknown) => Verdict::Waits,
             Err(code @ (ErrorCode::LogAfterCut | ErrorCode::LogOpIdConflict)) => {
@@ -3777,6 +3783,7 @@ impl SpaceView {
         entry: &LogEntry,
         next: &ManifestSection,
         before: &[usize],
+        certificates: &dyn CertificateLookup,
     ) -> Result<(), ErrorCode> {
         // Only the trusted genesis is here of all the manifests of seq 1:
         // the index left out every other (2b «Доверие к составу `seq 1`»).
@@ -3862,7 +3869,7 @@ impl SpaceView {
             profile: self.profile,
             space_id: self.space_id,
             log_generation: self.log_generation,
-            certificates: &self.certificates,
+            certificates,
             entries: &proofs,
             accepted_frontiers: &frontiers,
             history_positions: &history,
@@ -4633,6 +4640,20 @@ impl Kept {
 impl CertificateLookup for Kept {
     fn certificate(&self, hash: &[u8; 32]) -> Option<&crate::v2::identity::DeviceCertificate> {
         self.index.get(hash).map(|i| &self.list[i])
+    }
+}
+
+/// The view's certificates, then those given beside a draft.
+struct Beside<'a> {
+    kept: &'a Kept,
+    given: &'a dyn CertificateLookup,
+}
+
+impl CertificateLookup for Beside<'_> {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&crate::v2::identity::DeviceCertificate> {
+        self.kept
+            .certificate(hash)
+            .or_else(|| self.given.certificate(hash))
     }
 }
 

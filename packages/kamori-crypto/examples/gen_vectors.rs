@@ -1104,12 +1104,14 @@ fn main() {
             cases
         }),
         write("log-scenarios", log_scenarios::log_scenario_cases()),
+        write("keys-scenarios", log_scenarios::keys_scenario_cases()),
         write("pins", pins_vectors::pins_cases()),
         write("transcript", transcript_cases()),
         write("tlv", tlv_cases()),
         write("account-identity", s.account_identity_cases()),
         write("routing-binding", s.routing_binding_cases()),
         write("device-certificate", s.device_certificate_cases()),
+        write("certificate-succession", s.certificate_succession_cases()),
         write("key-package", key_package_cases()),
         write("hpke-psk", hpke_psk_cases()),
         write("master-key-wrap", master_key_wrap_cases()),
@@ -1939,44 +1941,6 @@ impl Structures {
         )
     }
 
-    fn renewal_case(
-        &self,
-        id: &str,
-        description: &str,
-        new: &DeviceCertificate,
-        rnd: u8,
-        error: Option<&str>,
-    ) -> Value {
-        assert_eq!(
-            identity::check_kem_renewal(&self.certificate, new)
-                .err()
-                .map(|c| c.as_str()),
-            error,
-            "{id}"
-        );
-        let old = self.certificate_signed(&self.certificate, 80);
-        let new = self.certificate_signed(new, rnd);
-        let mut input = serde_json::Map::new();
-        input.insert("fn".into(), "kem_renewal".into());
-        input.insert("build_scope".into(), SCOPE.into());
-        self.context(&mut input);
-        input.insert("old_body".into(), hex_of(&old.body));
-        input.insert("old_signature".into(), hex_of(&old.signature));
-        input.insert("new_body".into(), hex_of(&new.body));
-        input.insert("new_signature".into(), hex_of(&new.signature));
-        let expect = match error {
-            None => json!({ "ok": {} }),
-            Some(code) => json!({ "error": code }),
-        };
-        case(
-            id.into(),
-            "deterministic",
-            description,
-            Value::Object(input),
-            expect,
-        )
-    }
-
     fn device_certificate_cases(&self) -> Vec<Value> {
         let mut cases = Vec::new();
         let good = self.certificate_signed(&self.certificate, 80);
@@ -2186,53 +2150,213 @@ impl Structures {
                 self.certificate_case(id, description, s, SCOPE, Some("signature_invalid"))
             }),
         );
+        cases
+    }
+
+    /// One certificate of a succession case with its identity and scope.
+    fn succession_side(&self, identity: &AccountIdentity, s: &Signed) -> Value {
+        let signed = signed(
+            &self.account,
+            Purpose::AccountIdentity,
+            identity.encode_body(),
+            60,
+        );
+        json!({
+            "build_scope": identity.service_scope,
+            "identity_body": hex_of(&signed.body),
+            "identity_signature": hex_of(&signed.signature),
+            "body": hex_of(&s.body),
+            "signature": hex_of(&s.signature),
+        })
+    }
+
+    /// The table of document 2b «Преемство сертификатов»; `renewal-*` were in
+    /// device-certificate.json before it.
+    fn certificate_succession_cases(&self) -> Vec<Value> {
+        let old = &self.certificate;
+        let later = DeviceCertificate {
+            cert_generation: 3,
+            kem_generation: 3,
+            ..old.clone()
+        };
+        let other_kem = KemPublicKey::from_private_seed(&fixed32(57, 0));
         let renewed = DeviceCertificate {
             cert_generation: 2,
             kem_generation: 2,
-            kem_public_key: KemPublicKey::from_private_seed(&fixed32(57, 0)),
-            ..self.certificate.clone()
+            kem_public_key: other_kem.clone(),
+            ..old.clone()
         };
-        cases.push(self.renewal_case(
-            "renewal-001",
-            "the KEM key renewed: same device_id and signing key, both generations higher",
-            &renewed,
-            90,
-            None,
-        ));
-        let other_key = DeviceCertificate {
-            sig_public_key: SigningKey::from_seed(&fixed32(58, 0)).public_key(),
-            ..renewed.clone()
+        let second_identity = AccountIdentity {
+            identity_generation: 2,
+            ..self.identity.clone()
         };
-        cases.push(self.renewal_case(
-            "renewal-neg-001",
-            "the same device_id with another signing key",
-            &other_key,
-            91,
-            Some("device_key_changed"),
-        ));
-        let stale_kem = DeviceCertificate {
-            kem_generation: 1,
-            ..renewed.clone()
+        let other_scope = AccountIdentity {
+            service_scope: "https://api.example.org".into(),
+            ..self.identity.clone()
         };
-        cases.push(self.renewal_case(
-            "renewal-neg-002",
-            "kem_generation not higher",
-            &stale_kem,
-            92,
-            Some("generation_not_increasing"),
-        ));
-        let stale_cert = DeviceCertificate {
-            cert_generation: 1,
-            ..renewed
-        };
-        cases.push(self.renewal_case(
-            "renewal-neg-003",
-            "cert_generation not higher",
-            &stale_cert,
-            93,
-            Some("generation_not_increasing"),
-        ));
+        let mine = &self.identity;
+        let cases = [
+            (
+                "renewal-001",
+                "the KEM key renewed: same device_id and signing key, both generations higher",
+                old,
+                mine,
+                renewed.clone(),
+                None,
+            ),
+            (
+                "renewal-neg-001",
+                "the same device_id with another signing key",
+                old,
+                mine,
+                DeviceCertificate {
+                    sig_public_key: SigningKey::from_seed(&fixed32(58, 0)).public_key(),
+                    ..renewed.clone()
+                },
+                Some("device_key_changed"),
+            ),
+            (
+                "renewal-neg-002",
+                "another KEM key under the same kem_generation",
+                old,
+                mine,
+                DeviceCertificate {
+                    kem_generation: 1,
+                    ..renewed.clone()
+                },
+                Some("kem_generation_mismatch"),
+            ),
+            (
+                "renewal-neg-003",
+                "cert_generation not higher",
+                old,
+                mine,
+                DeviceCertificate {
+                    cert_generation: 1,
+                    ..renewed.clone()
+                },
+                Some("generation_not_increasing"),
+            ),
+            (
+                "succession-001",
+                "only device_modules changed: the KEM key and its generation stay",
+                old,
+                mine,
+                DeviceCertificate {
+                    cert_generation: 2,
+                    device_modules: vec!["drive".into()],
+                    ..old.clone()
+                },
+                None,
+            ),
+            (
+                "succession-002",
+                "generations skipped: both higher by 5",
+                old,
+                mine,
+                DeviceCertificate {
+                    cert_generation: 6,
+                    kem_generation: 6,
+                    ..renewed.clone()
+                },
+                None,
+            ),
+            (
+                "succession-neg-001",
+                "another device_id",
+                old,
+                mine,
+                DeviceCertificate {
+                    device_id: Uuid::from_u128(0x0193_f3a1_7c00_7000_8000_0000_0000_0003),
+                    ..renewed.clone()
+                },
+                Some("identity_mismatch"),
+            ),
+            (
+                "succession-neg-002",
+                "another account identity (its generation 2)",
+                old,
+                &second_identity,
+                DeviceCertificate {
+                    account_identity_hash: second_identity.hash(),
+                    identity_generation: 2,
+                    ..renewed.clone()
+                },
+                Some("identity_mismatch"),
+            ),
+            (
+                "succession-neg-003",
+                "another service_scope, valid in its own build",
+                old,
+                &other_scope,
+                DeviceCertificate {
+                    service_scope: other_scope.service_scope.clone(),
+                    account_identity_hash: other_scope.hash(),
+                    ..renewed.clone()
+                },
+                Some("identity_mismatch"),
+            ),
+            (
+                "succession-neg-004",
+                "cert_generation lower",
+                &later,
+                mine,
+                DeviceCertificate {
+                    kem_generation: 4,
+                    ..renewed.clone()
+                },
+                Some("generation_not_increasing"),
+            ),
+            (
+                "succession-neg-005",
+                "kem_generation lower",
+                &later,
+                mine,
+                DeviceCertificate {
+                    cert_generation: 4,
+                    ..renewed.clone()
+                },
+                Some("generation_not_increasing"),
+            ),
+            (
+                "succession-neg-006",
+                "the same KEM key under a higher kem_generation",
+                old,
+                mine,
+                DeviceCertificate {
+                    kem_public_key: old.kem_public_key.clone(),
+                    ..renewed
+                },
+                Some("kem_generation_mismatch"),
+            ),
+        ];
         cases
+            .into_iter()
+            .zip(90..)
+            .map(|((id, description, old, identity, new, error), rnd)| {
+                assert_eq!(
+                    identity::check_certificate_succession(old, &new)
+                        .err()
+                        .map(|c| c.as_str()),
+                    error,
+                    "{id}"
+                );
+                case(
+                    id.into(),
+                    "deterministic",
+                    description,
+                    json!({
+                        "fn": "certificate_succession",
+                        "old": self.succession_side(mine, &self.certificate_signed(old, 80)),
+                        "new": self.succession_side(identity, &self.certificate_signed(&new, rnd)),
+                    }),
+                    match error {
+                        None => json!({ "ok": {} }),
+                        Some(code) => json!({ "error": code }),
+                    },
+                )
+            })
+            .collect()
     }
 
     /// One case per field: its last byte flipped under the original signature.

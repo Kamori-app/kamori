@@ -589,11 +589,11 @@ fn a_draft_past_the_own_seal_is_checked_as_a_closing_manifest() {
     plain.checkpoint_ref = Some(hk);
     let plain = s.w.log.sign(&s.w.b, 1, plain);
     assert_eq!(
-        v.check_draft_manifest(&plain.entry),
+        v.check_draft_manifest(&plain.entry, &s.w.certs),
         Err(ErrorCode::LogAfterCut)
     );
     let mut closing = revoking(&s.g, ch(&s.w.c, 1), s.c1.entry_ref);
     closing.checkpoint_ref = Some(hk);
     let closing = s.w.log.sign(&s.w.b, 1, closing);
-    assert_eq!(v.check_draft_manifest(&closing.entry), Ok(()));
+    assert_eq!(v.check_draft_manifest(&closing.entry, &s.w.certs), Ok(()));
 }

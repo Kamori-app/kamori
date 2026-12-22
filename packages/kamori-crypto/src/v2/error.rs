@@ -42,7 +42,8 @@ pub enum ErrorCode {
     OuterFieldMismatch,
     /// A certificate of a known device_id with another signing key.
     DeviceKeyChanged,
-    /// A renewal whose generation is not above the previous one.
+    /// A successor certificate whose generation is not above the previous one,
+    /// or whose KEM generation is below it.
     GenerationNotIncreasing,
     /// A structure that names another account identity or generation than the one it is checked against.
     IdentityMismatch,

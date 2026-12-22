@@ -1001,13 +1001,181 @@ fn epoch_change_refused_until_2b() {
     assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
 }
 
+// The certificate of a device replaced by a manifest (2b «Замена сертификата
+// в составе»).
+
+/// `signer` with its next certificate, `edit` applied, known to the checks.
+fn reissue(
+    certs: &mut Certs,
+    signer: &Signer,
+    edit: impl FnOnce(&mut DeviceCertificate),
+) -> Signer {
+    let new = signer.reissued(edit);
+    certs
+        .0
+        .insert(new.certificate_hash, new.certificate.clone());
+    new
+}
+
+/// `p`'s next manifest with `new`'s certificate in its device's slot.
+fn replacing(p: &ManifestSection, new: &Signer) -> ManifestSection {
+    let mut n = next_of(p);
+    n.members
+        .iter_mut()
+        .flat_map(|m| &mut m.devices)
+        .filter(|d| d.device_id == new.device_id())
+        .for_each(|d| d.device_certificate_hash = new.certificate_hash);
+    n
+}
+
 #[test]
-fn certificate_change_refused_until_2b() {
-    let w = world();
+fn a_member_replaces_its_own_certificate() {
+    let mut w = world();
     let p = prev(&w);
+    let m = reissue(&mut w.certs, &w.m, |c| {
+        c.device_modules = vec!["pim".into(), "notes".into()];
+    });
+    let n = replacing(&p, &m);
+    assert_eq!(n.device(&m.device_id()).unwrap().1.chain_segment, 2);
+    assert!(n.closed_chains.is_empty());
+    assert_eq!(run(&w, &w.m, &p, &n), Ok(()));
+    // The manifest is signed under the certificate the one before names.
+    assert_eq!(run(&w, &m, &p, &n), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn an_owner_replaces_a_members_certificate() {
+    let mut w = world();
+    let p = prev(&w);
+    let m = reissue(&mut w.certs, &w.m, |_| {});
+    assert_eq!(run(&w, &w.o, &p, &replacing(&p, &m)), Ok(()));
+}
+
+#[test]
+fn a_member_replaces_anothers_certificate() {
+    let mut w = world();
+    let p = prev(&w);
+    let r = reissue(&mut w.certs, &w.r, |_| {});
+    let n = replacing(&p, &r);
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+}
+
+#[test]
+fn a_replacement_that_does_not_succeed_is_refused() {
+    let mut w = world();
+    let p = prev(&w);
+    let refused = [
+        // The same generation.
+        reissue(&mut w.certs, &w.m, |c| {
+            c.cert_generation = 1;
+            c.issued_at = 1;
+        }),
+        // The KEM key of the same generation changed.
+        reissue(&mut w.certs, &w.m, |c| {
+            c.kem_public_key = w.r.certificate.kem_public_key.clone();
+        }),
+        // Another signing key.
+        reissue(&mut w.certs, &w.m, |c| {
+            c.sig_public_key = w.r.certificate.sig_public_key.clone();
+        }),
+    ];
+    for new in &refused {
+        let n = replacing(&p, new);
+        assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+        assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+    }
+    // Another device's certificate.
     let mut n = next_of(&p);
     member_of(&mut n, ACCOUNT_B).devices[0].device_certificate_hash = w.m2.certificate_hash;
     assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+    // Back to the certificate before.
+    let m = reissue(&mut w.certs, &w.m, |_| {});
+    let mut p = p;
+    member_of(&mut p, ACCOUNT_B).devices[0] = slot(&m, 2);
+    let n = replacing(&p, &w.m);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn a_replacement_without_the_module_is_refused() {
+    let mut w = world();
+    let p = prev(&w);
+    let m = reissue(&mut w.certs, &w.m, |c| {
+        c.device_modules = vec!["notes".into()]
+    });
+    let n = replacing(&p, &m);
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn a_replacement_with_a_downgrade_still_needs_a_new_segment() {
+    let mut w = world();
+    let p = prev(&w);
+    let m = reissue(&mut w.certs, &w.m, |_| {});
+    let mut n = replacing(&p, &m);
+    member_of(&mut n, ACCOUNT_B).sources = vec![direct(Role::Reader)];
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    // It needs no certificate to be refused.
+    w.certs.0.remove(&m.certificate_hash);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn a_replacement_waits_for_both_certificates() {
+    for old in [false, true] {
+        let mut w = world();
+        let p = prev(&w);
+        let m = reissue(&mut w.certs, &w.m, |_| {});
+        let unknown = if old {
+            w.m.certificate_hash
+        } else {
+            m.certificate_hash
+        };
+        w.certs.0.remove(&unknown);
+        let n = replacing(&p, &m);
+        assert_eq!(run(&w, &w.o, &p, &n), Err(LogReferenceUnknown));
+    }
+}
+
+#[test]
+fn a_fork_proof_under_an_earlier_certificate_of_the_segment_holds() {
+    let mut w = world();
+    let r = reissue(&mut w.certs, &w.r, |_| {});
+    let mut p = prev(&w);
+    // The manifest before replaced the certificate the fork is signed under.
+    member_of(&mut p, ACCOUNT_C).devices = vec![slot(&r, 1)];
+    let c1 = chain(&w.r, 1);
+    let (a, b, entries) = fork_pair(&w.r, 1, 3, [0x22; 32]);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_C).devices = vec![slot(&r, 3)];
+    n.closed_chains = vec![fork_closure(c1, 2, [0x22; 32], 3, a, b)];
+    let e = entry_by(&w.o, &p, &n);
+    let mut c = Ctx::new();
+    c.entries = entries;
+    assert_eq!(check(&w, &c, &p, &e), Ok(()));
+    // One of the pair under the segment's own certificate, one under the
+    // earlier one.
+    let forked = c.entries.by_hash.get_mut(&a).unwrap();
+    forked.device_certificate_hash = r.certificate_hash;
+    assert_eq!(check(&w, &c, &p, &e), Ok(()));
+    // A certificate of the device with another signing key, of another
+    // device or of another account is not the segment's.
+    let others = [
+        reissue(&mut w.certs, &w.r, |c| {
+            c.sig_public_key = w.d.certificate.sig_public_key.clone();
+        }),
+        reissue(&mut w.certs, &w.r, |c| c.device_id = w.d.device_id()),
+        reissue(&mut w.certs, &w.r, |c| c.account_identity_hash = ACCOUNT_D),
+    ];
+    for other in &others {
+        let forked = c.entries.by_hash.get_mut(&a).unwrap();
+        forked.device_certificate_hash = other.certificate_hash;
+        assert_eq!(check(&w, &c, &p, &e), Err(ForkProofInvalid));
+    }
+    // An unknown one: the check waits.
+    let forked = c.entries.by_hash.get_mut(&a).unwrap();
+    forked.device_certificate_hash = [0xAB; 32];
+    assert_eq!(check(&w, &c, &p, &e), Err(LogReferenceUnknown));
 }
 
 // The manifest of seq 1.
@@ -1242,13 +1410,7 @@ fn the_next_genesis_is_signed_by_the_close_author() {
     );
     // A new certificate of the same device with the same signing key: its
     // hash is another.
-    let mut renewed = w.o.certificate.clone();
-    renewed.cert_generation = 2;
-    let again = Signer {
-        key: crate::v2::sig::SigningKey::from_seed(&[1; 32]),
-        certificate_hash: renewed.hash(),
-        certificate: renewed,
-    };
+    let again = w.o.reissued(|_| {});
     assert_ne!(again.certificate_hash, w.o.certificate_hash);
     let mut certs = Certs(w.certs.0.clone());
     certs

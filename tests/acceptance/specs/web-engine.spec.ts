@@ -341,9 +341,10 @@ test("the engine module passes the stage 4 crypto vectors", async ({ page }) => 
   // The account code's files are left out of this module (feature `vectors-account`)
   // and refused by their own code. A new file fails here until it is put in one list.
   const inModule = [
-    "account-identity.json", "device-certificate.json", "hpke-psk.json", "kdf.json",
-    "key-package.json", "log-entry.json", "log-scenarios.json", "pins.json",
-    "routing-binding.json", "sig-hybrid.json", "sig-keys.json", "tlv.json", "transcript.json",
+    "account-identity.json", "certificate-succession.json", "device-certificate.json",
+    "hpke-psk.json", "kdf.json", "key-package.json", "keys-scenarios.json", "log-entry.json",
+    "log-scenarios.json", "pins.json", "routing-binding.json", "sig-hybrid.json",
+    "sig-keys.json", "tlv.json", "transcript.json",
   ];
   const notInModule = ["invite-secret.json", "kit-invite.json", "master-key-wrap.json", "password-policy.json"];
   const directory = new URL("packages/kamori-crypto/vectors/v2/", repository);
