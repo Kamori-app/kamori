@@ -776,13 +776,16 @@ fn a_closure_without_its_anchor_lets_the_space_go_on_inside_a_batch() {
     }
 }
 
-#[test]
-fn a_manifest_on_what_a_closure_holds_back_lets_the_space_go_on_inside_a_batch() {
-    // `p`'s checkpoint is applied when `m` stops the space. `o` closes `p`'s
-    // chain past it, on an entry that is not here, and then `m`'s below what
-    // stopped the space, in a manifest that names the checkpoint. Read from
-    // the state before the call, the checkpoint would wait, and `o` with it.
-    let mut w = world();
+/// `p`'s checkpoint is applied when `m` stops the space. `o` closes `p`'s
+/// chain past it, and then `m`'s below what stopped the space, in a manifest
+/// that names the checkpoint. While the anchor of the first closure, given
+/// beside the call, is not here, the checkpoint would wait if read from the
+/// state before the call, and `o` with it. `other` is the manifest the anchor
+/// names, if not the genesis.
+fn a_manifest_on_what_a_closure_holds_back(
+    mut w: World,
+    other: Option<&Signed>,
+) -> (World, [Signed; 6], Signed) {
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
     let stop = |mh| Draft::control(0x83, mh, Section::UnknownControl(vec![]));
@@ -790,7 +793,8 @@ fn a_manifest_on_what_a_closure_holds_back_lets_the_space_go_on_inside_a_batch()
     let point = Draft::control(entry::KIND_CHECKPOINT, mh, section);
     let point = w.log.append(&w.p, 1, point);
     let named = Some(point.entry_ref.entry_hash);
-    let mut anchor = opd(mh, 0xF01, vec![]);
+    let under = other.map_or(mh, |o| o.entry_ref.entry_hash);
+    let mut anchor = opd(under, 0xF01, vec![]);
     anchor.checkpoint_ref = named;
     let anchor = w.log.append(&w.p, 1, anchor);
     let first_stop = w.log.append(&w.m, 1, stop(mh));
@@ -822,16 +826,77 @@ fn a_manifest_on_what_a_closure_holds_back_lets_the_space_go_on_inside_a_batch()
     let mut second_stop = stop(second.entry_ref.entry_hash);
     second_stop.checkpoint_ref = named;
     let second_stop = w.log.append(&w.o, 1, second_stop);
-    let call = [&g, &point, &first_stop, &first, &second, &second_stop];
-    // The anchor never comes, or at the end of the same call.
-    for call in [call.to_vec(), [&call[..], &[&anchor]].concat()] {
-        let [mut one, mut v] = [view(&w), view(&w)];
-        call.iter().for_each(|s| give(&mut one, &w, s));
-        give_batch(&mut v, &w.certs, &parts(&call));
-        assert_eq!(one.health(), SpaceHealth::StoppedUntilUpdate);
-        assert_eq!(one.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
-        assert_eq!(state(&v), state(&one));
+    let call = [g, point, first_stop, first, second, second_stop];
+    (w, call, anchor)
+}
+
+/// Gives `call` after `given` one by one and in a batch. The second manifest
+/// applies, and the space stops again.
+fn goes_on_past_the_closure(
+    w: &World,
+    second: &Signed,
+    given: Option<(&Signed, &Certs)>,
+    call: &[&Signed],
+) {
+    let [mut one, mut v] = [view(w), view(w)];
+    for x in [&mut one, &mut v] {
+        if let Some((s, certs)) = given {
+            x.ingest(&s.body, &s.signature, certs).unwrap();
+        }
     }
+    call.iter().for_each(|s| give(&mut one, w, s));
+    give_batch(&mut v, &w.certs, &parts(call));
+    assert_eq!(one.health(), SpaceHealth::StoppedUntilUpdate);
+    assert_eq!(one.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(state(&v), state(&one));
+}
+
+#[test]
+fn a_manifest_on_what_a_closure_holds_back_lets_the_space_go_on_inside_a_batch() {
+    let (w, call, anchor) = a_manifest_on_what_a_closure_holds_back(world(), None);
+    let second = &call[4];
+    let call: Vec<&Signed> = call.iter().collect();
+    // The anchor never comes, or at the end of the same call.
+    goes_on_past_the_closure(&w, second, None, &call);
+    let call = [&call[..], &[&anchor]].concat();
+    goes_on_past_the_closure(&w, second, None, &call);
+}
+
+#[test]
+fn an_anchor_first_given_with_a_bad_signature_was_not_here_before() {
+    let (w, call, anchor) = a_manifest_on_what_a_closure_holds_back(world(), None);
+    let mut bad = anchor.clone();
+    bad.signature = vec![7; crate::v2::sig::SIGNATURE_HYBRID_LEN];
+    let mut list: Vec<&Signed> = call.iter().collect();
+    list.push(&anchor);
+    goes_on_past_the_closure(&w, &call[4], Some((&bad, &w.certs)), &list);
+}
+
+#[test]
+fn an_anchor_whose_certificate_comes_with_the_call_is_here_from_its_start() {
+    // One by one too the first entry of the call has it checked.
+    let (w, call, anchor) = a_manifest_on_what_a_closure_holds_back(world(), None);
+    let given = Some((&anchor, &Certs(vec![])));
+    let mut list: Vec<&Signed> = call.iter().collect();
+    goes_on_past_the_closure(&w, &call[4], given, &list);
+    list.push(&anchor);
+    goes_on_past_the_closure(&w, &call[4], given, &list);
+}
+
+#[test]
+fn an_anchor_whose_manifest_comes_inside_the_call_was_not_here_before() {
+    // The manifest the anchor names waits for a gap in its chain and is never
+    // accepted, but until it is here nobody knows what the anchor stands on.
+    let w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let mut log = w.log.clone();
+    let _gap = log.append(&w.r, 1, opd(mh, 0xF11, vec![]));
+    let other = next_manifest(&w, &w.genesis, |_| {});
+    let other = log.append(&w.r, 1, other);
+    let (w, call, anchor) = a_manifest_on_what_a_closure_holds_back(w, Some(&other));
+    let mut list: Vec<&Signed> = call.iter().collect();
+    list.push(&other);
+    goes_on_past_the_closure(&w, &call[4], Some((&anchor, &w.certs)), &list);
 }
 
 #[test]

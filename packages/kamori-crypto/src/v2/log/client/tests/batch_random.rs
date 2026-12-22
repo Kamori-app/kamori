@@ -43,6 +43,8 @@ struct Writers {
     forks: Vec<(Signed, Signed)>,
     /// Anchors of closures that come last, or never.
     late: Vec<Signed>,
+    /// Who wrote what stops the space, and the entry before that.
+    stop: Option<(usize, EntryRef)>,
     /// What a device that starts here trusts.
     pins: Pins,
     /// In generation 2: its base, and the operation the base holds.
@@ -84,6 +86,7 @@ fn writers(profile: Profile) -> Writers {
         point: None,
         forks: Vec::new(),
         late: Vec::new(),
+        stop: None,
         pins,
         base: None,
         next: Vec::new(),
@@ -220,9 +223,26 @@ impl Writers {
         self.manifest.clone()
     }
 
+    /// An entry of `who` that comes late or never.
+    fn late(&mut self, r: &mut Random, who: usize) {
+        let mut draft = self.ordinary(r);
+        if r.one_in(4) {
+            // It stands on a manifest nobody accepts, behind a gap.
+            let (mut log, segment) = (self.log.clone(), self.segments[2]);
+            let gap = self.ordinary(r);
+            log.append(&self.signers[2], segment, gap);
+            let other = own::nm(&self.manifest, |_| {});
+            let other = log.append(&self.signers[2], segment, other);
+            draft.manifest_hash = other.entry_ref.entry_hash;
+            self.late.push(other);
+        }
+        let s = self.sign(who, draft);
+        self.late.push(s);
+    }
+
     /// The next manifest; one that closes the chain of `who`, and opens its
-    /// next segment or takes the device out.
-    fn close(&mut self, r: &mut Random, by: usize, who: usize) {
+    /// next segment or takes the device out. It closes at `at`, if given.
+    fn close(&mut self, r: &mut Random, by: usize, who: usize, at: Option<EntryRef>) {
         let chain = self.chain(who);
         let under = self.under(r);
         let open = manifest_section(&under.entry).unwrap();
@@ -230,10 +250,8 @@ impl Writers {
         if !open.any(|slot| slot.chain() == chain) {
             return;
         }
-        if r.one_in(3) {
-            let draft = self.ordinary(r);
-            let anchor = self.sign(who, draft);
-            self.late.push(anchor);
+        if at.is_none() && r.one_in(3) {
+            self.late(r, who);
         }
         let head = self.log.head(&chain);
         let fork = self
@@ -242,7 +260,7 @@ impl Writers {
             .find(|(a, _)| a.entry_ref.chain == chain)
             .cloned();
         let closed = match fork {
-            Some((a, b)) if !r.one_in(8) => {
+            Some((a, b)) if at.is_none() && !r.one_in(8) => {
                 let position = a.entry_ref.position - 1;
                 fork_closed(chain, position, a.entry.prev_entry_hash, &a, &b)
             }
@@ -253,11 +271,11 @@ impl Writers {
                     .iter()
                     .filter(|s| s.entry_ref.chain == chain)
                     .collect();
-                let at = match below.len() {
+                let at = at.unwrap_or_else(|| match below.len() {
                     0 => head,
                     n if r.one_in(3) => below[r.below(n)].entry_ref,
                     _ => head,
-                };
+                });
                 Closed {
                     chain,
                     position: at.position,
@@ -390,6 +408,39 @@ impl Writers {
         }
     }
 
+    /// An entry of `who` this version does not know: it stops the space.
+    fn unknown(&mut self, who: usize) {
+        let before = self.log.head(&self.chain(who));
+        let mh = self.manifest.entry_ref.entry_hash;
+        let s = self.sign(
+            who,
+            Draft::control(0x83, mh, Section::UnknownControl(vec![])),
+        );
+        self.written(s);
+        self.stop = Some((who, before));
+    }
+
+    /// A checkpoint whose chain is closed past what is given, and a chain that
+    /// stops the space, both by writers that do not know the checkpoint; then
+    /// that chain is closed before the stop, by a manifest that names the
+    /// checkpoint, and the space is stopped again. While the first closure has
+    /// no anchor, the second acts only if the checkpoint came before the first.
+    fn stopped_twice(&mut self, r: &mut Random) {
+        self.checkpoint(r, 1);
+        let point = self.point.take();
+        self.late(r, 1);
+        self.close(r, 0, 1, None);
+        let who = 1 + r.below(2);
+        self.unknown(who);
+        self.point = point;
+        let before = self.stop.take().map(|(_, before)| before);
+        self.close(r, 0, who, before);
+        if r.one_in(2) {
+            self.write(r);
+        }
+        self.unknown(r.below(3));
+    }
+
     fn write(&mut self, r: &mut Random) {
         // In the cloud the last one is a reader: its entries are refused.
         let who = match r.below(8) {
@@ -397,7 +448,15 @@ impl Writers {
             _ => r.below(3),
         };
         let owner = r.below(2);
-        let mh = self.manifest.entry_ref.entry_hash;
+        if let Some((who, before)) = self.stop.take_if(|_| r.one_in(2)) {
+            // The chain that stops the space is closed before that, and
+            // sometimes another one stops it again.
+            self.close(r, usize::from(who == 0), who, Some(before));
+            if r.one_in(3) {
+                self.unknown(owner);
+            }
+            return;
+        }
         match r.below(40) {
             0..=4 => {
                 // A fork is closed sooner or later; a member may close its own.
@@ -411,7 +470,7 @@ impl Writers {
                     _ => r.below(self.signers.len()),
                 };
                 let by = if r.one_in(4) { who } else { owner };
-                self.close(r, by, who);
+                self.close(r, by, who, None);
             }
             5 => {
                 let draft = own::nm(&self.under(r), |_| {});
@@ -419,11 +478,7 @@ impl Writers {
             }
             6 => self.renew(r, owner, who),
             7..=10 => self.checkpoint(r, owner),
-            11 if r.one_in(2) => {
-                let draft = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
-                let s = self.sign(owner, draft);
-                self.written(s);
-            }
+            11 => self.unknown(who),
             12 => {
                 // Two entries at one place.
                 let draft = self.ordinary(r);
@@ -490,7 +545,21 @@ impl Writers {
                 list.insert(r.below(list.len() + 1), copy);
             }
         }
-        list.extend(self.late.iter().filter(|_| r.one_in(2)).cloned());
+        // What the closures stand on comes at the end, before it or never,
+        // some of it first with a bad signature.
+        for s in &self.late {
+            if r.one_in(3) {
+                let mut copy = s.clone();
+                copy.signature = vec![9; copy.signature.len()];
+                let early = [2, list.len() + 1][r.below(2)];
+                list.insert(r.below(early), copy);
+            }
+            match r.below(4) {
+                0 | 1 => list.push(s.clone()),
+                2 => list.insert(r.below(list.len() + 1), s.clone()),
+                _ => {}
+            }
+        }
         list
     }
 
@@ -592,7 +661,10 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         w = w.in_generation_2();
     }
     for _ in 0..6 + r.below(18) {
-        w.write(r);
+        match r.below(40) {
+            0 => w.stopped_twice(r),
+            _ => w.write(r),
+        }
     }
     let list = w.arrival(r);
     let own = (!r.one_in(3)).then(|| r.below(w.signers.len()));

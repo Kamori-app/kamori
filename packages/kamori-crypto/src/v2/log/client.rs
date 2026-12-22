@@ -777,7 +777,10 @@ impl SpaceView {
     }
 
     /// Whether some closure may have been here without its anchor during the
-    /// call: the anchor was not here at `before`.
+    /// call. That the anchor was given before is not enough: until its
+    /// signature and the manifests it stands on are here too, it does not
+    /// count. One that was applied did; any other is taken for missing, which
+    /// costs evaluations only.
     fn closed_before_the_anchor(&self, before: &Before) -> bool {
         self.items
             .iter()
@@ -786,7 +789,8 @@ impl SpaceView {
             .flat_map(|m| &m.closed_chains)
             .any(|c| {
                 let anchor = self.by_body.get(&c.entry_hash);
-                c.position > 0 && anchor.is_none_or(|i| i >= before.items)
+                let outcome = anchor.and_then(|i| before.outcomes.get(i));
+                c.position > 0 && outcome != Some(&EntryOutcome::Applied)
             })
     }
 
