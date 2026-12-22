@@ -364,7 +364,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         let spent = v.evaluations - evaluations;
         seen.calls += 1;
         seen.stopped += usize::from(one.stopped());
-        seen.open_anchors += usize::from(!one.open_anchors.is_empty());
+        seen.open_anchors += usize::from(!one.open_closures.is_empty());
         seen.evaluations += spent;
         seen.most_evaluations = seen.most_evaluations.max(spent);
         let what = format!("log {seed}, limit {limit}, entries {at}..{to}");
@@ -375,7 +375,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             seen.cut_short += 1;
             apart = true;
         }
-        if apart && (one.stopped() || !one.open_anchors.is_empty()) {
+        if apart && (one.stopped() || !one.open_closures.is_empty()) {
             seen.not_compared += 1;
             // Cut short, a search leaves the view behind, never ahead.
             assert_eq!(v.health(), one.health(), "{what}");
@@ -398,7 +398,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             one.ingest(&s.body, &s.signature, &w.certs).unwrap();
             v.ingest(&s.body, &s.signature, &w.certs).unwrap();
         }
-        if !one.stopped() && one.open_anchors.is_empty() {
+        if !one.stopped() && one.open_closures.is_empty() {
             seen.agreed_at_the_end += 1;
             assert_eq!(
                 state(&v),

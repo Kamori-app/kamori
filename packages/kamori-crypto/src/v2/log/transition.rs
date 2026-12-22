@@ -88,7 +88,7 @@ pub(crate) fn devices_of_line(line: &[&ManifestSection], next: &ManifestSection)
         }
     }
     let mut found = LineDevices::default();
-    if opened.len() == 0 {
+    if opened.is_empty() {
         return found;
     }
     for member in line.iter().flat_map(|m| &m.members) {

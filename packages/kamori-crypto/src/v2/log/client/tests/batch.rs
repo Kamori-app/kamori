@@ -507,7 +507,7 @@ fn a_hostile_order_takes_no_more_than_the_limit() {
         })
     });
     assert!(spent > BATCH_PROBES_MAX / 2, "{spent}");
-    assert!(spent <= BATCH_PROBES_MAX + 3, "{spent}");
+    assert!(spent <= BATCH_PROBES_MAX + 1, "{spent}");
 }
 
 #[test]
@@ -598,8 +598,14 @@ fn a_closure_that_waited_before_the_call_keeps_what_came_before_it_acts() {
     let op = opd(g.entry_ref.entry_hash, 0xF01, vec![]);
     let o1 = w.log.append(&w.o, 1, op);
     let (close, filler) = a_closure_behind_a_gap(&mut w, None);
-    let calls: [&[&Signed]; 2] = [&[&g, &close], &[&o1, &filler]];
-    same_after_each_call(view(&w), view(&w), &w.certs, &calls);
+    let mh = g.entry_ref.entry_hash;
+    let more = [0xF11, 0xF12].map(|op| w.log.append(&w.m, 1, opd(mh, op, vec![])));
+    // It acts in the last part of the call, or in the first.
+    let short: &[&Signed] = &[&o1, &filler];
+    for call in [short, &[&o1, &filler, &more[0], &more[1]]] {
+        let calls = [&[&g, &close], call];
+        same_after_each_call(view(&w), view(&w), &w.certs, &calls);
+    }
 }
 
 #[test]
@@ -613,6 +619,281 @@ fn a_closure_that_waits_before_and_after_keeps_what_came_before_it_acts() {
     let (close, filler) = a_closure_behind_a_gap(&mut w, Some(&point));
     let calls: [&[&Signed]; 2] = [&[&g, &close], &[&point, &filler]];
     same_after_each_call(view(&w), view(&w), &w.certs, &calls);
+}
+
+#[test]
+fn an_operation_sent_again_does_not_take_the_place_of_one_held_back() {
+    // The closure of `m`'s segment stands on an entry that is not here, and
+    // `m` sends an operation from below it again in its next segment. One by
+    // one the first copy applies before the closure acts, and stays.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0xC01, vec![]));
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0xC02, vec![]));
+    let closure = closing_m(&mut w, &m2);
+    let again = opd(closure.entry_ref.entry_hash, 0xC01, vec![]);
+    let again = w.log.append(&w.m, 2, again);
+    let [mut one, mut v] = [view(&w), view(&w)];
+    for x in [&mut one, &mut v] {
+        give(x, &w, &g);
+    }
+    let call = [&m1, &closure, &again];
+    call.iter().for_each(|s| give(&mut one, &w, s));
+    give_batch(&mut v, &w.certs, &parts(&call));
+    assert_eq!(one.outcome(&m1.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(state(&v), state(&one));
+    same_after_each_call(one, v, &w.certs, &[&[&m2]]);
+}
+
+#[test]
+fn a_closure_without_its_anchor_lets_the_space_go_on_inside_a_batch() {
+    // `p` signs two manifests and then what stops the space; `o` closes the
+    // segment of `p` on an entry that is not here. One by one the manifests
+    // are applied by then and stay, so the closure acts and the space goes on
+    // until `o` stops it too.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let m2 = w.log.append(&w.p, 1, own::nm(&g, |_| {}));
+    let m3 = w.log.append(&w.p, 1, own::nm(&m2, |_| {}));
+    let mh = m3.entry_ref.entry_hash;
+    let stop = |mh| Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let o1 = w.log.append(&w.o, 1, opd(mh, 0xC01, vec![]));
+    let first_stop = w.log.append(&w.p, 1, stop(mh));
+    let anchor = w.log.append(&w.p, 1, opd(mh, 0xC02, vec![]));
+    let closure = own::nm(&m3, |m| {
+        m.members[3].devices[0].chain_segment = 4;
+        m.closed_chains = vec![Closed {
+            chain: anchor.entry_ref.chain,
+            position: anchor.entry_ref.position,
+            entry_hash: anchor.entry_ref.entry_hash,
+            fork: None,
+        }];
+    });
+    let closure = w.log.append(&w.o, 1, closure);
+    let second_stop = stop(closure.entry_ref.entry_hash);
+    let second_stop = w.log.append(&w.o, 1, second_stop);
+    let call = [&g, &m2, &m3, &o1, &first_stop, &closure, &second_stop];
+    // The anchor never comes, or at the end of the same call.
+    for call in [call.to_vec(), [&call[..], &[&anchor]].concat()] {
+        let [mut one, mut v] = [view(&w), view(&w)];
+        call.iter().for_each(|s| give(&mut one, &w, s));
+        give_batch(&mut v, &w.certs, &parts(&call));
+        assert_eq!(one.health(), SpaceHealth::StoppedUntilUpdate);
+        assert_eq!(one.outcome(&closure.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(state(&v), state(&one));
+    }
+}
+
+#[test]
+fn a_manifest_on_what_a_closure_holds_back_lets_the_space_go_on_inside_a_batch() {
+    // `p`'s checkpoint is applied when `m` stops the space. `o` closes `p`'s
+    // chain past it, on an entry that is not here, and then `m`'s below what
+    // stopped the space, in a manifest that names the checkpoint. Read from
+    // the state before the call, the checkpoint would wait, and `o` with it.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let stop = |mh| Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let section = Section::Checkpoint(first_point(&w));
+    let point = Draft::control(entry::KIND_CHECKPOINT, mh, section);
+    let point = w.log.append(&w.p, 1, point);
+    let named = Some(point.entry_ref.entry_hash);
+    let mut anchor = opd(mh, 0xF01, vec![]);
+    anchor.checkpoint_ref = named;
+    let anchor = w.log.append(&w.p, 1, anchor);
+    let first_stop = w.log.append(&w.m, 1, stop(mh));
+    let closed = |r: EntryRef| Closed {
+        chain: r.chain,
+        position: r.position,
+        entry_hash: r.entry_hash,
+        fork: None,
+    };
+    let first = next_manifest(&w, &g, |m| {
+        m.members[3].devices[0].chain_segment = 2;
+        m.closed_chains = vec![closed(anchor.entry_ref)];
+    });
+    let first = w.log.append(&w.o, 1, first);
+    let mut second = next_manifest(&w, &first, |m| {
+        let chain = mchain(&w);
+        m.members[1].devices[0].chain_segment = 3;
+        m.closed_chains.insert(
+            0,
+            closed(EntryRef {
+                chain,
+                position: 0,
+                entry_hash: entry::chain_genesis(&SPACE, 1, &chain),
+            }),
+        );
+    });
+    second.checkpoint_ref = named;
+    let second = w.log.append(&w.o, 1, second);
+    let mut second_stop = stop(second.entry_ref.entry_hash);
+    second_stop.checkpoint_ref = named;
+    let second_stop = w.log.append(&w.o, 1, second_stop);
+    let call = [&g, &point, &first_stop, &first, &second, &second_stop];
+    // The anchor never comes, or at the end of the same call.
+    for call in [call.to_vec(), [&call[..], &[&anchor]].concat()] {
+        let [mut one, mut v] = [view(&w), view(&w)];
+        call.iter().for_each(|s| give(&mut one, &w, s));
+        give_batch(&mut v, &w.certs, &parts(&call));
+        assert_eq!(one.health(), SpaceHealth::StoppedUntilUpdate);
+        assert_eq!(one.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(state(&v), state(&one));
+    }
+}
+
+#[test]
+fn a_closure_another_manifest_takes_over_keeps_what_came_between() {
+    // `p` closes `m`'s chain past what is given. `o` closes `p`'s chain below
+    // that manifest, which takes the closure away, and then closes `m`'s
+    // chain at the same place itself: the entry of `m` between the two stays.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m = [0xF01, 0xF02].map(|op| w.log.append(&w.m, 1, opd(mh, op, vec![])));
+    let p1 = w.log.append(&w.p, 1, opd(mh, 0xF11, vec![]));
+    let first = closing_m_by(&mut w, &m[1], true);
+    let start = Closed {
+        chain: chain_of(&w.p),
+        position: 0,
+        entry_hash: entry::chain_genesis(&SPACE, 1, &chain_of(&w.p)),
+        fork: None,
+    };
+    let away = next_manifest(&w, &g, |m| {
+        m.members[3].devices[0].chain_segment = 2;
+        m.closed_chains = vec![start];
+    });
+    let away = w.log.append(&w.o, 1, away);
+    let again = next_manifest(&w, &away, |n| {
+        n.members[1].devices[0].chain_segment = 3;
+        n.closed_chains
+            .insert(0, manifest_section(&first.entry).unwrap().closed_chains[0]);
+    });
+    let again = w.log.append(&w.o, 1, again);
+    let given: [&Signed; 3] = [&g, &p1, &first];
+    let call: [&Signed; 3] = [&away, &m[0], &again];
+    let mut one = view(&w);
+    for s in given.iter().chain(&call) {
+        give(&mut one, &w, s);
+    }
+    assert_eq!(one.health(), SpaceHealth::Ok);
+    assert_eq!(one.outcome(&m[0].entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(one.outcome(&again.entry_ref), Some(EntryOutcome::Applied));
+    same_after_each_call(view(&w), view(&w), &w.certs, &[&given, &call]);
+}
+
+/// `o`'s manifest after `prev` that closes the segment of `m` with `last` at
+/// `position`, on an entry that is not here.
+fn closed_past(w: &mut World, prev: &Signed, last: &Signed, position: u64) -> Signed {
+    let draft = next_manifest(w, prev, |m| {
+        m.members[1].devices[0].chain_segment = m.manifest_seq;
+        m.closed_chains.push(Closed {
+            chain: last.entry_ref.chain,
+            position,
+            entry_hash: [0x42; 32],
+            fork: None,
+        });
+    });
+    w.log.append(&w.o, 1, draft)
+}
+
+/// `o` closes `m`'s segments one after another, each past what is given; the
+/// last closure names another second entry than the one given.
+#[test]
+fn a_fork_behind_two_open_closures_is_found_in_a_batch_of_500() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mut tip = g.clone();
+    let mut op = 0x3_0000;
+    let mut next = |mh| {
+        op += 1;
+        opd(mh, op, vec![])
+    };
+    let mut batch: Vec<Signed> = Vec::new();
+    for (segment, fill) in [(1, 126), (2, 268), (3, 99)] {
+        let mh = tip.entry_ref.entry_hash;
+        let mut last = w.log.append(&w.m, segment, next(mh));
+        batch.push(last.clone());
+        if segment == 3 {
+            last = w.log.append(&w.m, segment, next(mh));
+            batch.push(last.clone());
+        }
+        tip = closed_past(&mut w, &tip, &last, if segment == 3 { 2 } else { 5 });
+        batch.push(tip.clone());
+        let mh = tip.entry_ref.entry_hash;
+        for _ in 0..fill {
+            batch.push(w.log.append(&w.p, 1, next(mh)));
+        }
+    }
+    let calls: [&[&Signed]; 2] = [&[&g], &batch.iter().collect::<Vec<_>>()];
+    same_after_each_call(view(&w), view(&w), &w.certs, &calls);
+}
+
+#[test]
+fn a_search_that_runs_out_is_exact_up_to_there() {
+    // More closures without anchors than the limit is for: an entry of `m`
+    // before each of them.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mut tip = g.clone();
+    let mut batch: Vec<Signed> = Vec::new();
+    for segment in 1..=14 {
+        let draft = opd(tip.entry_ref.entry_hash, 0x5_0000 + segment, vec![]);
+        let m = w.log.append(&w.m, segment as u64, draft);
+        tip = closed_past(&mut w, &tip, &m, 5);
+        batch.extend([m, tip.clone()]);
+    }
+    let [mut one, mut v] = [view(&w), view(&w)];
+    for x in [&mut one, &mut v] {
+        give(x, &w, &g);
+    }
+    batch.iter().for_each(|s| give(&mut one, &w, s));
+    let before = v.evaluations;
+    give_batch(&mut v, &w.certs, &parts(&batch.iter().collect::<Vec<_>>()));
+    assert!(v.evaluations - before <= BATCH_PROBES_MAX + 1);
+    let outcomes = |x: &SpaceView| {
+        batch
+            .iter()
+            .map(|s| x.outcome(&s.entry_ref))
+            .collect::<Vec<_>>()
+    };
+    let (one_by_one, in_a_batch) = (outcomes(&one), outcomes(&v));
+    assert_eq!(one_by_one, vec![Some(EntryOutcome::Applied); batch.len()]);
+    let exact = in_a_batch
+        .iter()
+        .take_while(|o| **o == Some(EntryOutcome::Applied))
+        .count();
+    assert!((2 * 8..batch.len()).contains(&exact), "{exact}");
+    assert_eq!(v.health(), one.health());
+}
+
+#[test]
+fn an_entry_that_waits_does_not_make_every_batch_dear() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    // The server leaves out the first entries of `m` and of `p`: the closure
+    // waits. With the one of `p` it acts, its anchor is not here, and an entry
+    // below it still waits.
+    let p1 = w.log.append(&w.p, 1, opd(mh, 0xF01, vec![]));
+    let m = [0xF11, 0xF12, 0xF13].map(|op| w.log.append(&w.m, 1, opd(mh, op, vec![])));
+    let close = closing_m_by(&mut w, &m[2], true);
+    let mut v = view(&w);
+    for s in [&g, &m[1], &close] {
+        give(&mut v, &w, s);
+    }
+    let good: Vec<Signed> = (0..200)
+        .map(|k| w.log.append(&w.o, 1, opd(mh, 0x4_0000 + k, vec![])))
+        .collect();
+    for call in good.chunks(100) {
+        let before = v.evaluations;
+        give_batch(&mut v, &w.certs, &parts(&call.iter().collect::<Vec<_>>()));
+        assert_eq!(v.evaluations, before + 1);
+        assert_eq!(v.outcome(&m[1].entry_ref), Some(EntryOutcome::Waiting));
+        give(&mut v, &w, &p1);
+        assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Applied));
+    }
 }
 
 /// Gives `calls` to two equal views, one by one and in batches; what the

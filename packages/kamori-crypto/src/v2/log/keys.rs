@@ -39,6 +39,22 @@ impl Keys {
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The first key at or after `key`, and its value.
+    pub(crate) fn at_or_after(&self, key: Vec<u8>) -> Option<(&[u8], usize)> {
+        self.0.range(key..).next().map(|(k, v)| (k.as_slice(), *v))
+    }
+
+    /// What `earlier` has not, or has with another value.
+    pub(crate) fn changed_since(&self, earlier: &Keys) -> Keys {
+        let mut changed = self.clone();
+        changed.0.retain(|k, v| earlier.get(k) != Some(*v));
+        changed
+    }
 }
 
 /// The key of a chain: `device_id ‖ u64(chain_segment)`, in `ChainId` order.

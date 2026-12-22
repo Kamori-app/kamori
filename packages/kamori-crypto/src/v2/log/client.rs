@@ -131,8 +131,8 @@ pub struct Changes {
 /// Signatures kept for one entry while its certificate is unknown.
 pub(crate) const MAX_SIGNATURES: usize = 4;
 
-/// The evaluations one [`SpaceView::ingest_batch`] may spend on finding the
-/// states inside its batch that count.
+/// The evaluations one [`SpaceView::ingest_batch`] may spend, beside the first,
+/// on finding the states inside its batch that count.
 const BATCH_PROBES_MAX: usize = 32;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -468,6 +468,7 @@ struct Before {
     pins_full: bool,
     sealed: Option<usize>,
     close_lifted: bool,
+    open_closures: Keys,
 }
 
 /// The client's view of one space in one generation.
@@ -532,9 +533,10 @@ pub struct SpaceView {
     /// The pinned generation close is here, and the whole set applies it
     /// no more (nor waits for it).
     close_lifted: bool,
-    /// The anchors that are not here, of the closures of the manifests that
-    /// apply or wait.
-    open_anchors: Vec<[u8; 32]>,
+    /// The closures that act with an anchor that is not here, by chain,
+    /// position and hash, each with the first manifest that carries it: those
+    /// after it inherit it.
+    open_closures: Keys,
     /// How many times the generation was evaluated.
     #[cfg(test)]
     evaluations: usize,
@@ -621,7 +623,7 @@ impl SpaceView {
             head_limit: FRONTIER_MAX,
             sealed: None,
             close_lifted: false,
-            open_anchors: Vec::new(),
+            open_closures: Keys::default(),
             #[cfg(test)]
             evaluations: 0,
             #[cfg(test)]
@@ -648,19 +650,29 @@ impl SpaceView {
 
     /// Takes entries (body, signature), each as [`SpaceView::ingest`] does,
     /// and answers in their order. What the view tells after the call is what
-    /// it would tell had they come one by one; only [`Changes`] tell what the
-    /// call led to, not what each entry did on the way. A batch that neither
-    /// stops the space nor leaves an entry waiting for the anchor of a
-    /// closure is one check and one evaluation.
+    /// it would tell had they come one by one, [`Changes`] included.
     ///
-    /// In the cloud a stopped space keeps what was applied at its last sound
-    /// state, and a closure without its anchor what was applied before it.
-    /// Such a state may lie inside the batch: it is looked for, with at most
-    /// `BATCH_PROBES_MAX` evaluations. A server may order the entries
-    /// so that this is not enough. Then, while the space is stopped, the view
-    /// may stay at an earlier sound state than one by one, or keep waiting
-    /// what came before a closure whose anchor is not here. It agrees again
-    /// once the space is sound and the anchors are here.
+    /// Only in the cloud does it matter when an entry came: a stopped space
+    /// keeps what was applied at its last sound state, and a closure without
+    /// its anchor what was applied before it acted. A batch with neither is
+    /// one check and one evaluation. In any other the moment is looked for,
+    /// with at most `BATCH_PROBES_MAX` evaluations more.
+    ///
+    /// A server that orders the entries for it can make that too few: with
+    /// many stops or closures without anchors in one call, or with gaps
+    /// filled that let closures act which were here before. From there on the
+    /// view is as if the closures had come before the entries of the same
+    /// call:
+    /// - entries at or below them wait that one by one are applied, and a copy
+    ///   sent again may be applied in the place of such an entry;
+    /// - a fork found only past such an entry is not found, so the space may
+    ///   be sound, and take what comes, where one by one it is stopped;
+    /// - a stopped space may stay at an earlier sound state, with an entry
+    ///   still applied that a later one revokes.
+    ///
+    /// The server could have led the view there by that order alone. The
+    /// health is the same again once the anchors are here, and the rest once
+    /// the space is sound too.
     pub fn ingest_batch(
         &mut self,
         entries: &[(&[u8], &[u8])],
@@ -687,66 +699,94 @@ impl SpaceView {
         let before = self.before();
         let answers = self.take_all(entries, certificates);
         if !self.stopped() {
-            if self.held_back(&before) && self.spend(probes, 2) {
+            let Some(closing) = self.held_back(&before) else {
+                return answers;
+            };
+            // What came before the closing manifest, it alone, and what came
+            // after it; or two halves, when it was here and something in the
+            // call let it act.
+            let body = &self.items[closing].body;
+            let parts = match entries.iter().position(|(b, _)| b == body) {
+                Some(at) => [&entries[..at], &entries[at..=at], &entries[at + 1..]],
+                None => {
+                    let (first, second) = entries.split_at(entries.len() / 2);
+                    [first, second, &[]]
+                }
+            };
+            let evaluations = parts.iter().filter(|part| !part.is_empty()).count();
+            if self.spend(probes, evaluations) {
                 self.take_back(&before);
-                let (first, second) = entries.split_at(entries.len() / 2);
-                self.take_batch(first, certificates, probes);
-                self.take_batch(second, certificates, probes);
+                for part in parts {
+                    self.take_batch(part, certificates, probes);
+                }
             }
             return answers;
         }
         let revivals = self.revivals(&before, entries);
-        let was_stopped = !sound(before.health);
-        if was_stopped && revivals.is_empty() {
+        if !sound(before.health) && revivals.is_empty() {
+            return answers;
+        }
+        let open = self.closed_before_the_anchor(&before);
+        // Of the two parts below; the halving counts its own.
+        if !self.spend(probes, 2) {
             return answers;
         }
         self.take_back(&before);
         let last = self.last_sound(&before, entries, &revivals, certificates, probes);
         let (first, rest) = entries.split_at(last.unwrap_or(0));
         self.take_batch(first, certificates, probes);
-        self.take_all(rest, certificates);
+        // Over what is applied now more of the rest may be sound than over
+        // `before`: a closure without its anchor does not hold it back.
+        if open && !first.is_empty() {
+            self.take_batch(rest, certificates, probes);
+        } else {
+            self.take_all(rest, certificates);
+        }
         answers
     }
 
-    /// Whether an entry waits at or below a closure whose anchor is not here
-    /// and which did not act at `before`. One by one it stays applied if it
-    /// was before the closure acted, so the call has to be looked at more
-    /// closely. Waiting manifests count too: a closure may hold back what its
-    /// own manifest stands on. To look once too often costs evaluations only;
-    /// to miss a case leaves entries waiting longer, until the anchor comes.
-    fn held_back(&self, before: &Before) -> bool {
-        // The highest such closure of each chain.
-        let mut chains = Keys::default();
-        let mut tops: Vec<u64> = Vec::new();
-        for (i, item) in self.items.iter().enumerate() {
-            let lives = matches!(
-                self.outcomes[i],
-                EntryOutcome::Applied | EntryOutcome::Waiting
-            );
-            if !lives || before.outcomes.get(i) == Some(&EntryOutcome::Applied) {
-                continue;
-            }
-            let closures = manifest_section(&item.entry).map(|m| &m.closed_chains);
-            for c in closures.into_iter().flatten() {
-                if c.position == 0 || !self.open_anchors.contains(&c.entry_hash) {
-                    continue;
-                }
-                let chain = chain_key(&c.chain);
-                match chains.get(&chain) {
-                    Some(t) => tops[t] = tops[t].max(c.position),
-                    None => {
-                        chains.insert(chain, tops.len());
-                        tops.push(c.position);
-                    }
-                }
-            }
+    /// The manifest of a closure without its anchor that did not act at
+    /// `before` and has an entry at or below it that is not applied. Had that
+    /// entry come before the closure acted, it would be applied and stay so;
+    /// the call has to be looked at more closely. Whatever else it is now
+    /// counts like waiting: a copy sent again in the next segment may have
+    /// taken its operation, and then it is refused. A closure that acted at
+    /// `before` held back all that came since, one by one too, and one that
+    /// does not act yet holds back nothing.
+    ///
+    /// Of several, the first that came in this call. To look once too often
+    /// costs evaluations only, and a closure is looked at in the call it
+    /// begins to act in, not in every one until its anchor comes.
+    fn held_back(&self, before: &Before) -> Option<usize> {
+        let new = self.open_closures.changed_since(&before.open_closures);
+        if new.is_empty() {
+            return None;
         }
-        !tops.is_empty()
-            && self.items.iter().zip(&self.outcomes).any(|(item, o)| {
-                *o == EntryOutcome::Waiting
-                    && chains
-                        .get(&chain_key(&item.entry.chain))
-                        .is_some_and(|t| item.entry.position <= tops[t])
+        self.items
+            .iter()
+            .zip(&self.outcomes)
+            .filter(|(item, o)| {
+                **o != EntryOutcome::Applied && matches!(item.status, Status::Verified)
+            })
+            .filter_map(|(item, _)| {
+                let r = &item.entry_ref;
+                let (key, closing) = new.at_or_after(place_key(&r.chain, r.position))?;
+                key.starts_with(&chain_key(&r.chain)).then_some(closing)
+            })
+            .min_by_key(|&closing| (closing < before.items, closing))
+    }
+
+    /// Whether some closure may have been here without its anchor during the
+    /// call: the anchor was not here at `before`.
+    fn closed_before_the_anchor(&self, before: &Before) -> bool {
+        self.items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Verified))
+            .filter_map(|item| manifest_section(&item.entry))
+            .flat_map(|m| &m.closed_chains)
+            .any(|c| {
+                let anchor = self.by_body.get(&c.entry_hash);
+                c.position > 0 && anchor.is_none_or(|i| i >= before.items)
             })
     }
 
@@ -947,6 +987,7 @@ impl SpaceView {
             pins_full: self.pins_full,
             sealed: self.sealed,
             close_lifted: self.close_lifted,
+            open_closures: self.open_closures.clone(),
         }
     }
 
@@ -978,6 +1019,7 @@ impl SpaceView {
         self.pins_full = before.pins_full;
         self.sealed = before.sealed;
         self.close_lifted = before.close_lifted;
+        self.open_closures = before.open_closures.clone();
     }
 
     /// Puts an entry among the items, neither checked nor evaluated; which
@@ -2149,16 +2191,17 @@ impl SpaceView {
         let level_candidates = full.candidates.clone();
         let sealed = full.sealed;
         let close_lifted = self.pinned_close_lifted(&ix, &full.out).is_some();
-        let open_anchors = ix
-            .by_hash
-            .values()
-            .into_iter()
-            .filter(|&i| matches!(full.out[i], EntryOutcome::Applied | EntryOutcome::Waiting))
-            .filter_map(|i| manifest_section(&self.items[i].entry))
-            .flat_map(|m| &m.closed_chains)
-            .filter(|c| c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none())
-            .map(|c| c.entry_hash)
-            .collect();
+        let mut open_closures = Keys::default();
+        for &i in full.manifests.iter().chain(&full.alternating).rev() {
+            let closures = manifest_section(&self.items[i].entry).map(|m| &m.closed_chains);
+            for c in closures.into_iter().flatten() {
+                if c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none() {
+                    let mut key = place_key(&c.chain, c.position);
+                    key.extend_from_slice(&c.entry_hash);
+                    open_closures.insert(key, i);
+                }
+            }
+        }
         // A candidate of the set the pins have no place for.
         let pins_full = self.profile == Profile::OwnStore
             && self
@@ -2205,7 +2248,7 @@ impl SpaceView {
         self.pins_full = pins_full;
         self.sealed = sealed;
         self.close_lifted = close_lifted;
-        self.open_anchors = open_anchors;
+        self.open_closures = open_closures;
         self.orders = pass.orders;
         // After every field above: the pins read them. In the own store,
         // remembered only from a read that has the earlier session's
@@ -3449,6 +3492,7 @@ impl SpaceView {
             stopped,
             held,
             manifests,
+            alternating: Vec::new(),
             candidates: candidates.to_vec(),
             orders,
             dangling,
@@ -5067,6 +5111,9 @@ struct Pass {
     /// The manifests of the run: in the own store the candidates, less what
     /// a generation close cut.
     manifests: Vec<usize>,
+    /// The manifests only one of two alternating runs accepts: they wait, and
+    /// their closures act (`Pass::agree`).
+    alternating: Vec<usize>,
     /// The own store's candidates, before any generation close: what the
     /// recount remembers.
     candidates: Vec<usize>,
@@ -5098,7 +5145,15 @@ impl Pass {
         for (held, x) in self.held.iter_mut().zip(&other.held) {
             *held &= x;
         }
-        self.manifests.retain(|i| other.manifests.contains(i));
+        let marked = |list: &[usize]| {
+            let mut marks = vec![false; ix.out.len()];
+            list.iter().for_each(|&m| marks[m] = true);
+            marks
+        };
+        let (ours, theirs) = (marked(&self.manifests), marked(&other.manifests));
+        let all = self.manifests.iter().chain(&other.manifests).copied();
+        self.alternating = all.filter(|&m| ours[m] != theirs[m]).collect();
+        self.manifests.retain(|&m| theirs[m]);
         for (_, order) in &mut self.orders {
             order.retain(|hash| {
                 let i = ix.by_hash.get(hash);
