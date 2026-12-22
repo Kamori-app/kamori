@@ -360,6 +360,62 @@ fn a_bad_copy_given_with_the_certificate_leaves_the_entry_waiting() {
     assert_eq!(v.health(), SpaceHealth::Withheld);
 }
 
+#[test]
+fn a_good_signature_held_when_the_certificate_comes_is_not_pushed_out() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, opd(mh, 0xF02, vec![]));
+    let other = w.log.append(&w.o, 1, opd(mh, 0xF03, vec![]));
+    let none = Certs(vec![]);
+    let bad = |n: u8| {
+        let signature = vec![n; crate::v2::sig::SIGNATURE_HYBRID_LEN];
+        (op.body.clone(), signature)
+    };
+    let one = parts(&[&other]).remove(0);
+    let calls = [
+        vec![bad(9)],
+        vec![bad(9), one.clone()],
+        vec![one.clone(), bad(9)],
+        vec![bad(9), bad(10), one],
+    ];
+    for (k, call) in calls.iter().enumerate() {
+        let mut v = view(&w);
+        give(&mut v, &w, &w.genesis);
+        v.ingest(&op.body, &op.signature, &none).unwrap();
+        for n in 1..MAX_SIGNATURES as u8 {
+            let (body, signature) = bad(n);
+            v.ingest(&body, &signature, &none).unwrap();
+        }
+        assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Waiting));
+        give_batch(&mut v, &w.certs, call);
+        let outcome = v.outcome(&op.entry_ref);
+        assert_eq!(outcome, Some(EntryOutcome::Applied), "call {k}");
+    }
+}
+
+/// Every copy held was checked and none pushed out unchecked: refused.
+#[test]
+fn one_bad_copy_too_many_given_with_the_certificate_is_refused() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, opd(mh, 0xF04, vec![]));
+    let mut v = view(&w);
+    give(&mut v, &w, &w.genesis);
+    let none = Certs(vec![]);
+    let bad = |n: u8| [n; crate::v2::sig::SIGNATURE_HYBRID_LEN];
+    for n in 0..MAX_SIGNATURES as u8 {
+        v.ingest(&op.body, &bad(n), &none).unwrap();
+    }
+    v.ingest(&op.body, &bad(9), &w.certs).unwrap();
+    let outcome = v.outcome(&op.entry_ref);
+    assert!(
+        matches!(outcome, Some(EntryOutcome::Rejected(_))),
+        "{outcome:?}"
+    );
+    give(&mut v, &w, &op);
+    assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
+}
+
 /// `n` entries of `o` over the genesis with the control entries `make` gives
 /// at some places, and the evaluations a view with the genesis takes for them
 /// in one call; the call leaves it as they would one by one.

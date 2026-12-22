@@ -885,8 +885,7 @@ impl SpaceView {
 
     /// Puts the entries among the items, checked as if each came alone: the
     /// first lets every entry that waits for its certificate be checked, and
-    /// each one after it is checked before a new copy may push out a
-    /// signature of its.
+    /// each one after it is checked as it comes.
     fn take_and_verify(
         &mut self,
         entries: &[(&[u8], &[u8])],
@@ -896,7 +895,7 @@ impl SpaceView {
         let answers: Vec<Result<(), ErrorCode>> = entries
             .iter()
             .map(|(body, signature)| {
-                let i = self.take(body, signature)?;
+                let i = self.take(body, signature, certificates)?;
                 if core::mem::take(&mut first) {
                     self.verify(certificates);
                 } else {
@@ -971,8 +970,14 @@ impl SpaceView {
     }
 
     /// Puts an entry among the items, neither checked nor evaluated; which
-    /// item it is.
-    fn take(&mut self, body: &[u8], signature: &[u8]) -> Result<usize, ErrorCode> {
+    /// item it is. Only a copy that would push out a signature has those
+    /// held for the entry checked first.
+    fn take(
+        &mut self,
+        body: &[u8],
+        signature: &[u8],
+        certificates: &dyn CertificateLookup,
+    ) -> Result<usize, ErrorCode> {
         let entry = LogEntry::parse(body)?;
         let hash = entry::entry_hash(body);
         let entry_ref = entry.entry_ref(hash);
@@ -999,8 +1004,19 @@ impl SpaceView {
                     && !known.signatures.iter().any(|s| s == signature)
                 {
                     if known.signatures.len() >= MAX_SIGNATURES {
-                        known.signatures.remove(0);
-                        known.overflowed = true;
+                        let overflowed = known.overflowed;
+                        check(known, &mut self.certificates, certificates);
+                        if matches!(known.status, Status::Verified) {
+                            return Ok(i);
+                        }
+                        // Refused ones are gone, and what was pushed out
+                        // before them is still missing. Without the
+                        // certificate they are all here.
+                        known.overflowed = overflowed;
+                        if known.signatures.len() >= MAX_SIGNATURES {
+                            known.signatures.remove(0);
+                            known.overflowed = true;
+                        }
                     }
                     known.signatures.push(signature.to_vec());
                     known.status = Status::Unverified;

@@ -238,7 +238,7 @@ impl Writers {
     }
 
     /// The entries as they arrive: some missing, some out of place, some
-    /// twice or first with a bad signature.
+    /// twice or with bad signatures.
     fn arrival(&self, r: &mut Random) -> Vec<Signed> {
         let mut list = self.all.clone();
         for _ in 0..r.below(4) {
@@ -260,6 +260,15 @@ impl Writers {
                 copy.signature = vec![9; copy.signature.len()];
             }
             list.insert(r.below(list.len() + 1), copy);
+        }
+        // More bad copies of one entry than are held for it.
+        if r.one_in(3) {
+            let copied = list[r.below(list.len())].clone();
+            for n in 0..=MAX_SIGNATURES as u8 {
+                let mut copy = copied.clone();
+                copy.signature = vec![10 + n; copy.signature.len()];
+                list.insert(r.below(list.len() + 1), copy);
+            }
         }
         list.extend(self.late.iter().filter(|_| r.one_in(2)).cloned());
         list
