@@ -665,10 +665,12 @@ impl ServerSpace {
 
     /// Check 10 for a manifest: `seq 1`, or the transition from the current
     /// one. A fork closure proves with entries the server has or the request
-    /// carries as evidence; without them it is `fork_proof_invalid`. A new
-    /// fork closure below the head takes entries out of the next
-    /// checkpoint's state: the size counted again comes back, and a manifest
-    /// after which it would pass the limit is refused (`space_state_full`).
+    /// carries as evidence; without them it is `fork_proof_invalid`, and
+    /// evidence under a certificate the server does not know is
+    /// `log_reference_unknown`. A new fork closure below the head takes
+    /// entries out of the next checkpoint's state: the size counted again
+    /// comes back, and a manifest after which it would pass the limit is
+    /// refused (`space_state_full`).
     fn check_manifest(
         &self,
         entry: &LogEntry,
@@ -699,7 +701,7 @@ impl ServerSpace {
             let parsed = LogEntry::parse(body).map_err(|_| ErrorCode::ForkProofInvalid)?;
             let certificate = certificates
                 .certificate(&parsed.device_certificate_hash)
-                .ok_or(ErrorCode::ForkProofInvalid)?;
+                .ok_or(ErrorCode::LogReferenceUnknown)?;
             let e = entry::verify_entry(&certificate.sig_public_key, body, signature)
                 .map_err(|_| ErrorCode::ForkProofInvalid)?;
             // The same check as for the log's own entries.

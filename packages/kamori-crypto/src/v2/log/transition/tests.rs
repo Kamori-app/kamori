@@ -877,7 +877,7 @@ fn fork_closure_deeper_or_of_another_device_is_refused() {
 }
 
 #[test]
-fn fork_proof_is_signed_with_the_certificate_of_its_segment() {
+fn fork_proof_is_signed_with_the_key_of_its_segment() {
     let w = world();
     let p = prev(&w);
     let r = chain(&w.r, 1);

@@ -2325,9 +2325,21 @@ impl Structures {
                 mine,
                 DeviceCertificate {
                     kem_public_key: old.kem_public_key.clone(),
-                    ..renewed
+                    ..renewed.clone()
                 },
                 Some("kem_generation_mismatch"),
+            ),
+            (
+                "succession-neg-007",
+                "another signing key and a lower cert_generation: the key is checked first",
+                &later,
+                mine,
+                DeviceCertificate {
+                    sig_public_key: SigningKey::from_seed(&fixed32(58, 0)).public_key(),
+                    kem_generation: 4,
+                    ..renewed
+                },
+                Some("device_key_changed"),
             ),
         ];
         cases

@@ -5288,6 +5288,7 @@ pub fn keys_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(certificate_replaced_by_manifest());
     cases.extend(certificate_replaced_without_module());
+    cases.extend(fork_closed_after_certificate_replaced());
     cases
 }
 
@@ -5342,7 +5343,9 @@ fn certificate_replaced_without_module() -> Vec<Value> {
     );
     s.world_certificates
         .push(hex_of(&renewed.certificate.encode_body()));
-    // The stop keeps the pins of the last sound state.
+    // The stop holds back whatever comes after it, so the outcomes depend on
+    // the order of arrival, not only the pins, which stay those of the last
+    // sound state.
     s.order_sensitive = true;
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(
@@ -5351,4 +5354,46 @@ fn certificate_replaced_without_module() -> Vec<Value> {
         "manifest_change_not_permitted",
     );
     s.cases("integrity_error:manifest_change_not_permitted")
+}
+
+fn fork_closed_after_certificate_replaced() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let (a, b) = forked_first(&mut w, &genesis, 0x710);
+    let renewed = w.m.reissued(|_| {});
+    // The owner replaces the certificate: a manifest of `m` itself would
+    // stand in the forked chain, above the closure.
+    let draft = after(&w, &genesis, |next| {
+        next.members[1].devices = vec![slot(&renewed, 1)];
+    });
+    let second = w.log.append(&w.o, 1, draft);
+    let start = entry::chain_genesis(&id(SPACE), 1, &chain(&w.m, 1));
+    let draft = after(&w, &second, |next| {
+        next.members[1].devices = vec![slot(&renewed, 3)];
+        next.closed_chains = vec![fork_closure(chain(&w.m, 1), 0, start, 1, &a, &b)];
+    });
+    let third = w.log.append(&w.o, 1, draft);
+    let resent = w
+        .log
+        .append(&renewed, 3, op_draft(third.entry_ref.entry_hash, 0x710));
+    let mut s = Scenario::new(
+        "fork_closed_after_certificate_replaced",
+        "both entries of a fork are signed under a certificate the owner has since replaced in the same segment: the signing key is the same, so they still prove the fork, and the device goes on in a new segment under the new certificate",
+        &w,
+    );
+    s.world_certificates
+        .push(hex_of(&renewed.certificate.encode_body()));
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&a, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, ACCEPTED);
+    s.evidence(&b);
+    s.entry(&third, APPLIED, ACCEPTED);
+    s.settle(&a, AFTER_CUT);
+    s.entry(&resent, APPLIED, ACCEPTED);
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&a]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.cases("ok")
 }
