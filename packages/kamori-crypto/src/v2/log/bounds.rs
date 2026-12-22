@@ -38,6 +38,29 @@ pub const PINS_MANIFEST_WARN: usize = 3_276;
 pub const PINS_ACKNOWLEDGED_MAX: usize = 256;
 /// The constant part of the pins' bytes.
 pub const PINS_FIXED_BYTES: usize = 104;
+/// The most streams of one space in one generation (`space_stream_limit`).
+pub const SPACE_STREAM_MAX: usize = 65_536;
+/// The warning at 80 % of `SPACE_STREAM_MAX`; a client of an own store makes
+/// no new stream from here on.
+pub const SPACE_STREAM_WARNING_COUNT: usize = 52_428;
+/// The warning at 80 % of `CHECKPOINT_STATE_MAX_BYTES`, with the same effect.
+pub const SPACE_STATE_WARNING_BYTES: u64 = 13_421_772;
+/// The most entries of one request.
+pub const LOG_BATCH_MAX_ENTRIES: usize = 1_024;
+/// The most bytes of one request's entries.
+pub const LOG_BATCH_MAX_BYTES: usize = 8_388_608;
+/// The most epochs of one package grant.
+pub const PACKAGE_GRANT_EPOCH_MAX: usize = 64;
+/// The most pending invites of one space.
+pub const INVITE_PENDING_MAX: usize = 64;
+/// The most devices in one invite claim.
+pub const INVITE_CLAIM_DEVICE_MAX: usize = 32;
+/// The days a claim waits to be admitted.
+pub const INVITE_CLAIM_PENDING_DAYS: u64 = 30;
+/// The largest content of an invite payload.
+pub const INVITE_PAYLOAD_MAX_BYTES: usize = 1_024;
+/// The most note spaces of one cascade.
+pub const CASCADE_SPACE_MAX: usize = 50;
 
 #[cfg(test)]
 mod tests {
@@ -79,6 +102,34 @@ mod tests {
         assert_eq!(PINS_MANIFEST_WARN, PINS_MANIFEST_MAX * 4 / 5);
         assert_eq!(PINS_ACKNOWLEDGED_MAX, 256);
         assert_eq!(PINS_FIXED_BYTES, 104);
+    }
+
+    #[test]
+    fn the_stream_limit_fits_the_state() {
+        // A stream of one branch and a snapshot takes 182 bytes, the frame 8.
+        assert_eq!(SPACE_STREAM_MAX as u64 * 182 + 8, 11_927_560);
+        const { assert!(SPACE_STREAM_MAX as u64 * 182 + 8 <= CHECKPOINT_STATE_MAX_BYTES) };
+    }
+
+    #[test]
+    fn membership_bounds() {
+        // 2b «Пределы пространства», «Приглашения», «Каскад»; the warnings at 80 %.
+        assert_eq!(SPACE_STREAM_MAX, 65_536);
+        assert_eq!(SPACE_STREAM_WARNING_COUNT, 52_428);
+        assert_eq!(SPACE_STREAM_WARNING_COUNT, SPACE_STREAM_MAX * 4 / 5);
+        assert_eq!(SPACE_STATE_WARNING_BYTES, 13_421_772);
+        assert_eq!(
+            SPACE_STATE_WARNING_BYTES,
+            CHECKPOINT_STATE_MAX_BYTES * 4 / 5
+        );
+        assert_eq!(LOG_BATCH_MAX_ENTRIES, 1_024);
+        assert_eq!(LOG_BATCH_MAX_BYTES, 8_388_608);
+        assert_eq!(PACKAGE_GRANT_EPOCH_MAX, 64);
+        assert_eq!(INVITE_PENDING_MAX, 64);
+        assert_eq!(INVITE_CLAIM_DEVICE_MAX, 32);
+        assert_eq!(INVITE_CLAIM_PENDING_DAYS, 30);
+        assert_eq!(INVITE_PAYLOAD_MAX_BYTES, 1_024);
+        assert_eq!(CASCADE_SPACE_MAX, 50);
     }
 
     #[test]

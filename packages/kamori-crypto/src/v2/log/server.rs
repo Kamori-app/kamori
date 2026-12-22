@@ -479,10 +479,9 @@ impl ServerSpace {
         }
         let entry_ref = entry.entry_ref(hash);
         // 2. This space, an open generation, the current key epoch.
-        // The request's route names the space: an entry of another one does
-        // not fit it, and rereading a head would not help.
+        // An entry of another space or generation is on no chain here (M-6).
         if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
-            return Err(ErrorCode::OuterFieldMismatch);
+            return Err(ErrorCode::LogChainMismatch);
         }
         if self.closed {
             return Err(ErrorCode::GenerationClosed);

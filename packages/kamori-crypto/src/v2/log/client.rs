@@ -597,13 +597,10 @@ impl SpaceView {
                     signature.len(),
                     crate::v2::sig::SIGNATURE_ED25519_LEN | crate::v2::sig::SIGNATURE_HYBRID_LEN
                 );
-                // A refusal for the entry's content is its author's: final.
-                let open = match known.status {
-                    Status::Verified => false,
-                    Status::Invalid(code) => code != ErrorCode::EncodingNonCanonical,
-                    Status::Unverified => true,
-                };
-                if possible && open && !known.signatures.iter().any(|s| s == signature) {
+                if possible
+                    && !matches!(known.status, Status::Verified)
+                    && !known.signatures.iter().any(|s| s == signature)
+                {
                     if known.signatures.len() >= MAX_SIGNATURES {
                         known.signatures.remove(0);
                         known.overflowed = true;
@@ -2126,7 +2123,6 @@ impl SpaceView {
             by_hash: Keys::default(),
             places: Keys::default(),
             proof_only: Keys::default(),
-            bad: Keys::default(),
             chains: Vec::new(),
             chain_index: Keys::default(),
             integrity: None,
@@ -2137,18 +2133,10 @@ impl SpaceView {
             let place = place_key(&r.chain, r.position);
             match item.status {
                 Status::Unverified => continue,
+                // A refused signature speaks for no one: it takes no place.
                 Status::Invalid(code) => {
                     ix.out[i] = EntryOutcome::Rejected(code);
-                    // Signed by its author and refused for its content: it
-                    // takes its place, and the rest of the chain goes with it
-                    // (rule 1). A bad signature speaks for no one.
-                    if code != ErrorCode::EncodingNonCanonical
-                        || item.entry.space_id != self.space_id
-                        || item.entry.log_generation != self.log_generation
-                    {
-                        continue;
-                    }
-                    ix.bad.insert(place, i);
+                    continue;
                 }
                 Status::Verified
                     if item.entry.space_id != self.space_id
@@ -2556,18 +2544,6 @@ impl SpaceView {
                 while !halted[c] && stop_at[c].is_none() {
                     let place = place_key(&chains[c], next[c]);
                     let Some(i) = ix.places.get(&place) else {
-                        // An entry of its author refused on its own, right
-                        // after the entry before it.
-                        if let Some(i) = ix.bad.get(&place)
-                            && self.continues(ix, &chains[c], next[c], i)
-                        {
-                            if let EntryOutcome::Rejected(code) = ix.out[i] {
-                                refused[c].get_or_insert(code);
-                            }
-                            next[c] += 1;
-                            moved = true;
-                            continue;
-                        }
                         break;
                     };
                     let run = Run {
@@ -3093,19 +3069,6 @@ impl SpaceView {
             at = m.prev_manifest_hash;
         }
         None
-    }
-
-    /// Whether entry `i` at `position` follows the entry before it in `chain`.
-    fn continues(&self, ix: &Index, chain: &ChainId, position: u64, i: usize) -> bool {
-        let prev = &self.items[i].entry.prev_entry_hash;
-        if position == 1 {
-            return *prev == entry::chain_genesis(&self.space_id, self.log_generation, chain);
-        }
-        let before = place_key(chain, position - 1);
-        ix.places
-            .get(&before)
-            .or_else(|| ix.bad.get(&before))
-            .is_some_and(|j| self.items[j].entry_ref.entry_hash == *prev)
     }
 
     /// The pinned generation close, when it is here and the run `out`
@@ -3936,7 +3899,6 @@ impl SpaceView {
         while at.position > 1 {
             let (chain, position) = (at.chain, at.position - 1);
             let prev = &at.prev_entry_hash;
-            let place = place_key(&chain, position);
             match ix.by_hash.get(prev) {
                 Some(j)
                     if self.items[j].entry_ref.chain == chain
@@ -3946,18 +3908,11 @@ impl SpaceView {
                     at = &self.items[j].entry;
                 }
                 Some(_) => return Err(Verdict::Refused(ErrorCode::LogChainMismatch)),
-                // An entry of its author refused on its own holds the place,
-                // and the rest of the chain goes with it.
+                // Another entry holds the place, or none is here yet.
                 None => {
-                    return Err(match (ix.bad.get(&place), ix.places.get(&place)) {
-                        (Some(j), _) if self.items[j].entry_ref.entry_hash == *prev => {
-                            match ix.out[j] {
-                                EntryOutcome::Rejected(code) => Verdict::Refused(code),
-                                _ => Verdict::Waits,
-                            }
-                        }
-                        (_, Some(_)) => Verdict::Refused(ErrorCode::LogChainMismatch),
-                        _ => Verdict::Waits,
+                    return Err(match ix.places.get(&place_key(&chain, position)) {
+                        Some(_) => Verdict::Refused(ErrorCode::LogChainMismatch),
+                        None => Verdict::Waits,
                     });
                 }
             }
@@ -4441,8 +4396,6 @@ struct Index {
     /// another genesis): no place, but a signed equivocation among them
     /// still proves a fork whatever manifest it names.
     proof_only: Keys,
-    /// Places held by an entry of its author refused on its own.
-    bad: Keys,
     chains: Vec<ChainId>,
     chain_index: Keys,
     integrity: Option<ErrorCode>,

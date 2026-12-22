@@ -148,6 +148,34 @@ pub enum ErrorCode {
     /// verdicts). The name stays the write gate's (`WriteGate::PinsFull`)
     /// and the code keeps its value.
     PinsFull,
+    /// More recipients than the key packages of one rotation.
+    SpaceRecipientLimit,
+    /// A new stream in a space that holds `SPACE_STREAM_MAX` of them.
+    SpaceStreamLimit,
+    /// A successor certificate whose KEM generation does not follow.
+    KemGenerationMismatch,
+    /// An epoch without its rotation commitment.
+    RotationCommitmentMissing,
+    /// A rotation commitment that does not fit its manifest or packages.
+    RotationCommitmentMismatch,
+    /// A second rotation commitment of one manifest.
+    RotationCommitmentFork,
+    /// A package grant that does not fit its manifest, epoch or recipients.
+    PackageGrantMismatch,
+    /// An invite in an own store, where it gives nothing.
+    InviteGrantVoid,
+    /// An invite past its term, or a term outside the bounds.
+    InviteExpired,
+    /// A revoked invite.
+    InviteRevoked,
+    /// An invite another claim holds.
+    InviteAlreadyClaimed,
+    /// A claim that waited too long to be admitted.
+    InviteClaimExpired,
+    /// An invite payload of a wrong length or version.
+    InvitePayloadMalformed,
+    /// An invite payload that does not open.
+    InvitePayloadOpenFailed,
 }
 
 impl ErrorCode {
@@ -220,6 +248,20 @@ impl ErrorCode {
         ErrorCode::ForkProofInvalid,
         ErrorCode::GenerationClosed,
         ErrorCode::PinsFull,
+        ErrorCode::SpaceRecipientLimit,
+        ErrorCode::SpaceStreamLimit,
+        ErrorCode::KemGenerationMismatch,
+        ErrorCode::RotationCommitmentMissing,
+        ErrorCode::RotationCommitmentMismatch,
+        ErrorCode::RotationCommitmentFork,
+        ErrorCode::PackageGrantMismatch,
+        ErrorCode::InviteGrantVoid,
+        ErrorCode::InviteExpired,
+        ErrorCode::InviteRevoked,
+        ErrorCode::InviteAlreadyClaimed,
+        ErrorCode::InviteClaimExpired,
+        ErrorCode::InvitePayloadMalformed,
+        ErrorCode::InvitePayloadOpenFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -292,6 +334,20 @@ impl ErrorCode {
             ErrorCode::ForkProofInvalid => "fork_proof_invalid",
             ErrorCode::GenerationClosed => "generation_closed",
             ErrorCode::PinsFull => "pins_full",
+            ErrorCode::SpaceRecipientLimit => "space_recipient_limit",
+            ErrorCode::SpaceStreamLimit => "space_stream_limit",
+            ErrorCode::KemGenerationMismatch => "kem_generation_mismatch",
+            ErrorCode::RotationCommitmentMissing => "rotation_commitment_missing",
+            ErrorCode::RotationCommitmentMismatch => "rotation_commitment_mismatch",
+            ErrorCode::RotationCommitmentFork => "rotation_commitment_fork",
+            ErrorCode::PackageGrantMismatch => "package_grant_mismatch",
+            ErrorCode::InviteGrantVoid => "invite_grant_void",
+            ErrorCode::InviteExpired => "invite_expired",
+            ErrorCode::InviteRevoked => "invite_revoked",
+            ErrorCode::InviteAlreadyClaimed => "invite_already_claimed",
+            ErrorCode::InviteClaimExpired => "invite_claim_expired",
+            ErrorCode::InvitePayloadMalformed => "invite_payload_malformed",
+            ErrorCode::InvitePayloadOpenFailed => "invite_payload_open_failed",
         }
     }
 
@@ -368,6 +424,44 @@ mod tests {
         for (name, code) in [
             ("generation_closed", ErrorCode::GenerationClosed),
             ("pins_full", ErrorCode::PinsFull),
+        ] {
+            assert_eq!(ErrorCode::from_name(name), Some(code));
+            assert_eq!(code.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn log_codes_of_document_2b_part_b_are_registered() {
+        for (name, code) in [
+            ("space_recipient_limit", ErrorCode::SpaceRecipientLimit),
+            ("space_stream_limit", ErrorCode::SpaceStreamLimit),
+            ("kem_generation_mismatch", ErrorCode::KemGenerationMismatch),
+            (
+                "rotation_commitment_missing",
+                ErrorCode::RotationCommitmentMissing,
+            ),
+            (
+                "rotation_commitment_mismatch",
+                ErrorCode::RotationCommitmentMismatch,
+            ),
+            (
+                "rotation_commitment_fork",
+                ErrorCode::RotationCommitmentFork,
+            ),
+            ("package_grant_mismatch", ErrorCode::PackageGrantMismatch),
+            ("invite_grant_void", ErrorCode::InviteGrantVoid),
+            ("invite_expired", ErrorCode::InviteExpired),
+            ("invite_revoked", ErrorCode::InviteRevoked),
+            ("invite_already_claimed", ErrorCode::InviteAlreadyClaimed),
+            ("invite_claim_expired", ErrorCode::InviteClaimExpired),
+            (
+                "invite_payload_malformed",
+                ErrorCode::InvitePayloadMalformed,
+            ),
+            (
+                "invite_payload_open_failed",
+                ErrorCode::InvitePayloadOpenFailed,
+            ),
         ] {
             assert_eq!(ErrorCode::from_name(name), Some(code));
             assert_eq!(code.as_str(), name);

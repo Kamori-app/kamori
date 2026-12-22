@@ -83,6 +83,16 @@ pub const HASH_DERIVED_RECORD_ID: &str = "kamori/v2/hash/derived-record-id";
 /// The `op_id` of a stream carried into the next generation (2b «Открытие
 /// следующего поколения»).
 pub const HASH_GENERATION_CARRY: &str = "kamori/v2/hash/generation-carry";
+pub const HASH_ROTATION_COMMITMENT: &str = "kamori/v2/hash/rotation-commitment";
+pub const HASH_INVITE_GRANT: &str = "kamori/v2/hash/invite-grant";
+
+// Reserved for the objects of document 2c (2b «Резервы для 2c»). Nothing uses
+// them in stage 4.
+pub const OBJECT_PART_KEY: &str = "kamori/v2/object/part-key";
+pub const OBJECT_PART_NONCE: &str = "kamori/v2/object/part-nonce";
+pub const HASH_OBJECT: &str = "kamori/v2/hash/object";
+pub const HASH_OBJECT_PART: &str = "kamori/v2/hash/object-part";
+pub const AEAD_OBJECT_PART: &str = "kamori/v2/aead/object-part";
 
 /// Every label of the registry, in its order.
 pub const ALL: &[&str] = &[
@@ -148,6 +158,13 @@ pub const ALL: &[&str] = &[
     HASH_CHECKPOINT_GENESIS,
     HASH_DERIVED_RECORD_ID,
     HASH_GENERATION_CARRY,
+    HASH_ROTATION_COMMITMENT,
+    HASH_INVITE_GRANT,
+    OBJECT_PART_KEY,
+    OBJECT_PART_NONCE,
+    HASH_OBJECT,
+    HASH_OBJECT_PART,
+    AEAD_OBJECT_PART,
 ];
 
 /// The signature purposes: the labels that prefix a signed message.
@@ -213,6 +230,26 @@ mod tests {
         assert_eq!(HASH_GENERATION_CARRY, "kamori/v2/hash/generation-carry");
         assert!(is_well_formed(HASH_GENERATION_CARRY));
         assert!(is_registered(HASH_GENERATION_CARRY));
+    }
+
+    #[test]
+    fn membership_labels_and_the_reserves_for_2c_are_registered() {
+        for (label, text) in [
+            (
+                HASH_ROTATION_COMMITMENT,
+                "kamori/v2/hash/rotation-commitment",
+            ),
+            (HASH_INVITE_GRANT, "kamori/v2/hash/invite-grant"),
+            (OBJECT_PART_KEY, "kamori/v2/object/part-key"),
+            (OBJECT_PART_NONCE, "kamori/v2/object/part-nonce"),
+            (HASH_OBJECT, "kamori/v2/hash/object"),
+            (HASH_OBJECT_PART, "kamori/v2/hash/object-part"),
+            (AEAD_OBJECT_PART, "kamori/v2/aead/object-part"),
+        ] {
+            assert_eq!(label, text);
+            assert!(is_well_formed(label), "{label}");
+            assert!(is_registered(label), "{label}");
+        }
     }
 
     #[test]

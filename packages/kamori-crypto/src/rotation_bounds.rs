@@ -36,6 +36,10 @@ const _: () = assert!(ROTATION_MANIFEST_MAX_BYTES <= crate::v2::sig::BODY_MAX_LE
 pub const ROTATION_COMMITMENT_MAX_BYTES: usize = 16_384;
 /// The owner is warned at 80 % of `ROTATION_PACKAGE_MAX_COUNT` recipients.
 pub const SPACE_RECIPIENT_WARNING_COUNT: usize = 1_638;
+/// The largest rotation request of version 2: the manifest, the commitment and
+/// the packages; a request that closes a generation too (2b «Пересчёт C41»).
+/// Snapshots are not in it.
+pub const ROTATION_REQUEST_MAX_BYTES: usize = 4_194_304;
 
 /// The bounds a client checks a rotation against before it is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +126,27 @@ mod tests {
         assert_eq!(worst, 32_788_480);
         assert!(worst <= ROTATION_BODY_MAX_BYTES);
         assert_eq!(ROTATION_BODY_MAX_BYTES - worst, 765_952);
+    }
+
+    /// 2b «Пересчёт C41»: the largest rotation request of version 2.
+    #[test]
+    fn a_rotation_request_fits_its_bound() {
+        use crate::v2::log::bounds::CHECKPOINT_BODY_WORST;
+        use crate::v2::sig::SIGNATURE_HYBRID_LEN;
+
+        const SUM: usize = ROTATION_MANIFEST_MAX_BYTES
+            + ROTATION_COMMITMENT_MAX_BYTES
+            + ROTATION_PACKAGE_MAX_COUNT * (KEY_PACKAGE_WIRE_MAX + 32);
+        assert_eq!(SUM, 2_965_504);
+        assert_eq!(ROTATION_REQUEST_MAX_BYTES, 4_194_304);
+        assert_eq!(ROTATION_REQUEST_MAX_BYTES - SUM, 1_228_800);
+        // The request that closes a generation adds a checkpoint and a close.
+        const {
+            assert!(
+                SUM + CHECKPOINT_BODY_WORST + 2 * SIGNATURE_HYBRID_LEN + 512
+                    <= ROTATION_REQUEST_MAX_BYTES
+            )
+        };
     }
 
     #[test]

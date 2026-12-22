@@ -418,12 +418,17 @@ fn check_2_key_epoch_is_the_current_one() {
 }
 
 #[test]
-fn check_2_other_space() {
+fn an_entry_of_another_space_or_generation_is_a_chain_mismatch() {
     let mut w = world();
-    let mut entry = w.op(Who::M).entry;
-    entry.space_id = Uuid::from_u128(2);
-    let signed = resign(&w.m, &entry);
-    assert_eq!(w.send(&signed), Err(OuterFieldMismatch));
+    let entry = w.op(Who::M).entry;
+    let mut other_space = entry.clone();
+    other_space.space_id = Uuid::from_u128(2);
+    let mut other_generation = entry;
+    other_generation.log_generation = 2;
+    for entry in [other_space, other_generation] {
+        let signed = resign(&w.m, &entry);
+        assert_eq!(w.send(&signed), Err(LogChainMismatch));
+    }
 }
 
 // 3. The current manifest.
