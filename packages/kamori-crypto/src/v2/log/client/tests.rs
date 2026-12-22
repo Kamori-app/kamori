@@ -233,6 +233,10 @@ fn an_entry_of_another_space_or_generation_is_a_chain_mismatch() {
             v.outcome(&entry_ref),
             Some(EntryOutcome::Rejected(ErrorCode::LogChainMismatch))
         );
+        assert_eq!(
+            v.health(),
+            SpaceHealth::IntegrityError(ErrorCode::LogChainMismatch)
+        );
     }
 }
 

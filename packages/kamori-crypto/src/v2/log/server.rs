@@ -479,7 +479,8 @@ impl ServerSpace {
         }
         let entry_ref = entry.entry_ref(hash);
         // 2. This space, an open generation, the current key epoch.
-        // An entry of another space or generation is on no chain here (M-6).
+        // An entry of another space or generation is on no chain here (M-6):
+        // unlike a lagging position, reading the head again does not help it.
         if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
             return Err(ErrorCode::LogChainMismatch);
         }

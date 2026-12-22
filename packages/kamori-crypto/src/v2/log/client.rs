@@ -2133,7 +2133,9 @@ impl SpaceView {
             let place = place_key(&r.chain, r.position);
             match item.status {
                 Status::Unverified => continue,
-                // A refused signature speaks for no one: it takes no place.
+                // An entry its verification refused (its signature, its bytes
+                // or another device's certificate) speaks for no one: it takes
+                // no place.
                 Status::Invalid(code) => {
                     ix.out[i] = EntryOutcome::Rejected(code);
                     continue;

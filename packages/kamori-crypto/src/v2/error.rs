@@ -96,7 +96,8 @@ pub enum ErrorCode {
     PasswordContainsServiceName,
     /// A new password on the list of common passwords.
     PasswordTooCommon,
-    /// An entry whose position or `prev_entry_hash` does not follow its chain's head.
+    /// An entry whose position or `prev_entry_hash` does not follow its chain's
+    /// head, or an entry of another space or generation.
     LogChainMismatch,
     /// Two different entries at one position of one chain.
     LogFork,
