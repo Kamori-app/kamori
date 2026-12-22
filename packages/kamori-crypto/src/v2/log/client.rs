@@ -2894,9 +2894,9 @@ impl SpaceView {
             return pass;
         }
         // A closure whose anchor has not come makes what it holds back flip
-        // with the manifests that close: all that differs waits for the
-        // anchor. Without such a closure, closures undo each other: no sound
-        // state.
+        // with the manifests that close: the last two runs, which alternate,
+        // are read as one. Without such a closure, closures undo each other:
+        // no sound state.
         let unknown_anchor = pass
             .manifests
             .iter()
@@ -2905,15 +2905,7 @@ impl SpaceView {
             .flat_map(|m| &m.closed_chains)
             .any(|c| c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none());
         match before {
-            Some(other) if unknown_anchor => {
-                for (o, x) in pass.out.iter_mut().zip(&other.out) {
-                    if o != x {
-                        *o = EntryOutcome::Waiting;
-                    }
-                }
-                pass.manifests.retain(|i| other.manifests.contains(i));
-                pass.dangling = true;
-            }
+            Some(other) if unknown_anchor => pass.agree(&other, ix),
             _ => {
                 pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
             }
@@ -2942,6 +2934,7 @@ impl SpaceView {
             }
         }
         let mut integrity: Option<ErrorCode> = None;
+        let mut forked = false;
         let chains = &ix.chains;
         let chain_order = ix.chain_index.values();
 
@@ -3077,6 +3070,7 @@ impl SpaceView {
                         Decision::Integrity(code) => {
                             out[i] = EntryOutcome::Rejected(code);
                             refused[c] = Some(code);
+                            forked |= code == ErrorCode::LogFork;
                             integrity.get_or_insert(code);
                         }
                         Decision::Apply { seq, kind } => {
@@ -3201,6 +3195,7 @@ impl SpaceView {
                         ErrorCode::LogReferenceUnknown => EntryOutcome::Waiting,
                         code => EntryOutcome::Rejected(code),
                     };
+                    forked |= code == ErrorCode::LogFork;
                 }
             }
         }
@@ -3257,6 +3252,7 @@ impl SpaceView {
                             })
                     });
                 if !closed {
+                    forked = true;
                     integrity.get_or_insert(ErrorCode::LogFork);
                 } else if !candidates.contains(&i) {
                     out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
@@ -3449,6 +3445,7 @@ impl SpaceView {
             out,
             behind_sibling,
             integrity,
+            forked,
             stopped,
             held,
             manifests,
@@ -5060,7 +5057,11 @@ struct Pass {
     out: Vec<EntryOutcome>,
     /// The checkpoints that wait only for a sibling that goes first.
     behind_sibling: Keys,
+    /// The first integrity error found.
     integrity: Option<ErrorCode>,
+    /// A fork was found, first or not, or on an entry applied before the
+    /// closure it contradicts.
+    forked: bool,
     stopped: bool,
     held: Vec<bool>,
     /// The manifests of the run: in the own store the candidates, less what
@@ -5073,6 +5074,40 @@ struct Pass {
     dangling: bool,
     /// The own store's close whose seals acted in the run (an item).
     sealed: Option<usize>,
+}
+
+impl Pass {
+    /// Makes this run what it and `other` have in common, the two the cloud's
+    /// rules alternate between. What only one of them finds waits for the
+    /// anchor, but for a fork: another hash at the place of a closure is one,
+    /// anchor or not (2a, rule 3). Nothing is read from one run alone: which
+    /// of them came last tells only how many manifests were given.
+    fn agree(&mut self, other: &Pass, ix: &Index) {
+        for (o, x) in self.out.iter_mut().zip(&other.out) {
+            if o != x {
+                *o = EntryOutcome::Waiting;
+            }
+        }
+        self.forked |= other.forked;
+        self.integrity = match (self.integrity, other.integrity) {
+            _ if self.forked => Some(ErrorCode::LogFork),
+            (Some(a), Some(b)) => Some(if a.as_str() < b.as_str() { a } else { b }),
+            _ => None,
+        };
+        self.stopped &= other.stopped;
+        for (held, x) in self.held.iter_mut().zip(&other.held) {
+            *held &= x;
+        }
+        self.manifests.retain(|i| other.manifests.contains(i));
+        for (_, order) in &mut self.orders {
+            order.retain(|hash| {
+                let i = ix.by_hash.get(hash);
+                i.is_some_and(|i| self.out[i] == EntryOutcome::Applied)
+            });
+        }
+        self.orders.retain(|(_, order)| !order.is_empty());
+        self.dangling = true;
+    }
 }
 
 enum Decision {
