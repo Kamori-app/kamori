@@ -4,11 +4,11 @@
 //! stops, and the client accepts what the server accepts.
 #![cfg(feature = "vectors")]
 
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use kamori_crypto::v2::log::entry;
 use kamori_crypto::v2::log::pins::Pins;
-use kamori_crypto::v2::vectors::{run_client_steps, run_server_steps};
+use kamori_crypto::v2::vectors::{run_client_batches, run_client_steps, run_server_steps};
 use serde_json::{Map, Value, json};
 
 /// A case: its id, input and expected `ok`.
@@ -99,6 +99,93 @@ fn client_permutations() {
             }
         }
     }
+}
+
+/// The entries or streams of one list of `changes`, as a set.
+fn change_set(run: &Value, name: &str) -> BTreeSet<String> {
+    let list = run["final"]["changes"][name].as_array().expect("a list");
+    list.iter().map(Value::to_string).collect()
+}
+
+/// Where the changes of the batched run `got` lead elsewhere than those of
+/// `one`. A batch has no states in between, so what came and went inside it is
+/// not reported, nor is the first outcome of an entry, which is no change. It
+/// reports nothing `one` does not, and every entry of `hashes` (by place in
+/// the order) that the end left otherwise than its own call did.
+fn changes_lead_elsewhere(
+    got: &Value,
+    one: &Value,
+    hashes: &[Option<String>],
+) -> Option<&'static str> {
+    let of = |name| (change_set(got, name), change_set(one, name));
+    let (rolled_back, one_rolled_back) = of("rolled_back");
+    let (blocked, one_blocked) = of("blocked");
+    let (reordered, one_reordered) = of("reordered_streams");
+    // An entry ref is written as the hex of its bytes, its hash among them.
+    let named = |set: &BTreeSet<String>, hash: &str| set.iter().any(|r| r.contains(hash));
+    let first = got["after_step"].as_array().expect("after_step");
+    for (hash, first) in hashes.iter().zip(first) {
+        let Some(hash) = hash else { continue };
+        let last = &got["final"]["outcomes"][hash];
+        if first == last {
+            continue;
+        }
+        if last == "blocked_causal_history" && !named(&blocked, hash) {
+            return Some("blocked, not reported");
+        }
+        if first == "applied" && !named(&rolled_back, hash) && !named(&blocked, hash) {
+            return Some("rolled_back, not reported");
+        }
+    }
+    if !rolled_back
+        .iter()
+        .all(|r| one_rolled_back.contains(r) || one_blocked.contains(r))
+    {
+        Some("rolled_back")
+    } else if !blocked.is_subset(&one_blocked) {
+        Some("blocked")
+    } else if !reordered.is_subset(&one_reordered) {
+        Some("reordered_streams")
+    } else if got["final"]["changes"]["generation_reopened"]
+        != one["final"]["changes"]["generation_reopened"]
+    {
+        Some("generation_reopened")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn a_batch_equals_the_entries_one_by_one() {
+    let mut differ = Vec::new();
+    for (n, (id, input, _)) in scenarios().into_iter().enumerate() {
+        let Some(name) = id.strip_suffix("/client") else {
+            continue;
+        };
+        for (k, order) in orders(&input, n as u64).into_iter().enumerate() {
+            let one = run_client_steps(&input, &order).expect("a scenario");
+            let steps = step_hashes(&input);
+            let hashes: Vec<Option<String>> = order.iter().map(|&k| steps[k].clone()).collect();
+            for batch in [2, 3, usize::MAX] {
+                let got = run_client_batches(&input, &order, batch).expect("a scenario");
+                let what = format!("{name}, order {k}, batch {batch}");
+                for (field, want) in one["final"].as_object().expect("final") {
+                    if field != "changes" && got["final"][field] != *want {
+                        differ.push(format!("{what}: {field}"));
+                    }
+                }
+                if let Some(list) = changes_lead_elsewhere(&got, &one, &hashes) {
+                    differ.push(format!("{what}: changes.{list}"));
+                }
+            }
+        }
+    }
+    assert!(
+        differ.is_empty(),
+        "{}:\n{}",
+        differ.len(),
+        differ.join("\n")
+    );
 }
 
 /// What each step of the client did, entry by entry: the entries it refused

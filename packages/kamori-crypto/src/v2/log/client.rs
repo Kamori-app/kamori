@@ -437,6 +437,28 @@ impl ManifestHistory for Run<'_> {
     }
 }
 
+/// The part of a view that taking entries may change ([`SpaceView::before`]).
+struct Before {
+    /// How many items there were; what came after them goes.
+    items: usize,
+    /// The items, evidence and next geneses not verified: only their
+    /// signatures and status may change.
+    unsettled: [Vec<(usize, Item)>; 3],
+    certificates: Kept,
+    outcomes: Vec<EntryOutcome>,
+    admitted: Vec<bool>,
+    last_good: Option<Pins>,
+    health: SpaceHealth,
+    frozen: Option<Keys>,
+    manifests: Vec<usize>,
+    level_candidates: Vec<usize>,
+    orders: Vec<(Uuid, Vec<[u8; 32]>)>,
+    changes: Changes,
+    pins_full: bool,
+    sealed: Option<usize>,
+    close_lifted: bool,
+}
+
 /// The client's view of one space in one generation.
 pub struct SpaceView {
     profile: Profile,
@@ -495,6 +517,13 @@ pub struct SpaceView {
     /// The pinned generation close is here, and the whole set applies it
     /// no more (nor waits for it).
     close_lifted: bool,
+    /// How many times the generation was evaluated.
+    #[cfg(test)]
+    evaluations: usize,
+    /// How many times the parents of a stream's blocked entries were looked
+    /// for.
+    #[cfg(test)]
+    parent_searches: core::cell::Cell<usize>,
 }
 
 impl SpaceView {
@@ -566,12 +595,152 @@ impl SpaceView {
             head_limit: FRONTIER_MAX,
             sealed: None,
             close_lifted: false,
+            #[cfg(test)]
+            evaluations: 0,
+            #[cfg(test)]
+            parent_searches: core::cell::Cell::new(0),
         })
     }
 
     /// Takes an entry, in any order. `Err` only for bytes that are not an
     /// entry; a bad signature is the entry's outcome.
     pub fn ingest(
+        &mut self,
+        body: &[u8],
+        signature: &[u8],
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(), ErrorCode> {
+        self.ingest_batch(&[(body, signature)], certificates)
+            .into_iter()
+            .collect()
+    }
+
+    /// Takes entries (body, signature), each as [`SpaceView::ingest`] does,
+    /// and answers in their order. A batch that does not stop the space is
+    /// one check and one evaluation, so [`Changes`] tell what it led to, not
+    /// what each entry did on the way.
+    ///
+    /// A stopped space keeps what was applied before the entry that stopped
+    /// it. So a batch that leaves the space stopped is taken back and given
+    /// in halves, down to that entry. A space stopped before the call takes
+    /// the batch at once.
+    ///
+    /// In the cloud a closure whose anchor is not here holds back the entries
+    /// of its chain that came in its batch, as if it came before them.
+    pub fn ingest_batch(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> Vec<Result<(), ErrorCode>> {
+        if self.stopped() {
+            self.take_all(entries, certificates)
+        } else {
+            self.take_halving(entries, certificates)
+        }
+    }
+
+    /// The entries at once, or in halves if they leave the space stopped.
+    fn take_halving(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> Vec<Result<(), ErrorCode>> {
+        if entries.len() < 2 {
+            return self.take_all(entries, certificates);
+        }
+        let before = self.before();
+        let answers = self.take_all(entries, certificates);
+        if self.stopped() {
+            self.take_back(before);
+            let (first, second) = entries.split_at(entries.len() / 2);
+            self.take_halving(first, certificates);
+            self.take_halving(second, certificates);
+        }
+        answers
+    }
+
+    /// Whether the last evaluation holds back what is new.
+    fn stopped(&self) -> bool {
+        !matches!(
+            self.health,
+            SpaceHealth::Ok | SpaceHealth::Syncing | SpaceHealth::GenesisUntrusted
+        )
+    }
+
+    /// The entries in one check and one evaluation.
+    fn take_all(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> Vec<Result<(), ErrorCode>> {
+        let answers: Vec<Result<(), ErrorCode>> = entries
+            .iter()
+            .map(|(body, signature)| self.take(body, signature, certificates))
+            .collect();
+        if answers.iter().any(Result::is_ok) {
+            self.verify(certificates);
+            self.evaluate();
+        }
+        answers
+    }
+
+    /// What a batch may change, to take it back.
+    fn before(&self) -> Before {
+        Before {
+            items: self.items.len(),
+            unsettled: [&self.items, &self.evidence, &self.next_geneses].map(|list| {
+                list.iter()
+                    .enumerate()
+                    .filter(|(_, item)| !matches!(item.status, Status::Verified))
+                    .map(|(i, item)| (i, item.clone()))
+                    .collect()
+            }),
+            certificates: self.certificates.clone(),
+            outcomes: self.outcomes.clone(),
+            admitted: self.admitted.clone(),
+            last_good: self.last_good.clone(),
+            health: self.health,
+            frozen: self.frozen.clone(),
+            manifests: self.manifests.clone(),
+            level_candidates: self.level_candidates.clone(),
+            orders: self.orders.clone(),
+            changes: self.changes.clone(),
+            pins_full: self.pins_full,
+            sealed: self.sealed,
+            close_lifted: self.close_lifted,
+        }
+    }
+
+    /// The view as it was at `before`.
+    fn take_back(&mut self, before: Before) {
+        for item in self.items.drain(before.items..) {
+            self.by_body.remove(&item.entry_ref.entry_hash);
+        }
+        let lists = [&mut self.items, &mut self.evidence, &mut self.next_geneses];
+        for (list, unsettled) in lists.into_iter().zip(before.unsettled) {
+            for (i, item) in unsettled {
+                list[i] = item;
+            }
+        }
+        self.certificates = before.certificates;
+        self.outcomes = before.outcomes;
+        self.admitted = before.admitted;
+        self.last_good = before.last_good;
+        self.health = before.health;
+        self.frozen = before.frozen;
+        self.manifests = before.manifests;
+        self.level_candidates = before.level_candidates;
+        self.orders = before.orders;
+        self.changes = before.changes;
+        self.pins_full = before.pins_full;
+        self.sealed = before.sealed;
+        self.close_lifted = before.close_lifted;
+    }
+
+    /// Puts an entry among the items, not evaluated. Of the items only one
+    /// given again is checked here: as in calls of their own, its new copy
+    /// must not push out a signature that verifies.
+    fn take(
         &mut self,
         body: &[u8],
         signature: &[u8],
@@ -592,6 +761,7 @@ impl SpaceView {
             // The same entry again, or a better signature for it.
             Some(i) => {
                 let known = &mut self.items[i];
+                check(known, &mut self.certificates, certificates);
                 // Only a signature of a possible length, and a few of them:
                 // the oldest goes first.
                 let possible = matches!(
@@ -615,8 +785,6 @@ impl SpaceView {
                 self.items.push(item);
             }
         }
-        self.verify(certificates);
-        self.evaluate();
         Ok(())
     }
 
@@ -1673,49 +1841,16 @@ impl SpaceView {
             .chain(self.evidence.iter_mut())
             .chain(self.next_geneses.iter_mut())
         {
-            if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
-                continue;
-            }
-            let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash)
-            else {
-                continue;
-            };
-            // A certificate is the key of one device: another device's one
-            // cannot sign in this chain, and such an entry takes no place.
-            if certificate.device_id != item.entry.chain.device_id {
-                item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
-                continue;
-            }
-            let mut status = Status::Invalid(ErrorCode::SignatureInvalid);
-            for signature in &item.signatures {
-                match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
-                    Ok(_) => {
-                        status = Status::Verified;
-                        // An entry of a fork proof may name a certificate
-                        // no manifest given names (2b «Замена сертификата в
-                        // составе»).
-                        self.certificates
-                            .keep(&item.entry.device_certificate_hash, certificates);
-                        break;
-                    }
-                    Err(code) => status = Status::Invalid(code),
-                }
-            }
-            // Checked and refused: a later copy is checked on its own. If a
-            // signature was pushed out unchecked, the entry waits for one.
-            if !matches!(status, Status::Verified) {
-                item.signatures.clear();
-                if item.overflowed {
-                    item.overflowed = false;
-                    continue;
-                }
-            }
-            item.status = status;
+            check(item, &mut self.certificates, certificates);
         }
     }
 
     /// The whole generation again, from the entries given so far.
     fn evaluate(&mut self) {
+        #[cfg(test)]
+        {
+            self.evaluations += 1;
+        }
         // No trusted genesis: nothing is applied, nothing starts the
         // generation (2b «Доверие к составу `seq 1`»).
         let Some(trusted) = self.pins.as_ref().map(|p| p.trusted_genesis) else {
@@ -2971,7 +3106,12 @@ impl SpaceView {
                 .map(|&i| (self.items[i].entry_ref, &self.items[i].entry))
                 .collect();
             let order = order_stream(&entries, base.as_ref());
-            let missing = self.waits_for_parents(ix, &out, &order, &owner);
+            // It reads the whole set, and most streams have nothing blocked.
+            let missing = if order.blocked.is_empty() {
+                Vec::new()
+            } else {
+                self.waits_for_parents(ix, &out, &order, &owner)
+            };
             for (blocked, waits) in order.blocked.iter().zip(missing) {
                 if let Some(i) = ix.by_hash.get(&blocked.entry_hash) {
                     // A parent not given yet: the entry waits; in the cloud,
@@ -4130,6 +4270,8 @@ impl SpaceView {
         order: &StreamOrder,
         owner: &dyn Fn(&LogEntry) -> bool,
     ) -> Vec<bool> {
+        #[cfg(test)]
+        self.parent_searches.set(self.parent_searches.get() + 1);
         let blocked = &order.blocked;
         // Given: verified and not waiting itself. A placed parent counts as
         // neither hard nor soft.
@@ -4391,6 +4533,47 @@ impl SpaceView {
     }
 }
 
+/// Checks the signatures of `item`, if it is not verified yet and its
+/// certificate is given, and keeps the certificate of a verified one.
+fn check(item: &mut Item, kept: &mut Kept, certificates: &dyn CertificateLookup) {
+    if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
+        return;
+    }
+    let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash) else {
+        return;
+    };
+    // A certificate is the key of one device: another device's one
+    // cannot sign in this chain, and such an entry takes no place.
+    if certificate.device_id != item.entry.chain.device_id {
+        item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
+        return;
+    }
+    let mut status = Status::Invalid(ErrorCode::SignatureInvalid);
+    for signature in &item.signatures {
+        match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
+            Ok(_) => {
+                status = Status::Verified;
+                // An entry of a fork proof may name a certificate
+                // no manifest given names (2b «Замена сертификата в
+                // составе»).
+                kept.keep(&item.entry.device_certificate_hash, certificates);
+                break;
+            }
+            Err(code) => status = Status::Invalid(code),
+        }
+    }
+    // Checked and refused: a later copy is checked on its own. If a
+    // signature was pushed out unchecked, the entry waits for one.
+    if !matches!(status, Status::Verified) {
+        item.signatures.clear();
+        if item.overflowed {
+            item.overflowed = false;
+            return;
+        }
+    }
+    item.status = status;
+}
+
 /// The entries of the log and, for a fork proof only, those given beside a
 /// manifest.
 struct Proofs<'a> {
@@ -4646,7 +4829,7 @@ impl EntryLookup for NoEntries {
 }
 
 /// Certificates kept by hash.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Kept {
     index: Keys,
     list: Vec<crate::v2::identity::DeviceCertificate>,

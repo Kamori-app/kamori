@@ -299,6 +299,16 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
 /// The client's run of the scenario `input` with its steps in `order` (a
 /// permutation of their indices): `{after_step, final}`.
 pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<Value, ErrorCode> {
+    run_client_batches(input, order, 1)
+}
+
+/// The same run with up to `batch` entries that follow one another given in
+/// one call; `after_step` tells what each was after its call.
+pub fn run_client_batches(
+    input: &Map<String, Value>,
+    order: &[usize],
+    batch: usize,
+) -> Result<Value, ErrorCode> {
     let s = scenario(input)?;
     if order.len() != s.steps.len() {
         return Err(MALFORMED);
@@ -318,7 +328,9 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
     }
     let mut after = Vec::with_capacity(order.len());
     let mut entries: Vec<EntryRef> = Vec::new();
-    for &k in order {
+    let mut pending: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut given: Vec<EntryRef> = Vec::new();
+    for (at, &k) in order.iter().enumerate() {
         let step = s.steps.get(k).ok_or(MALFORMED)?;
         after.push(match step {
             Step::Entry {
@@ -326,12 +338,24 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
             } => {
                 let e = LogEntry::parse(body).map_err(|_| MALFORMED)?;
                 let r = e.entry_ref(entry::entry_hash(body));
-                view.ingest(body, signature, &s.certificates)
-                    .map_err(|_| MALFORMED)?;
                 if !entries.contains(&r) {
                     entries.push(r);
                 }
-                Value::String(outcome_name(view.outcome(&r).ok_or(MALFORMED)?))
+                pending.push((body, signature));
+                given.push(r);
+                let next = order.get(at + 1).and_then(|&n| s.steps.get(n));
+                if pending.len() < batch && matches!(next, Some(Step::Entry { .. })) {
+                    continue;
+                }
+                for answer in view.ingest_batch(&pending, &s.certificates) {
+                    answer.map_err(|_| MALFORMED)?;
+                }
+                pending.clear();
+                for r in given.drain(..) {
+                    let outcome = view.outcome(&r).ok_or(MALFORMED)?;
+                    after.push(Value::String(outcome_name(outcome)));
+                }
+                continue;
             }
             Step::Evidence { body, signature } => {
                 view.ingest_evidence(body, signature, &s.certificates)
