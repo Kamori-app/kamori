@@ -296,23 +296,8 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
     })
 }
 
-/// The client's run of the scenario `input` with its steps in `order` (a
-/// permutation of their indices): `{after_step, final}`.
-pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<Value, ErrorCode> {
-    run_client_batches(input, order, 1)
-}
-
-/// The same run with up to `batch` entries that follow one another given in
-/// one call; `after_step` tells what each was after its call.
-pub fn run_client_batches(
-    input: &Map<String, Value>,
-    order: &[usize],
-    batch: usize,
-) -> Result<Value, ErrorCode> {
-    let s = scenario(input)?;
-    if order.len() != s.steps.len() {
-        return Err(MALFORMED);
-    }
+/// The view of the scenario `s`, with nothing given yet.
+fn client_view(s: &Scenario) -> Result<SpaceView, ErrorCode> {
     let mut view = SpaceView::new(
         s.profile,
         s.space_id,
@@ -326,61 +311,57 @@ pub fn run_client_batches(
     if let Some(limit) = s.candidate_limit {
         view.limit_candidates(limit);
     }
-    let mut after = Vec::with_capacity(order.len());
-    let mut entries: Vec<EntryRef> = Vec::new();
-    let mut pending: Vec<(&[u8], &[u8])> = Vec::new();
-    let mut given: Vec<EntryRef> = Vec::new();
-    for (at, &k) in order.iter().enumerate() {
-        let step = s.steps.get(k).ok_or(MALFORMED)?;
-        after.push(match step {
-            Step::Entry {
-                body, signature, ..
-            } => {
-                let e = LogEntry::parse(body).map_err(|_| MALFORMED)?;
-                let r = e.entry_ref(entry::entry_hash(body));
-                if !entries.contains(&r) {
-                    entries.push(r);
-                }
-                pending.push((body, signature));
-                given.push(r);
-                let next = order.get(at + 1).and_then(|&n| s.steps.get(n));
-                if pending.len() < batch && matches!(next, Some(Step::Entry { .. })) {
-                    continue;
-                }
-                for answer in view.ingest_batch(&pending, &s.certificates) {
-                    answer.map_err(|_| MALFORMED)?;
-                }
-                pending.clear();
-                for r in given.drain(..) {
-                    let outcome = view.outcome(&r).ok_or(MALFORMED)?;
-                    after.push(Value::String(outcome_name(outcome)));
-                }
-                continue;
-            }
-            Step::Evidence { body, signature } => {
-                view.ingest_evidence(body, signature, &s.certificates)
-                    .map_err(|_| MALFORMED)?;
-                Value::Null
-            }
-            Step::ReachedServerHead => {
-                view.reached_server_head();
-                Value::Null
-            }
-            Step::NextGenesis {
-                body, signature, ..
-            } => match view.ingest_next_genesis(body, signature, &s.certificates) {
-                Ok(()) => Value::Null,
-                Err(code) => Value::String(code.as_str().into()),
-            },
-            // Refused when not offered: its code.
-            Step::Continue => match view.continue_after_alarm() {
-                Ok(()) => Value::Null,
-                Err(code) => Value::String(code.as_str().into()),
-            },
-        });
-    }
+    Ok(view)
+}
+
+/// The entry of a step.
+fn entry_ref_of(body: &[u8]) -> Result<EntryRef, ErrorCode> {
+    let e = LogEntry::parse(body).map_err(|_| MALFORMED)?;
+    Ok(e.entry_ref(entry::entry_hash(body)))
+}
+
+/// Gives `view` one step; what it did.
+fn client_step(
+    view: &mut SpaceView,
+    step: &Step,
+    certificates: &Certificates,
+) -> Result<Value, ErrorCode> {
+    Ok(match step {
+        Step::Entry {
+            body, signature, ..
+        } => {
+            view.ingest(body, signature, certificates)
+                .map_err(|_| MALFORMED)?;
+            let outcome = view.outcome(&entry_ref_of(body)?).ok_or(MALFORMED)?;
+            Value::String(outcome_name(outcome))
+        }
+        Step::Evidence { body, signature } => {
+            view.ingest_evidence(body, signature, certificates)
+                .map_err(|_| MALFORMED)?;
+            Value::Null
+        }
+        Step::ReachedServerHead => {
+            view.reached_server_head();
+            Value::Null
+        }
+        Step::NextGenesis {
+            body, signature, ..
+        } => match view.ingest_next_genesis(body, signature, certificates) {
+            Ok(()) => Value::Null,
+            Err(code) => Value::String(code.as_str().into()),
+        },
+        // Refused when not offered: its code.
+        Step::Continue => match view.continue_after_alarm() {
+            Ok(()) => Value::Null,
+            Err(code) => Value::String(code.as_str().into()),
+        },
+    })
+}
+
+/// What `view` tells of `entries` and of the space; takes its changes.
+fn client_state(view: &mut SpaceView, entries: &[EntryRef]) -> Result<Value, ErrorCode> {
     let mut outcomes = Map::new();
-    for r in &entries {
+    for r in entries {
         let outcome = view.outcome(r).ok_or(MALFORMED)?;
         outcomes.insert(hex::encode(r.entry_hash), outcome_name(outcome).into());
     }
@@ -420,30 +401,90 @@ pub fn run_client_batches(
         .map(|g| json!({"hash": hex_of(&g.manifest_hash), "own": g.own_account}))
         .collect();
     Ok(json!({
-        "after_step": after,
-        "final": {
-            "outcomes": outcomes,
-            "health": health_name(view.health()),
-            "changes": {
-                "rolled_back": refs(&changes.rolled_back),
-                "blocked": refs(&changes.blocked),
-                "reordered_streams": changes
-                    .reordered_streams
-                    .iter()
-                    .map(|id| Value::String(id.to_string()))
-                    .collect::<Vec<_>>(),
-                "generation_reopened": changes.generation_reopened,
-            },
-            "states": states,
-            "pins": pins,
-            "second_genesis": second_genesis,
-            "alarm": alarm,
-            "restore": refs(&view.missing_pinned()),
-            "write": write_name(view.write_gate()),
-            "rebase": rebase,
-            "next_genesis": view.next_genesis().map(|h| hex_of(&h)),
+        "outcomes": outcomes,
+        "health": health_name(view.health()),
+        "changes": {
+            "rolled_back": refs(&changes.rolled_back),
+            "blocked": refs(&changes.blocked),
+            "reordered_streams": changes
+                .reordered_streams
+                .iter()
+                .map(|id| Value::String(id.to_string()))
+                .collect::<Vec<_>>(),
+            "generation_reopened": changes.generation_reopened,
         },
+        "states": states,
+        "pins": pins,
+        "second_genesis": second_genesis,
+        "alarm": alarm,
+        "restore": refs(&view.missing_pinned()),
+        "write": write_name(view.write_gate()),
+        "rebase": rebase,
+        "next_genesis": view.next_genesis().map(|h| hex_of(&h)),
     }))
+}
+
+/// The client's run of the scenario `input` with its steps in `order` (a
+/// permutation of their indices): `{after_step, final}`.
+pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<Value, ErrorCode> {
+    let s = scenario(input)?;
+    if order.len() != s.steps.len() {
+        return Err(MALFORMED);
+    }
+    let mut view = client_view(&s)?;
+    let mut after = Vec::with_capacity(order.len());
+    let mut entries: Vec<EntryRef> = Vec::new();
+    for &k in order {
+        let step = s.steps.get(k).ok_or(MALFORMED)?;
+        after.push(client_step(&mut view, step, &s.certificates)?);
+        if let Step::Entry { body, .. } = step {
+            let r = entry_ref_of(body)?;
+            if !entries.contains(&r) {
+                entries.push(r);
+            }
+        }
+    }
+    let last = client_state(&mut view, &entries)?;
+    Ok(json!({ "after_step": after, "final": last }))
+}
+
+/// The client's state (`final` of [`run_client_steps`]) after each of
+/// `calls`: steps of `input`, by index. The entries that follow one another
+/// in a call are given in one batch, or one by one.
+#[cfg(feature = "vectors")]
+pub fn run_client_calls(
+    input: &Map<String, Value>,
+    calls: &[Vec<usize>],
+    in_batches: bool,
+) -> Result<Vec<Value>, ErrorCode> {
+    let s = scenario(input)?;
+    let mut view = client_view(&s)?;
+    let mut entries: Vec<EntryRef> = Vec::new();
+    let mut states = Vec::with_capacity(calls.len());
+    for call in calls {
+        let mut batch: Vec<(&[u8], &[u8])> = Vec::new();
+        for &k in call {
+            let step = s.steps.get(k).ok_or(MALFORMED)?;
+            if let Step::Entry {
+                body, signature, ..
+            } = step
+            {
+                let r = entry_ref_of(body)?;
+                if !entries.contains(&r) {
+                    entries.push(r);
+                }
+                if in_batches {
+                    batch.push((body, signature));
+                    continue;
+                }
+            }
+            view.ingest_batch(&core::mem::take(&mut batch), &s.certificates);
+            client_step(&mut view, step, &s.certificates)?;
+        }
+        view.ingest_batch(&batch, &s.certificates);
+        states.push(client_state(&mut view, &entries)?);
+    }
+    Ok(states)
 }
 
 /// The server's answers to the steps of `input`, in the given order:

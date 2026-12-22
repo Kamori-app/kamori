@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use kamori_crypto::v2::log::entry;
 use kamori_crypto::v2::log::pins::Pins;
-use kamori_crypto::v2::vectors::{run_client_batches, run_client_steps, run_server_steps};
+use kamori_crypto::v2::vectors::{run_client_calls, run_client_steps, run_server_steps};
 use serde_json::{Map, Value, json};
 
 /// A case: its id, input and expected `ok`.
@@ -101,91 +101,94 @@ fn client_permutations() {
     }
 }
 
-/// The entries or streams of one list of `changes`, as a set.
-fn change_set(run: &Value, name: &str) -> BTreeSet<String> {
-    let list = run["final"]["changes"][name].as_array().expect("a list");
+/// The entries or streams of one list of the changes of `state`, as a set.
+fn change_set(state: &Value, name: &str) -> BTreeSet<String> {
+    let list = state["changes"][name].as_array().expect("a list");
     list.iter().map(Value::to_string).collect()
 }
 
-/// Where the changes of the batched run `got` lead elsewhere than those of
-/// `one`. A batch has no states in between, so what came and went inside it is
-/// not reported, nor is the first outcome of an entry, which is no change. It
-/// reports nothing `one` does not, and every entry of `hashes` (by place in
-/// the order) that the end left otherwise than its own call did.
-fn changes_lead_elsewhere(
-    got: &Value,
-    one: &Value,
-    hashes: &[Option<String>],
-) -> Option<&'static str> {
+/// Whether the changes a batch tells in `got` lead from `before` where those
+/// of its entries one by one do. It names every entry the call left otherwise
+/// than it found it, and nothing `one` does not; what came and went inside
+/// the call it does not tell.
+fn changes_lead_to_the_same(before: &Value, got: &Value, one: &Value) -> bool {
     let of = |name| (change_set(got, name), change_set(one, name));
     let (rolled_back, one_rolled_back) = of("rolled_back");
     let (blocked, one_blocked) = of("blocked");
     let (reordered, one_reordered) = of("reordered_streams");
     // An entry ref is written as the hex of its bytes, its hash among them.
     let named = |set: &BTreeSet<String>, hash: &str| set.iter().any(|r| r.contains(hash));
-    let first = got["after_step"].as_array().expect("after_step");
-    for (hash, first) in hashes.iter().zip(first) {
-        let Some(hash) = hash else { continue };
-        let last = &got["final"]["outcomes"][hash];
-        if first == last {
-            continue;
-        }
-        if last == "blocked_causal_history" && !named(&blocked, hash) {
-            return Some("blocked, not reported");
-        }
-        if first == "applied" && !named(&rolled_back, hash) && !named(&blocked, hash) {
-            return Some("rolled_back, not reported");
-        }
-    }
-    if !rolled_back
+    let outcomes = before["outcomes"].as_object();
+    let told = outcomes.into_iter().flatten().all(|(hash, was)| {
+        let now = &got["outcomes"][hash];
+        now == was
+            || if now == "blocked_causal_history" {
+                named(&blocked, hash)
+            } else {
+                was != "applied" || named(&rolled_back, hash)
+            }
+    });
+    told && rolled_back
         .iter()
         .all(|r| one_rolled_back.contains(r) || one_blocked.contains(r))
-    {
-        Some("rolled_back")
-    } else if !blocked.is_subset(&one_blocked) {
-        Some("blocked")
-    } else if !reordered.is_subset(&one_reordered) {
-        Some("reordered_streams")
-    } else if got["final"]["changes"]["generation_reopened"]
-        != one["final"]["changes"]["generation_reopened"]
-    {
-        Some("generation_reopened")
-    } else {
-        None
+        && blocked.is_subset(&one_blocked)
+        && reordered.is_subset(&one_reordered)
+        && got["changes"]["generation_reopened"] == one["changes"]["generation_reopened"]
+}
+
+/// `order` cut into calls at random; in every second round up to three entry
+/// steps are missing and the events come at random places.
+fn calls(input: &Map<String, Value>, order: &[usize], seed: u64) -> Vec<Vec<usize>> {
+    let steps = input["steps"].as_array().expect("steps");
+    let picks = shuffled(64, seed);
+    let mut picks = picks.iter().cycle().copied();
+    let mut below = |n: usize| picks.next().expect("a pick") % n;
+    let mut order = order.to_vec();
+    if seed % 2 == 1 {
+        let is_event = |k: &usize| steps[*k].get("event").is_some();
+        let events: Vec<usize> = order.iter().copied().filter(is_event).collect();
+        order.retain(|k| !is_event(k));
+        for _ in 0..below(4).min(order.len()) {
+            order.remove(below(order.len()));
+        }
+        for event in events {
+            order.insert(below(order.len() + 1), event);
+        }
     }
+    let mut calls = Vec::new();
+    let mut rest = &order[..];
+    let longest = [3, 8, order.len().max(1)][below(3)];
+    while !rest.is_empty() {
+        let (call, after) = rest.split_at((1 + below(longest)).min(rest.len()));
+        calls.push(call.to_vec());
+        rest = after;
+    }
+    calls
 }
 
 #[test]
 fn a_batch_equals_the_entries_one_by_one() {
-    let mut differ = Vec::new();
     for (n, (id, input, _)) in scenarios().into_iter().enumerate() {
         let Some(name) = id.strip_suffix("/client") else {
             continue;
         };
         for (k, order) in orders(&input, n as u64).into_iter().enumerate() {
-            let one = run_client_steps(&input, &order).expect("a scenario");
-            let steps = step_hashes(&input);
-            let hashes: Vec<Option<String>> = order.iter().map(|&k| steps[k].clone()).collect();
-            for batch in [2, 3, usize::MAX] {
-                let got = run_client_batches(&input, &order, batch).expect("a scenario");
-                let what = format!("{name}, order {k}, batch {batch}");
-                for (field, want) in one["final"].as_object().expect("final") {
-                    if field != "changes" && got["final"][field] != *want {
-                        differ.push(format!("{what}: {field}"));
+            let calls = calls(&input, &order, (n * 16 + k) as u64);
+            let one = run_client_calls(&input, &calls, false).expect("a scenario");
+            let got = run_client_calls(&input, &calls, true).expect("a scenario");
+            let mut before = &Value::Null;
+            for (at, (got, one)) in got.iter().zip(&one).enumerate() {
+                let what = format!("{name}, order {k}, call {at} of {calls:?}");
+                for (field, want) in one.as_object().expect("a state") {
+                    if field != "changes" {
+                        assert_eq!(got[field], *want, "{what}: {field}");
                     }
                 }
-                if let Some(list) = changes_lead_elsewhere(&got, &one, &hashes) {
-                    differ.push(format!("{what}: changes.{list}"));
-                }
+                assert!(changes_lead_to_the_same(before, got, one), "{what}");
+                before = got;
             }
         }
     }
-    assert!(
-        differ.is_empty(),
-        "{}:\n{}",
-        differ.len(),
-        differ.join("\n")
-    );
 }
 
 /// What each step of the client did, entry by entry: the entries it refused

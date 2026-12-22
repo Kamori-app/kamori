@@ -123,7 +123,11 @@ pub struct Changes {
 /// Signatures kept for one entry while its certificate is unknown.
 pub(crate) const MAX_SIGNATURES: usize = 4;
 
-#[derive(Clone)]
+/// The evaluations one [`SpaceView::ingest_batch`] may spend on finding the
+/// states inside its batch that count.
+const BATCH_PROBES_MAX: usize = 32;
+
+#[derive(Clone, PartialEq, Eq)]
 enum Status {
     /// Its certificate is not known yet.
     Unverified,
@@ -517,9 +521,18 @@ pub struct SpaceView {
     /// The pinned generation close is here, and the whole set applies it
     /// no more (nor waits for it).
     close_lifted: bool,
+    /// The anchors that are not here, of the closures of the manifests that
+    /// apply or wait.
+    open_anchors: Vec<[u8; 32]>,
     /// How many times the generation was evaluated.
     #[cfg(test)]
     evaluations: usize,
+    /// `BATCH_PROBES_MAX`, less in the tests.
+    #[cfg(test)]
+    probe_limit: usize,
+    /// How many times that limit cut a search short.
+    #[cfg(test)]
+    limited: usize,
     /// How many times the parents of a stream's blocked entries were looked
     /// for.
     #[cfg(test)]
@@ -595,8 +608,13 @@ impl SpaceView {
             head_limit: FRONTIER_MAX,
             sealed: None,
             close_lifted: false,
+            open_anchors: Vec::new(),
             #[cfg(test)]
             evaluations: 0,
+            #[cfg(test)]
+            probe_limit: BATCH_PROBES_MAX,
+            #[cfg(test)]
+            limited: 0,
             #[cfg(test)]
             parent_searches: core::cell::Cell::new(0),
         })
@@ -616,55 +634,240 @@ impl SpaceView {
     }
 
     /// Takes entries (body, signature), each as [`SpaceView::ingest`] does,
-    /// and answers in their order. A batch that does not stop the space is
-    /// one check and one evaluation, so [`Changes`] tell what it led to, not
-    /// what each entry did on the way.
+    /// and answers in their order. What the view tells after the call is what
+    /// it would tell had they come one by one; only [`Changes`] tell what the
+    /// call led to, not what each entry did on the way. A batch that neither
+    /// stops the space nor leaves an entry waiting for the anchor of a
+    /// closure is one check and one evaluation.
     ///
-    /// A stopped space keeps what was applied before the entry that stopped
-    /// it. So a batch that leaves the space stopped is taken back and given
-    /// in halves, down to that entry. A space stopped before the call takes
-    /// the batch at once.
-    ///
-    /// In the cloud a closure whose anchor is not here holds back the entries
-    /// of its chain that came in its batch, as if it came before them.
+    /// In the cloud a stopped space keeps what was applied at its last sound
+    /// state, and a closure without its anchor what was applied before it.
+    /// Such a state may lie inside the batch: it is looked for, with at most
+    /// `BATCH_PROBES_MAX` evaluations. A server may order the entries
+    /// so that this is not enough. Then, while the space is stopped, the view
+    /// may stay at an earlier sound state than one by one, or keep waiting
+    /// what came before a closure whose anchor is not here. It agrees again
+    /// once the space is sound and the anchors are here.
     pub fn ingest_batch(
         &mut self,
         entries: &[(&[u8], &[u8])],
         certificates: &dyn CertificateLookup,
     ) -> Vec<Result<(), ErrorCode>> {
-        if self.stopped() {
-            self.take_all(entries, certificates)
-        } else {
-            self.take_halving(entries, certificates)
-        }
+        #[cfg(not(test))]
+        let mut probes = BATCH_PROBES_MAX;
+        #[cfg(test)]
+        let mut probes = self.probe_limit;
+        self.take_batch(entries, certificates, &mut probes)
     }
 
-    /// The entries at once, or in halves if they leave the space stopped.
-    fn take_halving(
+    /// [`SpaceView::ingest_batch`] with `probes` evaluations left to spend.
+    fn take_batch(
         &mut self,
         entries: &[(&[u8], &[u8])],
         certificates: &dyn CertificateLookup,
+        probes: &mut usize,
     ) -> Vec<Result<(), ErrorCode>> {
-        if entries.len() < 2 {
+        // The own store's state is a function of the set and the pins.
+        if entries.len() < 2 || self.profile == Profile::OwnStore {
             return self.take_all(entries, certificates);
         }
         let before = self.before();
         let answers = self.take_all(entries, certificates);
-        if self.stopped() {
-            self.take_back(before);
-            let (first, second) = entries.split_at(entries.len() / 2);
-            self.take_halving(first, certificates);
-            self.take_halving(second, certificates);
+        if !self.stopped() {
+            if self.held_back(&before) && self.spend(probes, 2) {
+                self.take_back(&before);
+                let (first, second) = entries.split_at(entries.len() / 2);
+                self.take_batch(first, certificates, probes);
+                self.take_batch(second, certificates, probes);
+            }
+            return answers;
         }
+        let revivals = self.revivals(&before, entries);
+        let was_stopped = !sound(before.health);
+        if was_stopped && revivals.is_empty() {
+            return answers;
+        }
+        self.take_back(&before);
+        let last = self.last_sound(&before, entries, &revivals, certificates, probes);
+        let (first, rest) = entries.split_at(last.unwrap_or(0));
+        self.take_batch(first, certificates, probes);
+        self.take_all(rest, certificates);
         answers
+    }
+
+    /// Whether an entry waits at or below a closure whose anchor is not here
+    /// and which did not act at `before`. One by one it stays applied if it
+    /// was before the closure acted, so the call has to be looked at more
+    /// closely. Waiting manifests count too: a closure may hold back what its
+    /// own manifest stands on. To look once too often costs evaluations only;
+    /// to miss a case leaves entries waiting longer, until the anchor comes.
+    fn held_back(&self, before: &Before) -> bool {
+        // The highest such closure of each chain.
+        let mut chains = Keys::default();
+        let mut tops: Vec<u64> = Vec::new();
+        for (i, item) in self.items.iter().enumerate() {
+            let lives = matches!(
+                self.outcomes[i],
+                EntryOutcome::Applied | EntryOutcome::Waiting
+            );
+            if !lives || before.outcomes.get(i) == Some(&EntryOutcome::Applied) {
+                continue;
+            }
+            let closures = manifest_section(&item.entry).map(|m| &m.closed_chains);
+            for c in closures.into_iter().flatten() {
+                if c.position == 0 || !self.open_anchors.contains(&c.entry_hash) {
+                    continue;
+                }
+                let chain = chain_key(&c.chain);
+                match chains.get(&chain) {
+                    Some(t) => tops[t] = tops[t].max(c.position),
+                    None => {
+                        chains.insert(chain, tops.len());
+                        tops.push(c.position);
+                    }
+                }
+            }
+        }
+        !tops.is_empty()
+            && self.items.iter().zip(&self.outcomes).any(|(item, o)| {
+                *o == EntryOutcome::Waiting
+                    && chains
+                        .get(&chain_key(&item.entry.chain))
+                        .is_some_and(|t| item.entry.position <= tops[t])
+            })
+    }
+
+    /// Takes `n` of `probes`, if there are as many.
+    fn spend(&mut self, probes: &mut usize, n: usize) -> bool {
+        let enough = *probes >= n;
+        if enough {
+            *probes -= n;
+        } else {
+            #[cfg(test)]
+            {
+                self.limited += 1;
+            }
+        }
+        enough
+    }
+
+    /// The length of the longest prefix of `entries` that leaves the space
+    /// sound, `None` if there is none; all of them stop it. The view stands
+    /// at `before`, and does again after. Between two neighbours of
+    /// `revivals` a stopped space stays stopped, so one probe judges the
+    /// start of a stretch, and halving finds where a sound one ends.
+    fn last_sound(
+        &mut self,
+        before: &Before,
+        entries: &[(&[u8], &[u8])],
+        revivals: &[usize],
+        certificates: &dyn CertificateLookup,
+        probes: &mut usize,
+    ) -> Option<usize> {
+        // What halving takes at most.
+        let halving = (usize::BITS - entries.len().leading_zeros()) as usize;
+        let mut good = sound(before.health).then_some(0);
+        let mut bad = entries.len();
+        for start in revivals.iter().rev().map(|i| i + 1) {
+            if start == bad {
+                continue;
+            }
+            if *probes <= halving {
+                #[cfg(test)]
+                {
+                    self.limited += 1;
+                }
+                break;
+            }
+            *probes -= 1;
+            if self.probe(before, &entries[..start], certificates) {
+                good = Some(start);
+                break;
+            }
+            bad = start;
+        }
+        let mut good = good?;
+        while bad - good > 1 && self.spend(probes, 1) {
+            let middle = good + (bad - good) / 2;
+            if self.probe(before, &entries[..middle], certificates) {
+                good = middle;
+            } else {
+                bad = middle;
+            }
+        }
+        Some(good)
+    }
+
+    /// Whether `entries` over `before` leave the space sound. Only the
+    /// entries are taken, and taken back.
+    fn probe(
+        &mut self,
+        before: &Before,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            self.evaluations += 1;
+        }
+        self.take_and_verify(entries, certificates);
+        let trusted = self.pins.as_ref().map(|p| p.trusted_genesis);
+        let is_sound = trusted.is_none_or(|trusted| {
+            let ix = self.index(&trusted);
+            sound(self.health_of(&ix, &self.settle(&ix, None)))
+        });
+        self.take_back_entries(before);
+        is_sound
+    }
+
+    /// The places in `entries`, all of them taken over `before`, of those
+    /// that may make a stopped space sound.
+    fn revivals(&self, before: &Before, entries: &[(&[u8], &[u8])]) -> Vec<usize> {
+        // A certificate first known in this call acts with its first entry,
+        // whatever that is: on the items that waited for it, and on the
+        // manifests that name it.
+        let mut settled = self.certificates.list.len() != before.certificates.list.len();
+        let lists = [&self.items, &self.evidence, &self.next_geneses];
+        for (list, unsettled) in lists.into_iter().zip(&before.unsettled) {
+            settled |= unsettled
+                .iter()
+                .any(|(i, item)| list[*i].status != item.status);
+        }
+        let mut here = Here::default();
+        for item in self.items[..before.items]
+            .iter()
+            .chain(&self.evidence)
+            .chain(&self.next_geneses)
+        {
+            here.add(item);
+        }
+        for head in self.pins.iter().flat_map(|p| &p.chain_heads) {
+            here.named.insert(head.entry_hash.to_vec(), 0);
+        }
+        let mut known = before.items;
+        let mut revivals = Vec::new();
+        for (at, (body, _)) in entries.iter().enumerate() {
+            // Bytes that are no entry change nothing.
+            let Some(i) = self.by_body.get(&entry::entry_hash(body)) else {
+                continue;
+            };
+            let item = &self.items[i];
+            // Given again: a better signature may be what was missing.
+            let again = i < known;
+            if core::mem::take(&mut settled) || again || !here.stays_stopped_with(item) {
+                revivals.push(at);
+            }
+            if !again {
+                here.add(item);
+                known += 1;
+            }
+        }
+        revivals
     }
 
     /// Whether the last evaluation holds back what is new.
     fn stopped(&self) -> bool {
-        !matches!(
-            self.health,
-            SpaceHealth::Ok | SpaceHealth::Syncing | SpaceHealth::GenesisUntrusted
-        )
+        !sound(self.health)
     }
 
     /// The entries in one check and one evaluation.
@@ -673,13 +876,38 @@ impl SpaceView {
         entries: &[(&[u8], &[u8])],
         certificates: &dyn CertificateLookup,
     ) -> Vec<Result<(), ErrorCode>> {
+        let answers = self.take_and_verify(entries, certificates);
+        if answers.iter().any(Result::is_ok) {
+            self.evaluate();
+        }
+        answers
+    }
+
+    /// Puts the entries among the items, checked as if each came alone: the
+    /// first lets every entry that waits for its certificate be checked, and
+    /// each one after it is checked before a new copy may push out a
+    /// signature of its.
+    fn take_and_verify(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> Vec<Result<(), ErrorCode>> {
+        let mut first = true;
         let answers: Vec<Result<(), ErrorCode>> = entries
             .iter()
-            .map(|(body, signature)| self.take(body, signature, certificates))
+            .map(|(body, signature)| {
+                let i = self.take(body, signature)?;
+                if core::mem::take(&mut first) {
+                    self.verify(certificates);
+                } else {
+                    check(&mut self.items[i], &mut self.certificates, certificates);
+                }
+                Ok(())
+            })
             .collect();
-        if answers.iter().any(Result::is_ok) {
+        // The certificates the manifests taken after the first one name.
+        if !first && entries.len() > 1 {
             self.verify(certificates);
-            self.evaluate();
         }
         answers
     }
@@ -711,41 +939,40 @@ impl SpaceView {
         }
     }
 
-    /// The view as it was at `before`.
-    fn take_back(&mut self, before: Before) {
+    /// The entries as they were at `before`, and the certificates.
+    fn take_back_entries(&mut self, before: &Before) {
         for item in self.items.drain(before.items..) {
             self.by_body.remove(&item.entry_ref.entry_hash);
         }
         let lists = [&mut self.items, &mut self.evidence, &mut self.next_geneses];
-        for (list, unsettled) in lists.into_iter().zip(before.unsettled) {
+        for (list, unsettled) in lists.into_iter().zip(&before.unsettled) {
             for (i, item) in unsettled {
-                list[i] = item;
+                list[*i] = item.clone();
             }
         }
-        self.certificates = before.certificates;
-        self.outcomes = before.outcomes;
-        self.admitted = before.admitted;
-        self.last_good = before.last_good;
+        self.certificates = before.certificates.clone();
+    }
+
+    /// The view as it was at `before`.
+    fn take_back(&mut self, before: &Before) {
+        self.take_back_entries(before);
+        self.outcomes = before.outcomes.clone();
+        self.admitted = before.admitted.clone();
+        self.last_good = before.last_good.clone();
         self.health = before.health;
-        self.frozen = before.frozen;
-        self.manifests = before.manifests;
-        self.level_candidates = before.level_candidates;
-        self.orders = before.orders;
-        self.changes = before.changes;
+        self.frozen = before.frozen.clone();
+        self.manifests = before.manifests.clone();
+        self.level_candidates = before.level_candidates.clone();
+        self.orders = before.orders.clone();
+        self.changes = before.changes.clone();
         self.pins_full = before.pins_full;
         self.sealed = before.sealed;
         self.close_lifted = before.close_lifted;
     }
 
-    /// Puts an entry among the items, not evaluated. Of the items only one
-    /// given again is checked here: as in calls of their own, its new copy
-    /// must not push out a signature that verifies.
-    fn take(
-        &mut self,
-        body: &[u8],
-        signature: &[u8],
-        certificates: &dyn CertificateLookup,
-    ) -> Result<(), ErrorCode> {
+    /// Puts an entry among the items, neither checked nor evaluated; which
+    /// item it is.
+    fn take(&mut self, body: &[u8], signature: &[u8]) -> Result<usize, ErrorCode> {
         let entry = LogEntry::parse(body)?;
         let hash = entry::entry_hash(body);
         let entry_ref = entry.entry_ref(hash);
@@ -761,7 +988,6 @@ impl SpaceView {
             // The same entry again, or a better signature for it.
             Some(i) => {
                 let known = &mut self.items[i];
-                check(known, &mut self.certificates, certificates);
                 // Only a signature of a possible length, and a few of them:
                 // the oldest goes first.
                 let possible = matches!(
@@ -779,13 +1005,14 @@ impl SpaceView {
                     known.signatures.push(signature.to_vec());
                     known.status = Status::Unverified;
                 }
+                Ok(i)
             }
             None => {
                 self.by_body.insert(hash.to_vec(), self.items.len());
                 self.items.push(item);
+                Ok(self.items.len() - 1)
             }
         }
-        Ok(())
     }
 
     /// Takes an entry that proves a fork, given beside a manifest. It is
@@ -1871,6 +2098,16 @@ impl SpaceView {
         let level_candidates = full.candidates.clone();
         let sealed = full.sealed;
         let close_lifted = self.pinned_close_lifted(&ix, &full.out).is_some();
+        let open_anchors = ix
+            .by_hash
+            .values()
+            .into_iter()
+            .filter(|&i| matches!(full.out[i], EntryOutcome::Applied | EntryOutcome::Waiting))
+            .filter_map(|i| manifest_section(&self.items[i].entry))
+            .flat_map(|m| &m.closed_chains)
+            .filter(|c| c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none())
+            .map(|c| c.entry_hash)
+            .collect();
         // A candidate of the set the pins have no place for.
         let pins_full = self.profile == Profile::OwnStore
             && self
@@ -1918,6 +2155,7 @@ impl SpaceView {
         self.pins_full = pins_full;
         self.sealed = sealed;
         self.close_lifted = close_lifted;
+        self.open_anchors = open_anchors;
         self.orders = pass.orders;
         // After every field above: the pins read them. In the own store,
         // remembered only from a read that has the earlier session's
@@ -4531,6 +4769,97 @@ impl SpaceView {
             }
         }
     }
+}
+
+/// Whether a space of this health takes what is new.
+fn sound(health: SpaceHealth) -> bool {
+    matches!(
+        health,
+        SpaceHealth::Ok | SpaceHealth::Syncing | SpaceHealth::GenesisUntrusted
+    )
+}
+
+/// What the entries here say that a later one could be the answer to.
+#[derive(Default)]
+struct Here {
+    /// Each chain, and in `tops` the highest position taken in it.
+    chains: Keys,
+    tops: Vec<u64>,
+    ops: Keys,
+    /// Every hash an entry or a pinned head names, and the entries' own.
+    named: Keys,
+}
+
+impl Here {
+    /// Whether a stopped space stays stopped when `item` comes, whatever it
+    /// is: an ordinary entry adds no manifest, closure or checkpoint, and
+    /// this one is found by no lookup of the entries here, so their outcomes
+    /// stay and only reasons to stop may be added. For that
+    /// - its body and its hash are new and nobody names it;
+    /// - its place is above every place taken in its chain. That it follows
+    ///   no entry here (`prev_entry_hash`) is not enough: it could take the
+    ///   place under an entry of another branch;
+    /// - its `device_id ‖ op_id` is new.
+    ///
+    /// Its parents do not matter: past the server's head an entry without
+    /// them is blocked, which stops nothing.
+    fn stays_stopped_with(&self, item: &Item) -> bool {
+        let e = &item.entry;
+        matches!(e.section, Section::Ordinary(_))
+            && self.named.get(&item.entry_ref.entry_hash).is_none()
+            && self
+                .chains
+                .get(&chain_key(&e.chain))
+                .is_none_or(|c| self.tops[c] < e.position)
+            && self.ops.get(&own_op_key(e)).is_none()
+    }
+
+    fn add(&mut self, item: &Item) {
+        let e = &item.entry;
+        let chain = chain_key(&e.chain);
+        match self.chains.get(&chain) {
+            Some(c) => self.tops[c] = self.tops[c].max(e.position),
+            None => {
+                self.chains.insert(chain, self.tops.len());
+                self.tops.push(e.position);
+            }
+        }
+        self.ops.insert(own_op_key(e), 0);
+        let mut name = |hash: &[u8; 32]| {
+            self.named.insert(hash.to_vec(), 0);
+        };
+        name(&item.entry_ref.entry_hash);
+        name(&e.prev_entry_hash);
+        name(&e.manifest_hash);
+        e.checkpoint_ref.iter().for_each(&mut name);
+        e.seen_heads.iter().for_each(|r| name(&r.entry_hash));
+        match &e.section {
+            Section::Manifest(m) => {
+                name(&m.prev_manifest_hash);
+                for c in &m.closed_chains {
+                    name(&c.entry_hash);
+                    if let Some(fork) = &c.fork {
+                        name(&fork.hash_a);
+                        name(&fork.hash_b);
+                    }
+                }
+            }
+            Section::Checkpoint(c) => {
+                name(&c.prev_checkpoint_hash);
+                c.frontier.iter().for_each(|r| name(&r.entry_hash));
+            }
+            Section::ChainSeal(close) => name(&close.entry_hash),
+            Section::Ordinary(_) | Section::GenerationClose | Section::UnknownControl(_) => {}
+        }
+    }
+}
+
+/// The key of the operation `entry` is.
+fn own_op_key(entry: &LogEntry) -> Vec<u8> {
+    op_key(&OpRef {
+        device_id: entry.chain.device_id,
+        op_id: entry.op_id,
+    })
 }
 
 /// Checks the signatures of `item`, if it is not verified yet and its

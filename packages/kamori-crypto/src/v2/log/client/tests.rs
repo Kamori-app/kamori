@@ -1281,6 +1281,7 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
 }
 mod alarm;
 mod batch;
+mod batch_random;
 mod own;
 mod review;
 mod seal;
