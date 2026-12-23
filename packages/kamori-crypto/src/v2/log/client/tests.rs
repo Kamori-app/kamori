@@ -1328,6 +1328,7 @@ mod batch_random;
 mod lapse;
 mod own;
 mod place;
+mod rest;
 mod returned;
 mod review;
 mod rival;

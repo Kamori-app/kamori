@@ -771,7 +771,7 @@ fn op_of(s: &Signed) -> OpRef {
 }
 
 /// What a view tells beside [`state`].
-fn rest(v: &SpaceView) -> impl PartialEq + core::fmt::Debug {
+fn rest(v: &SpaceView) -> impl PartialEq + core::fmt::Debug + use<> {
     (
         v.checkpoint_states(),
         v.accumulated_closures(),
@@ -907,6 +907,11 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             assert!(apart || was_apart || told[0] == told[1], "{what}: {told:?}");
             apart = false;
         }
+        // At rest: what is there already changes nothing more.
+        let before = (state(&one), rest(&one));
+        one.evaluate();
+        assert_eq!((state(&one), rest(&one)), before, "{what}: read again");
+        assert_eq!(one.take_changes(), Changes::default(), "{what}: read again");
         at = to;
     }
     let applied = |f: fn(&LogEntry) -> bool| {

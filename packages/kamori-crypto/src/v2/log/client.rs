@@ -146,6 +146,10 @@ pub(crate) const MAX_SIGNATURES: usize = 4;
 /// on finding the states inside its batch that count.
 const BATCH_PROBES_MAX: usize = 32;
 
+/// How often one evaluation may read the entries to come to rest
+/// ([`SpaceView::evaluate`]).
+const REREADS_MAX: usize = 4;
+
 #[derive(Clone, PartialEq, Eq)]
 enum Status {
     /// Its certificate is not known yet.
@@ -2280,12 +2284,37 @@ impl SpaceView {
         }
     }
 
-    /// The whole generation again, from the entries given so far.
+    /// The whole generation again, from the entries given so far; and again
+    /// while a closure without its anchor would spare other entries over the
+    /// last good state this left than over the one it was read with. So the
+    /// next call finds nothing to change that it did not bring, and a restart
+    /// from the pins finds the same.
     fn evaluate(&mut self) {
         #[cfg(test)]
         {
             self.evaluations += 1;
         }
+        for _ in 0..REREADS_MAX {
+            let before = self.last_good.clone();
+            self.evaluate_once();
+            if self.spared(before.as_ref()) == self.spared(self.last_good.as_ref()) {
+                break;
+            }
+        }
+    }
+
+    /// The heads of `good` in the chains that a closure without its anchor
+    /// closes: it holds back nothing they confirm ([`Run::rights`]).
+    fn spared(&self, good: Option<&Pins>) -> Vec<EntryRef> {
+        if self.profile != Profile::Cloud || self.open_closures.is_empty() {
+            return Vec::new();
+        }
+        let heads = good.iter().flat_map(|pins| &pins.chain_heads);
+        let closed = |h: &&EntryRef| self.open_closures.has_prefix(&chain_key(&h.chain));
+        heads.filter(closed).copied().collect()
+    }
+
+    fn evaluate_once(&mut self) {
         // No trusted genesis: nothing is applied, nothing starts the
         // generation (2b «Доверие к составу `seq 1`»).
         let Some(trusted) = self.pins.as_ref().map(|p| p.trusted_genesis) else {
