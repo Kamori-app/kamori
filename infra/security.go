@@ -162,13 +162,13 @@ func provisionPostgresPKI(ctx *pulumi.Context) (*postgresPKI, error) {
 		return nil, fmt.Errorf("create PostgreSQL server identity: %w", err)
 	}
 	app, err := issueLeaf("postgres-app-client", databaseApplicationRole, tlsUseClientAuth, nil, pulumi.StringArray{
-		pulumi.String("spiffe://kamori.app/postgres/app"),
+		pulumi.String("spiffe://kamori.oddbench.org/postgres/app"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create PostgreSQL app identity: %w", err)
 	}
 	jobs, err := issueLeaf("postgres-jobs-client", "kamori_jobs", tlsUseClientAuth, nil, pulumi.StringArray{
-		pulumi.String("spiffe://kamori.app/postgres/jobs"),
+		pulumi.String("spiffe://kamori.oddbench.org/postgres/jobs"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create PostgreSQL jobs identity: %w", err)

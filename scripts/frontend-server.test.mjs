@@ -82,7 +82,7 @@ for (const app of ['web-frontend', 'admin-frontend']) {
 }
 
 // The API the web build was made for, as `apps/web-frontend/vite.config.ts` reads it.
-const buildApi = process.env.VITE_KAMORI_API_BASE_URL ?? 'https://api.kamori.app';
+const buildApi = process.env.VITE_KAMORI_API_BASE_URL ?? 'https://api.kamori.oddbench.org';
 const builtFiles = async (app, directory) =>
   (await readdir(resolve(root, 'apps', app, 'build/client', directory))).filter(name => name.endsWith('.js') || name.endsWith('.wasm'));
 

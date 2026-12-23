@@ -1267,11 +1267,11 @@ func TestRenderedHostEnvironmentsKeepExternalCredentialsScoped(t *testing.T) {
 		}
 	}
 
-	backup := renderBackupEnvironment("read-key", "read-secret", "dr-key", "dr-secret", "jobs", "kamori-app-production-dr")
+	backup := renderBackupEnvironment("read-key", "read-secret", "dr-key", "dr-secret", "jobs", "kamori-production-dr")
 	for _, expected := range []string{
 		"PRIMARY_S3_BUCKET=kamori-production-primary",
 		`PRIMARY_S3_KEY_ID='read-key'`,
-		"DR_S3_BUCKET=kamori-app-production-dr",
+		"DR_S3_BUCKET=kamori-production-dr",
 		"postgres://kamori_jobs:jobs@10.42.0.21:5432/kamori",
 	} {
 		if !strings.Contains(backup, expected) {

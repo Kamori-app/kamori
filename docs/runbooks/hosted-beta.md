@@ -182,7 +182,7 @@ these container-host changes do not restart PostgreSQL.
 
 Run `cloud-server admin-bootstrap <username>` only in a trusted terminal on an
 app host. Immediately add the printed TOTP seed to the operator authenticator,
-enroll a passkey at `admin.kamori.app`, and clear the terminal. The browser
+enroll a passkey at `admin.kamori.oddbench.org`, and clear the terminal. The browser
 presents the available providers and the operator chooses a password manager,
 platform passkey, physical security key, or another WebAuthn authenticator.
 Kamori does not force an authenticator attachment or request vendor attestation;

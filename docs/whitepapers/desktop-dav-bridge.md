@@ -29,7 +29,7 @@ unless another desktop application needs CalDAV or CardDAV.
 6. Copy the direct Calendar URL or Address Book URL for the space you want.
 7. Use the displayed DAV username and the dedicated DAV password.
 
-Passkey sign-in opens `app.kamori.app` in your normal browser and shows the
+Passkey sign-in opens `app.kamori.oddbench.org` in your normal browser and shows the
 same short code in both places. Approve only when the codes match. Session
 tokens are delivered through the expiring device-authorization channel, not
 through the browser URL. Unlock a new desktop once with the account password
@@ -48,7 +48,12 @@ claim compatibility with an untested client.
 ## What stays encrypted
 
 Kamori downloads encrypted operations and decrypts them on this computer. The
-cloud service never receives DAV passwords or plaintext DAV resources.
+cloud service never receives DAV passwords or plaintext DAV resources. It does
+receive an id for each item. The id of an item first saved through the bridge is
+computed from the space id and the file name your DAV client chose, usually the
+item's UID, so someone who has the server's records and guesses that name can
+confirm that the item is or was there. See
+[what the service sees](security-and-privacy.md#what-the-service-sees).
 
 The local materialized cache is protected with SQLCipher and a key kept in the
 operating system's secure credential store. A DAV client may create its own
@@ -72,7 +77,7 @@ Choosing the normal quit behavior exits the process and therefore stops it.
 ## Where the cache lives, offline, readers and reset
 
 The local cache is a file `.kamori/local-cache.sqlite3` in the application's
-own data folder (on macOS `~/Library/Application Support/app.kamori.desktop/`),
+own data folder (on macOS `~/Library/Application Support/org.oddbench.kamori/`),
 not in whatever folder the app happened to be launched from. Only one Kamori
 window can open it: a second launch says that Kamori is already running and
 does not touch the cache.

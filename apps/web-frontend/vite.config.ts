@@ -31,7 +31,7 @@ function workerCsp(directives: ReturnType<typeof cspDirectives>): Plugin {
 
 export default defineConfig(({ mode }) => {
   const env = { ...loadEnv(mode, import.meta.dirname, ''), ...process.env };
-  const apiOrigin = new URL(env.VITE_KAMORI_API_BASE_URL ?? 'https://api.kamori.app').origin;
+  const apiOrigin = new URL(env.VITE_KAMORI_API_BASE_URL ?? 'https://api.kamori.oddbench.org').origin;
   const csp = cspDirectives(apiOrigin);
   return {
     plugins: [sveltekit({

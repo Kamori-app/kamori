@@ -1251,16 +1251,19 @@ mod tests {
 
     #[tokio::test]
     async fn failed_browser_launch_propagates_error_and_drops_pending_private_key() {
-        let state = DesktopState::for_tests("https://api.kamori.app");
+        let state = DesktopState::for_tests("https://api.kamori.oddbench.org");
         *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
             flow_id: Uuid::new_v4(),
             hpke_private_key: Zeroizing::new([42; 32]),
         });
         let error = launch_browser_login(
             &state,
-            "https://portal.kamori.app/device?code=synthetic",
+            "https://portal.kamori.oddbench.org/device?code=synthetic",
             |url| {
-                assert_eq!(url, "https://portal.kamori.app/device?code=synthetic");
+                assert_eq!(
+                    url,
+                    "https://portal.kamori.oddbench.org/device?code=synthetic"
+                );
                 Err(std::io::Error::other("synthetic launch denied"))
             },
         )
@@ -1272,7 +1275,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_browser_launch_keeps_pending_flow_for_polling() {
-        let state = DesktopState::for_tests("https://api.kamori.app");
+        let state = DesktopState::for_tests("https://api.kamori.oddbench.org");
         let flow_id = Uuid::new_v4();
         *state.pending_browser_login.lock().await = Some(PendingBrowserLogin {
             flow_id,
@@ -1280,9 +1283,12 @@ mod tests {
         });
         launch_browser_login(
             &state,
-            "https://portal.kamori.app/device?code=synthetic",
+            "https://portal.kamori.oddbench.org/device?code=synthetic",
             |url| {
-                assert_eq!(url, "https://portal.kamori.app/device?code=synthetic");
+                assert_eq!(
+                    url,
+                    "https://portal.kamori.oddbench.org/device?code=synthetic"
+                );
                 Ok(())
             },
         )
@@ -3348,7 +3354,7 @@ mod tests {
             flow_id: Uuid::new_v4(),
             device_secret: "secret".into(),
             user_code: "ABCD".into(),
-            verification_uri: "https://portal.kamori.app/device".into(),
+            verification_uri: "https://portal.kamori.oddbench.org/device".into(),
             expires_in_seconds: 600,
             poll_interval_seconds: 5,
         };

@@ -9,6 +9,9 @@ one PostgreSQL primary, and an ops node. Backblaze B2 EU stores live
 encrypted blobs; Hetzner Object Storage holds an independent encrypted DR copy.
 GitHub Actions builds and deploys immutable artifacts.
 
+TLS ends at the Hetzner load balancer. Requests then reach the app nodes as
+HTTP over the private network, so Hetzner is trusted with what the service sees.
+
 CI/CD does not perform scheduled, continuous, or post-deployment probes of
 public Kamori endpoints. External TLS, HTTP availability, and uptime checks
 belong to a dedicated monitoring service with independent alert delivery.

@@ -55,7 +55,7 @@
             passkeyApprove: "Passkey authentication succeeded. Enter your password once to approve and unlock this new browser.",
             passkeyCancelled: "Passkey request was cancelled.",
             localUnlock: "Allow passkey sign-in to unlock data on this browser",
-            localUnlockBody: "Off by default. Kamori stores the account key encrypted by a non-exportable browser key. This protects copied storage, but code running as app.kamori.app in this browser profile can request decryption.",
+            localUnlockBody: "Off by default. Kamori stores the account key encrypted by a non-exportable browser key. This protects copied storage, but code running as app.kamori.oddbench.org in this browser profile can request decryption.",
         },
         ru: {
             title: "Войти",
@@ -80,7 +80,7 @@
             passkeyApprove: "Passkey подтверждён. Один раз введите пароль, чтобы одобрить и разблокировать новый браузер.",
             passkeyCancelled: "Запрос passkey отменён.",
             localUnlock: "Разрешить passkey-входу разблокировать данные в этом браузере",
-            localUnlockBody: "По умолчанию выключено. Ключ аккаунта хранится зашифрованным неизвлекаемым ключом браузера. Это защищает скопированное хранилище, но код app.kamori.app в этом профиле может запросить расшифровку.",
+            localUnlockBody: "По умолчанию выключено. Ключ аккаунта хранится зашифрованным неизвлекаемым ключом браузера. Это защищает скопированное хранилище, но код app.kamori.oddbench.org в этом профиле может запросить расшифровку.",
         },
     } as const;
 

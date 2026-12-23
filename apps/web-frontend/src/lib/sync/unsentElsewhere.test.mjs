@@ -29,7 +29,7 @@ class Storage {
 }
 
 const OLD_API = "https://old-api.kamori.example";
-const BUILD_API = "https://api.kamori.app";
+const BUILD_API = "https://api.kamori.oddbench.org";
 const USERNAME = "Alice";
 const blocked = {
   get length() { throw new Error("blocked"); },

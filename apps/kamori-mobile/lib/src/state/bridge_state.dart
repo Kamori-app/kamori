@@ -5,7 +5,7 @@ import 'package:kamori_mobile/src/services/system_projection_service.dart'
 const String kDefaultMobileSqlitePath = '.kamori/mobile-cache.sqlite3';
 const String kDefaultMobileCloudBaseUrl = String.fromEnvironment(
   'KAMORI_CLOUD_BASE_URL',
-  defaultValue: 'https://api.kamori.app',
+  defaultValue: 'https://api.kamori.oddbench.org',
 );
 
 class BridgeState {

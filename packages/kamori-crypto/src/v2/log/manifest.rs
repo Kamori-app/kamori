@@ -234,9 +234,17 @@ impl ManifestSection {
         })
     }
 
-    /// The closure of `chain`, if the manifest has one.
+    /// The closure of `chain`, if the manifest has one: `check` refuses a list
+    /// that does not ascend.
     pub fn closure(&self, chain: &ChainId) -> Option<&Closed> {
-        self.closed_chains.iter().find(|c| c.chain == *chain)
+        let at = self.closed_chains.binary_search_by(|c| c.chain.cmp(chain));
+        let closed = at.ok().map(|i| &self.closed_chains[i]);
+        #[cfg(test)]
+        assert_eq!(
+            closed,
+            self.closed_chains.iter().find(|c| c.chain == *chain)
+        );
+        closed
     }
 }
 

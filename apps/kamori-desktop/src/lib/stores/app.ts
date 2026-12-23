@@ -53,7 +53,7 @@ export interface BackendSettingsState {
 }
 
 const defaultBackendSettings: BackendSettingsState = {
-  cloudBaseUrl: 'https://api.kamori.app',
+  cloudBaseUrl: 'https://api.kamori.oddbench.org',
 };
 
 const backendStorageKey = 'kamori.desktop.backend-settings.v2';
