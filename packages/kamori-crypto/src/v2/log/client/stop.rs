@@ -82,6 +82,7 @@ struct Ground<'a> {
     points: Vec<usize>,
     none: Keys,
     nothing: Covered,
+    closures: Closures<'a>,
 }
 
 /// A manifest on top of the last one the rules accept, not signed: what
@@ -304,7 +305,7 @@ impl SpaceView {
         (list, hashes)
     }
 
-    fn ground<'a>(&self, ix: &'a Index, pass: &'a Pass) -> Ground<'a> {
+    fn ground<'a>(&'a self, ix: &'a Index, pass: &'a Pass) -> Ground<'a> {
         let mut manifest_index = Keys::default();
         for &m in &pass.manifests {
             manifest_index.insert(self.items[m].entry_ref.entry_hash.to_vec(), m);
@@ -321,6 +322,7 @@ impl SpaceView {
             points,
             none: Keys::default(),
             nothing: Covered::default(),
+            closures: self.closures_of(&pass.manifests),
         }
     }
 
@@ -344,7 +346,8 @@ impl SpaceView {
             proof_only: &ix.proof_only,
             manifests: &pass.manifests,
             manifest_index: &on.manifest_index,
-            closing: &[],
+            closures: &on.closures,
+            accepted: &on.closures,
             allowed: None,
             confirmed: &on.none,
             points: &on.points,

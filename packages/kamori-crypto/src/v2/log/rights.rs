@@ -121,7 +121,9 @@ pub fn check_entry_rights(
     if closures.is_empty() {
         return known();
     }
-    let hash = entry::entry_hash(&entry.encode()?);
+    // Refused as its bytes would be; only the entry at the place of a closure
+    // is hashed.
+    entry.check()?;
     for closed in closures {
         if entry.position < closed.position {
             match entries.by_hash(&closed.entry_hash) {
@@ -130,7 +132,7 @@ pub fn check_entry_rights(
                 _ => return Err(ErrorCode::LogReferenceUnknown),
             }
         } else if entry.position == closed.position {
-            if hash != closed.entry_hash {
+            if entry::entry_hash(&entry.encode()?) != closed.entry_hash {
                 return Err(ErrorCode::LogFork);
             }
         } else if !self_closing(entry, closed, entries, manifests) {
