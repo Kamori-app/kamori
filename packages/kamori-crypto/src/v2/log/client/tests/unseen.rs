@@ -106,3 +106,35 @@ fn a_generation_close_does_not_hide_a_revocation_that_waits() {
         shut(&w, &order, None);
     }
 }
+
+/// The server keeps a manifest back; what stands on it or names it tells so,
+/// even past a closure of a rival.
+#[test]
+fn a_closure_does_not_hide_what_tells_of_a_manifest_not_here() {
+    // An edit names the revocation; another one only waits past a gap.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let revocation = without(&g, &w.o, g.entry_ref);
+    let revocation = w.log.append(&w.p, 1, revocation);
+    let told = opd(revocation.entry_ref.entry_hash, 0xD02, vec![]);
+    let told = w.log.append(&w.p, 1, told);
+    let rival = without(&g, &w.p, start_of(&w.p));
+    let rival = w.log.append(&w.o, 1, rival);
+    let mh = g.entry_ref.entry_hash;
+    w.log.append(&w.m, 1, opd(mh, 0xD03, vec![]));
+    let gap = w.log.append(&w.m, 1, opd(mh, 0xD04, vec![]));
+    for order in orders(&[&g, &told, &rival, &gap]) {
+        shut(&w, &order, None);
+    }
+    // The revocation stands on a manifest that is not here.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let under = w.log.append(&w.m, 1, own::nm(&g, |_| {}));
+    let revocation = without(&under, &w.o, g.entry_ref);
+    let revocation = w.log.append(&w.p, 1, revocation);
+    let rival = without(&g, &w.p, start_of(&w.p));
+    let rival = w.log.append(&w.o, 1, rival);
+    for order in orders(&[&g, &revocation, &rival]) {
+        shut(&w, &order, None);
+    }
+}

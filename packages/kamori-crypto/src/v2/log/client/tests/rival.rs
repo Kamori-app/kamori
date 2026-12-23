@@ -221,7 +221,8 @@ fn the_own_devices_manifest_waits_as_any_other() {
 
 /// `p`, whom `o`'s manifest took out, signs one a level higher: it is past a
 /// closure of a lower level, and only dropped, whether it is whole, waits for
-/// a checkpoint, or stands on a manifest nobody gave or that waits.
+/// a checkpoint, or stands on a manifest nobody gave or that waits. In the last
+/// two the gate waits for the manifest under it, which may be a revocation.
 #[test]
 fn a_closure_of_a_lower_level_cuts_a_manifest_that_waits() {
     for way in 0..5 {
@@ -250,8 +251,7 @@ fn a_closure_of_a_lower_level_cuts_a_manifest_that_waits() {
             let after_cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
             assert_eq!(v.outcome(&z.entry_ref), after_cut, "way {way}");
             assert_eq!(v.health(), SpaceHealth::Ok, "way {way}");
-            // The manifest under it waits for itself.
-            let gate = if way == 4 { PENDING } else { OPEN };
+            let gate = if way >= 3 { PENDING } else { OPEN };
             assert_eq!(v.write_gate(), gate, "way {way}");
             v.reached_server_head();
             assert_eq!(v.write_gate(), gate, "way {way}");
@@ -292,6 +292,7 @@ fn a_self_closure_waits_past_a_closure_of_a_lower_level() {
             order.iter().for_each(|s| give(&mut v, &w, s));
             assert_eq!(v.outcome(&z.entry_ref), outcome);
             assert_eq!(v.health(), SpaceHealth::Ok);
+            assert_eq!(v.write_gate(), PENDING);
         }
     }
 }

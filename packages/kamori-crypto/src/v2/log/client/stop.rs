@@ -19,7 +19,8 @@ pub enum StopCause {
     HistoryConflict { chain: ChainId, own: bool },
     /// Any other integrity error.
     HistoryInvalid,
-    /// `integrity-withheld`: another device names what is not here.
+    /// `integrity-withheld`: an entry still waits at the server's head, as a
+    /// rule for one that is not here.
     ChangeMissing,
 }
 
@@ -57,7 +58,9 @@ pub struct SpaceStop {
     pub code: Option<ErrorCode>,
     /// The entries that are named and not here. One known by its hash alone
     /// has no place to tell: the entry that names it stands for it, as one
-    /// does whose own certificate is not here.
+    /// does whose own certificate is not here. It may be empty whatever the
+    /// causes, [`StopCause::ChangeMissing`] too: an entry also waits for one
+    /// that is here and cut, or for an update.
     pub missing: Vec<EntryRef>,
     /// By all the causes at once, the strictest answer.
     pub offers: Vec<StopAction>,
@@ -128,9 +131,11 @@ impl SpaceView {
             causes.push(StopCause::UpdateRequired);
         }
         let faults = self.pin_faults(ix, pass);
-        let lost = self
-            .lost_manifest()
-            .is_some_and(|hash| !self.is_here(&hash, None));
+        // The pinned manifest itself, or one under it.
+        let lost = self.lost_manifest().is_some_and(|hash| {
+            let under = self.by_body.get(&hash).is_some_and(|i| ix.unplaced[i]);
+            under || !self.is_here(&hash, None)
+        });
         if lost || faults.contains(&ErrorCode::LogReferenceRegressed) {
             causes.push(StopCause::ServerBehind);
         }
@@ -164,11 +169,12 @@ impl SpaceView {
         if invalid {
             causes.push(StopCause::HistoryInvalid);
         }
-        let mut missing = self.missing(pass);
+        let mut missing = self.missing(ix, pass);
         if self.reached_head && (self.health == SpaceHealth::Withheld || !missing.is_empty()) {
             causes.push(StopCause::ChangeMissing);
         }
-        // The pinned manifest is here, and a closure cuts it now.
+        // The pinned manifest is here with all that is under it, and these
+        // rules drop it.
         if causes.is_empty() {
             causes.push(StopCause::ServerBehind);
         }
@@ -191,8 +197,9 @@ impl SpaceView {
     }
 
     /// What the entries name that are applied, or wait for something else than
-    /// an update, and that is not here.
-    fn missing(&self, pass: &Pass) -> Vec<EntryRef> {
+    /// an update, or tell of a manifest that is not here though a closure cuts
+    /// them; and that is not here.
+    fn missing(&self, ix: &Index, pass: &Pass) -> Vec<EntryRef> {
         let mut list: Vec<EntryRef> = Vec::new();
         let mut name = |r: EntryRef| {
             if !self.is_here(&r.entry_hash, Some(&r)) {
@@ -202,7 +209,8 @@ impl SpaceView {
         // Known by the hash alone, and the entry that names it.
         let mut by_hash: Vec<([u8; 32], EntryRef)> = Vec::new();
         for (i, item) in self.items.iter().enumerate() {
-            let waits = pass.out[i] == EntryOutcome::Waiting && !pass.held[i];
+            let tells = pass.out[i] == EntryOutcome::Waiting || ix.unplaced[i];
+            let waits = tells && !pass.held[i];
             if !waits && pass.out[i] != EntryOutcome::Applied {
                 continue;
             }
@@ -258,7 +266,14 @@ impl SpaceView {
             placed.insert(r.entry_hash.to_vec(), 0);
         }
         by_hash.retain(|(hash, _)| placed.get(hash).is_none() && !self.is_here(hash, None));
-        list.extend(by_hash.iter().map(|(_, own)| *own));
+        // A pinned head is known with its place.
+        let heads = self.pins.iter().flat_map(|p| &p.chain_heads);
+        let pinned = |hash| heads.clone().find(|h| h.entry_hash == hash);
+        list.extend(
+            by_hash
+                .iter()
+                .map(|(hash, own)| *pinned(*hash).unwrap_or(own)),
+        );
         list
     }
 

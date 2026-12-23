@@ -2428,15 +2428,18 @@ impl SpaceView {
     /// A manifest the rules refuse (another start of the generation too) waits
     /// for nothing, nor does one at a forked place or one that stands on such
     /// a manifest: that is the integrity error alone. One past a closure of
-    /// its signer's chain is dropped, and tells of nothing.
+    /// its signer's chain is dropped, and tells of nothing, unless a manifest
+    /// under it is not here: that one may be a rival of the closure's own.
     fn waiting_for_manifests(&self, ix: &Index, out: &[EntryOutcome]) -> Vec<usize> {
         let mut list: Vec<usize> = (0..out.len())
             .filter(|&i| {
                 out[i] == EntryOutcome::Waiting && matches!(self.items[i].status, Status::Verified)
             })
             .collect();
+        let dropped = |&i: &usize| ix.unplaced[i] && out[i] != EntryOutcome::Waiting;
+        let told = (0..out.len()).filter(dropped);
         if list.is_empty() {
-            return list;
+            return told.collect();
         }
         let is_manifest = |i: usize| self.items[i].entry.content_kind == entry::KIND_MANIFEST;
         // The manifest an entry names, and what the rules say of it.
@@ -2479,6 +2482,7 @@ impl SpaceView {
             Some(_) => false,
             None => true,
         });
+        list.extend(told);
         list
     }
 
@@ -2838,6 +2842,7 @@ impl SpaceView {
             chain_index: Keys::default(),
             integrity: None,
             forks: Vec::new(),
+            unplaced: vec![false; self.items.len()],
         };
         for (i, item) in self.items.iter().enumerate() {
             let r = &item.entry_ref;
@@ -2884,6 +2889,7 @@ impl SpaceView {
                 // Its manifests are not all here: it waits, with no place,
                 // but it can prove a fork.
                 Status::Verified if lineages[i] == Lineage::Unknown => {
+                    ix.unplaced[i] = true;
                     ix.proof_only.insert(r.entry_hash.to_vec(), i);
                     continue;
                 }
@@ -5399,6 +5405,8 @@ struct Index {
     integrity: Option<ErrorCode>,
     /// Verified entries at a place another one holds.
     forks: Vec<usize>,
+    /// By item: a verified entry, the manifests under it not all here.
+    unplaced: Vec<bool>,
 }
 
 /// Which closures a manifest of the own device on top of the main branch's

@@ -1808,6 +1808,28 @@ fn revocation_over_an_edit_its_rival_cuts() -> Vec<Value> {
     s.cases("integrity_error:manifest_stale")
 }
 
+fn cut_entry_names_a_revocation_not_given() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let [revocation, rival] = revocation_and_rival(&w, &genesis);
+    // Given to nobody.
+    let revocation = w.log.append(&w.p, 1, revocation);
+    let edit = op_draft(revocation.entry_ref.entry_hash, 0x905);
+    let edit = w.log.append(&w.p, 1, edit);
+    let rival = w.log.append(&w.o, 1, rival);
+    let mut s = Scenario::new(
+        "cut_entry_names_a_revocation_not_given",
+        "the server keeps a revocation back, and the device it takes out closes the chain of its signer: the closure cuts the edit that names the revocation, but the edit still tells of a manifest that is not here, so the device writes nothing",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&edit, WAITING, "log_reference_unknown");
+    s.entry(&rival, APPLIED, ACCEPTED);
+    s.settle(&edit, AFTER_CUT);
+    s.write = Some("manifest_pending");
+    s.cases("ok")
+}
+
 fn fork_closure_over_a_revocation() -> Vec<Value> {
     let mut w = World::new();
     let genesis = w.genesis();
@@ -1861,6 +1883,7 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(revocation_waits_beside_its_rival(false));
     cases.extend(revocation_waits_beside_its_rival(true));
     cases.extend(revocation_over_an_edit_its_rival_cuts());
+    cases.extend(cut_entry_names_a_revocation_not_given());
     cases.extend(fork_closure_over_a_revocation());
     cases
 }
