@@ -3536,10 +3536,9 @@ impl SpaceView {
             integrity.get_or_insert(ErrorCode::LogFork);
         }
 
-        // The own device's entries cut by a closure (2a «Закрытие»): a fork
-        // closure, or any closure in the own store, sends them back to its
-        // queue; in the cloud a plain closure below an entry the server took
-        // broke `cut_stale`.
+        // The own device's entries cut by a closure go back to its queue (2a
+        // «Закрытие»). The server may have taken one before, in the cloud: it
+        // broke `cut_stale`, or lost the manifest for a while.
         if let Some(own) = self.own_device {
             for (i, item) in self.items.iter().enumerate() {
                 // The segment's own certificate, as an accepted manifest
@@ -3570,19 +3569,12 @@ impl SpaceView {
                 if out[i] != EntryOutcome::Rejected(ErrorCode::LogAfterCut) {
                     continue;
                 }
-                match self.cut_of(&manifests, closing, &item.entry_ref) {
-                    Some(closed) if closed.fork.is_some() || self.profile == Profile::OwnStore => {
-                        out[i] = EntryOutcome::ReturnedToQueue;
-                    }
-                    Some(_) => {
-                        integrity.get_or_insert(ErrorCode::CutStale);
-                    }
-                    // Past the frontier of a generation close: in the own
-                    // store nobody refused it, so it goes back to the queue.
-                    None if self.profile == Profile::OwnStore => {
-                        out[i] = EntryOutcome::ReturnedToQueue;
-                    }
-                    None => {}
+                // Past the frontier of a generation close there is no closure:
+                // in the own store nobody refused it, so it goes back as well.
+                if self.profile == Profile::OwnStore
+                    || self.cut_of(&manifests, closing, &item.entry_ref).is_some()
+                {
+                    out[i] = EntryOutcome::ReturnedToQueue;
                 }
             }
         }

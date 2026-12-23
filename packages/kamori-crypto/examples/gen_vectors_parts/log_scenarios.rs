@@ -1512,6 +1512,40 @@ fn retroactive_closure_rolls_back() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// The author of the entry a closure cuts.
+fn cut_below_an_own_entry_requeues_it() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let first = genesis.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, op_draft(first, 0x831));
+    let m2 = w.log.append(&w.m, 1, op_draft(first, 0x832));
+    let draft = after(&w, &genesis, |next| {
+        next.members[1].devices = vec![slot(&w.m, 2)];
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &m1.entry_ref)];
+    });
+    let second = w.log.append(&w.o, 1, draft);
+    let again = op_draft(second.entry_ref.entry_hash, 0x832);
+    let again = w.log.append(&w.m, 2, again);
+    let mut s = Scenario::new(
+        "cut_below_an_own_entry_requeues_it",
+        "a server that lost a manifest takes it again below an entry it has accepted since: at the author of that entry it goes back to the queue, the space is sound, and the entry goes again in the new segment with its op_id",
+        &w,
+    );
+    s.own(&w.m);
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry(&m2, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, "cut_stale");
+    s.settle(&m2, REQUEUED);
+    s.entry(&again, APPLIED, "log_reference_unknown");
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&m2]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.cases("ok")
+}
+
 fn late_placement_reorders_stream() -> Vec<Value> {
     let mut w = World::new();
     let genesis = w.genesis();
@@ -1788,6 +1822,7 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(fork_from_p08_attempts_requeues_records());
     cases.extend(restore_from_backup());
     cases.extend(retroactive_closure_rolls_back());
+    cases.extend(cut_below_an_own_entry_requeues_it());
     cases.extend(late_placement_reorders_stream());
     cases.extend(withheld_closure_reference());
     cases.extend(another_entry_and_a_closure(true));
