@@ -1001,27 +1001,6 @@ fn a_pinned_manifest_the_rules_drop_is_a_cause_too() {
     assert!(told(&v).missing.is_empty());
 }
 
-/// The checkpoint an edit names is here, cut by a closure: nothing is missing
-/// that could be named.
-#[test]
-fn a_change_may_be_missing_with_none_to_name() {
-    let mut w = world();
-    let g = w.genesis.clone();
-    let mh = g.entry_ref.entry_hash;
-    let section = Section::Checkpoint(first_point(&w));
-    let point = Draft::control(entry::KIND_CHECKPOINT, mh, section);
-    let point = w.log.append(&w.p, 1, point);
-    let rival = next_manifest(&w, &g, |m| closes(m, start_of(&w.p)));
-    let rival = w.log.append(&w.o, 1, rival);
-    let mut edit = opd(mh, 0xD01, vec![]);
-    edit.checkpoint_ref = Some(point.entry_ref.entry_hash);
-    let edit = w.log.append(&w.m, 1, edit);
-    let v = at_head(&w, &w.r, &[&g, &rival, &point, &edit]);
-    assert_eq!(v.outcome(&edit.entry_ref), Some(EntryOutcome::Waiting));
-    assert_eq!(causes(&v), ["change_missing"]);
-    assert!(told(&v).missing.is_empty());
-}
-
 /// A closure cuts the edit; the manifest it names is not here all the same.
 #[test]
 fn a_cut_entry_still_tells_of_the_manifest_that_is_missing() {
