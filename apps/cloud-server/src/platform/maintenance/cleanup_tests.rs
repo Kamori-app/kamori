@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     CLEANUP_LOCK, CleanupReport, DELETED_ACCOUNT_DEVICES, ENDED_SESSION_ADDRESSES,
-    cleanup_expired_rows,
+    OPERATOR_LOG_ADDRESSES, cleanup_expired_rows,
 };
 use crate::features::admin::repositories::{
     authorize_token, consume_reauth_token, issue_token, revoke_session_token,
@@ -429,10 +429,10 @@ async fn replaced_by_token_id_is_indexed() {
     f.finish().await;
 }
 
-/// Without these indexes the cleanup reads all sessions and devices every
-/// minute, and each deleted device reads all sessions.
+/// Without these indexes the cleanup reads all sessions, devices, and entries of
+/// the operators' log every minute, and each deleted device reads all sessions.
 #[tokio::test]
-async fn the_cleanup_of_sessions_and_devices_reads_its_indexes() {
+async fn the_cleanup_of_addresses_and_devices_reads_its_indexes() {
     let f = Fixture::new().await;
     // What `ON DELETE SET NULL` runs on refresh_tokens for a deleted device.
     let unlink_sessions = "UPDATE refresh_tokens SET device_id = NULL WHERE device_id = $1";
@@ -446,6 +446,7 @@ async fn the_cleanup_of_sessions_and_devices_reads_its_indexes() {
             &["idx_users_deleted", "idx_devices_user_revoked"],
         ),
         (unlink_sessions, &["idx_refresh_tokens_device"]),
+        (OPERATOR_LOG_ADDRESSES, &["idx_admin_audit_address_created"]),
     ] {
         let mut tx = f.pool.begin().await.unwrap();
         // The tables are empty here: a sequential scan would be the cheapest.
@@ -706,7 +707,7 @@ async fn cleanup_deletes_in_batches() {
     assert_eq!(report.security_events, 2500);
     assert_eq!(
         report.batches,
-        9 + 3,
+        10 + 3,
         "one empty batch per other table, 1000+1000+500 here"
     );
     assert_eq!(
@@ -956,5 +957,73 @@ async fn operator_sessions_and_the_cleanup_work_without_the_address_columns() {
     );
     assert!(revoke_session_token(&f.pool, &tokens[0]).await.unwrap());
     f.cleanup().await;
+    f.finish().await;
+}
+
+/// The log keeps its entries for good; only the address goes, also from events
+/// that have an IP address but no user agent.
+#[tokio::test]
+async fn an_operator_log_entry_loses_only_its_address_after_90_days() {
+    let f = Fixture::new().await;
+    let operator = f.operator().await;
+    let user_agent = Some("Kamori-Test/1.0");
+    for (event, age, user_agent) in [
+        ("inside", "90 days -1 hour", user_agent),
+        ("outside", "90 days +1 hour", user_agent),
+        ("ip_only", "90 days +1 hour", None),
+    ] {
+        sqlx::query("INSERT INTO admin_audit_log (id, actor_admin_user_id, event_kind, target_kind, target_id, reason, details, ip_address, user_agent, created_at) VALUES (gen_random_uuid(), $1, $2, 'user', 'target', 'a reason', '{\"kept\": true}', '203.0.113.7', $4, now() - $3::interval)")
+            .bind(operator).bind(event).bind(age).bind(user_agent)
+            .execute(&f.pool).await.unwrap();
+    }
+    let without_address = "SELECT jsonb_agg(to_jsonb(entry) - 'ip_address' - 'user_agent' ORDER BY entry.event_kind) FROM admin_audit_log entry";
+    let before: serde_json::Value = sqlx::query_scalar(without_address)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+
+    let report = f.cleanup().await;
+
+    assert_eq!(report.operator_log_addresses, 2);
+    let addresses: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT event_kind, ip_address, user_agent FROM admin_audit_log ORDER BY event_kind",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    let address = |event: &str, ip: Option<&str>, user_agent: Option<&str>| {
+        (
+            event.to_owned(),
+            ip.map(str::to_owned),
+            user_agent.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        addresses,
+        [
+            address("inside", Some("203.0.113.7"), user_agent),
+            address("ip_only", None, None),
+            address("outside", None, None),
+        ]
+    );
+    let after: serde_json::Value = sqlx::query_scalar(without_address)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "everything else stays as it was written");
+    assert_eq!(f.cleanup().await.operator_log_addresses, 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn operator_log_addresses_are_erased_in_batches() {
+    let f = Fixture::new().await;
+    sqlx::query("INSERT INTO admin_audit_log (id, event_kind, ip_address, created_at) SELECT gen_random_uuid(), 'x', '203.0.113.7', now() - interval '91 days' FROM generate_series(1, 2500)")
+        .execute(&f.pool).await.unwrap();
+    let report = f.cleanup().await;
+    assert_eq!(report.operator_log_addresses, 2500);
+    assert_eq!(report.batches, 10 + 3);
+    assert_eq!(report.largest_batch, 1000);
+    assert_eq!(f.count("admin_audit_log").await, 2500);
     f.finish().await;
 }
