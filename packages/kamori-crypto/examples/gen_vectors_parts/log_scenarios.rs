@@ -833,16 +833,14 @@ fn checkpoint_replaces_prefix_1() -> Vec<Value> {
     );
     let mut s = Scenario::new(
         "checkpoint_replaces_prefix_1",
-        "a checkpoint that replaces a prefix is not accepted before 4Б",
+        "a checkpoint that replaces a prefix comes from a version after this one (4Б): it stops the whole space until an update; the server refuses it",
         &w,
     );
+    // A stop keeps what it had from that place on.
+    s.order_sensitive = true;
     s.entry(&genesis, APPLIED, ACCEPTED);
-    s.entry(
-        &point,
-        "rejected:log_kind_not_accepted",
-        "log_kind_not_accepted",
-    );
-    s.cases("ok")
+    s.entry(&point, WAITING, "log_kind_not_accepted");
+    s.cases("stopped_until_update")
 }
 
 fn unknown_control_kind_stops_space() -> Vec<Value> {
@@ -968,16 +966,12 @@ fn newer_revocation_over_a_refused_checkpoint() -> Vec<Value> {
     let revocation = w.log.append(&w.p, 1, with_tag(revocation, 0x8007));
     let mut s = Scenario::new(
         "newer_revocation_over_a_refused_checkpoint",
-        "a newer writer signs a checkpoint this version refuses and a revocation over it: the refusal below does not hide the revocation, it is judged by itself, so the space stops until an update and the device writes nothing",
+        "a newer writer signs a checkpoint that replaces a prefix, which the server refuses and this version cannot read, and a revocation over it: the revocation is judged by itself all the same, so the space stops until an update and the device writes nothing",
         &w,
     );
     s.order_sensitive = true;
     s.entry(&genesis, APPLIED, ACCEPTED);
-    s.entry(
-        &point,
-        "rejected:log_kind_not_accepted",
-        "log_kind_not_accepted",
-    );
+    s.entry(&point, WAITING, "log_kind_not_accepted");
     s.entry(&revocation, WAITING, "encoding_non_canonical");
     s.reached_server_head();
     s.write = Some("manifest_pending");

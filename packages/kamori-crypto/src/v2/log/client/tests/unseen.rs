@@ -140,23 +140,21 @@ fn a_closure_does_not_hide_what_tells_of_a_manifest_not_here() {
 }
 
 /// A newer writer's revocation is judged by itself, not by an entry its chain
-/// holds before it that this version refuses: a checkpoint that replaces a
-/// prefix, or an edit of another epoch.
+/// holds before it that this version refuses: an edit or a checkpoint of
+/// another epoch.
 #[test]
 fn a_refused_entry_does_not_hide_a_newer_writers_revocation_above_it() {
     for way in 0..3 {
         let mut w = world();
         let g = w.genesis.clone();
         let mh = g.entry_ref.entry_hash;
-        let refused = if way == 0 {
-            let mut edit = opd(mh, 0xD21, vec![]);
-            edit.key_epoch = 7;
-            edit
+        let mut refused = if way == 0 {
+            opd(mh, 0xD21, vec![])
         } else {
-            let mut section = first_point(&w);
-            section.replaces_prefix = 1;
-            Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section))
+            let section = Section::Checkpoint(first_point(&w));
+            Draft::control(entry::KIND_CHECKPOINT, mh, section)
         };
+        refused.key_epoch = 7;
         let refused = w.log.append(&w.p, 1, refused);
         let mut revocation = without(&g, &w.o, g.entry_ref);
         revocation.ext.set(0x8007, vec![1]);
@@ -319,16 +317,13 @@ fn a_refused_entry_does_not_hide_a_newer_writers_manifest_in_the_own_store() {
         let mut w = own::ow();
         let g = w.g.clone();
         let mh = g.entry_ref.entry_hash;
-        let refused = if way != 1 {
-            let mut edit = opd(mh, 0xD21, vec![]);
-            edit.key_epoch = 7;
-            edit
+        let mut refused = if way != 1 {
+            opd(mh, 0xD21, vec![])
         } else {
             let chains = [&w.a, &w.b, &w.c].map(|s| own::ch(s, 1));
-            let mut section = own::pt(&w.log, &chains, 1, None, &[]);
-            section.replaces_prefix = 1;
-            own::cpd(mh, section, None)
+            own::cpd(mh, own::pt(&w.log, &chains, 1, None, &[]), None)
         };
+        refused.key_epoch = 7;
         let refused = w.log.append(&w.b, 1, refused);
         let [b, c] = [&w.b, &w.c].map(|s| own::ch(s, 1));
         let closing = w.log.append(&w.a, 1, own::revoking(&g, b, own::gen0(&b)));
@@ -493,4 +488,68 @@ fn a_closure_before_the_first_entry_is_the_lowest() {
             assert_eq!(v.health(), SpaceHealth::Ok);
         }
     }
+}
+
+/// A checkpoint that replaces a prefix comes from a version after this one
+/// (4Б). The rules here cannot read it, so what its author and others write
+/// over it is held until an update and not lost without a word. A manifest of
+/// this version over it is no error of the server either.
+#[test]
+fn a_checkpoint_that_replaces_a_prefix_waits_for_an_update() {
+    for profile in [Profile::Cloud, Profile::OwnStore] {
+        for manifest in [false, true] {
+            let mut w = own::ow();
+            let g = w.g.clone();
+            let mh = g.entry_ref.entry_hash;
+            let chains = [&w.a, &w.b, &w.c].map(|s| own::ch(s, 1));
+            let mut section = own::pt(&w.log, &chains, 1, None, &[]);
+            section.replaces_prefix = 1;
+            let point = w.log.append(&w.b, 1, own::cpd(mh, section, None));
+            let edit = w.log.append(&w.b, 1, opd(mh, 0xD41, vec![]));
+            let over = opd(mh, 0xD42, vec![opref(&w.b, 0xD41)]);
+            let mut list = vec![&g, &point, &edit];
+            let over = w.log.append(&w.c, 1, over);
+            list.push(&over);
+            let next = manifest.then(|| w.log.append(&w.b, 1, own::nm(&g, |_| {})));
+            list.extend(&next);
+            let pins = Some(own::created());
+            let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, pins).unwrap();
+            list.iter().for_each(|s| own::gv(&mut v, &w, s));
+            let what = format!("{profile:?}, manifest {manifest}");
+            for _ in 0..2 {
+                assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate, "{what}");
+                for s in &list[1..] {
+                    let waits = Some(EntryOutcome::Waiting);
+                    assert_eq!(v.outcome(&s.entry_ref), waits, "{what}");
+                }
+                if profile == Profile::Cloud {
+                    assert_ne!(v.write_gate(), WriteGate::Open, "{what}");
+                    let causes = v.stop().expect("a stop").causes;
+                    assert_eq!(causes, [StopCause::UpdateRequired], "{what}");
+                }
+                v.reached_server_head();
+            }
+        }
+    }
+}
+
+/// Its author must be an owner all the same: a writer's one is refused and
+/// stops nothing.
+#[test]
+fn a_writers_checkpoint_that_replaces_a_prefix_stops_nothing() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mut section = first_point(&w);
+    section.replaces_prefix = 1;
+    let mh = g.entry_ref.entry_hash;
+    let point = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section));
+    let point = w.log.append(&w.m, 1, point);
+    let mut v = view(&w);
+    give(&mut v, &w, &g);
+    give(&mut v, &w, &point);
+    v.reached_server_head();
+    let refused = EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted);
+    assert_eq!(v.outcome(&point.entry_ref), Some(refused));
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.write_gate(), WriteGate::Open);
 }

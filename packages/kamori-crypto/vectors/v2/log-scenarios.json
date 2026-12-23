@@ -2924,12 +2924,12 @@
     },
     {
       "class": "deterministic",
-      "description": "a checkpoint that replaces a prefix is not accepted before 4Б",
+      "description": "a checkpoint that replaces a prefix comes from a version after this one (4Б): it stops the whole space until an update; the server refuses it",
       "expect": {
         "ok": {
           "after_step": [
             "applied",
-            "rejected:log_kind_not_accepted"
+            "waiting"
           ],
           "final": {
             "alarm": null,
@@ -2939,10 +2939,10 @@
               "reordered_streams": [],
               "rolled_back": []
             },
-            "health": "ok",
+            "health": "stopped_until_update",
             "next_genesis": null,
             "outcomes": {
-              "80c70e631e78b735a2e879e1e71dad39830f5c572176e1f58ed4783b2fb73954": "rejected:log_kind_not_accepted",
+              "80c70e631e78b735a2e879e1e71dad39830f5c572176e1f58ed4783b2fb73954": "waiting",
               "b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451": "applied"
             },
             "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451000000010000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e645100000000000000016b616d6f72690000000000000000001000000000000000010000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451000000000000",
@@ -2950,7 +2950,7 @@
             "restore": [],
             "second_genesis": [],
             "states": {},
-            "write": "open"
+            "write": "space_stopped"
           }
         }
       },
@@ -2990,7 +2990,7 @@
           }
         ],
         "log_generation": 1,
-        "order_sensitive": false,
+        "order_sensitive": true,
         "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451000000010000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e64510000000000000000000000000000",
         "profile": "cloud",
         "space_id": "6b616d6f-7269-0000-0000-000000000002",
@@ -3012,7 +3012,7 @@
     },
     {
       "class": "deterministic",
-      "description": "a checkpoint that replaces a prefix is not accepted before 4Б",
+      "description": "a checkpoint that replaces a prefix comes from a version after this one (4Б): it stops the whole space until an update; the server refuses it",
       "expect": {
         "ok": {
           "after_step": [
@@ -3057,7 +3057,7 @@
           }
         ],
         "log_generation": 1,
-        "order_sensitive": false,
+        "order_sensitive": true,
         "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451000000010000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e64510000000000000000000000000000",
         "profile": "cloud",
         "space_id": "6b616d6f-7269-0000-0000-000000000002",
@@ -3628,12 +3628,12 @@
     },
     {
       "class": "deterministic",
-      "description": "a newer writer signs a checkpoint this version refuses and a revocation over it: the refusal below does not hide the revocation, it is judged by itself, so the space stops until an update and the device writes nothing",
+      "description": "a newer writer signs a checkpoint that replaces a prefix, which the server refuses and this version cannot read, and a revocation over it: the revocation is judged by itself all the same, so the space stops until an update and the device writes nothing",
       "expect": {
         "ok": {
           "after_step": [
             "applied",
-            "rejected:log_kind_not_accepted",
+            "waiting",
             "waiting",
             null
           ],
@@ -3650,7 +3650,7 @@
             "outcomes": {
               "a4f1dc5c7909a0ffd22109534df4f5ac64af5285df9b630b51cf74e784a88793": "waiting",
               "b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451": "applied",
-              "e56511a6f5b481906410872b61efe9b13f75c4b12c8c9350d0ed6c76b592f398": "rejected:log_kind_not_accepted"
+              "e56511a6f5b481906410872b61efe9b13f75c4b12c8c9350d0ed6c76b592f398": "waiting"
             },
             "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451000000010000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e645100000000000000016b616d6f72690000000000000000001000000000000000010000000000000001b26e070be832132ef7a12761f504dd036f1ee8aee8b0516f37fb88645e1e6451000000000000",
             "rebase": null,
@@ -3728,7 +3728,7 @@
     },
     {
       "class": "deterministic",
-      "description": "a newer writer signs a checkpoint this version refuses and a revocation over it: the refusal below does not hide the revocation, it is judged by itself, so the space stops until an update and the device writes nothing",
+      "description": "a newer writer signs a checkpoint that replaces a prefix, which the server refuses and this version cannot read, and a revocation over it: the revocation is judged by itself all the same, so the space stops until an update and the device writes nothing",
       "expect": {
         "ok": {
           "after_step": [

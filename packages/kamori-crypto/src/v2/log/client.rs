@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::base::GenerationBase;
 use super::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX, PINS_MANIFEST_MAX};
-use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
+use super::checkpoint::CheckpointSection;
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
 use super::manifest::{self, Closed, ManifestSection, Role};
@@ -4085,18 +4085,11 @@ impl SpaceView {
         if self.profile == Profile::Cloud && matches!(entry.section, Section::ChainSeal(_)) {
             return Decision::Integrity(ErrorCode::LogKindNotAccepted);
         }
-        // Only a set from the start of the generation, until 4Б.
-        let replaces = matches!(&entry.section,
-            Section::Checkpoint(c) if c.replaces_prefix != REPLACES_PREFIX_NONE);
         // Of a newer writer's manifest only the level is known here.
         let newer = run.level(entry).filter(|_| self.profile == Profile::Cloud);
-        let rights = match newer {
+        let checked = match newer {
             Some(seq) => rights::check_entry_rights(entry, &OfLevel { run, seq }, run),
             None => run.rights(entry, &self.items[i].entry_ref.entry_hash),
-        };
-        let checked = match rights {
-            Ok(()) if replaces => Err(ErrorCode::LogKindNotAccepted),
-            other => other,
         };
         match checked {
             Ok(()) => match &entry.section {
