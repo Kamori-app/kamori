@@ -102,13 +102,13 @@
     "packages/kamori-crypto/src/v2/log/base.rs": "c4ad0abcb36ad36e149f52a81d8c3be51a91bcc98d36524e83c7e9eafd06352c",
     "packages/kamori-crypto/src/v2/log/bounds.rs": "15e1f5eac4ca7f911f512273fa03f810c703780c4fb763b1ae0563d077145293",
     "packages/kamori-crypto/src/v2/log/checkpoint.rs": "0ada812fa16d71a25fece2fc15bd52a8a2f967683019c412e623a232c0a8cc49",
-    "packages/kamori-crypto/src/v2/log/client.rs": "2ec797650ba8252df241b6374f533df98e73bc7ec78ef3ea40727fb1b63363dd",
-    "packages/kamori-crypto/src/v2/log/client/stop.rs": "c2d61e124c69397abc07d4ef5876cb0adf77828c43e6397fafe9f9019b194af4",
+    "packages/kamori-crypto/src/v2/log/client.rs": "b0a1e1eb5be9e8517ec21ab0183618dfbd268b8a07c1bb7013c04b8d7590647a",
+    "packages/kamori-crypto/src/v2/log/client/stop.rs": "6bf8b714eeb13d37dbe97ed58d0d5916e815d05b1aaa76ca0f0e9657bd5ccf37",
     "packages/kamori-crypto/src/v2/log/client/tests.rs": "c09874c2c540e3682735f17ce0408f9811e654ace6f3963470d39b28e8c72631",
     "packages/kamori-crypto/src/v2/log/client/tests/alarm.rs": "10a3a229730c1260ec8529eebe091bda41935599766539924fc652c6a1bde09f",
     "packages/kamori-crypto/src/v2/log/client/tests/anchor.rs": "e07770dfde60783164850b314f818e64fd725eae1ba3dfd2528aae14c2216144",
     "packages/kamori-crypto/src/v2/log/client/tests/batch.rs": "c33acd76497c51398163e077b991eab346597b5fa3f52e89538d728fcb4ede20",
-    "packages/kamori-crypto/src/v2/log/client/tests/batch_random.rs": "e5a40e48812227c1bbafbdb86ca2003ae0d8c2c7497f5605c35c0f34298c9a09",
+    "packages/kamori-crypto/src/v2/log/client/tests/batch_random.rs": "470251d9580dce66eb0fe4102c14785c465728267555db1b6470b365cbc2e829",
     "packages/kamori-crypto/src/v2/log/client/tests/lapse.rs": "6176caa7a75bace1de93b40fc41a6f7f454196da9516352aa7926809159d2c03",
     "packages/kamori-crypto/src/v2/log/client/tests/own.rs": "3dcb4d59ad1ac61dc97d93f14d69b53a81f704b1ffe4496dbf64f131c348507c",
     "packages/kamori-crypto/src/v2/log/client/tests/place.rs": "bb61f4ae80b3499609fd460f5c887995dfe3fcaf4190eb4755af380c4f9bb49a",
@@ -118,8 +118,8 @@
     "packages/kamori-crypto/src/v2/log/client/tests/rival.rs": "1788302976b75a12aebe02a8b4583ec42efd06c204cd85157d9f8877cd209466",
     "packages/kamori-crypto/src/v2/log/client/tests/seal.rs": "c83baa7ef365e26050a532bd38bb7094a491cb7fe61f2fa4f71e7e46cc374aed",
     "packages/kamori-crypto/src/v2/log/client/tests/stop.rs": "837179d7c8835002f8a6d72964e8e66a50e14c5f368286fad29e194f672f4564",
-    "packages/kamori-crypto/src/v2/log/client/tests/unseen.rs": "b66f7003405a87d395943e442de1921df63572a2f6236d6b59b96c007f49c0c2",
-    "packages/kamori-crypto/src/v2/log/client/tests/withheld.rs": "82f7fdf45f86a204ab4c668499ab352cc978670bd5317611626125ce8b53fbe4",
+    "packages/kamori-crypto/src/v2/log/client/tests/unseen.rs": "7e028fa4a82f7a76436a25f39a0e15234cc62f1a1c85e0ef8719e3a1d46ccc92",
+    "packages/kamori-crypto/src/v2/log/client/tests/withheld.rs": "c2ba543ffc43eacf84927969c19098efc3e161bf9653db357d657f2e22e4f26a",
     "packages/kamori-crypto/src/v2/log/entry.rs": "a4e050e63e6bc4d50eb771e3c74d5596abb0665bf4ec52afe72f17682093000c",
     "packages/kamori-crypto/src/v2/log/keys.rs": "07cd6e47dccbf6478d10922d6c62a667180b3ba352c180fa4ace5c4d47baefa3",
     "packages/kamori-crypto/src/v2/log/manifest.rs": "656474a1e4fac4343ac53709b2ffdb6b8b1799bcba9c8fcb0923971def9d8fa2",
@@ -202,7 +202,7 @@
   "outputs": {
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "22bbe5202ef19b0c75d3ffdbca67b9291256ee9c1c827d3443d5ed36fa398e2e",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "9bab7847f481dc27b956f6d9cc8905ed914e9555578ed3a3d4b72e6552cd542f",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "99890f7f5b8f88bc5caf657ec9882516ada90f6b88d617ac04ac6cd6dbe71346",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "f04a1da6f5d65501f8f3a94e72fecf2afbe277ced881b788a37a63ad35990aee",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "881436f4c7b11cb31bc7d57ab8fd6fd98baf4444b4faec6d6efc11494b1dcd61"
   }
 }
