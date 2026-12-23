@@ -5,17 +5,17 @@ Do not rely on current builds as a secure production backup.
 
 ## Reporting a vulnerability
 
-Do not open a public issue for a suspected vulnerability. Before public beta,
-the project will open a private reporting channel and name it in this file.
-Until that channel is operational, security reports are not accepted through a
-public fallback that could expose sensitive details.
+Do not open a public issue for a suspected vulnerability. Send a private report
+through GitHub:
+<https://github.com/oddbench-org/kamori/security/advisories/new>. Only you and
+the maintainers can read it.
 
 Reports should include affected versions, impact, reproduction steps, and any
 suggested remediation. Do not include real user data or secrets.
 
 ## Process
 
-The intended targets after the private channel launches are:
+The project aims to:
 
 - acknowledge a report within three business days;
 - provide an initial severity assessment within seven business days;
