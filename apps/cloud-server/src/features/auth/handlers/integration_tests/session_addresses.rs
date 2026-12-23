@@ -327,3 +327,61 @@ async fn suspending_an_account_erases_its_addresses() {
     assert_all_ended_without_an_address(&app, user, 2).await;
     app.shutdown().await;
 }
+
+/// Clients that renew one token at the same moment: whoever wins, only a live
+/// session has an address.
+#[tokio::test]
+async fn simultaneous_renewals_leave_an_address_only_on_live_sessions() {
+    let app = setup_test_app().await;
+    for same_request in [true, false] {
+        for round in 0..3 {
+            let (user, signins) = signed_in(&app, "race", 2).await;
+            let token = refresh_token(&signins[0]);
+            let request = Uuid::new_v4();
+            let attempts = (0..6).map(|index| {
+                let id = if same_request || index == 0 {
+                    request
+                } else {
+                    Uuid::new_v4()
+                };
+                renew(&app, token, id)
+            });
+            let (renewed, _, _) = tokio::join!(
+                futures_util::future::join_all(attempts),
+                async {
+                    if round % 3 == 0 {
+                        logout(&app, token).await
+                    }
+                },
+                async {
+                    if round % 3 == 1 {
+                        logout(&app, refresh_token(&signins[1])).await
+                    }
+                },
+            );
+            let rows = rows(&app, user).await;
+            for row in &rows {
+                assert_eq!(
+                    row.ended,
+                    row.address() == (None, None),
+                    "{same_request} {round} {row:?}"
+                );
+            }
+            if same_request && round % 3 != 0 {
+                let ids: std::collections::HashSet<_> = renewed.iter().flatten().collect();
+                assert_eq!(ids.len(), 1, "one successor");
+                assert_eq!(
+                    rows.iter().filter(|row| !row.ended).count(),
+                    if round % 3 == 1 { 1 } else { 2 }
+                );
+            }
+            if !same_request {
+                assert!(
+                    rows.iter().all(|row| row.ended),
+                    "a different request is a reuse"
+                );
+            }
+        }
+    }
+    app.shutdown().await;
+}

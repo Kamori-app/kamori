@@ -214,8 +214,8 @@ pub struct CleanupReport {
     /// Another node holds the cleanup lock; nothing was done.
     pub skipped: bool,
     pub refresh_tokens: u64,
-    /// Expired sessions whose IP address and user agent were erased.
-    pub expired_session_addresses: u64,
+    /// Ended sessions whose IP address and user agent were erased.
+    pub ended_session_addresses: u64,
     pub admin_sessions: u64,
     pub invites: u64,
     pub signup_completions: u64,
@@ -251,15 +251,16 @@ const REFRESH_TOKENS: &str = r#"
         LIMIT $1
         FOR UPDATE OF t SKIP LOCKED)"#;
 /// The session list shows the IP address and user agent of live sessions only;
-/// renewing or revoking a session erases them itself, expiry is left to this.
-const EXPIRED_SESSION_ADDRESSES: &str = r#"
+/// renewing or revoking a session erases them itself. This erases them from
+/// expired sessions, and from sessions ended by a server that left them.
+const ENDED_SESSION_ADDRESSES: &str = r#"
     UPDATE refresh_tokens
     SET user_agent = NULL, ip_address = NULL
     WHERE id IN (
         SELECT id FROM refresh_tokens
-        WHERE expires_at <= now()
+        WHERE LEAST(revoked_at, expires_at) <= now()
           AND (user_agent IS NOT NULL OR ip_address IS NOT NULL)
-        ORDER BY expires_at
+        ORDER BY LEAST(revoked_at, expires_at)
         LIMIT $1
         FOR UPDATE SKIP LOCKED)"#;
 const ADMIN_SESSIONS: &str = r#"
@@ -415,10 +416,10 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
     let result = async {
         report.refresh_tokens =
             clean_table(state, "refresh_tokens", REFRESH_TOKENS, &mut report).await?;
-        report.expired_session_addresses = clean_table(
+        report.ended_session_addresses = clean_table(
             state,
-            "expired_session_addresses",
-            EXPIRED_SESSION_ADDRESSES,
+            "ended_session_addresses",
+            ENDED_SESSION_ADDRESSES,
             &mut report,
         )
         .await?;

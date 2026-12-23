@@ -218,14 +218,14 @@ async fn an_expired_session_loses_its_address_and_stays_in_the_reuse_window() {
 
     let report = f.cleanup().await;
 
-    assert_eq!(report.expired_session_addresses, 2);
+    assert_eq!(report.ended_session_addresses, 2);
     assert!(
         f.has_address(live).await,
         "a live session is listed with it"
     );
     assert!(!f.has_address(expired).await);
     assert!(!f.has_address(rotated).await);
-    assert_eq!(f.cleanup().await.expired_session_addresses, 0);
+    assert_eq!(f.cleanup().await.ended_session_addresses, 0);
     // The row itself stays: the reused token still revokes every session.
     assert!(f.reuse(&rotated_token).await.is_err());
     assert_eq!(f.unrevoked_tokens().await, 0);
@@ -233,7 +233,7 @@ async fn an_expired_session_loses_its_address_and_stays_in_the_reuse_window() {
 }
 
 #[tokio::test]
-async fn the_migration_erases_the_addresses_of_sessions_that_already_ended() {
+async fn the_first_cleanup_erases_the_addresses_of_sessions_that_already_ended() {
     let before = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
             MIGRATOR
@@ -260,6 +260,7 @@ async fn the_migration_erases_the_addresses_of_sessions_that_already_ended() {
     }
 
     MIGRATOR.run(&f.pool).await.unwrap();
+    assert_eq!(f.cleanup().await.ended_session_addresses, 3);
 
     assert!(f.has_address(live).await);
     for ended in [rotated, expired, logged_out] {
@@ -782,4 +783,51 @@ async fn a_coordinator_whose_unlock_failed_is_closed_not_pooled() {
         .unwrap();
     pool.close().await;
     observer.close().await;
+}
+
+/// Between `migrate` and the restart the previous server still runs, and it
+/// ends sessions without erasing their address.
+#[tokio::test]
+async fn an_ended_session_that_kept_its_address_loses_it_at_the_next_cleanup() {
+    let f = Fixture::new().await;
+    let (live, _) = f.token("90 days").await;
+    let (rotated, _) = f.token("89 days").await;
+    f.link(rotated, live).await;
+    for id in [live, rotated] {
+        f.stamp(id).await;
+    }
+
+    f.cleanup().await;
+
+    assert!(
+        f.has_address(live).await,
+        "a live session is listed with it"
+    );
+    assert!(
+        !f.has_address(rotated).await,
+        "the ended session keeps none"
+    );
+    f.finish().await;
+}
+
+/// Every reference to `devices` decides what an account deletion may delete:
+/// a new one needs a look at `delete_user` and `DELETED_ACCOUNT_DEVICES`.
+#[tokio::test]
+async fn every_reference_to_a_device_is_known_to_the_account_deletion() {
+    let f = Fixture::new().await;
+    let references: Vec<(String, String)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, confdeltype::text FROM pg_constraint WHERE contype = 'f' AND confrelid = 'devices'::regclass ORDER BY 1",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    // r: RESTRICT, n: SET NULL, c: CASCADE.
+    let expected = [
+        ("operation_log", "r"),
+        ("refresh_tokens", "n"),
+        ("security_space_device_keys", "c"),
+    ]
+    .map(|(table, action)| (table.to_owned(), action.to_owned()));
+    assert_eq!(references, expected);
+    f.finish().await;
 }
