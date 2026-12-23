@@ -7,11 +7,13 @@ Status: MVP user contract
 ## The promise
 
 Kamori encrypts calendar events, tasks, and contacts on your device before they
-are uploaded. Kamori's apps do not upload attachments. The hosted service
-stores ciphertext and the signed operation envelopes needed to synchronize it.
-A server that follows the protocol does not receive the content keys required
-to read that material. Protection from a malicious server is not complete yet;
-see [the current limitation](#current-limitation-who-keys-are-encrypted-for).
+are uploaded. Kamori has no separate attachments yet. A photo or file that a DAV
+application embeds in a contact or an event is encrypted with it. The hosted
+service stores ciphertext and the signed operation envelopes needed to
+synchronize it. A server that follows the protocol does not receive the content
+keys required to read that material. Protection from a malicious server is not
+complete yet; see
+[the current limitation](#current-limitation-who-keys-are-encrypted-for).
 
 ## What the service sees
 
@@ -20,17 +22,20 @@ fields, and the names of spaces, devices, and passkeys are encrypted, and so is
 the kind of each item (event, task, or contact). The service does see and store:
 
 - **Your account:** the username, when it was created, how much storage and
-  traffic it uses, your telemetry and marketing choices, and, if an operator
-  suspended it, the reason. For signing in it keeps the OPAQUE record, the
-  public keys of passkeys, and the TOTP secret, which the server must be able to
-  read to check a code.
+  traffic it uses, your telemetry and marketing choices and their changes, and,
+  if an operator suspended it, the reason. For signing in it keeps the OPAQUE
+  record, the public keys of passkeys, and the TOTP secret, which the server
+  must be able to read to check a code. It also keeps the encrypted account key
+  and hashes that check the recovery kit and backup codes.
 - **Your devices:** a random id, public keys, the platform (web, desktop,
-  Android, or iOS), and when each was added and removed.
+  Android, or iOS), and when each was added, last signed in, and removed.
 - **Your sessions:** the IP address and the user agent (what the browser or app
   says about itself) at every sign-in and every renewal of a session, which
-  happens about every five minutes while an app is syncing. Each such record is
-  deleted after 120 days. Security events, such as a reused session token, can
-  hold the same data and are deleted after 90 days.
+  happens about every five minutes while an app is syncing. The record also
+  names your device and stays after you sign out. These records show when each
+  device was online and from which address. Each is deleted after 120 days.
+  Security events, such as a reused session token, can hold the same data and
+  are deleted after 90 days.
 - **Who shares with whom:** the members of each space, their roles, when they
   joined and left, who changed the space's keys and when, and offers to transfer
   ownership. For an invite: who created it, the role, the expiry, and who
@@ -44,21 +49,25 @@ the kind of each item (event, task, or contact). The service does see and store:
   bridge, its id is computed from the id of the space and the file name that the
   calendar or contacts application gave it. The name is not sent in the clear,
   but anyone who has the server's records and guesses the name can confirm that
-  the space holds this item. The name is usually the item's UID. A random UID
-  cannot be guessed, but everyone who received the same invitation knows the UID
-  of that event. Ids of items created on the web or on the phone say nothing
-  about their content.
+  the space holds or once held this item. The name is usually the item's UID. A
+  random UID cannot be guessed, but the UID of an event from an invitation or a
+  published calendar is known to other people. Ids of items created on the web
+  or on the phone say nothing about their content.
 
 Encrypted operations stay until their space is deleted and has spent 30 days in
 the trash. Deleting an item does not remove its earlier encrypted versions.
-Deleting your account removes the username, the sign-in data, the sessions, and
-your own spaces. In other people's spaces your encrypted operations, the records
-of your membership and of ownership offers, and the ids, public keys, and
-platforms of your devices remain, tied to a random account id. Database backups
-keep deleted records longer: the backup setup keeps the last five weekly full
-copies.
 
-Network providers can also see that a device connects to Kamori.
+Deleting your account removes the username, the sign-in data, the sessions, and
+your own spaces at once. What stays is tied to a random account id: the dates
+the account was created and deleted, the ids, public keys, platforms, and dates
+of your devices, and offers to transfer ownership. In other people's spaces,
+your encrypted operations and the records of your membership and key changes
+stay too. If an operator suspended the account, the operators' log keeps the
+reason. Encrypted database backups keep deleted records longer.
+
+Network providers can also see that a device connects to Kamori. The hosted
+service is designed for servers rented from Hetzner in the EU, so Hetzner could
+technically see what the service sees.
 
 ## Passwords, devices, and keys
 
