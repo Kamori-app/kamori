@@ -164,7 +164,6 @@ enum Status {
     Verified,
 }
 
-#[derive(Clone)]
 struct Item {
     body: Vec<u8>,
     /// Every signature given for it while none was checked.
@@ -527,13 +526,21 @@ impl ManifestHistory for Run<'_> {
     }
 }
 
+/// What more copies and a check may change of an item that is not verified:
+/// not the entry, which may be large.
+struct Unsettled {
+    at: usize,
+    signatures: Vec<Vec<u8>>,
+    overflowed: bool,
+    status: Status,
+}
+
 /// The part of a view that taking entries may change ([`SpaceView::before`]).
 struct Before {
     /// How many items there were; what came after them goes.
     items: usize,
-    /// The items, evidence and next geneses not verified: only their
-    /// signatures and status may change.
-    unsettled: [Vec<(usize, Item)>; 3],
+    /// Of the items, evidence and next geneses not verified.
+    unsettled: [Vec<Unsettled>; 3],
     certificates: Kept,
     outcomes: Vec<EntryOutcome>,
     taken: Vec<bool>,
@@ -1009,7 +1016,7 @@ impl SpaceView {
         for (list, unsettled) in lists.into_iter().zip(&before.unsettled) {
             settled |= unsettled
                 .iter()
-                .any(|(i, item)| list[*i].status != item.status);
+                .any(|was| list[was.at].status != was.status);
         }
         let signed = |item: &&Item| matches!(item.status, Status::Verified);
         let mut here = Here::default();
@@ -1103,7 +1110,12 @@ impl SpaceView {
                 list.iter()
                     .enumerate()
                     .filter(|(_, item)| !matches!(item.status, Status::Verified))
-                    .map(|(i, item)| (i, item.clone()))
+                    .map(|(at, item)| Unsettled {
+                        at,
+                        signatures: item.signatures.clone(),
+                        overflowed: item.overflowed,
+                        status: item.status.clone(),
+                    })
                     .collect()
             }),
             certificates: self.certificates.clone(),
@@ -1132,8 +1144,11 @@ impl SpaceView {
         }
         let lists = [&mut self.items, &mut self.evidence, &mut self.next_geneses];
         for (list, unsettled) in lists.into_iter().zip(&before.unsettled) {
-            for (i, item) in unsettled {
-                list[*i] = item.clone();
+            for was in unsettled {
+                let item = &mut list[was.at];
+                item.signatures.clone_from(&was.signatures);
+                item.overflowed = was.overflowed;
+                item.status = was.status.clone();
             }
         }
         self.certificates = before.certificates.clone();

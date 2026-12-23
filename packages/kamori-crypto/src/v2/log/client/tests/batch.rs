@@ -455,6 +455,38 @@ fn a_call_checks_each_signature_once() {
     }
 }
 
+/// Entries that wait for a signature may be many and large: a call that is
+/// taken back changes their signatures and status, and copies no body.
+#[test]
+fn a_call_taken_back_copies_no_body() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let early = w.log.append(&w.m, 1, opd(mh, 0xF12, vec![]));
+    let bad = unsigned(w.log.append(&w.m, 1, opd(mh, 0xF13, vec![])));
+    let ops: Vec<Signed> = (0..3u128)
+        .map(|n| w.log.append(&w.o, 1, opd(mh, 0xF14 + n, vec![])))
+        .collect();
+    let stop = unknown(&mut w);
+    let mut v = view(&w);
+    give(&mut v, &w, &w.genesis);
+    v.ingest(&early.body, &early.signature, &Certs(vec![]))
+        .unwrap();
+    give(&mut v, &w, &bad);
+    let bodies =
+        |v: &SpaceView| -> Vec<_> { v.items[1..3].iter().map(|i| i.body.as_ptr()).collect() };
+    let (before, evaluations) = (bodies(&v), v.evaluations);
+    let list = parts(&[&ops[0], &ops[1], &stop, &ops[2]]);
+    give_batch(&mut v, &w.certs, &list);
+    assert!(v.stopped() && v.evaluations - evaluations > 2);
+    assert_eq!(bodies(&v), before);
+    assert_eq!(v.outcome(&early.entry_ref), Some(EntryOutcome::Applied));
+    let outcome = v.outcome(&bad.entry_ref);
+    assert!(
+        matches!(outcome, Some(EntryOutcome::Rejected(_))),
+        "{outcome:?}"
+    );
+}
+
 /// `n` entries of `o` over the genesis with the control entries `make` gives
 /// at some places, and the evaluations a view with the genesis takes for them
 /// in one call; the call leaves it as they would one by one.
