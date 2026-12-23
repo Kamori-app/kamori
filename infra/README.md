@@ -52,9 +52,9 @@ infrastructure resource. Preserve the run and request ID for provider support
 and rerun the reviewed operation only after B2 recovers; do not paper over the
 failure with automatic retries or unreviewed backend changes.
 
-Create a dedicated Porkbun API credential restricted to `kamori.app` and store
+Create a dedicated Porkbun API credential restricted to `oddbench.org` and store
 both halves as Pulumi secrets. Pulumi keeps Porkbun authoritative, creates the
-apex/app/API/admin A and AAAA records, delegates only their four ACME challenge
+A and AAAA records of `kamori.oddbench.org` and its app/API/admin hosts, delegates only their four ACME challenge
 names to a protected Hetzner DNS zone, and attaches the resulting managed
 certificate to the load balancer. No certificate ID or renewal job is
 configured manually.
@@ -68,8 +68,9 @@ generated once in Hetzner Console because credential creation is not available
 through that API.
 
 Before the first update, inspect Porkbun for existing A, AAAA, CNAME, ALIAS, or
-NS records at the managed names, including `_acme-challenge`,
-`_acme-challenge.app`, `_acme-challenge.api`, and `_acme-challenge.admin`.
+NS records at the managed names, including `_acme-challenge.kamori`,
+`_acme-challenge.app.kamori`, `_acme-challenge.api.kamori`, and
+`_acme-challenge.admin.kamori` in the `oddbench.org` zone.
 Remove obsolete records or import records that must be preserved; duplicate
 address records can split traffic between the old and new targets. Pulumi
 protects the managed DNS, ACME zone, and certificate, so intentional removal

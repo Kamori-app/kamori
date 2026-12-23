@@ -266,7 +266,7 @@ fn entry_after_store_init<T>(
 
 fn device_secrets_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
     secure_entry(
-        "app.kamori.desktop.device",
+        "org.oddbench.kamori.device",
         &scoped_keychain_account("device", cloud_base_url, username),
     )
     .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
@@ -343,7 +343,7 @@ pub(super) fn device_secrets_stored(cloud_base_url: &str, username: &str) -> boo
 
 fn account_master_key_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
     secure_entry(
-        "app.kamori.desktop.account-master",
+        "org.oddbench.kamori.account-master",
         &scoped_keychain_account("account-master", cloud_base_url, username),
     )
     .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
@@ -430,7 +430,7 @@ pub(super) fn no_account_master_key() -> UiError {
 
 fn dav_credentials_entry(cloud_base_url: &str, username: &str) -> Result<Entry, UiError> {
     secure_entry(
-        "app.kamori.desktop.dav",
+        "org.oddbench.kamori.dav",
         &scoped_keychain_account("dav", cloud_base_url, username),
     )
     .map_err(|error| keychain_unavailable("failed to open the system keychain", error))
@@ -498,7 +498,7 @@ fn decode_sqlite_key(value: &str) -> Result<CacheKey, String> {
 }
 
 /// The keychain service of the cache key.
-const CACHE_KEY_SERVICE: &str = "app.kamori.desktop.local-sqlite";
+const CACHE_KEY_SERVICE: &str = "org.oddbench.kamori.local-sqlite";
 
 pub(super) fn cache_key_entry(account: &str) -> Result<Entry, UiError> {
     secure_entry(CACHE_KEY_SERVICE, account).map_err(|error| {
@@ -654,7 +654,7 @@ fn refresh_token_account(cloud_base_url: &str) -> String {
 }
 
 pub(super) fn refresh_token_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
-    const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.refresh-token";
+    const KEYCHAIN_SERVICE: &str = "org.oddbench.kamori.refresh-token";
     let account = refresh_token_account(cloud_base_url);
     secure_entry(KEYCHAIN_SERVICE, &account).map_err(|error| {
         keychain_unavailable("failed to initialize refresh token keychain entry", error)
@@ -701,7 +701,7 @@ fn decode_refresh_credential(value: &str) -> Result<Option<StoredRefreshCredenti
 }
 
 fn session_username_entry(cloud_base_url: &str) -> Result<Entry, UiError> {
-    const KEYCHAIN_SERVICE: &str = "app.kamori.desktop.session-username";
+    const KEYCHAIN_SERVICE: &str = "org.oddbench.kamori.session-username";
     let account = refresh_token_account(cloud_base_url);
     secure_entry(KEYCHAIN_SERVICE, &account).map_err(|error| {
         keychain_unavailable(
@@ -886,16 +886,16 @@ mod tests {
     #[test]
     fn credential_account_namespace_remains_compatible() {
         assert_eq!(
-            scoped_keychain_account("device", " HTTPS://API.KAMORI.APP ", " Alice "),
-            "device:a894bfd2f63eb7c7dbb07fcefc4822d11d25174a6d06919c4957112818bac23d"
+            scoped_keychain_account("device", " HTTPS://API.KAMORI.ODDBENCH.ORG ", " Alice "),
+            "device:5ee692dbe1fe5b2e4903d80fc9332ec0b7a52b8c1ce9ed363d8bd42ecdb24c2e"
         );
         assert_ne!(
-            scoped_keychain_account("dav", "https://api.kamori.app", "alice"),
-            scoped_keychain_account("dav", "https://api.kamori.app", "bob")
+            scoped_keychain_account("dav", "https://api.kamori.oddbench.org", "alice"),
+            scoped_keychain_account("dav", "https://api.kamori.oddbench.org", "bob")
         );
         assert_ne!(
-            scoped_keychain_account("dav", "https://api.kamori.app", "alice"),
-            scoped_keychain_account("dav", "https://other.kamori.app", "alice")
+            scoped_keychain_account("dav", "https://api.kamori.oddbench.org", "alice"),
+            scoped_keychain_account("dav", "https://other.kamori.oddbench.org", "alice")
         );
     }
 

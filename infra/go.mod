@@ -1,4 +1,4 @@
-module kamori.app/infra
+module kamori.oddbench.org/infra
 
 go 1.26.6
 

@@ -1023,7 +1023,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_space_is_reported_and_the_others_are_counted() {
-        let state = DesktopState::for_tests("https://api.kamori.app");
+        let state = DesktopState::for_tests("https://api.kamori.oddbench.org");
         let path = std::env::temp_dir().join(format!("desktop-{}.sqlite3", uuid::Uuid::new_v4()));
         let config = LocalBridgeConfig::new(path.clone(), "http://127.0.0.1:9", "A0")
             .with_sqlite_key([7; 32])

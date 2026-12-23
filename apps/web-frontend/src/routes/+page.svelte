@@ -11,7 +11,7 @@
 
     export let data: { requestedLocale: AppLocale | null };
 
-    const repository = "https://github.com/Kamori-app/kamori";
+    const repository = "https://github.com/oddbench-org/kamori";
     const links = {
         releases: `${repository}/releases`,
         license: `${repository}/blob/main/LICENSE.md`,
@@ -239,7 +239,7 @@
               ? "desktop"
               : "other";
 
-        void fetch("https://api.github.com/repos/Kamori-app/kamori/releases/latest")
+        void fetch("https://api.github.com/repos/oddbench-org/kamori/releases/latest")
             .then((response) => (response.ok ? response.json() : null))
             .then((data: { tag_name?: string; html_url?: string; published_at?: string } | null) => {
                 if (!data) return;

@@ -659,7 +659,7 @@ fn parse_report(body: &[u8]) -> Result<DavReport> {
 
 fn parse_sync_token(path: &ParsedDavPath, token: &str) -> Result<u64> {
     let expected_prefix = format!(
-        "http://kamori.app/ns/sync/{}/{}/",
+        "http://kamori.oddbench.org/ns/sync/{}/{}/",
         path.kind.route_prefix(),
         path.collection_id
     );
@@ -672,7 +672,7 @@ fn parse_sync_token(path: &ParsedDavPath, token: &str) -> Result<u64> {
 
 fn sync_token(path: &ParsedDavPath, revision: u64) -> String {
     format!(
-        "http://kamori.app/ns/sync/{}/{}/{revision}",
+        "http://kamori.oddbench.org/ns/sync/{}/{}/{revision}",
         path.kind.route_prefix(),
         path.collection_id
     )
@@ -1205,11 +1205,11 @@ mod tests {
     #[test]
     fn report_parser_decodes_sync_token_entities_and_preserves_cdata() {
         for xml in [
-            br#"<d:sync-collection xmlns:d="DAV:"><d:sync-token>http://kamori.app/ns/sync/caldav/tea&amp;m/&#52;2</d:sync-token></d:sync-collection>"#.as_slice(),
-            br#"<d:sync-collection xmlns:d="DAV:"><d:sync-token><![CDATA[http://kamori.app/ns/sync/caldav/tea&m/42]]></d:sync-token></d:sync-collection>"#.as_slice(),
+            br#"<d:sync-collection xmlns:d="DAV:"><d:sync-token>http://kamori.oddbench.org/ns/sync/caldav/tea&amp;m/&#52;2</d:sync-token></d:sync-collection>"#.as_slice(),
+            br#"<d:sync-collection xmlns:d="DAV:"><d:sync-token><![CDATA[http://kamori.oddbench.org/ns/sync/caldav/tea&m/42]]></d:sync-token></d:sync-collection>"#.as_slice(),
         ] {
             assert_eq!(parse_report(xml).expect("parse sync token"),
-                DavReport::SyncCollection(Some("http://kamori.app/ns/sync/caldav/tea&m/42".to_string())));
+                DavReport::SyncCollection(Some("http://kamori.oddbench.org/ns/sync/caldav/tea&m/42".to_string())));
         }
     }
 
@@ -1271,7 +1271,9 @@ mod tests {
         };
         let token = sync_token(&path, 42);
         assert_eq!(parse_sync_token(&path, &token).expect("token"), 42);
-        assert!(parse_sync_token(&path, "http://kamori.app/ns/sync/carddav/space/42").is_err());
+        assert!(
+            parse_sync_token(&path, "http://kamori.oddbench.org/ns/sync/carddav/space/42").is_err()
+        );
     }
 
     #[test]

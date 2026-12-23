@@ -11,10 +11,10 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            // The folder of the app (`app.kamori.desktop`), never the working directory.
+            // The folder of the app (`org.oddbench.kamori`), never the working directory.
             let cache_path = cache_path_in(&app.path().app_local_data_dir()?)?;
             app.manage(DesktopState::new(
-                "https://api.kamori.app",
+                "https://api.kamori.oddbench.org",
                 cache_path,
                 CACHE_KEY_ACCOUNT,
             )?);

@@ -121,7 +121,7 @@
   const saveSettings = async () => {
     settingsSaveError = '';
     const backendNext = {
-      cloudBaseUrl: settingsCloudBaseUrl.trim() || 'https://api.kamori.app',
+      cloudBaseUrl: settingsCloudBaseUrl.trim() || 'https://api.kamori.oddbench.org',
     };
 
     const windowNext = {

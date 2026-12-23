@@ -1468,16 +1468,16 @@ mod first_party_pim_tests {
     #[test]
     fn cloud_url_is_a_secure_path_free_origin() {
         assert_eq!(
-            normalize_cloud_base_url(" https://api.kamori.app/// ").expect("origin"),
-            "https://api.kamori.app"
+            normalize_cloud_base_url(" https://api.kamori.oddbench.org/// ").expect("origin"),
+            "https://api.kamori.oddbench.org"
         );
         assert_eq!(
             normalize_cloud_base_url("http://127.0.0.1:3000/").expect("loopback"),
             "http://127.0.0.1:3000"
         );
-        assert!(normalize_cloud_base_url("http://api.kamori.app").is_err());
-        assert!(normalize_cloud_base_url("https://api.kamori.app/api").is_err());
-        assert!(normalize_cloud_base_url("https://user@api.kamori.app").is_err());
+        assert!(normalize_cloud_base_url("http://api.kamori.oddbench.org").is_err());
+        assert!(normalize_cloud_base_url("https://api.kamori.oddbench.org/api").is_err());
+        assert!(normalize_cloud_base_url("https://user@api.kamori.oddbench.org").is_err());
     }
 
     #[test]

@@ -19,7 +19,7 @@ const (
 var s3BucketNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
 
 func hetznerDRBucketName(stack string) (string, error) {
-	name := "kamori-app-" + strings.ToLower(stack) + "-dr"
+	name := "kamori-" + strings.ToLower(stack) + "-dr"
 	if !s3BucketNamePattern.MatchString(name) {
 		return "", fmt.Errorf("derived Hetzner DR bucket name %q is not a valid S3 bucket name; use a lowercase alphanumeric or hyphenated Pulumi stack name", name)
 	}

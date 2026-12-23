@@ -18,12 +18,12 @@ RUN rm -rf node_modules apps/*/node_modules packages/*/node_modules tests/*/node
 
 FROM dependencies AS builder
 COPY . .
-ARG VITE_KAMORI_API_BASE_URL=https://api.kamori.app
+ARG VITE_KAMORI_API_BASE_URL=https://api.kamori.oddbench.org
 ENV VITE_KAMORI_API_BASE_URL=$VITE_KAMORI_API_BASE_URL
 RUN bun run --filter admin-frontend build
 
 FROM node:24-alpine AS runtime
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 ORIGIN=https://admin.kamori.app
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 ORIGIN=https://admin.kamori.oddbench.org
 WORKDIR /workspace/apps/admin-frontend
 COPY --from=runtime-dependencies /workspace/node_modules /workspace/node_modules
 COPY --from=runtime-dependencies /workspace/apps/admin-frontend/node_modules ./node_modules
