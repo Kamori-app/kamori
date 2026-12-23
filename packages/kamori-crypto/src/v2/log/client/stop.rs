@@ -140,7 +140,7 @@ impl SpaceView {
             causes.push(StopCause::ServerBehind);
         }
         // What a newer version has to read waits for that alone.
-        let waiting = self.waiting_for_manifests(ix, &pass.out);
+        let waiting = self.waiting_for_manifests(ix, pass);
         if waiting.iter().any(|&i| !pass.held[i]) {
             causes.push(StopCause::AccessChangePending);
         }

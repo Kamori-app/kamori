@@ -2331,8 +2331,8 @@ impl SpaceView {
         let ix = self.index(&trusted);
         let mut full = self.settle(&ix, None);
         let health = self.health_of(&ix, &full);
-        let waits_for_manifest = self.profile == Profile::Cloud
-            && !self.waiting_for_manifests(&ix, &full.out).is_empty();
+        let waits_for_manifest =
+            self.profile == Profile::Cloud && !self.waiting_for_manifests(&ix, &full).is_empty();
         let admitted: Vec<bool> = full
             .out
             .iter()
@@ -2426,16 +2426,17 @@ impl SpaceView {
     /// The entries that tell of a manifest the rules do not accept yet (2a
     /// «Запись при остановке», (а) and (б)): a manifest that waits, and an
     /// entry that waits under a manifest that is not here or waits itself.
-    /// `out` is what the rules say, not what a stop lets through.
+    /// `pass` is what the rules say, not what a stop lets through.
     ///
     /// A manifest the rules refuse (another start of the generation too) waits
-    /// for nothing, nor does one at a forked place or one that stands on such
-    /// a manifest: that is the integrity error alone. A newer writer's manifest
-    /// that is only refused is no such error (2b M-4), and what stands on it
-    /// waits. One past a closure of its signer's chain is dropped, and tells of
-    /// nothing, unless a manifest under it is not here: that one may be a rival
-    /// of the closure's own.
-    fn waiting_for_manifests(&self, ix: &Index, out: &[EntryOutcome]) -> Vec<usize> {
+    /// for nothing, nor does one at a place still forked or one that stands on
+    /// such a manifest: that is the integrity error alone. A newer writer's
+    /// manifest that is only refused is no such error (2b M-4), and what stands
+    /// on it waits. One past a closure of its signer's chain is dropped, and
+    /// tells of nothing, unless a manifest under it is not here: that one may
+    /// be a rival of the closure's own.
+    fn waiting_for_manifests(&self, ix: &Index, pass: &Pass) -> Vec<usize> {
+        let out = &pass.out;
         let mut list: Vec<usize> = (0..out.len())
             .filter(|&i| {
                 out[i] == EntryOutcome::Waiting && matches!(self.items[i].status, Status::Verified)
@@ -2458,9 +2459,13 @@ impl SpaceView {
             let r = &self.items[i].entry_ref;
             place_key(&r.chain, r.position)
         };
+        // By manifest: whether it waits for something, once known.
+        let mut known: Vec<Option<bool>> = vec![None; out.len()];
+        // A fork that a closure ended is no error: each side was judged alone.
         let mut forked = Keys::default();
-        for &i in &ix.forks {
+        for &i in &pass.open_forks {
             forked.insert(place(i), i);
+            known[i] = Some(false);
         }
         // Refused as any entry, with no integrity error, as another start or
         // a fork is.
@@ -2470,11 +2475,6 @@ impl SpaceView {
                 && ix.by_hash.get(&item.entry_ref.entry_hash).is_some()
                 && forked.get(&place(i)).is_none()
         };
-        // By manifest: whether it waits for something, once known.
-        let mut known: Vec<Option<bool>> = vec![None; out.len()];
-        for &i in &ix.forks {
-            known[i] = Some(false);
-        }
         let mut waits = |start: usize| {
             let mut path = Vec::new();
             let mut at = start;

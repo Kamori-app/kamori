@@ -3,6 +3,7 @@
 //! any other stop leaves it the manifest that adds no rights (2a «Запись при
 //! остановке»).
 
+use super::batch::{give_batch, parts};
 use super::*;
 
 const OPEN: WriteGate = WriteGate::Open;
@@ -654,11 +655,65 @@ fn a_manifest_at_a_forked_place_is_no_manifest_that_waits() {
     z.key_epoch = 7;
     let z = tagged(&mut w.log, &w.p, z, 0x8007);
     let over = next_manifest(&w, &z, |_| {});
-    let over = w.log.append(&w.o, 1, over);
-    for order in orders(&[&g, &edit, &z, &over]) {
-        let v = read(&w, None, &order);
-        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
-        assert_eq!(v.write_gate(), STOPPED);
+    let over = w.log.append(&w.m, 1, over);
+    // A closure of its own level leaves that fork open (2a «Развилка»).
+    let out = next_manifest(&w, &g, |m| closes(m, start_of(&w.p)));
+    let out = w.log.append(&w.o, 1, out);
+    for list in [vec![&g, &edit, &z, &over], vec![&g, &edit, &z, &over, &out]] {
+        for order in orders(&list) {
+            let v = read(&w, None, &order);
+            assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+            assert_eq!(v.write_gate(), STOPPED);
+        }
+    }
+}
+
+/// Once an accepted manifest closes the chain below it, the fork is gone (2a
+/// «Развилка»), and with it the integrity error: what stands on the newer
+/// writer's manifest there waits as on any refused one, in any order and in any
+/// calls. Without it nothing waits, and the device writes.
+#[test]
+fn a_closed_fork_does_not_hide_a_manifest_on_top_of_a_newer_one() {
+    for goes_on in [false, true] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let edit = opd(g.entry_ref.entry_hash, 0xE73, vec![]);
+        let edit = w.log.sign(&w.m, 1, edit);
+        // `m` is out, or goes on in its next segment.
+        let out = if goes_on {
+            next_manifest(&w, &g, |m| closes(m, start_of(&w.m)))
+        } else {
+            without(&w, &g, &w.m)
+        };
+        let out = w.log.append(&w.o, 1, out);
+        let newer = next_manifest(&w, &out, |_| {});
+        let newer = tagged(&mut w.log, &w.m, newer, 0x8007);
+        let over = without(&w, &newer, &w.o);
+        let over = w.log.append(&w.p, 1, over);
+        for (list, gate) in [
+            (vec![&g, &edit, &out, &newer], OPEN),
+            (vec![&g, &edit, &out, &newer, &over], PENDING),
+        ] {
+            for order in orders(&list) {
+                // Every way to cut the order into calls: a bit for each border.
+                let all = (1u32 << (order.len() - 1)) - 1;
+                for borders in (0..=all).filter(|b| !goes_on || [0, all].contains(b)) {
+                    let mut v = view(&w);
+                    let mut from = 0;
+                    for to in 1..=order.len() {
+                        if to == order.len() || borders >> (to - 1) & 1 == 1 {
+                            give_batch(&mut v, &w.certs, &parts(&order[from..to]));
+                            from = to;
+                        }
+                    }
+                    let what = format!("goes on {goes_on}, borders {borders:b}");
+                    assert_eq!(v.health(), SpaceHealth::Ok, "{what}");
+                    assert_eq!(v.write_gate(), gate, "{what}");
+                    v.reached_server_head();
+                    assert_eq!(v.write_gate(), gate, "{what}");
+                }
+            }
+        }
     }
 }
 
@@ -731,7 +786,6 @@ fn a_waiting_manifest_leaves_the_own_stores_gate_open() {
 /// gate stays open, before and after its head.
 #[cfg(feature = "log-server")]
 mod honest {
-    use super::super::batch::{give_batch, parts};
     use super::*;
 
     struct Random(u64);

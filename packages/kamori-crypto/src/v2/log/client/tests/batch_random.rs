@@ -450,6 +450,30 @@ impl Writers {
         self.written(over);
     }
 
+    /// An edit of `who` and a newer writer's manifest at one place, a closure
+    /// under both, which ends that fork, and mostly an owner's manifest on top
+    /// of the newer one.
+    fn over_a_closed_fork(&mut self, r: &mut Random) {
+        let who = r.below(self.signers.len());
+        let by = usize::from(who == 0);
+        let (chain, draft) = (self.chain(who), self.ordinary(r));
+        let edit = self
+            .log
+            .sign(&self.signers[who], chain.chain_segment, draft);
+        self.close(r, by, who, Some(self.log.head(&chain)));
+        let mut draft = own::nm(&self.manifest, |_| {});
+        draft.ext.set(0x8007, vec![1]);
+        let newer = self
+            .log
+            .append(&self.signers[who], chain.chain_segment, draft);
+        self.written(edit);
+        self.written(newer.clone());
+        if !r.one_in(4) {
+            let over = self.sign(by, own::nm(&newer, |_| {}));
+            self.written(over);
+        }
+    }
+
     /// A checkpoint whose chain is closed past what is given, and a chain that
     /// stops the space, both by writers that do not know the checkpoint; then
     /// that chain is closed before the stop, by a manifest that names the
@@ -1010,6 +1034,12 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
     if r.one_in(5) {
         w = w.in_generation_2();
     }
+    // While nothing else stops the space.
+    match r.below(20) {
+        0 => w.over_a_refused_newer(r),
+        1 => w.over_a_closed_fork(r),
+        _ => {}
+    }
     for _ in 0..6 + r.below(18) {
         match r.below(40) {
             0 => w.stopped_twice(r),
@@ -1018,9 +1048,6 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             3 => w.gone_for_a_while(r),
             _ => w.write(r),
         }
-    }
-    if r.one_in(10) {
-        w.over_a_refused_newer(r);
     }
     let mut list = w.arrival(r);
     // Some certificates come later than the entries they sign.
