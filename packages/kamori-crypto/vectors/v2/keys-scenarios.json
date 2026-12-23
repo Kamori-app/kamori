@@ -238,7 +238,7 @@
             "restore": [],
             "second_genesis": [],
             "states": {},
-            "write": "open"
+            "write": "space_stopped"
           }
         }
       },
@@ -619,7 +619,7 @@
             "restore": [],
             "second_genesis": [],
             "states": {},
-            "write": "open"
+            "write": "space_stopped"
           }
         }
       },
@@ -804,7 +804,7 @@
             "restore": [],
             "second_genesis": [],
             "states": {},
-            "write": "open"
+            "write": "space_stopped"
           }
         }
       },

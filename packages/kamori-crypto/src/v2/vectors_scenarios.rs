@@ -72,6 +72,8 @@ fn write_name(gate: WriteGate) -> &'static str {
     match gate {
         WriteGate::Open => "open",
         WriteGate::GenesisUntrusted => "genesis_untrusted",
+        WriteGate::ManifestPending => "manifest_pending",
+        WriteGate::SpaceStopped => "space_stopped",
         WriteGate::Alarm => "alarm",
         WriteGate::OwnSegmentClosed => "own_segment_closed",
         WriteGate::PinsFull => "pins_full",

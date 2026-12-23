@@ -37,7 +37,8 @@ struct TakenOver {
 /// `q` closes `o`'s segment on `anchor`, which is not here, and `p` stands on
 /// that and closes `m`'s chain on another second entry than `m2`. `o`'s
 /// manifest `over` closes `p`'s chain instead, and `m`'s with `cuts_m`; it has
-/// the operation of `anchor`, so once that comes, `p`'s manifest is back.
+/// the operation of `anchor`, so once that comes, the rules accept `p`'s
+/// manifest again and refuse `over`, which stops the space.
 fn taken_over(cuts_m: bool) -> TakenOver {
     let (mut w, q) = world_with_q();
     let g = w.genesis.clone();
@@ -83,21 +84,25 @@ fn an_entry_that_came_while_a_closure_did_not_act_stays() {
 }
 
 #[test]
-fn an_entry_cut_while_a_closure_did_not_act_waits_for_its_anchor() {
+fn an_entry_cut_while_a_closure_did_not_act_stays_cut_when_the_space_stops() {
     let t = taken_over(true);
     let mut given: Vec<&Signed> = t.given.iter().collect();
     given.insert(1, &t.m1);
     let one = one_by_one(&t.w, &given, &[&t.over, &t.anchor]);
-    assert_eq!(one.outcome(&t.m1.entry_ref), Some(EntryOutcome::Waiting));
+    let after_cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
+    assert_eq!(one.outcome(&t.m1.entry_ref), after_cut);
+    let conflict = SpaceHealth::IntegrityError(ErrorCode::LogOpIdConflict);
+    assert_eq!(one.health(), conflict);
 }
 
 #[test]
-fn ordinary_entries_keep_a_closure_from_acting_for_a_while() {
+fn a_manifest_refused_for_a_while_stops_the_space_and_not_its_closures() {
     // `q` closes `o`'s first segment on `e`, which is not here, and its second
     // on `b`, which comes in the call. `o`'s manifest in the third closes
     // `m`'s chain; it has the operation of `b`, and `e` that of `a`, the entry
     // before `b`. With `b` the manifest is refused, and with `e` it is back:
-    // `a` is refused then, and `b` after it.
+    // `a` is refused then, and `b` after it. In between the space is stopped,
+    // so `m`'s entry is not applied while the closure is away.
     let (mut w, q) = world_with_q();
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
@@ -121,9 +126,10 @@ fn ordinary_entries_keep_a_closure_from_acting_for_a_while() {
     let closed = w.log.append(&w.o, 3, closed);
     let given = [&g, &first, &a, &second, &closed];
     let one = one_by_one(&w, &given, &[&b, &m1, &e]);
+    assert_eq!(one.health(), SpaceHealth::Ok);
     let applied = Some(EntryOutcome::Applied);
     assert_eq!(one.outcome(&closed.entry_ref), applied);
-    assert_eq!(one.outcome(&m1.entry_ref), applied);
+    assert_eq!(one.outcome(&m1.entry_ref), Some(EntryOutcome::Waiting));
     let taken = Some(EntryOutcome::Rejected(ErrorCode::LogOpIdConflict));
     assert_eq!(one.outcome(&a.entry_ref), taken);
 }
@@ -149,6 +155,11 @@ fn entries_cut_before_and_after_keep_a_closure_from_acting_for_a_while() {
     let y = w.log.append(&w.o, 2, opd(mh, 0xF03, vec![]));
     let b = w.log.append(&w.o, 2, opd(mh, 0xF02, vec![]));
     let over = next_manifest(&w, &base, |m| closes(m, start_of(&w.p)));
+    let over_m = next_manifest(&w, &base, |m| {
+        closes(m, start_of(&w.p));
+        closes(m, start_of(&w.m));
+    });
+    let over_m = w.log.sign(&w.o, 2, over_m);
     let over = w.log.append(&w.o, 2, over);
     let p1 = w.log.append(&w.p, 1, opd(mh, 0xF21, vec![]));
     let m1 = w.log.append(&w.m, 1, opd(mh, 0xF11, vec![]));
@@ -177,6 +188,11 @@ fn entries_cut_before_and_after_keep_a_closure_from_acting_for_a_while() {
         let call = [&[late, &m1, back][..], &more.each_ref()[..]].concat();
         one_by_one(&w, &given, &call);
     }
+    // `m`'s entry came before, and `o`'s manifest cuts it for a while: then it
+    // waits for the anchor of `p`'s closure.
+    let given = [&g, &m1, &base, &p1, &first, &second, &z, &cut, &y, &b];
+    let one = one_by_one(&w, &given, &[&over_m, &a]);
+    assert_eq!(one.outcome(&m1.entry_ref), Some(EntryOutcome::Waiting));
 }
 
 #[test]

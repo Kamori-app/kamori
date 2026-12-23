@@ -383,10 +383,16 @@ impl Scenario {
                 Some(pins)
             }
         };
-        // Who may write: no pins, the alarm, else open unless the case says.
+        // Who may write: no pins, the alarm, else what the case says; without
+        // that nobody in a stopped space in the cloud.
+        let stopped = profile == Profile::Cloud && health != "ok";
         let write = match (&start, &self.alarm) {
             (None, _) => "genesis_untrusted",
-            (Some(_), Value::Null) => self.write.unwrap_or("open"),
+            (Some(_), Value::Null) => match self.write {
+                Some(write) => write,
+                None if stopped => "space_stopped",
+                None => "open",
+            },
             (Some(_), _) => "alarm",
         };
         let mut changes = self.changes.clone().unwrap_or_else(
@@ -649,6 +655,7 @@ fn unknown_manifest_hash_withheld_after_server_head() -> Vec<Value> {
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&op, WAITING, "log_reference_unknown");
     s.reached_server_head();
+    s.write = Some("manifest_pending");
     s.cases("withheld")
 }
 
@@ -946,6 +953,7 @@ fn control_unknown_critical_tag_stops_space() -> Vec<Value> {
     s.entry(&next, WAITING, ACCEPTED);
     s.held.push(next.entry_ref);
     s.reached_server_head();
+    s.write = Some("manifest_pending");
     s.cases("stopped_until_update")
 }
 
@@ -1348,6 +1356,7 @@ fn fork_closure_without_evidence() -> Vec<Value> {
     s.entry(&a, APPLIED, ACCEPTED);
     s.entry(&second, WAITING, "fork_proof_invalid");
     s.reached_server_head();
+    s.write = Some("manifest_pending");
     s.cases("withheld")
 }
 
@@ -1568,6 +1577,82 @@ fn withheld_closure_reference() -> Vec<Value> {
     s.cases("withheld")
 }
 
+/// `o`'s checkpoint, and `p`'s manifest over it that takes `o` out, closing
+/// its chain at an entry the client is never given.
+fn revocation_over_a_checkpoint(w: &mut World) -> [Signed; 3] {
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let frontier = heads_of(w, &genesis_chains(w));
+    let point = point_by_o(w, 1, None, mh, frontier, &[&genesis]);
+    let mut draft = op_draft(mh, 0x901);
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let unseen = w.log.append(&w.o, 1, draft);
+    let mut draft = after(w, &genesis, |next| {
+        next.members.remove(0);
+        next.closed_chains = vec![plain_closure(chain(&w.o, 1), &unseen.entry_ref)];
+    });
+    draft.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let revocation = w.log.append(&w.p, 1, draft);
+    [genesis, point, revocation]
+}
+
+fn revocation_waits_for_its_checkpoint(at_head: bool) -> Vec<Value> {
+    let mut w = World::new();
+    let [genesis, _, revocation] = revocation_over_a_checkpoint(&mut w);
+    let (name, description, health) = if at_head {
+        (
+            "revocation_without_its_checkpoint_withheld",
+            "a revocation whose checkpoint was not given waits; past the server's head the space is withheld, and the device writes nothing",
+            "withheld",
+        )
+    } else {
+        (
+            "revocation_without_its_checkpoint",
+            "a revocation whose checkpoint was not given yet waits: before the server's head too the device writes nothing under the manifest before it",
+            "ok",
+        )
+    };
+    let mut s = Scenario::new(name, description, &w);
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&revocation, WAITING, "log_reference_unknown");
+    if at_head {
+        s.reached_server_head();
+    }
+    s.write = Some("manifest_pending");
+    s.cases(health)
+}
+
+fn revocation_with_a_withheld_anchor(checkpoint_first: bool) -> Vec<Value> {
+    let mut w = World::new();
+    let [genesis, point, revocation] = revocation_over_a_checkpoint(&mut w);
+    let mut s = if checkpoint_first {
+        Scenario::new(
+            "revocation_with_a_withheld_anchor",
+            "a revocation closes the chain of its own checkpoint at an entry the client is never given; the checkpoint came first, so both apply, and past the server's head the space is withheld and stopped",
+            &w,
+        )
+    } else {
+        Scenario::new(
+            "revocation_with_a_withheld_anchor_before_its_checkpoint",
+            "the same revocation given before its checkpoint: both wait for the anchor, and the device writes nothing",
+            &w,
+        )
+    };
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    if checkpoint_first {
+        s.entry(&point, APPLIED, ACCEPTED);
+        s.entry(&revocation, APPLIED, "cut_stale");
+        s.states.insert("1".into(), state_hash(&point));
+    } else {
+        s.entry(&revocation, WAITING, "log_reference_unknown");
+        s.entry(&point, WAITING, ACCEPTED);
+        s.write = Some("manifest_pending");
+    }
+    s.reached_server_head();
+    s.cases("withheld")
+}
+
 fn closure_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(self_closure_owner_downgrades_self());
@@ -1584,6 +1669,10 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(retroactive_closure_rolls_back());
     cases.extend(late_placement_reorders_stream());
     cases.extend(withheld_closure_reference());
+    cases.extend(revocation_waits_for_its_checkpoint(false));
+    cases.extend(revocation_waits_for_its_checkpoint(true));
+    cases.extend(revocation_with_a_withheld_anchor(true));
+    cases.extend(revocation_with_a_withheld_anchor(false));
     cases
 }
 

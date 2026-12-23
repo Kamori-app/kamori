@@ -80,15 +80,26 @@ pub struct Alarm {
 }
 
 /// Whether the device may write to the space. When several gates hold,
-/// `write_gate` names the first of: `GenesisUntrusted`, `Alarm`,
-/// `OwnSegmentClosed`, `PinsFull` (a revoked device writes not even a
-/// generation close). The other stops (an integrity error, withheld, an
-/// update needed) the engine reads from `health()`, as in 2a.
+/// `write_gate` names the first of: `GenesisUntrusted`, `ManifestPending`,
+/// `SpaceStopped`, `Alarm`, `OwnSegmentClosed`, `PinsFull` (a revoked device
+/// writes not even a generation close). The own store's other stops (an
+/// integrity error, an update needed) the engine reads from `health()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteGate {
     Open,
     /// No pins: no trusted genesis (2b «Доверие к составу `seq 1`»).
     GenesisUntrusted,
+    /// The cloud: the device knows of a manifest the rules do not accept yet,
+    /// or the last pinned one is not among those they accept. It may be a
+    /// revocation, so the device signs and sends nothing, not even a manifest
+    /// (an honest server takes none but on top of the current one), before
+    /// the server's head too (2a «Запись при остановке»).
+    ManifestPending,
+    /// The cloud: withheld, an integrity error or an unknown control kind.
+    /// The device writes nothing but a manifest that adds no rights, on top
+    /// of the last manifest and with the last checkpoint the rules accept
+    /// (2a «Запись при остановке»).
+    SpaceStopped,
     /// The own store's alarm: nothing but the files `missing_pinned` names
     /// goes back to the store (2b «Пересчёт против закреплений»).
     Alarm,
@@ -461,6 +472,7 @@ struct Before {
     admitted: Vec<bool>,
     last_good: Option<Pins>,
     health: SpaceHealth,
+    manifest_pending: bool,
     frozen: Option<Keys>,
     manifests: Vec<usize>,
     level_candidates: Vec<usize>,
@@ -505,6 +517,9 @@ pub struct SpaceView {
     /// The pins of the last sound state.
     last_good: Option<Pins>,
     health: SpaceHealth,
+    /// The cloud: [`WriteGate::ManifestPending`] holds, by what the rules say
+    /// and not by what a stop lets through.
+    manifest_pending: bool,
     /// The hashes applied when the space stopped; nothing else is applied
     /// while it stays stopped.
     frozen: Option<Keys>,
@@ -616,6 +631,8 @@ impl SpaceView {
             admitted: Vec::new(),
             last_good: None,
             health,
+            // The pinned manifest is not read yet.
+            manifest_pending: profile == Profile::Cloud,
             frozen: None,
             manifests: Vec::new(),
             level_candidates: Vec::new(),
@@ -1013,6 +1030,7 @@ impl SpaceView {
             admitted: self.admitted.clone(),
             last_good: self.last_good.clone(),
             health: self.health,
+            manifest_pending: self.manifest_pending,
             frozen: self.frozen.clone(),
             manifests: self.manifests.clone(),
             level_candidates: self.level_candidates.clone(),
@@ -1046,6 +1064,7 @@ impl SpaceView {
         self.admitted = before.admitted.clone();
         self.last_good = before.last_good.clone();
         self.health = before.health;
+        self.manifest_pending = before.manifest_pending;
         self.frozen = before.frozen.clone();
         self.manifests = before.manifests.clone();
         self.level_candidates = before.level_candidates.clone();
@@ -1423,6 +1442,10 @@ impl SpaceView {
     pub fn write_gate(&self) -> WriteGate {
         if self.pins.is_none() {
             WriteGate::GenesisUntrusted
+        } else if self.manifest_pending {
+            WriteGate::ManifestPending
+        } else if self.profile == Profile::Cloud && self.stopped() {
+            WriteGate::SpaceStopped
         } else if self.alarm.is_some() {
             WriteGate::Alarm
         } else if self.own_segment_closed() {
@@ -2218,6 +2241,8 @@ impl SpaceView {
         let ix = self.index(&trusted);
         let mut full = self.settle(&ix, None);
         let health = self.health_of(&ix, &full);
+        let waits_for_manifest = self.profile == Profile::Cloud
+            && !self.waiting_for_manifests(&ix, &full.out).is_empty();
         let admitted: Vec<bool> = full
             .out
             .iter()
@@ -2304,6 +2329,79 @@ impl SpaceView {
         {
             self.last_good = self.current_pins(false);
         }
+        self.manifest_pending =
+            waits_for_manifest || (self.profile == Profile::Cloud && self.pinned_manifest_lost());
+    }
+
+    /// The entries that tell of a manifest the rules do not accept yet (2a
+    /// «Запись при остановке», (а) and (б)): a manifest that waits, and an
+    /// entry that waits under a manifest that is not here or waits itself.
+    /// `out` is what the rules say, not what a stop lets through.
+    ///
+    /// A manifest the rules refuse (another start of the generation too) waits
+    /// for nothing, nor does one at a forked place or one that stands on such
+    /// a manifest: that is the integrity error alone. One past a closure of
+    /// its signer's chain is dropped, and tells of nothing.
+    fn waiting_for_manifests(&self, ix: &Index, out: &[EntryOutcome]) -> Vec<usize> {
+        let mut list: Vec<usize> = (0..out.len())
+            .filter(|&i| {
+                out[i] == EntryOutcome::Waiting && matches!(self.items[i].status, Status::Verified)
+            })
+            .collect();
+        if list.is_empty() {
+            return list;
+        }
+        let is_manifest = |i: usize| self.items[i].entry.content_kind == entry::KIND_MANIFEST;
+        // The manifest an entry names, and what the rules say of it.
+        let named = |i: usize| {
+            self.by_body
+                .get(&self.items[i].entry.manifest_hash)
+                .filter(|&j| is_manifest(j) && matches!(self.items[j].status, Status::Verified))
+                .map(|j| (j, out[j]))
+        };
+        // By manifest: whether it waits for something, once known.
+        let mut known: Vec<Option<bool>> = vec![None; out.len()];
+        for &i in &ix.forks {
+            known[i] = Some(false);
+        }
+        let mut waits = |start: usize| {
+            let mut path = Vec::new();
+            let mut at = start;
+            let found = loop {
+                if let Some(found) = known[at] {
+                    break found;
+                }
+                known[at] = Some(true);
+                path.push(at);
+                match named(at) {
+                    Some((below, EntryOutcome::Waiting)) => at = below,
+                    Some((_, EntryOutcome::Rejected(code))) if code != ErrorCode::LogAfterCut => {
+                        break false;
+                    }
+                    _ => break true,
+                }
+            };
+            for i in path {
+                known[i] = Some(found);
+            }
+            found
+        };
+        list.retain(|&i| match named(i) {
+            _ if is_manifest(i) => waits(i),
+            Some((manifest, EntryOutcome::Waiting)) => waits(manifest),
+            Some(_) => false,
+            None => true,
+        });
+        list
+    }
+
+    /// The last manifest the pins hold is not among those the rules accept
+    /// (2a «Запись при остановке», (в)): of the earlier session, or of the
+    /// last sound state, which the next session starts from.
+    fn pinned_manifest_lost(&self) -> bool {
+        let pins = self.pins.iter().chain(&self.last_good);
+        let last = pins.flat_map(|p| &p.manifests).max_by_key(|(seq, _)| *seq);
+        last.is_some_and(|(_, hash)| !self.by_body.get(hash).is_some_and(|i| self.admitted[i]))
     }
 
     /// The own store's recount against the view's pins `P` (2b «Пересчёт
@@ -3105,6 +3203,7 @@ impl SpaceView {
                         (None, Some(code)) => Decision::Reject(code),
                         (None, None) => self.decide(&run, i, (last_seq[c], last_point[c]), &ops),
                     };
+                    let decision = self.served_manifest(&run, i, decision);
                     // Under a newer writer's manifest, directly or through
                     // manifests not accepted: the entry stops only when that
                     // manifest stands at its chain's stop; refused, cut or
@@ -4082,6 +4181,36 @@ impl SpaceView {
         match self.profile {
             Profile::Cloud => Decision::Integrity(code),
             Profile::OwnStore => Decision::Reject(code),
+        }
+    }
+
+    /// What the refusal of the manifest `i` means in the cloud (2a
+    /// «Линейность»). Past a closure that a manifest under it carries it is
+    /// only dropped, whatever else is wrong with it: a revoked device does not
+    /// stop the space by one signature. Any other the server had to refuse,
+    /// for its place in the log too: an integrity error. What stands on a cut
+    /// entry of its chain is cut with it. A newer writer's manifest is refused
+    /// as any entry (2b M-4).
+    fn served_manifest(&self, run: &Run<'_>, i: usize, decision: Decision) -> Decision {
+        let entry = &self.items[i].entry;
+        let code = match decision {
+            Decision::Reject(code) | Decision::Integrity(code)
+                if self.profile == Profile::Cloud && manifest_section(entry).is_some() =>
+            {
+                code
+            }
+            decision => return decision,
+        };
+        let level = run.manifest(&entry.manifest_hash).map(|m| m.manifest_seq);
+        let cut = level.is_some_and(|seq| {
+            run.closures_below(&entry.chain, seq.saturating_add(1))
+                .iter()
+                .any(|c| c.position < entry.position)
+        });
+        if cut || matches!(decision, Decision::Reject(ErrorCode::LogAfterCut)) {
+            Decision::Reject(ErrorCode::LogAfterCut)
+        } else {
+            Decision::Integrity(code)
         }
     }
 

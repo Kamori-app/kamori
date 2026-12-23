@@ -287,6 +287,7 @@ fn client_accepts_what_server_accepts() {
         let order: Vec<usize> = (0..kept.len()).collect();
         let got = run_client_steps(&accepted, &order).expect("a scenario");
         assert_eq!(got["final"]["health"], json!("ok"), "{name}");
+        assert_eq!(got["final"]["write"], json!("open"), "{name}");
         // Only a fork closure the server took cuts entries it took.
         let fork_closed = (0..kept.len()).any(|k| closes_a_fork(&accepted, k));
         for (hash, outcome) in got["final"]["outcomes"].as_object().expect("outcomes") {

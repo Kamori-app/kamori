@@ -1329,6 +1329,7 @@ mod lapse;
 mod own;
 mod review;
 mod seal;
+mod withheld;
 
 #[test]
 fn a_closure_with_an_unknown_anchor_before_the_pinned_heads_are_back_keeps_what_was_applied() {
