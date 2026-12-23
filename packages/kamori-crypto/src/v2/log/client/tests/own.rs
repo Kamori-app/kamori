@@ -470,6 +470,43 @@ fn a_generation_close_that_cuts_a_candidate_is_no_compromise() {
     assert_eq!(seen[0], seen[1]);
 }
 
+/// A closure of a manifest the generation close cuts asks for nothing: the
+/// entry it names need not come.
+#[test]
+fn a_closure_cut_by_a_generation_close_waits_for_no_anchor() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = all3(&w);
+    let point = pt(&w.log, &chains, 1, None, &[]);
+    let point = w.log.append(&w.a, 1, cpd(mh, point, None));
+    let close = w.log.append(&w.a, 1, closed(mh, &point));
+    // `b` closes `c` at an entry that is not here and opens it again, so its
+    // manifest is no closing one, which would stand past the frontier.
+    let missing = w.log.append(&w.c, 1, opd(mh, 0x7001, vec![]));
+    let mut draft = revoking(&g, ch(&w.c, 1), missing.entry_ref);
+    if let Section::Manifest(m) = &mut draft.section {
+        m.members[0].devices.push(slot_of(&w.c, 2));
+    }
+    let cut = w.log.append(&w.b, 1, draft);
+    let mut v = ov(None, None);
+    for s in [&g, &cut] {
+        gv(&mut v, &w, s);
+    }
+    assert!(applied(&v, &cut));
+    assert_eq!(v.health(), SpaceHealth::Syncing);
+    for order in [[&g, &cut, &point, &close], [&g, &point, &close, &cut]] {
+        let mut v = ov(None, None);
+        for s in order {
+            gv(&mut v, &w, s);
+        }
+        assert!(applied(&v, &close));
+        let refused = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
+        assert_eq!(v.outcome(&cut.entry_ref), refused);
+        assert_eq!(v.health(), SpaceHealth::Ok);
+    }
+}
+
 #[test]
 fn a_reference_to_another_branch_does_not_count_for_monotonicity() {
     let mut w = ow();
