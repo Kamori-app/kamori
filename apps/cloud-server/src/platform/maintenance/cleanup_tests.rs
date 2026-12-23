@@ -5,10 +5,13 @@
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row as _, postgres::PgPoolOptions};
 use uuid::Uuid;
 
-use super::{CLEANUP_LOCK, CleanupReport, cleanup_expired_rows};
+use super::{
+    CLEANUP_LOCK, CleanupReport, DELETED_ACCOUNT_DEVICES, ENDED_SESSION_ADDRESSES,
+    cleanup_expired_rows,
+};
 use crate::features::auth::repositories::{RefreshRotation, rotate_refresh_token};
 use crate::platform::{state::AppState, test_support::required_test_database_url};
 
@@ -408,6 +411,48 @@ async fn replaced_by_token_id_is_indexed() {
                 && d.contains("WHERE (replaced_by_token_id IS NOT NULL)")),
         "{definitions:?}"
     );
+    f.finish().await;
+}
+
+/// Without these indexes the cleanup reads all sessions and devices every
+/// minute, and each deleted device reads all sessions.
+#[tokio::test]
+async fn the_cleanup_of_sessions_and_devices_reads_its_indexes() {
+    let f = Fixture::new().await;
+    // What `ON DELETE SET NULL` runs on refresh_tokens for a deleted device.
+    let unlink_sessions = "UPDATE refresh_tokens SET device_id = NULL WHERE device_id = $1";
+    for (statement, indexes) in [
+        (
+            ENDED_SESSION_ADDRESSES,
+            &["idx_refresh_tokens_address_ended"][..],
+        ),
+        (
+            DELETED_ACCOUNT_DEVICES,
+            &["idx_users_deleted", "idx_devices_user_revoked"],
+        ),
+        (unlink_sessions, &["idx_refresh_tokens_device"]),
+    ] {
+        let mut tx = f.pool.begin().await.unwrap();
+        // The tables are empty here: a sequential scan would be the cheapest.
+        sqlx::raw_sql("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN) {statement}"
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<String, _>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+        for index in indexes {
+            assert!(plan.contains(index), "{index} is not used:\n{plan}");
+        }
+        tx.rollback().await.unwrap();
+    }
     f.finish().await;
 }
 
