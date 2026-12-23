@@ -175,6 +175,8 @@ struct Item {
     entry_ref: EntryRef,
     entry: LogEntry,
     status: Status,
+    /// How many entries were verified before it was.
+    verified_at: usize,
 }
 
 /// The view of the entries during one run: verified entries by hash and by
@@ -575,6 +577,8 @@ pub struct SpaceView {
     /// The certificates of the devices the manifests name and of the entries
     /// verified, as given.
     certificates: Kept,
+    /// How many entries were verified so far, those taken back too.
+    verified: usize,
     reached_head: bool,
     outcomes: Vec<EntryOutcome>,
     /// The entries that act, one without a place in its stream too: what stays
@@ -695,6 +699,7 @@ impl SpaceView {
             evidence: Vec::new(),
             next_geneses: Vec::new(),
             certificates: Kept::default(),
+            verified: 0,
             reached_head: false,
             outcomes: Vec::new(),
             taken: Vec::new(),
@@ -1068,7 +1073,8 @@ impl SpaceView {
                 if core::mem::take(&mut first) {
                     self.verify(certificates);
                 } else {
-                    check(&mut self.items[i], &mut self.certificates, certificates);
+                    let (item, verified) = (&mut self.items[i], &mut self.verified);
+                    check(item, &mut self.certificates, verified, certificates);
                 }
                 if waited && matches!(self.items[i].status, Status::Invalid(_)) {
                     refused_at.push(at);
@@ -1168,6 +1174,7 @@ impl SpaceView {
             entry_ref,
             entry,
             status: Status::Unverified,
+            verified_at: 0,
         };
         match self.by_body.get(&hash) {
             // The same entry again, or a better signature for it.
@@ -1186,7 +1193,8 @@ impl SpaceView {
                 {
                     if known.signatures.len() >= MAX_SIGNATURES {
                         let overflowed = known.overflowed;
-                        check(known, &mut self.certificates, certificates);
+                        let verified = &mut self.verified;
+                        check(known, &mut self.certificates, verified, certificates);
                         if matches!(known.status, Status::Verified) {
                             return Ok((i, waited));
                         }
@@ -1232,6 +1240,7 @@ impl SpaceView {
             entry_ref: entry.entry_ref(hash),
             entry,
             status: Status::Unverified,
+            verified_at: 0,
         });
         self.verify(certificates);
         self.evaluate();
@@ -1274,6 +1283,7 @@ impl SpaceView {
                 entry_ref: entry.entry_ref(hash),
                 entry,
                 status: Status::Unverified,
+                verified_at: 0,
             }),
         }
         self.verify(certificates);
@@ -2293,7 +2303,8 @@ impl SpaceView {
             .chain(self.evidence.iter_mut())
             .chain(self.next_geneses.iter_mut())
         {
-            check(item, &mut self.certificates, certificates);
+            let verified = &mut self.verified;
+            check(item, &mut self.certificates, verified, certificates);
         }
     }
 
@@ -2790,9 +2801,10 @@ impl SpaceView {
     /// «Доверие к составу `seq 1`»): to the trusted genesis, to another
     /// manifest of seq 1, or to a manifest not given yet. A newer writer's
     /// manifest is a node like any other (2b M-4): what stands on it takes
-    /// its place and stops with it. By item; the lineage of each manifest is
-    /// followed once.
-    fn lineages(&self, trusted: &[u8; 32]) -> Vec<Lineage> {
+    /// its place and stops with it. By item, with the `verified_at` of the last
+    /// of the entry and the manifests under it to be verified: since when it
+    /// leads there. The lineage of each manifest is followed once.
+    fn lineages(&self, trusted: &[u8; 32]) -> Vec<(Lineage, usize)> {
         let mut manifests = Keys::default();
         for (i, item) in self.items.iter().enumerate() {
             if matches!(item.status, Status::Verified)
@@ -2804,33 +2816,34 @@ impl SpaceView {
             }
         }
         // By manifest item: its lineage, once known.
-        let mut known: Vec<Option<Lineage>> = vec![None; self.items.len()];
-        let lineage_of = |start: usize, known: &mut Vec<Option<Lineage>>| {
+        let mut known: Vec<Option<(Lineage, usize)>> = vec![None; self.items.len()];
+        let lineage_of = |start: usize, known: &mut Vec<Option<(Lineage, usize)>>| {
             let mut path: Vec<usize> = Vec::new();
             let mut at = Some(start);
-            let found = loop {
+            let (found, mut since) = loop {
                 let Some(i) = at else {
-                    break Lineage::Unknown;
+                    break (Lineage::Unknown, 0);
                 };
-                if let Some(l) = known[i] {
-                    break l;
+                if let Some(found) = known[i] {
+                    break found;
                 }
                 if path.contains(&i) {
-                    break Lineage::Unknown;
+                    break (Lineage::Unknown, 0);
                 }
                 path.push(i);
                 let item = &self.items[i];
                 if self.is_seq_one(&item.entry) {
-                    break if item.entry_ref.entry_hash == *trusted {
-                        Lineage::Trusted
+                    let is_trusted = item.entry_ref.entry_hash == *trusted;
+                    break if is_trusted {
+                        (Lineage::Trusted, 0)
                     } else {
-                        Lineage::Foreign
+                        (Lineage::Foreign, 0)
                     };
                 }
                 // A manifest of seq 1 on another anchor: the start of another
                 // attempt of this generation (2b «Повторное открытие»).
                 if matches!(&item.entry.section, Section::Manifest(m) if m.manifest_seq == 1) {
-                    break Lineage::Foreign;
+                    break (Lineage::Foreign, 0);
                 }
                 // A newer writer's manifest is a node too: what stands on it
                 // is of its lineage and waits for an update with it.
@@ -2839,20 +2852,24 @@ impl SpaceView {
                     _ => None,
                 };
             };
-            for i in path {
-                known[i] = Some(found);
+            for i in path.into_iter().rev() {
+                since = since.max(self.items[i].verified_at);
+                known[i] = Some((found, since));
             }
-            found
+            (found, since)
         };
         (0..self.items.len())
             .map(|i| {
-                let entry = &self.items[i].entry;
-                if manifests.get(&self.items[i].entry_ref.entry_hash).is_some() {
+                let item = &self.items[i];
+                if manifests.get(&item.entry_ref.entry_hash).is_some() {
                     lineage_of(i, &mut known)
                 } else {
-                    match manifests.get(&entry.manifest_hash) {
-                        Some(m) => lineage_of(m, &mut known),
-                        None => Lineage::Unknown,
+                    match manifests.get(&item.entry.manifest_hash) {
+                        Some(m) => {
+                            let (lineage, since) = lineage_of(m, &mut known);
+                            (lineage, since.max(item.verified_at))
+                        }
+                        None => (Lineage::Unknown, 0),
                     }
                 }
             })
@@ -2903,7 +2920,7 @@ impl SpaceView {
                 // discarded. It takes no place, but a signed equivocation of
                 // a segment key proves a fork whatever manifest its entries
                 // name (2a), so it stays a proof.
-                Status::Verified if lineages[i] == Lineage::Foreign => {
+                Status::Verified if lineages[i].0 == Lineage::Foreign => {
                     let start = self.is_seq_one(&item.entry)
                         || matches!(&item.entry.section,
                             Section::Manifest(m) if m.manifest_seq == 1);
@@ -2920,7 +2937,7 @@ impl SpaceView {
                 }
                 // Its manifests are not all here: it waits, with no place,
                 // but it can prove a fork.
-                Status::Verified if lineages[i] == Lineage::Unknown => {
+                Status::Verified if lineages[i].0 == Lineage::Unknown => {
                     ix.unplaced[i] = true;
                     ix.proof_only.insert(r.entry_hash.to_vec(), i);
                     continue;
@@ -2932,8 +2949,9 @@ impl SpaceView {
                     // whatever the order of arrival, the place goes to the
                     // entry the pinned heads cover, else to a manifest, else
                     // to the smaller hash (2b «Развилка на месте состава»);
-                    // in the cloud the first given keeps it, as the server
-                    // served it (2a).
+                    // in the cloud the first one that could take it keeps it:
+                    // one that was applied there is not overwritten (2a
+                    // «Развилка»), though another was given before it.
                     let rank = |j: usize| {
                         let item = &self.items[j];
                         (
@@ -2942,8 +2960,12 @@ impl SpaceView {
                             item.entry_ref.entry_hash,
                         )
                     };
+                    let goes_first = |h: usize| match self.profile {
+                        Profile::Cloud => lineages[i].1 < lineages[h].1,
+                        Profile::OwnStore => rank(i) < rank(h),
+                    };
                     match ix.places.get(&place) {
-                        Some(h) if self.profile == Profile::OwnStore && rank(i) < rank(h) => {
+                        Some(h) if goes_first(h) => {
                             ix.forks.push(h);
                             ix.places.insert(place, i);
                         }
@@ -5425,8 +5447,14 @@ fn own_op_key(entry: &LogEntry) -> Vec<u8> {
 }
 
 /// Checks the signatures of `item`, if it is not verified yet and its
-/// certificate is given, and keeps the certificate of a verified one.
-fn check(item: &mut Item, kept: &mut Kept, certificates: &dyn CertificateLookup) {
+/// certificate is given, and keeps the certificate of a verified one, which it
+/// counts in `verified`.
+fn check(
+    item: &mut Item,
+    kept: &mut Kept,
+    verified: &mut usize,
+    certificates: &dyn CertificateLookup,
+) {
     if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
         return;
     }
@@ -5444,6 +5472,8 @@ fn check(item: &mut Item, kept: &mut Kept, certificates: &dyn CertificateLookup)
         match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
             Ok(_) => {
                 status = Status::Verified;
+                item.verified_at = *verified;
+                *verified += 1;
                 // An entry of a fork proof may name a certificate
                 // no manifest given names (2b «Замена сертификата в
                 // составе»).

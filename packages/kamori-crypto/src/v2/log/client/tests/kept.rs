@@ -131,3 +131,70 @@ fn a_parent_that_comes_to_a_stopped_space_places_nothing() {
     assert_eq!(v.health(), SpaceHealth::Ok);
     assert_eq!(applied(&v), [true; 5]);
 }
+
+/// Gives `list` one by one, and in two calls parted at every place: the views
+/// are the same.
+fn one_by_one(w: &World, certs: [&Certs; 2], list: &[&Signed]) -> SpaceView {
+    let (last, first) = list.split_last().unwrap();
+    let mut one = view(w);
+    for s in first {
+        one.ingest(&s.body, &s.signature, certs[0]).unwrap();
+    }
+    assert_eq!(one.health(), SpaceHealth::Ok);
+    let before = one.outcomes.clone();
+    one.take_changes();
+    one.ingest(&last.body, &last.signature, certs[1]).unwrap();
+    assert_eq!(
+        one.health(),
+        SpaceHealth::IntegrityError(ErrorCode::LogFork)
+    );
+    assert_eq!(one.take_changes(), Changes::default());
+    for (now, before) in one.outcomes.iter().zip(&before) {
+        let applied = EntryOutcome::Applied;
+        assert_eq!(*now == applied, *before == applied);
+    }
+    for at in 0..first.len() {
+        for pins in [None, one.pins()] {
+            let mut v = sv(w, Profile::Cloud, None, pins);
+            give_batch(&mut v, certs[0], &parts(&first[..at]));
+            give_batch(&mut v, certs[0], &parts(&first[at..]));
+            give_batch(&mut v, certs[1], &parts(&[*last]));
+            assert_eq!(state(&v).0, state(&one).0, "at {at}");
+        }
+    }
+    one
+}
+
+/// The place of an applied entry stays its own (2a «Развилка»: what is
+/// confirmed is not overwritten), though the other one was given first: with a
+/// bad signature, before the manifest it names, before its certificate.
+#[test]
+fn an_entry_that_could_not_take_its_place_does_not_take_it_from_an_applied_one() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let next = next_manifest(&w, &g, |_| {});
+    let next = w.log.append(&w.o, 1, next);
+    let renewed = w.m.reissued(|_| {});
+    let other = w.log.sign(&w.m, 1, opd(mh, 0xE31, vec![]));
+    let under_next = opd(next.entry_ref.entry_hash, 0xE32, vec![]);
+    let under_next = w.log.sign(&w.m, 1, under_next);
+    let of_renewed = w.log.sign(&renewed, 1, opd(mh, 0xE33, vec![]));
+    let mut all = Certs(w.certs.0.clone());
+    all.0.push(renewed.certificate.clone());
+    let own = [0xE34, 0xE35].map(|op| w.log.append(&w.m, 1, opd(mh, op, vec![])));
+    let mut bad = other.clone();
+    bad.signature = vec![7; bad.signature.len()];
+    let more = w.log.append(&w.p, 1, opd(mh, 0xE36, vec![]));
+    let [a, b] = [&own[0], &own[1]];
+    for (certs, list) in [
+        (&w.certs, [&g, &bad, a, b, &other]),
+        (&w.certs, [&g, &under_next, a, b, &next]),
+        (&all, [&g, &of_renewed, a, b, &more]),
+    ] {
+        let v = one_by_one(&w, [&w.certs, certs], &list);
+        for s in [a, b] {
+            assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
+        }
+    }
+}
