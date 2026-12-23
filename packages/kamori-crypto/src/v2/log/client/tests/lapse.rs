@@ -25,21 +25,137 @@ fn one_by_one(w: &World, given: &[&Signed], call: &[&Signed]) -> SpaceView {
     one
 }
 
-struct TakenOver {
-    w: World,
-    given: Vec<Signed>,
-    over: Signed,
-    m1: Signed,
-    m2: Signed,
-    anchor: Signed,
+/// The checkpoint after `before` (the first without it) under `manifest`, over
+/// what is written of the chains that names, no ordinary entry among it. It
+/// has the operation `op`.
+fn point_with(w: &World, manifest: &Signed, before: Option<&Signed>, op: u128) -> Draft {
+    let section = manifest_section(&manifest.entry).unwrap();
+    let slots = section.members.iter().flat_map(|m| &m.devices);
+    let open = slots.map(|slot| w.log.head(&slot.chain()));
+    let closed = section.closed_chains.iter().map(|c| EntryRef {
+        chain: c.chain,
+        position: c.position,
+        entry_hash: c.entry_hash,
+    });
+    let mut frontier: Vec<EntryRef> = open.chain(closed).collect();
+    frontier.sort_by_key(|r| r.chain);
+    let mut section = CpS {
+        frontier,
+        ..first_point(w)
+    };
+    if let Some(before) = before {
+        section.checkpoint_seq = 2;
+        section.prev_checkpoint_hash = before.entry_ref.entry_hash;
+    }
+    let mh = manifest.entry_ref.entry_hash;
+    let mut draft = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section));
+    draft.checkpoint_ref = before.map(|p| p.entry_ref.entry_hash);
+    draft.op_id = Some(Uuid::from_u128(op));
+    draft
 }
 
-/// `q` closes `o`'s segment on `anchor`, which is not here, and `p` stands on
-/// that and closes `m`'s chain on another second entry than `m2`. `o`'s
-/// manifest `over` closes `p`'s chain instead, and `m`'s with `cuts_m`; it has
-/// the operation of `anchor`, so once that comes, the rules accept `p`'s
-/// manifest again and refuse `over`, which stops the space.
-fn taken_over(cuts_m: bool) -> TakenOver {
+const APPLIED: Option<EntryOutcome> = Some(EntryOutcome::Applied);
+const WAITING: Option<EntryOutcome> = Some(EntryOutcome::Waiting);
+const STALE: Option<EntryOutcome> = Some(EntryOutcome::Rejected(ErrorCode::ManifestStale));
+
+fn stopped_by(code: ErrorCode) -> SpaceHealth {
+    SpaceHealth::IntegrityError(code)
+}
+
+/// A closure without its anchor that is gone for a while, and every signer and
+/// the server honest but for the order in which it gives the entries.
+struct Lapse {
+    w: World,
+    given: Vec<Signed>,
+    /// `q` closes `m`'s chain on another second entry than the one here.
+    closed: Signed,
+    /// Puts the checkpoint `closed` names out,
+    b: Signed,
+    /// and then the entry before `b`, and so `b` itself.
+    e: Signed,
+    m: [Signed; 2],
+}
+
+/// `o`'s checkpoint waits a round of the walk for the one of `p` before it, so
+/// `b`, in a later segment, takes the operation of both first. `e`, in the
+/// segment between, has the operation of `a`, right before `b`.
+///
+/// With `later` the first run of the rules sees none of it: `y`, which `q`'s
+/// first manifest cuts, is applied there, and has the operation of the entry
+/// before `a`.
+fn lapse(later: bool) -> Lapse {
+    let (mut w, q) = world_with_q();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let y = w.log.sign(&w.o, 1, opd(mh, 0xF05, vec![]));
+    let base = next_manifest(&w, &g, |m| {
+        if later {
+            closes(m, g.entry_ref);
+        }
+    });
+    let base = w.log.append(&q, 1, base);
+    let one = point_with(&w, &base, None, 0xF21);
+    let one = w.log.append(&w.p, 1, one);
+    let two = point_with(&w, &base, Some(&one), 0xF02);
+    let two = w.log.append(&w.o, if later { 2 } else { 1 }, two);
+    let next = next_manifest(&w, &base, |m| closes(m, two.entry_ref));
+    let next = w.log.append(&q, 1, next);
+    let e = opd(next.entry_ref.entry_hash, 0xF01, vec![]);
+    let e = w.log.append(&w.o, 3, e);
+    let last = next_manifest(&w, &next, |m| closes(m, e.entry_ref));
+    let last = w.log.append(&q, 1, last);
+    let mut given = vec![g, base, one, two.clone(), next, last.clone()];
+    if later {
+        let again = opd(last.entry_ref.entry_hash, 0xF05, vec![]);
+        given.extend([y, w.log.append(&w.o, 4, again)]);
+    }
+    let [a, b] = [0xF01, 0xF02].map(|op| {
+        let draft = opd(last.entry_ref.entry_hash, op, vec![]);
+        w.log.append(&w.o, 4, draft)
+    });
+    let m = [0xF11, 0xF12].map(|op| w.log.append(&w.m, 1, opd(mh, op, vec![])));
+    let mut closed = next_manifest(&w, &last, |n| closes(n, missing_at(m[1].entry_ref)));
+    closed.checkpoint_ref = Some(two.entry_ref.entry_hash);
+    let closed = w.log.append(&q, 1, closed);
+    given.extend([a, closed.clone()]);
+    Lapse {
+        w,
+        given,
+        closed,
+        b,
+        e,
+        m,
+    }
+}
+
+#[test]
+fn an_entry_that_came_while_a_closure_did_not_act_stays() {
+    let k = lapse(false);
+    let given: Vec<&Signed> = k.given.iter().collect();
+    let closed = &k.closed.entry_ref;
+    let [m1, m2] = &k.m;
+    let one = one_by_one(&k.w, &given, &[]);
+    assert_eq!(one.outcome(closed), APPLIED);
+    let one = one_by_one(&k.w, &given, &[&k.b, m1]);
+    assert_eq!(one.outcome(closed), WAITING);
+    assert_eq!(one.health(), SpaceHealth::Ok);
+    let one = one_by_one(&k.w, &given, &[&k.b, m1, &k.e]);
+    assert_eq!(one.outcome(closed), APPLIED);
+    assert_eq!(one.health(), SpaceHealth::Ok);
+    assert_eq!(one.outcome(&m1.entry_ref), APPLIED);
+    // Had it come after, it would wait for the anchor.
+    let one = one_by_one(&k.w, &given, &[&k.b, &k.e, m1]);
+    assert_eq!(one.outcome(&m1.entry_ref), WAITING);
+    // Past it, another entry at the place of the closure: a fork.
+    let one = one_by_one(&k.w, &given, &[&k.b, m1, m2, &k.e]);
+    assert_eq!(one.health(), stopped_by(ErrorCode::LogFork));
+}
+
+#[test]
+fn an_entry_a_second_manifest_of_a_level_would_cut_stays() {
+    // `q` closes `o`'s segment on `anchor`, which is not here; `p` stands on
+    // that, and `o` on the same: its manifest closes `p`'s chain and `m`'s,
+    // and has the operation of `anchor`.
     let (mut w, q) = world_with_q();
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
@@ -48,51 +164,20 @@ fn taken_over(cuts_m: bool) -> TakenOver {
     let base = w.log.append(&q, 1, base);
     let m1 = w.log.append(&w.m, 1, opd(mh, 0xF11, vec![]));
     let m2 = w.log.append(&w.m, 1, opd(mh, 0xF12, vec![]));
-    let p1 = opd(base.entry_ref.entry_hash, 0xF21, vec![]);
-    let p1 = w.log.append(&w.p, 1, p1);
-    let closed = next_manifest(&w, &base, |m| closes(m, missing_at(m2.entry_ref)));
+    let closed = next_manifest(&w, &base, |m| closes(m, m2.entry_ref));
     let closed = w.log.append(&w.p, 1, closed);
     let mut over = next_manifest(&w, &base, |m| {
         closes(m, start_of(&w.p));
-        if cuts_m {
-            closes(m, start_of(&w.m));
-        }
+        closes(m, start_of(&w.m));
     });
     over.op_id = Some(Uuid::from_u128(0xF01));
     let over = w.log.append(&w.o, 2, over);
-    TakenOver {
-        w,
-        given: vec![g, base, p1, closed],
-        over,
-        m1,
-        m2,
-        anchor,
-    }
-}
-
-#[test]
-fn an_entry_that_came_while_a_closure_did_not_act_stays() {
-    let t = taken_over(false);
-    let given: Vec<&Signed> = t.given.iter().collect();
-    let one = one_by_one(&t.w, &given, &[&t.over, &t.m1, &t.anchor]);
-    let applied = Some(EntryOutcome::Applied);
-    assert_eq!(one.outcome(&t.m1.entry_ref), applied);
-    // Past it, another entry at the place of the closure: a fork.
-    let one = one_by_one(&t.w, &given, &[&t.over, &t.m1, &t.m2, &t.anchor]);
-    let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);
-    assert_eq!(one.health(), fork);
-}
-
-#[test]
-fn an_entry_cut_while_a_closure_did_not_act_stays_cut_when_the_space_stops() {
-    let t = taken_over(true);
-    let mut given: Vec<&Signed> = t.given.iter().collect();
-    given.insert(1, &t.m1);
-    let one = one_by_one(&t.w, &given, &[&t.over, &t.anchor]);
-    let after_cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
-    assert_eq!(one.outcome(&t.m1.entry_ref), after_cut);
-    let conflict = SpaceHealth::IntegrityError(ErrorCode::LogOpIdConflict);
-    assert_eq!(one.health(), conflict);
+    let given = [&g, &m1, &base];
+    let one = one_by_one(&w, &given, &[&over, &closed]);
+    assert_eq!(one.health(), stopped_by(ErrorCode::ManifestStale));
+    let one = one_by_one(&w, &given, &[&closed, &over, &anchor]);
+    assert_eq!(one.health(), stopped_by(ErrorCode::LogOpIdConflict));
+    assert_eq!(one.outcome(&m1.entry_ref), APPLIED);
 }
 
 #[test]
@@ -135,14 +220,13 @@ fn a_manifest_refused_for_a_while_stops_the_space_and_not_its_closures() {
 }
 
 #[test]
-fn entries_cut_before_and_after_keep_a_closure_from_acting_for_a_while() {
+fn entries_cut_before_and_after_a_second_manifest_of_a_level_stopped_the_space() {
     // `q` closes `o`'s first segment on `z`; `p` stands on that and closes
     // `m`'s chain on an entry that is not here, and then `o`'s second segment
     // on `y`. What follows `z` and `y` is cut. The rules take `b` after `y`,
     // and `o`'s manifest `over` after `b`, before they know `p`'s: once all
-    // three are here, `over` is in the place of `p`'s. With `a`, behind `z`
-    // and of the same operation as `b`, they take that before it: `p`'s
-    // manifests are back, and `a`, `b` and `over` are cut again.
+    // three are here, these are two of one level. With `a`, behind `z` and of
+    // the same operation as `b`, they take that before it.
     let (mut w, q) = world_with_q();
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
@@ -179,65 +263,33 @@ fn entries_cut_before_and_after_keep_a_closure_from_acting_for_a_while() {
             r != late.entry_ref && r != back.entry_ref
         }));
         let one = one_by_one(&w, &given, &[late, &m1, back]);
-        assert_eq!(one.outcome(&m1.entry_ref), Some(EntryOutcome::Applied));
-        let after_cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
-        for s in [&a, &b, &over] {
-            assert_eq!(one.outcome(&s.entry_ref), after_cut);
-        }
+        assert_eq!(one.health(), stopped_by(ErrorCode::ManifestStale));
+        assert_ne!(one.outcome(&over.entry_ref), APPLIED);
+        assert_eq!(one.outcome(&m1.entry_ref), WAITING);
         // All of it in the first half of a call.
         let call = [&[late, &m1, back][..], &more.each_ref()[..]].concat();
         one_by_one(&w, &given, &call);
     }
-    // `m`'s entry came before, and `o`'s manifest cuts it for a while: then it
-    // waits for the anchor of `p`'s closure.
+    // `m`'s entry came before, and `o`'s manifest closes its chain too.
     let given = [&g, &m1, &base, &p1, &first, &second, &z, &cut, &y, &b];
     let one = one_by_one(&w, &given, &[&over_m, &a]);
-    assert_eq!(one.outcome(&m1.entry_ref), Some(EntryOutcome::Waiting));
+    assert_eq!(one.health(), stopped_by(ErrorCode::ManifestStale));
+    assert_eq!(one.outcome(&m1.entry_ref), APPLIED);
 }
 
 #[test]
 fn a_later_run_alone_tells_that_a_closure_did_not_act_for_a_while() {
-    // `q` closes `o`'s first segment on the genesis, and `y` after it is cut;
-    // then the second on `anchor`, which is not here. `p` stands on that and
-    // closes `m`'s chain on an entry that is not here. `o`'s third segment has
-    // `again`, of the same operation as `y`, and then `over`, of the same as
-    // `anchor`, in the place of `p`'s manifest. The first run of the rules
-    // still takes `y` and refuses `again`, so `over` has its turn in the next.
-    let (mut w, q) = world_with_q();
-    let g = w.genesis.clone();
-    let mh = g.entry_ref.entry_hash;
-    let y = w.log.append(&w.o, 1, opd(mh, 0xF02, vec![]));
-    let first = next_manifest(&w, &g, |m| closes(m, g.entry_ref));
-    let first = w.log.append(&q, 1, first);
-    let mh1 = first.entry_ref.entry_hash;
-    let anchor = w.log.append(&w.o, 2, opd(mh1, 0xF01, vec![]));
-    let base = next_manifest(&w, &first, |m| closes(m, anchor.entry_ref));
-    let base = w.log.append(&q, 1, base);
-    let mh2 = base.entry_ref.entry_hash;
-    let m1 = w.log.append(&w.m, 1, opd(mh, 0xF11, vec![]));
-    let m2 = w.log.append(&w.m, 1, opd(mh, 0xF12, vec![]));
-    let p1 = w.log.append(&w.p, 1, opd(mh2, 0xF21, vec![]));
-    let closed = next_manifest(&w, &base, |m| closes(m, m2.entry_ref));
-    let closed = w.log.append(&w.p, 1, closed);
-    let again = w.log.append(&w.o, 3, opd(mh2, 0xF02, vec![]));
-    let mut over = next_manifest(&w, &base, |m| closes(m, start_of(&w.p)));
-    over.op_id = Some(Uuid::from_u128(0xF01));
-    let over = w.log.append(&w.o, 3, over);
-    let given = [&g, &y, &first, &base, &p1, &closed, &again];
-    let applied = Some(EntryOutcome::Applied);
-    let one = one_by_one(&w, &given, &[&over, &m1, &anchor]);
-    assert_eq!(one.outcome(&m1.entry_ref), applied);
-    // `p` closes the reader's chain so too.
-    let more = next_manifest(&w, &closed, |m| {
-        let first = EntryRef {
-            position: 1,
-            ..start_of(&w.r)
-        };
-        closes(m, missing_at(first));
-    });
-    let more = w.log.append(&w.p, 1, more);
-    let one = one_by_one(&w, &given, &[&over, &m1, &anchor, &more]);
-    assert_eq!(one.outcome(&m1.entry_ref), applied);
+    let k = lapse(true);
+    let given: Vec<&Signed> = k.given.iter().collect();
+    let closed = &k.closed.entry_ref;
+    let m1 = &k.m[0];
+    assert_eq!(one_by_one(&k.w, &given, &[]).outcome(closed), APPLIED);
+    let one = one_by_one(&k.w, &given, &[&k.b, m1]);
+    assert_eq!(one.outcome(closed), WAITING);
+    let one = one_by_one(&k.w, &given, &[&k.b, m1, &k.e]);
+    assert_eq!(one.outcome(closed), APPLIED);
+    assert_eq!(one.health(), SpaceHealth::Ok);
+    assert_eq!(one.outcome(&m1.entry_ref), APPLIED);
 }
 
 #[test]
@@ -319,7 +371,7 @@ struct OnTheWay {
 /// `o`'s entry `a` is cut by `q`, and `o` sends it again as `b` in its next
 /// segment. Then `p` closes that segment below `b`, `q` closes `p`'s chain on
 /// an entry that is not here, and `o`, who knows of neither, closes `p`'s
-/// chain. Every signer is honest.
+/// chain. Every signer is honest; the server took two manifests of one level.
 fn on_the_way() -> OnTheWay {
     let (mut w, q) = world_with_q();
     let g = w.genesis.clone();
@@ -356,45 +408,8 @@ fn a_closure_only_a_run_on_the_way_accepts_keeps_the_order_of_a_batch() {
     // closure is left without its anchor.
     let one = one_by_one(&t.w, &given, &call);
     let [first, second, over] = &t.call;
-    let applied = Some(EntryOutcome::Applied);
-    assert_eq!(one.outcome(&first.entry_ref), applied);
-    assert_eq!(one.outcome(&second.entry_ref), applied);
-    let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
-    assert_eq!(one.outcome(&over.entry_ref), cut);
-}
-
-#[test]
-fn a_manifest_accepted_again_tells_that_a_closure_did_not_act_for_a_while() {
-    // As in the test of a later run alone, `over` has its turn in the second
-    // run and takes the place of `p`'s manifest. `q` stands on that one and
-    // closes `p`'s chain on `anchor`, which comes last, and `o`'s third segment
-    // on another entry than `over`. `over` came first and stays: with the
-    // anchor the two are a fork.
-    let (mut w, q) = world_with_q();
-    let g = w.genesis.clone();
-    let mh = g.entry_ref.entry_hash;
-    let y = w.log.append(&w.o, 1, opd(mh, 0xF02, vec![]));
-    let first = next_manifest(&w, &g, |m| closes(m, g.entry_ref));
-    let first = w.log.append(&q, 1, first);
-    let mh1 = first.entry_ref.entry_hash;
-    let gone = w.log.append(&w.o, 2, opd(mh1, 0xF01, vec![]));
-    let base = next_manifest(&w, &first, |m| closes(m, gone.entry_ref));
-    let base = w.log.append(&q, 1, base);
-    let mh2 = base.entry_ref.entry_hash;
-    let p1 = w.log.append(&w.p, 1, opd(mh2, 0xF21, vec![]));
-    let closed = w.log.append(&w.p, 1, next_manifest(&w, &base, |_| {}));
-    let again = w.log.append(&w.o, 3, opd(mh2, 0xF02, vec![]));
-    let over = next_manifest(&w, &base, |m| closes(m, start_of(&w.p)));
-    let over = w.log.append(&w.o, 3, over);
-    let anchor = opd(closed.entry_ref.entry_hash, 0xF22, vec![]);
-    let anchor = w.log.append(&w.p, 1, anchor);
-    let last = next_manifest(&w, &closed, |m| {
-        closes(m, missing_at(over.entry_ref));
-        closes(m, anchor.entry_ref);
-    });
-    let last = w.log.append(&q, 1, last);
-    let given = [&g, &last, &first, &p1, &closed, &again, &y, &base];
-    let one = one_by_one(&w, &given, &[&over, &anchor]);
-    let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);
-    assert_eq!(one.health(), fork);
+    assert_eq!(one.health(), stopped_by(ErrorCode::ManifestStale));
+    assert_eq!(one.outcome(&first.entry_ref), APPLIED);
+    assert_eq!(one.outcome(&second.entry_ref), APPLIED);
+    assert_eq!(one.outcome(&over.entry_ref), STALE);
 }

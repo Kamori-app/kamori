@@ -1653,6 +1653,81 @@ fn revocation_with_a_withheld_anchor(checkpoint_first: bool) -> Vec<Value> {
     s.cases("withheld")
 }
 
+/// `p` takes `o` out, and `o` closes `p`'s chain at its start, both over
+/// `genesis`: two manifests of one level.
+fn revocation_and_rival(w: &World, genesis: &Signed) -> [Draft; 2] {
+    let revocation = after(w, genesis, |next| {
+        next.members.remove(0);
+        next.closed_chains = vec![plain_closure(chain(&w.o, 1), &w.log.head(&chain(&w.o, 1)))];
+    });
+    let rival = after(w, genesis, |next| {
+        next.members[3].devices.clear();
+        next.closed_chains = vec![plain_closure(chain(&w.p, 1), &chain_start(chain(&w.p, 1)))];
+    });
+    [revocation, rival]
+}
+
+fn revocation_waits_beside_its_rival(at_head: bool) -> Vec<Value> {
+    let mut w = World::new();
+    w.genesis_section.members[1] = member([0xB2; 32], Role::Owner, vec![slot(&w.m, 1)]);
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    // Not given to the client.
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let point = point_draft(1, None, mh, frontier, &[&genesis]);
+    let point = w.log.append(&w.m, 1, point);
+    let [mut revocation, rival] = revocation_and_rival(&w, &genesis);
+    revocation.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let revocation = w.log.append(&w.p, 1, revocation);
+    let rival = w.log.append(&w.o, 1, rival);
+    let (name, description, health) = if at_head {
+        (
+            "revocation_beside_its_rival_withheld",
+            "a revocation waits for its checkpoint, and the device it takes out has closed the chain of its signer at the same level: that does not cut it, so past the server's head the space is withheld and the device writes nothing",
+            "withheld",
+        )
+    } else {
+        (
+            "revocation_beside_its_rival",
+            "a revocation waits for its checkpoint, and the device it takes out has closed the chain of its signer at the same level: closures of one level do not cut, so the revocation waits on and the device writes nothing",
+            "ok",
+        )
+    };
+    let mut s = Scenario::new(name, description, &w);
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&revocation, WAITING, "log_reference_unknown");
+    s.entry(&rival, APPLIED, ACCEPTED);
+    if at_head {
+        s.reached_server_head();
+    }
+    s.write = Some("manifest_pending");
+    s.cases(health)
+}
+
+fn revocation_over_an_edit_its_rival_cuts() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let edit = op_draft(genesis.entry_ref.entry_hash, 0x902);
+    let edit = w.log.append(&w.p, 1, edit);
+    let [revocation, rival] = revocation_and_rival(&w, &genesis);
+    let revocation = w.log.append(&w.p, 1, revocation);
+    let rival = w.log.append(&w.o, 1, rival);
+    let mut s = Scenario::new(
+        "revocation_over_an_edit_its_rival_cuts",
+        "a server serves a revocation and a manifest of the same level by the device it takes out, which closes the chain of the revocation's signer below an edit under it: that does not cut the revocation, and two manifests of one level are an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&edit, APPLIED, ACCEPTED);
+    s.entry(&revocation, APPLIED, ACCEPTED);
+    s.entry(&rival, "rejected:manifest_stale", "manifest_stale");
+    // The rules alone take the rival first: the last manifest the device had
+    // is not among those they accept.
+    s.write = Some("manifest_pending");
+    s.cases("integrity_error:manifest_stale")
+}
+
 fn closure_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(self_closure_owner_downgrades_self());
@@ -1673,6 +1748,9 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(revocation_waits_for_its_checkpoint(true));
     cases.extend(revocation_with_a_withheld_anchor(true));
     cases.extend(revocation_with_a_withheld_anchor(false));
+    cases.extend(revocation_waits_beside_its_rival(false));
+    cases.extend(revocation_waits_beside_its_rival(true));
+    cases.extend(revocation_over_an_edit_its_rival_cuts());
     cases
 }
 
@@ -1707,16 +1785,15 @@ fn state_of(set: &[&Signed]) -> Vec<u8> {
     state::compute_state(&list, None).encode().expect("a state")
 }
 
-/// A checkpoint by `o` after `prev` (its hash), naming `manifest_hash`, over
+/// A checkpoint after `prev` (its hash), naming `manifest_hash`, over
 /// `frontier`, whose set holds `set`.
-fn point_by_o(
-    w: &mut World,
+fn point_draft(
     seq: u64,
     prev: Option<[u8; 32]>,
     manifest_hash: [u8; 32],
     frontier: Vec<EntryRef>,
     set: &[&Signed],
-) -> Signed {
+) -> Draft {
     let state = state_of(set);
     let section = CheckpointSection {
         checkpoint_seq: seq,
@@ -1732,7 +1809,20 @@ fn point_by_o(
         Section::Checkpoint(section),
     );
     d.checkpoint_ref = prev;
-    w.log.append(&w.o, 1, d)
+    d
+}
+
+/// The same by `o`.
+fn point_by_o(
+    w: &mut World,
+    seq: u64,
+    prev: Option<[u8; 32]>,
+    manifest_hash: [u8; 32],
+    frontier: Vec<EntryRef>,
+    set: &[&Signed],
+) -> Signed {
+    let draft = point_draft(seq, prev, manifest_hash, frontier, set);
+    w.log.append(&w.o, 1, draft)
 }
 
 /// Two roots of the stream: the second, with the lower hash, goes first.

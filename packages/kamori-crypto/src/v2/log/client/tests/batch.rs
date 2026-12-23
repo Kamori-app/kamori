@@ -1030,10 +1030,10 @@ fn an_anchor_whose_manifest_comes_inside_the_call_was_not_here_before() {
 }
 
 #[test]
-fn a_closure_another_manifest_takes_over_keeps_what_came_between() {
+fn a_manifest_that_closes_the_chain_of_its_rival_stops_a_batch_at_its_place() {
     // `p` closes `m`'s chain past what is given. `o` closes `p`'s chain below
-    // that manifest, which takes the closure away, and then closes `m`'s
-    // chain at the same place itself: the entry of `m` between the two stays.
+    // that manifest, at the same level, and then `m`'s chain at the same
+    // place itself: the entry of `m` between the two is not applied.
     let mut w = world();
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
@@ -1063,9 +1063,10 @@ fn a_closure_another_manifest_takes_over_keeps_what_came_between() {
     for s in given.iter().chain(&call) {
         give(&mut one, &w, s);
     }
-    assert_eq!(one.health(), SpaceHealth::Ok);
-    assert_eq!(one.outcome(&m[0].entry_ref), Some(EntryOutcome::Applied));
-    assert_eq!(one.outcome(&again.entry_ref), Some(EntryOutcome::Applied));
+    let stale = SpaceHealth::IntegrityError(ErrorCode::ManifestStale);
+    assert_eq!(one.health(), stale);
+    assert_eq!(one.outcome(&first.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(one.outcome(&m[0].entry_ref), Some(EntryOutcome::Waiting));
     same_after_each_call(view(&w), view(&w), &w.certs, &[&given, &call]);
 }
 

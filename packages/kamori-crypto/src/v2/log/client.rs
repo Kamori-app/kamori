@@ -252,6 +252,42 @@ impl Run<'_> {
             .any(|m| rights::carries_below(m, closed, seq))
     }
 
+    /// The manifest the manifest `entry` stands on, accepted or not, a newer
+    /// writer's too.
+    fn stands_on(&self, entry: &LogEntry) -> Option<&ManifestSection> {
+        let named = self.by_hash.get(&entry.manifest_hash)?;
+        match &self.items[named].entry.section {
+            Section::Manifest(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The level of the manifest `entry` (none for another kind): one above the
+    /// manifest it names, or while that is not here what it says itself.
+    fn level(&self, entry: &LogEntry) -> Option<u64> {
+        let Section::Manifest(own) = &entry.section else {
+            return None;
+        };
+        let before = self.stands_on(entry);
+        Some(before.map_or(own.manifest_seq, |m| m.manifest_seq.saturating_add(1)))
+    }
+
+    /// Whether in the cloud a closure cuts `entry` from its place (rule 3): any
+    /// closure under it; for a manifest only one that a manifest of a lower
+    /// level carries, and it takes its own signer out past that. The closures
+    /// of its own level do not cut it: of two manifests of one level neither
+    /// may hide the other.
+    fn cut(&self, entry: &LogEntry) -> bool {
+        let closures = match self.level(entry) {
+            Some(level) => self.closures_below(&entry.chain, level),
+            None => self.closures(&entry.chain),
+        };
+        closures.iter().any(|c| {
+            c.position < entry.position
+                && !rights::pure_self_closure(entry, c, self.stands_on(entry))
+        })
+    }
+
     /// The closures of the manifests of a run below level `seq`.
     fn closures_below(&self, chain: &ChainId, seq: u64) -> Vec<&Closed> {
         self.closing
@@ -279,6 +315,25 @@ impl ManifestHistory for Main<'_, '_> {
     }
     fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
         self.run.closed_below(closed, seq)
+    }
+}
+
+/// The manifests of a run for one of level `seq`, whatever it says of its
+/// level: only the closures of the levels below count for it (rule 3).
+struct OfLevel<'r, 'a> {
+    run: &'r Run<'a>,
+    seq: u64,
+}
+
+impl ManifestHistory for OfLevel<'_, '_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.run.named(manifest_hash)
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.run.closures_below(chain, self.seq)
+    }
+    fn closed_below(&self, closed: &Closed, _: u64) -> bool {
+        self.run.closed_below(closed, self.seq)
     }
 }
 
@@ -3199,9 +3254,18 @@ impl SpaceView {
                         (Some(Verdict::Forked), _) => Decision::Integrity(ErrorCode::LogFork),
                         (Some(Verdict::Discarded), _) => Decision::Discard,
                         (Some(Verdict::Waits), _) => Decision::Wait,
-                        // A refusal holds for the rest of the chain.
-                        (None, Some(code)) => Decision::Reject(code),
-                        (None, None) => self.decide(&run, i, (last_seq[c], last_point[c]), &ops),
+                        // A refusal holds for the rest of the chain. But in the
+                        // cloud a closure that does not cut a manifest does not
+                        // hide it by cutting an entry under it either.
+                        (None, Some(code))
+                            if !(self.profile == Profile::Cloud
+                                && code == ErrorCode::LogAfterCut
+                                && run.level(&self.items[i].entry).is_some()
+                                && !run.cut(&self.items[i].entry)) =>
+                        {
+                            Decision::Reject(code)
+                        }
+                        (None, _) => self.decide(&run, i, (last_seq[c], last_point[c]), &ops),
                     };
                     let decision = self.served_manifest(&run, i, decision);
                     // Under a newer writer's manifest, directly or through
@@ -3403,16 +3467,7 @@ impl SpaceView {
 
         // A fork is gone when a closure below it cuts both entries; the one
         // that did not hold the place is cut as well. Otherwise: a fork.
-        // What waits past an accepted closure never comes back: it is cut
-        // (a self-closing manifest past it is applied, not waiting).
-        for (i, item) in self.items.iter().enumerate() {
-            if out[i] == EntryOutcome::Waiting
-                && matches!(item.status, Status::Verified)
-                && self.cut_of(&manifests, closing, &item.entry_ref).is_some()
-            {
-                out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
-            }
-        }
+        // What waits past an accepted closure never comes back: it is cut.
         {
             let run = Run {
                 items: &self.items,
@@ -3431,6 +3486,21 @@ impl SpaceView {
                 prefer,
                 close: order.close,
             };
+            for (i, item) in self.items.iter().enumerate() {
+                if out[i] != EntryOutcome::Waiting || !matches!(item.status, Status::Verified) {
+                    continue;
+                }
+                // The own store's manifests are judged by their levels.
+                let cut = match self.profile {
+                    Profile::Cloud => run.cut(&item.entry),
+                    Profile::OwnStore => {
+                        self.cut_of(&manifests, closing, &item.entry_ref).is_some()
+                    }
+                };
+                if cut {
+                    out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+                }
+            }
             for &i in &ix.forks {
                 let r = &self.items[i].entry_ref;
                 // A fork is gone when a closure cuts both: only the entry at
@@ -3945,7 +4015,13 @@ impl SpaceView {
         // Only a set from the start of the generation, until 4Б.
         let replaces = matches!(&entry.section,
             Section::Checkpoint(c) if c.replaces_prefix != REPLACES_PREFIX_NONE);
-        let checked = match run.rights(entry, &self.items[i].entry_ref.entry_hash) {
+        // Of a newer writer's manifest only the level is known here.
+        let newer = run.level(entry).filter(|_| self.profile == Profile::Cloud);
+        let rights = match newer {
+            Some(seq) => rights::check_entry_rights(entry, &OfLevel { run, seq }, run),
+            None => run.rights(entry, &self.items[i].entry_ref.entry_hash),
+        };
+        let checked = match rights {
             Ok(()) if replaces => Err(ErrorCode::LogKindNotAccepted),
             other => other,
         };
@@ -4185,32 +4261,27 @@ impl SpaceView {
     }
 
     /// What the refusal of the manifest `i` means in the cloud (2a
-    /// «Линейность»). Past a closure that a manifest under it carries it is
-    /// only dropped, whatever else is wrong with it: a revoked device does not
-    /// stop the space by one signature. Any other the server had to refuse,
-    /// for its place in the log too: an integrity error. What stands on a cut
-    /// entry of its chain is cut with it. A newer writer's manifest is refused
-    /// as any entry (2b M-4).
+    /// «Линейность»). Past a closure of a lower level it is only dropped,
+    /// whatever else is wrong with it: a revoked device does not stop the space
+    /// by one signature. Any other the server had to refuse, for its place in
+    /// the log too: an integrity error. One that only a closure of its own
+    /// level is in the way of came second to that level. A newer writer's
+    /// manifest is refused as any entry (2b M-4).
     fn served_manifest(&self, run: &Run<'_>, i: usize, decision: Decision) -> Decision {
         let entry = &self.items[i].entry;
-        let code = match decision {
+        match decision {
             Decision::Reject(code) | Decision::Integrity(code)
                 if self.profile == Profile::Cloud && manifest_section(entry).is_some() =>
             {
-                code
+                if run.cut(entry) {
+                    Decision::Reject(ErrorCode::LogAfterCut)
+                } else if code == ErrorCode::LogAfterCut {
+                    Decision::Integrity(ErrorCode::ManifestStale)
+                } else {
+                    Decision::Integrity(code)
+                }
             }
-            decision => return decision,
-        };
-        let level = run.manifest(&entry.manifest_hash).map(|m| m.manifest_seq);
-        let cut = level.is_some_and(|seq| {
-            run.closures_below(&entry.chain, seq.saturating_add(1))
-                .iter()
-                .any(|c| c.position < entry.position)
-        });
-        if cut || matches!(decision, Decision::Reject(ErrorCode::LogAfterCut)) {
-            Decision::Reject(ErrorCode::LogAfterCut)
-        } else {
-            Decision::Integrity(code)
+            decision => decision,
         }
     }
 

@@ -8,7 +8,7 @@ use crate::v2::log::base::GenerationBase;
 /// How many logs, and the first of them; others with `KAMORI_BATCH_LOGS` and
 /// `KAMORI_BATCH_FROM`.
 const LOGS: u64 = 100;
-const FROM: u64 = 100;
+const FROM: u64 = 200;
 
 /// A xorshift: the same logs in every run.
 struct Random(u64);
@@ -451,9 +451,8 @@ impl Writers {
 
     /// `q` closes `o`'s chain on an entry that is not given yet, and then `p`
     /// the member's on one more. `o`, who knows only the first of them, puts a
-    /// manifest in the place of the second, with the operation of the entry
-    /// that is missing: once it is here, the second is back. What came of the
-    /// member in between stays.
+    /// manifest beside the second, with the operation of the entry that is
+    /// missing: two of one level.
     fn taken_over(&mut self, r: &mut Random) {
         if self.profile != Profile::Cloud {
             return;
@@ -493,6 +492,52 @@ impl Writers {
         }
         member.into_iter().for_each(|s| self.written(s));
         self.written(anchor);
+        if r.one_in(2) {
+            self.late.push(hidden);
+        }
+    }
+
+    /// `q` closes the member's chain on an entry that is not given, over a
+    /// checkpoint of `o` that waits for one of `p` before it. So `o`'s entry
+    /// in a later segment takes the operation of both first: the closure is
+    /// gone. It is back with the entry that ends the segment between: that has
+    /// the operation of the one right before `o`'s. What came of the member in
+    /// between stays.
+    fn gone_for_a_while(&mut self, r: &mut Random) {
+        if self.profile != Profile::Cloud {
+            return;
+        }
+        let draft = own::nm(&self.manifest, |_| {});
+        let Some(next) = self.offer(r, 4, draft) else {
+            return;
+        };
+        self.manifest = next;
+        for by in [1, 0] {
+            let (draft, _) = self.checkpoint_draft(r, by);
+            let Some(point) = self.offer(r, by, draft) else {
+                return;
+            };
+            self.point = Some(point);
+        }
+        let Some(point) = self.point.take() else {
+            return;
+        };
+        self.close(r, 4, 0, Some(point.entry_ref));
+        let (last, _) = self.next_entry(r, 0);
+        self.close(r, 4, 0, Some(last.entry_ref));
+        let [before, takes] = [&last, &point].map(|s| {
+            let mut draft = self.ordinary(r);
+            draft.op_id = Some(s.entry.op_id);
+            self.sign(0, draft)
+        });
+        self.written(before);
+        let member = [(); 2].map(|()| self.next_entry(r, 2).0);
+        let (hidden, _) = self.next_entry(r, 2);
+        self.point = Some(point);
+        self.close(r, 4, 2, Some(hidden.entry_ref));
+        self.written(takes);
+        member.into_iter().for_each(|s| self.written(s));
+        self.written(last);
         if r.one_in(2) {
             self.late.push(hidden);
         }
@@ -778,6 +823,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             0 => w.stopped_twice(r),
             1 => w.taken_over(r),
             2 => w.sent_again(r),
+            3 => w.gone_for_a_while(r),
             _ => w.write(r),
         }
     }

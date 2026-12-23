@@ -50,6 +50,23 @@ fn case() -> Case {
     Case { w, o1, c, a, x }
 }
 
+/// Every order of `list`.
+pub(super) fn orders<'s>(list: &[&'s Signed]) -> Vec<Vec<&'s Signed>> {
+    if list.is_empty() {
+        return vec![vec![]];
+    }
+    let mut all = Vec::new();
+    for at in 0..list.len() {
+        let mut rest = list.to_vec();
+        let first = rest.remove(at);
+        for mut order in orders(&rest) {
+            order.insert(0, first);
+            all.push(order);
+        }
+    }
+    all
+}
+
 /// The view after `list`, one by one; at the server's head from before the
 /// entry `head` on.
 fn read(w: &World, head: Option<usize>, list: &[&Signed]) -> SpaceView {
