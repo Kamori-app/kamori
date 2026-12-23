@@ -5111,7 +5111,8 @@ impl SpaceView {
     /// the one the closure names (2a, rule 3): a fork, be it that the entry
     /// named is not here or waits. A closure names every entry under it
     /// through the links of the chain, as far down as these are here. Past the
-    /// lowest closure of a chain everything is dropped, whatever it is.
+    /// lowest closure of a chain, which may stand before its first entry,
+    /// everything is dropped, whatever it is.
     fn another_under_a_closure(&self, ix: &Index, manifests: &[usize]) -> Option<usize> {
         let mut closures: Vec<&Closed> = Vec::new();
         let mut lowest = Keys::default();
@@ -5123,7 +5124,7 @@ impl SpaceView {
             for c in &section.closed_chains {
                 // Most are those of the manifest before it.
                 let inherited = before.binary_search_by_key(&c.chain, |b| b.chain);
-                if c.position == 0 || inherited.is_ok_and(|k| before[k] == *c) {
+                if inherited.is_ok_and(|k| before[k] == *c) {
                     continue;
                 }
                 let key = chain_key(&c.chain);

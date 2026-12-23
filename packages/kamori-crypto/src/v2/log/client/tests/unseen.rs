@@ -371,3 +371,29 @@ fn a_refused_manifest_holds_a_newer_writers_one_in_the_own_store() {
         assert_eq!(v.health(), SpaceHealth::Ok);
     }
 }
+
+/// The own store: of two closures of a chain the lower one stands before its
+/// first entry, and what is above it is no fork, whichever entry is served
+/// first or has the smaller hash.
+#[test]
+fn a_closure_before_the_first_entry_is_the_lowest() {
+    for op in 0..4 {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let other = w.log.sign(&w.c, 1, opd(mh, 0xA10 + op, vec![]));
+        let first = w.log.append(&w.c, 1, opd(mh, 0xA01, vec![]));
+        let second = w.log.append(&w.c, 1, opd(mh, 0xA02, vec![]));
+        let chain = own::ch(&w.c, 1);
+        let low = own::revoking(&g, chain, own::gen0(&chain));
+        let low = w.log.append(&w.a, 1, low);
+        let high = own::revoking(&g, chain, second.entry_ref);
+        let high = w.log.append(&w.b, 1, high);
+        for order in orders(&[&first, &other, &second, &low, &high]) {
+            let mut v = own::ov(None, None);
+            own::gv(&mut v, &w, &g);
+            order.iter().for_each(|s| own::gv(&mut v, &w, s));
+            assert_eq!(v.health(), SpaceHealth::Ok);
+        }
+    }
+}
