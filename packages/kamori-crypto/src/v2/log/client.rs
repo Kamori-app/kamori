@@ -3660,7 +3660,8 @@ impl SpaceView {
         };
         let stopped = stops.iter().any(|&(_, i, under)| stands(i, under));
         // Entries a stop holds back wait for an update, not for the server:
-        // the chain from the stop on, as long as it has no gap.
+        // the chain from the stop on, as long as it has no gap, and what names
+        // one of them.
         let mut held = vec![false; out.len()];
         for &(c, i, under) in &stops {
             if !stands(i, under) {
@@ -3680,6 +3681,7 @@ impl SpaceView {
                 position += 1;
             }
         }
+        self.hold_what_names(ix, &out, &mut held);
 
         // The graph of each stream over the applied ordinary entries.
         let mut streams = Keys::default();
@@ -3800,6 +3802,48 @@ impl SpaceView {
             orders,
             dangling,
             sealed: None,
+        }
+    }
+
+    /// Marks what waits for an update because it names an entry that does: as
+    /// its manifest, its checkpoint or the entry before it, and so on. One
+    /// that names an entry that is not here too waits for the server as well,
+    /// and is not marked.
+    fn hold_what_names(&self, ix: &Index, out: &[EntryOutcome], held: &mut [bool]) {
+        let mut queue: Vec<usize> = (0..held.len()).filter(|&i| held[i]).collect();
+        if queue.is_empty() {
+            return;
+        }
+        // By entry: those that wait and name it.
+        let mut named_by: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
+        for (i, item) in self.items.iter().enumerate() {
+            let waits = out[i] == EntryOutcome::Waiting && !held[i] && !ix.unplaced[i];
+            if !waits || !matches!(item.status, Status::Verified) {
+                continue;
+            }
+            let entry = &item.entry;
+            let point = entry.checkpoint_ref.as_ref();
+            for hash in [&entry.manifest_hash, &entry.prev_entry_hash]
+                .into_iter()
+                .chain(point)
+            {
+                if let Some(j) = ix.by_hash.get(hash) {
+                    named_by[j].push(i);
+                }
+            }
+        }
+        let given = self.given_evidence();
+        while let Some(j) = queue.pop() {
+            for &i in &named_by[j] {
+                if held[i] {
+                    continue;
+                }
+                let (refs, hashes) = self.not_here(&self.items[i], &given, true);
+                held[i] = refs.is_empty() && hashes.is_empty();
+                if held[i] {
+                    queue.push(i);
+                }
+            }
         }
     }
 
@@ -5605,7 +5649,8 @@ impl Pass {
     ///
     /// `held` and `dangling` stay as they are. Two runs of a round differ in
     /// a manifest, and it waits now. No stop holds it back, since no run
-    /// accepts what stands past a stop: the space waits, whatever they say.
+    /// accepts what stands past a stop or names what does: the space waits,
+    /// whatever they say.
     fn agree(&mut self, other: &Pass, ix: &Index) {
         for (o, x) in self.out.iter_mut().zip(&other.out) {
             if o != x {

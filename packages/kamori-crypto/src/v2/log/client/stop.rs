@@ -201,52 +201,90 @@ impl SpaceView {
     /// them; and that is not here.
     fn missing(&self, ix: &Index, pass: &Pass) -> Vec<EntryRef> {
         let mut list: Vec<EntryRef> = Vec::new();
-        let mut name = |r: EntryRef| {
-            if !self.is_here(&r.entry_hash, Some(&r)) {
-                list.push(r);
-            }
-        };
         // Known by the hash alone, and the entry that names it.
         let mut by_hash: Vec<([u8; 32], EntryRef)> = Vec::new();
+        let given = self.given_evidence();
         for (i, item) in self.items.iter().enumerate() {
             let tells = pass.out[i] == EntryOutcome::Waiting || ix.unplaced[i];
             let waits = tells && !pass.held[i];
             if !waits && pass.out[i] != EntryOutcome::Applied {
                 continue;
             }
-            let (entry, own) = (&item.entry, item.entry_ref);
-            // Of an entry whose certificate is not here nothing is known: it
-            // stands for that.
-            if !matches!(item.status, Status::Verified) {
-                name(own);
-                continue;
-            }
-            entry.seen_heads.iter().for_each(|r| name(*r));
-            for c in manifest_section(entry)
+            let (refs, hashes) = self.not_here(item, &given, waits);
+            list.extend(refs);
+            by_hash.extend(hashes.into_iter().map(|hash| (hash, item.entry_ref)));
+        }
+        let mut placed = Keys::default();
+        for r in &list {
+            placed.insert(r.entry_hash.to_vec(), 0);
+        }
+        by_hash.retain(|(hash, _)| placed.get(hash).is_none());
+        // A pinned head is known with its place.
+        let heads = self.pins.iter().flat_map(|p| &p.chain_heads);
+        let pinned = |hash| heads.clone().find(|h| h.entry_hash == hash);
+        list.extend(
+            by_hash
                 .iter()
-                .flat_map(|m| &m.closed_chains)
-            {
-                let at = |position, entry_hash| EntryRef {
-                    chain: c.chain,
-                    position,
-                    entry_hash,
-                };
-                if c.position > 0 {
-                    name(at(c.position, c.entry_hash));
-                }
-                let Some(proof) = c.fork else { continue };
-                for hash in [proof.hash_a, proof.hash_b] {
-                    let given = self.evidence.iter().any(|e| {
-                        e.entry_ref.entry_hash == hash && matches!(e.status, Status::Verified)
-                    });
-                    if !given {
-                        name(at(proof.fork_position, hash));
-                    }
+                .map(|(hash, own)| *pinned(*hash).unwrap_or(own)),
+        );
+        list
+    }
+
+    /// The verified evidence, by hash.
+    pub(super) fn given_evidence(&self) -> Keys {
+        let mut given = Keys::default();
+        for (i, e) in self.evidence.iter().enumerate() {
+            if matches!(e.status, Status::Verified) {
+                given.insert(e.entry_ref.entry_hash.to_vec(), i);
+            }
+        }
+        given
+    }
+
+    /// What `item` names and is not here, by its place, and by its hash where
+    /// that is all it tells. One that `waits` needs more than one the rules
+    /// took: what it stands on too.
+    pub(super) fn not_here(
+        &self,
+        item: &Item,
+        given: &Keys,
+        waits: bool,
+    ) -> (Vec<EntryRef>, Vec<[u8; 32]>) {
+        let (entry, own) = (&item.entry, item.entry_ref);
+        let mut list: Vec<EntryRef> = Vec::new();
+        let mut hashes = Vec::new();
+        let mut name = |r: EntryRef| {
+            if !self.is_here(&r.entry_hash, Some(&r)) {
+                list.push(r);
+            }
+        };
+        // Of an entry whose certificate is not here nothing is known: it
+        // stands for that.
+        if !matches!(item.status, Status::Verified) {
+            name(own);
+            return (list, hashes);
+        }
+        entry.seen_heads.iter().for_each(|r| name(*r));
+        for c in manifest_section(entry)
+            .iter()
+            .flat_map(|m| &m.closed_chains)
+        {
+            let at = |position, entry_hash| EntryRef {
+                chain: c.chain,
+                position,
+                entry_hash,
+            };
+            if c.position > 0 {
+                name(at(c.position, c.entry_hash));
+            }
+            let Some(proof) = c.fork else { continue };
+            for hash in [proof.hash_a, proof.hash_b] {
+                if given.get(&hash).is_none() {
+                    name(at(proof.fork_position, hash));
                 }
             }
-            if !waits {
-                continue;
-            }
+        }
+        if waits {
             if entry.position > 1 {
                 name(EntryRef {
                     position: entry.position - 1,
@@ -258,23 +296,11 @@ impl SpaceView {
                 let heads = c.frontier.iter().filter(|r| r.position > 0);
                 heads.for_each(|r| name(*r));
             }
-            by_hash.push((entry.manifest_hash, own));
-            by_hash.extend(entry.checkpoint_ref.map(|hash| (hash, own)));
+            hashes.push(entry.manifest_hash);
+            hashes.extend(entry.checkpoint_ref);
+            hashes.retain(|hash| !self.is_here(hash, None));
         }
-        let mut placed = Keys::default();
-        for r in &list {
-            placed.insert(r.entry_hash.to_vec(), 0);
-        }
-        by_hash.retain(|(hash, _)| placed.get(hash).is_none() && !self.is_here(hash, None));
-        // A pinned head is known with its place.
-        let heads = self.pins.iter().flat_map(|p| &p.chain_heads);
-        let pinned = |hash| heads.clone().find(|h| h.entry_hash == hash);
-        list.extend(
-            by_hash
-                .iter()
-                .map(|(hash, own)| *pinned(*hash).unwrap_or(own)),
-        );
-        list
+        (list, hashes)
     }
 
     fn ground<'a>(&self, ix: &'a Index, pass: &'a Pass) -> Ground<'a> {

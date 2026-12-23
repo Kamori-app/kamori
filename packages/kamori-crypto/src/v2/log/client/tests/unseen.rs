@@ -497,7 +497,7 @@ fn a_closure_before_the_first_entry_is_the_lowest() {
 #[test]
 fn a_checkpoint_that_replaces_a_prefix_waits_for_an_update() {
     for profile in [Profile::Cloud, Profile::OwnStore] {
-        for manifest in [false, true] {
+        for (manifest, named) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut w = own::ow();
             let g = w.g.clone();
             let mh = g.entry_ref.entry_hash;
@@ -506,7 +506,9 @@ fn a_checkpoint_that_replaces_a_prefix_waits_for_an_update() {
             section.replaces_prefix = 1;
             let point = w.log.append(&w.b, 1, own::cpd(mh, section, None));
             let edit = w.log.append(&w.b, 1, opd(mh, 0xD41, vec![]));
-            let over = opd(mh, 0xD42, vec![opref(&w.b, 0xD41)]);
+            let mut over = opd(mh, 0xD42, vec![opref(&w.b, 0xD41)]);
+            // The author read the checkpoint, and names it (2a).
+            over.checkpoint_ref = named.then_some(point.entry_ref.entry_hash);
             let mut list = vec![&g, &point, &edit];
             let over = w.log.append(&w.c, 1, over);
             list.push(&over);
@@ -515,7 +517,7 @@ fn a_checkpoint_that_replaces_a_prefix_waits_for_an_update() {
             let pins = Some(own::created());
             let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, pins).unwrap();
             list.iter().for_each(|s| own::gv(&mut v, &w, s));
-            let what = format!("{profile:?}, manifest {manifest}");
+            let what = format!("{profile:?}, manifest {manifest}, named {named}");
             for _ in 0..2 {
                 assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate, "{what}");
                 for s in &list[1..] {
@@ -552,4 +554,150 @@ fn a_writers_checkpoint_that_replaces_a_prefix_stops_nothing() {
     assert_eq!(v.outcome(&point.entry_ref), Some(refused));
     assert_eq!(v.health(), SpaceHealth::Ok);
     assert_eq!(v.write_gate(), WriteGate::Open);
+}
+
+/// What waits because it names an entry that waits for an update waits for
+/// that alone: the server gave it all, and is not blamed at its head.
+#[test]
+fn what_names_an_unreadable_entry_waits_for_the_update_too() {
+    for way in 0..3 {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let point = replacing_point(&mut w);
+        let hash = point.entry_ref.entry_hash;
+        // `c` names the checkpoint; the last entry names only the one of `c`.
+        let first = match way {
+            0 => opd(mh, 0xD51, vec![]),
+            1 => own::nm(&g, |_| {}),
+            _ => {
+                let chains = [&w.a, &w.b, &w.c].map(|s| own::ch(s, 1));
+                own::cpd(mh, own::pt(&w.log, &chains, 2, Some(hash), &[]), None)
+            }
+        };
+        let first = w.log.append(&w.c, 1, naming(first, hash));
+        let on = first.entry_ref.entry_hash;
+        let (by, last) = match way {
+            // As the one before it, as its manifest, as its checkpoint.
+            0 => (&w.c, opd(mh, 0xD52, vec![])),
+            1 => (&w.a, opd(on, 0xD52, vec![])),
+            _ => (&w.a, naming(opd(mh, 0xD52, vec![]), on)),
+        };
+        let last = w.log.append(by, 1, last);
+        for order in orders(&[&g, &point, &first, &last]) {
+            let stop = at_the_head(&w, &order, SpaceHealth::StoppedUntilUpdate);
+            assert_eq!(stop.causes, [StopCause::UpdateRequired], "way {way}");
+            assert_eq!(stop.missing, [], "way {way}");
+        }
+    }
+}
+
+/// But the server is blamed for what it does keep back, whether or not the
+/// entry that tells of it names an unreadable one as well.
+#[test]
+fn an_unreadable_entry_does_not_hide_what_the_server_keeps_back() {
+    for (way, named) in (0..5).flat_map(|way| [(way, false), (way, true)]) {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let point = replacing_point(&mut w);
+        let kept = w.log.append(&w.c, 1, opd(mh, 0xD61, vec![]));
+        let mut edit = opd(mh, 0xD62, vec![]);
+        let (by, mut tells) = match way {
+            // Past a gap.
+            0 => (&w.c, edit),
+            // A head it saw.
+            1 => {
+                edit.seen_heads = vec![kept.entry_ref];
+                (&w.a, edit)
+            }
+            // Its manifest, and the one under that.
+            2 => (&w.a, opd([0x77; 32], 0xD62, vec![])),
+            3 => (&w.a, own::nm(&not_here(&g), |_| {})),
+            // The anchor of a closure.
+            _ => (&w.a, own::revoking(&g, own::ch(&w.c, 1), kept.entry_ref)),
+        };
+        if named {
+            tells.checkpoint_ref = Some(point.entry_ref.entry_hash);
+        }
+        let tells = w.log.append(by, 1, tells);
+        let told = match way {
+            2 | 3 => tells.entry_ref,
+            _ => kept.entry_ref,
+        };
+        for order in orders(&[&g, &point, &tells]) {
+            blamed(&w, &order, told, &format!("way {way}, named {named}"));
+        }
+    }
+}
+
+/// Nor does an entry that names an unreadable one through another hide it.
+#[test]
+fn what_stands_on_an_unreadable_entry_may_lack_another_one() {
+    // The entry before it names the unreadable one; its checkpoint is not here.
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let point = replacing_point(&mut w);
+    let hash = point.entry_ref.entry_hash;
+    let first = naming(opd(mh, 0xD71, vec![]), hash);
+    let first = w.log.append(&w.c, 1, first);
+    let last = naming(opd(mh, 0xD72, vec![]), [0x77; 32]);
+    let last = w.log.append(&w.c, 1, last);
+    for order in orders(&[&g, &point, &first, &last]) {
+        blamed(&w, &order, last.entry_ref, "a checkpoint");
+    }
+    // Its manifest is here and cut, and the one under that is not here.
+    let mut w = own::ow();
+    let point = replacing_point(&mut w);
+    let lost = w.log.sign(&w.b, 1, own::nm(&g, |_| {}));
+    let cut = w.log.append(&w.c, 1, own::nm(&lost, |_| {}));
+    let c = own::ch(&w.c, 1);
+    let closing = w.log.append(&w.a, 1, own::revoking(&g, c, own::gen0(&c)));
+    let last = naming(opd(cut.entry_ref.entry_hash, 0xD73, vec![]), hash);
+    let last = w.log.append(&w.a, 1, last);
+    for order in orders(&[&g, &point, &cut, &closing, &last]) {
+        blamed(&w, &order, cut.entry_ref, "a manifest");
+    }
+}
+
+/// The cloud's view of [`own::ow`] at the server's head, after `list`.
+fn at_the_head(w: &own::Ow, list: &[&Signed], health: SpaceHealth) -> SpaceStop {
+    let pins = Some(own::created());
+    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, pins).unwrap();
+    list.iter().for_each(|s| own::gv(&mut v, w, s));
+    v.reached_server_head();
+    assert_eq!(v.health(), health);
+    v.stop().expect("a stop")
+}
+
+/// The update is told first, and that the server keeps `missing` back.
+fn blamed(w: &own::Ow, list: &[&Signed], missing: EntryRef, what: &str) {
+    let stop = at_the_head(w, list, SpaceHealth::Withheld);
+    assert_eq!(stop.causes[0], StopCause::UpdateRequired, "{what}");
+    let last = stop.causes.last();
+    assert_eq!(last, Some(&StopCause::ChangeMissing), "{what}");
+    assert_eq!(stop.missing, [missing], "{what}");
+}
+
+/// A manifest like `g` that nobody gives.
+fn not_here(g: &Signed) -> Signed {
+    let mut lost = g.clone();
+    lost.entry_ref.entry_hash = [0x77; 32];
+    lost
+}
+
+/// `b`'s checkpoint of a version after this one, right over the genesis.
+fn replacing_point(w: &mut own::Ow) -> Signed {
+    let chains = [&w.a, &w.b, &w.c].map(|s| own::ch(s, 1));
+    let mut section = own::pt(&w.log, &chains, 1, None, &[]);
+    section.replaces_prefix = 1;
+    let mh = w.g.entry_ref.entry_hash;
+    w.log.append(&w.b, 1, own::cpd(mh, section, None))
+}
+
+/// `draft` by an author who read the checkpoint `point`.
+fn naming(mut draft: Draft, point: [u8; 32]) -> Draft {
+    draft.checkpoint_ref = Some(point);
+    draft
 }
