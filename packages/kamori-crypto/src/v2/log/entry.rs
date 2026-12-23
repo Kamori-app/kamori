@@ -554,14 +554,25 @@ fn is_schema_id_form(bytes: &[u8]) -> bool {
 }
 
 /// `derived_stream_id`: the first 16 bytes of
-/// `H(HASH_DERIVED_RECORD_ID, space_id ‖ u16(len) ‖ schema_id ‖ u32(len) ‖ inputs)`.
-pub fn derived_stream_id(space_id: &Uuid, schema_id: &str, inputs: &[u8]) -> Uuid {
+/// `H(HASH_DERIVED_RECORD_ID, space_id ‖ u16(len) ‖ schema_id ‖ u32(len) ‖ inputs)`,
+/// where `inputs = base_secret ‖ rest`.
+///
+/// The server sees the id for ever, so `base_secret` is 16 random bytes made
+/// for this and kept in ciphertext only. No id or hash of an entry header may
+/// stand in for it, nor a value others know (a UID, a DAV name, an address):
+/// the server would find `rest`, say a planned time, by trying them all.
+pub fn derived_stream_id(
+    space_id: &Uuid,
+    schema_id: &str,
+    base_secret: &[u8; 16],
+    rest: &[u8],
+) -> Uuid {
     let mut w = Writer::new();
     // The caller checks `schema_id` (`is_schema_id`); a longer one than u16
     // is a programming error.
     w.fixed(space_id.as_bytes())
         .bytes16(schema_id.as_bytes())
-        .bytes32(inputs);
+        .bytes32(&[&base_secret[..], rest].concat());
     let hash = kdf::h(labels::HASH_DERIVED_RECORD_ID, &w.finish());
     Uuid::from_bytes(hash[..16].try_into().expect("16 bytes"))
 }
@@ -1170,11 +1181,23 @@ mod tests {
 
     #[test]
     fn derived_id_binds_space() {
-        let a = derived_stream_id(&uuid(1), "pim/event", b"inputs");
-        assert_eq!(a, derived_stream_id(&uuid(1), "pim/event", b"inputs"));
-        assert_ne!(a, derived_stream_id(&uuid(2), "pim/event", b"inputs"));
-        assert_ne!(a, derived_stream_id(&uuid(1), "pim/task", b"inputs"));
-        assert_ne!(a, derived_stream_id(&uuid(1), "pim/event", b"input"));
+        let of = |space, schema, rest| derived_stream_id(&uuid(space), schema, &[7; 16], rest);
+        let a = of(1, "pim/event", &b"rest"[..]);
+        assert_eq!(a, of(1, "pim/event", b"rest"));
+        assert_ne!(a, of(2, "pim/event", b"rest"));
+        assert_ne!(a, of(1, "pim/task", b"rest"));
+        assert_ne!(a, of(1, "pim/event", b"res"));
+    }
+
+    #[test]
+    fn derived_id_needs_the_secret() {
+        let of = |secret: &[u8; 16]| derived_stream_id(&uuid(1), "pim/event", secret, b"rest");
+        let secret = [7; 16];
+        for at in 0..secret.len() {
+            let mut other = secret;
+            other[at] ^= 1;
+            assert_ne!(of(&secret), of(&other), "{at}");
+        }
     }
 
     #[test]

@@ -829,6 +829,9 @@ fn hash_cases() -> Vec<Value> {
         device_id: id(0x20),
         chain_segment: 3,
     };
+    // The secret of a derived id is the first 16 bytes of its inputs.
+    let inputs = b"\x01\x02random-calendar-id";
+    let (base_secret, rest) = inputs.split_first_chunk().expect("16 bytes");
     vec![
         hash_case(
             1,
@@ -881,9 +884,9 @@ fn hash_cases() -> Vec<Value> {
                 "fn": "derived_stream_id",
                 "space_id": hex_of(space.as_bytes()),
                 "schema_id": "pim/event",
-                "inputs": hex_of(b"\x01\x02random-calendar-id"),
+                "inputs": hex_of(inputs),
             }),
-            json!({ "stream_id": hex_of(entry::derived_stream_id(&space, "pim/event", b"\x01\x02random-calendar-id").as_bytes()) }),
+            json!({ "stream_id": hex_of(entry::derived_stream_id(&space, "pim/event", base_secret, rest).as_bytes()) }),
         ),
         hash_case(
             6,
@@ -892,9 +895,9 @@ fn hash_cases() -> Vec<Value> {
                 "fn": "derived_stream_id",
                 "space_id": hex_of(id(2).as_bytes()),
                 "schema_id": "pim/event",
-                "inputs": hex_of(b"\x01\x02random-calendar-id"),
+                "inputs": hex_of(inputs),
             }),
-            json!({ "stream_id": hex_of(entry::derived_stream_id(&id(2), "pim/event", b"\x01\x02random-calendar-id").as_bytes()) }),
+            json!({ "stream_id": hex_of(entry::derived_stream_id(&id(2), "pim/event", base_secret, rest).as_bytes()) }),
         ),
         hash_case(
             7,
