@@ -221,6 +221,22 @@ fn a_stop_and_an_order_of_one_of_two_runs_wait_for_the_anchor() {
     stays_the_same_with_more_manifests(&mut v, &w);
 }
 
+#[test]
+fn a_round_that_no_missing_anchor_can_end_is_an_error() {
+    // The entry `o` closes `p`'s chain on is here, but in another chain.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let point = point_of_p(&mut w);
+    let close = closed_past(&mut w, &g, &point, g.entry_ref.entry_hash);
+    let mut v = view(&w);
+    [&g, &close, &point]
+        .iter()
+        .for_each(|s| give(&mut v, &w, s));
+    assert_eq!(round_of(&v).len(), 2);
+    let undone = SpaceHealth::IntegrityError(ErrorCode::LogAfterCut);
+    assert_eq!(v.health(), undone);
+}
+
 /// The manifests each run of the view's round accepts.
 fn round_of(v: &SpaceView) -> Vec<Vec<usize>> {
     let ix = v.index(&v.pins.as_ref().unwrap().trusted_genesis);

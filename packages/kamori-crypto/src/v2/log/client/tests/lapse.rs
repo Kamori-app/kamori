@@ -157,6 +157,7 @@ fn entries_cut_before_and_after_keep_a_closure_from_acting_for_a_while() {
     let first = w.log.append(&w.p, 1, first);
     let second = next_manifest(&w, &first, |m| closes(m, y.entry_ref));
     let second = w.log.append(&w.p, 1, second);
+    let more = [0xF31, 0xF32, 0xF33].map(|op| w.log.append(&q, 1, opd(mh, op, vec![])));
     let ordinary = [&z, &cut, &a, &y, &b, &over];
     // The gaps the call fills: before `b` and `over` and then before `a`; or
     // `over` comes last in its chain, and `a` behind an entry that is cut too.
@@ -172,6 +173,9 @@ fn entries_cut_before_and_after_keep_a_closure_from_acting_for_a_while() {
         for s in [&a, &b, &over] {
             assert_eq!(one.outcome(&s.entry_ref), after_cut);
         }
+        // All of it in the first half of a call.
+        let call = [&[late, &m1, back][..], &more.each_ref()[..]].concat();
+        one_by_one(&w, &given, &call);
     }
 }
 
@@ -207,8 +211,7 @@ fn a_later_run_alone_tells_that_a_closure_did_not_act_for_a_while() {
     let applied = Some(EntryOutcome::Applied);
     let one = one_by_one(&w, &given, &[&over, &m1, &anchor]);
     assert_eq!(one.outcome(&m1.entry_ref), applied);
-    // `p` closes the reader's chain so too, and the first run differs there:
-    // the call is searched around that, and then what came before it.
+    // `p` closes the reader's chain so too.
     let more = next_manifest(&w, &closed, |m| {
         let first = EntryRef {
             position: 1,
