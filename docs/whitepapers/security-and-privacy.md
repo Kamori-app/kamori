@@ -51,8 +51,11 @@ the kind of each item (event, task, or contact). The service does see and store:
   but anyone who has the server's records and guesses the name can confirm that
   the space holds or once held this item. The name is usually the item's UID. A
   random UID cannot be guessed, but the UID of an event from an invitation or a
-  published calendar is known to other people. Ids of items created on the web
-  or on the phone say nothing about their content.
+  published calendar is known to other people. An item created on the web or on
+  the phone gets a random id. Kamori also writes that id into the item as its
+  UID, and a UID can leave Kamori: for example, a desktop calendar connected
+  through the bridge may send it in an invitation. Anyone who received the UID
+  can, with the server's records, confirm that item too.
 
 Encrypted operations stay until their space is deleted and has spent 30 days in
 the trash. Deleting an item does not remove its earlier encrypted versions.
