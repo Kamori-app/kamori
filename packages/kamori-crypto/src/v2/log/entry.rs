@@ -207,7 +207,7 @@ impl LogEntry {
             .fixed(&self.prev_entry_hash)
             .fixed(&self.device_certificate_hash)
             .uuid(&self.op_id)
-            .u32(self.key_epoch)
+            .counter(self.key_epoch)
             .fixed(&self.manifest_hash)
             .optional(self.checkpoint_ref.as_ref(), |w, hash| {
                 w.fixed(hash);
@@ -261,6 +261,7 @@ impl LogEntry {
             || self.chain.chain_segment == 0
             || self.chain.device_id.is_nil()
             || self.position == 0
+            || self.key_epoch == 0
         {
             return Err(ErrorCode::EncodingNonCanonical);
         }
@@ -321,7 +322,7 @@ impl LogEntry {
         let prev_entry_hash = read_hash(&mut r)?;
         let device_certificate_hash = read_hash(&mut r)?;
         let op_id = r.uuid()?;
-        let key_epoch = r.u32()?;
+        let key_epoch = r.counter()?;
         let manifest_hash = read_hash(&mut r)?;
         let checkpoint_ref = r.optional(read_hash)?;
         let seen_heads = r.keyed_list(SEEN_HEADS_MAX, ENTRY_REF_KEY_LEN, EntryRef::read)?;
@@ -671,6 +672,7 @@ mod tests {
     const AT_GENERATION: usize = 17;
     const AT_SEGMENT: usize = 37;
     const AT_POSITION: usize = 45;
+    const AT_KEY_EPOCH: usize = 133;
     const AT_SEEN_HEADS_NONE: usize = 169 + 1;
 
     #[test]
@@ -775,7 +777,12 @@ mod tests {
     #[test]
     fn rejects_zero_counters() {
         let e = entry(false, 0, 0);
-        for (at, width) in [(AT_GENERATION, 4), (AT_SEGMENT, 8), (AT_POSITION, 8)] {
+        for (at, width) in [
+            (AT_GENERATION, 4),
+            (AT_SEGMENT, 8),
+            (AT_POSITION, 8),
+            (AT_KEY_EPOCH, 4),
+        ] {
             assert_eq!(
                 LogEntry::parse(&patched(&e, at, &vec![0; width])),
                 Err(ErrorCode::EncodingNonCanonical),
@@ -793,6 +800,10 @@ mod tests {
             },
             LogEntry {
                 chain: chain(2, 0),
+                ..e.clone()
+            },
+            LogEntry {
+                key_epoch: 0,
                 ..e.clone()
             },
         ] {

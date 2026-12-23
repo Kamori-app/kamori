@@ -1075,7 +1075,7 @@ fn an_epoch_and_its_commitment_change_together_and_by_one() {
         (5, kept),
         (2, new),
         (2, kept),
-        (0, new),
+        (1, new),
         (u32::MAX, new),
     ] {
         assert_eq!(
@@ -1087,7 +1087,7 @@ fn an_epoch_and_its_commitment_change_together_and_by_one() {
     // No epoch follows the last number.
     set_epoch(&SPACE, &mut p, u32::MAX);
     let mut n = next_of(&p);
-    set_epoch(&SPACE, &mut n, 0);
+    set_epoch(&SPACE, &mut n, 1);
     assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
 }
 
@@ -1878,21 +1878,21 @@ fn next_genesis_accepts(profile: Profile, epoch: u32, tried: &[u32]) -> Vec<(u32
 
 #[test]
 fn the_next_genesis_of_the_cloud_opens_the_next_epoch() {
-    let tried = [0, 1, 2, 3, 4, 5, u32::MAX];
+    let tried = [1, 2, 3, 4, 5, u32::MAX];
     assert_eq!(
         next_genesis_accepts(Profile::Cloud, 3, &tried),
         [(4, false)]
     );
     // No epoch follows the last number.
     assert_eq!(
-        next_genesis_accepts(Profile::Cloud, u32::MAX, &[0, 1, u32::MAX]),
+        next_genesis_accepts(Profile::Cloud, u32::MAX, &[1, u32::MAX]),
         []
     );
 }
 
 #[test]
 fn the_next_genesis_of_the_own_store_keeps_the_epoch() {
-    let tried = [0, 1, 2, 3, 4, 5, u32::MAX];
+    let tried = [1, 2, 3, 4, 5, u32::MAX];
     assert_eq!(
         next_genesis_accepts(Profile::OwnStore, 3, &tried),
         [(3, true)]
@@ -1904,7 +1904,7 @@ fn the_first_epoch_is_one() {
     let w = world();
     let zero = [0; 32];
     for profile in [Profile::Cloud, Profile::OwnStore] {
-        for epoch in [0, 1, 2, u32::MAX] {
+        for epoch in [1, 2, u32::MAX] {
             let mut s = genesis_section(&w, 1, &zero);
             set_epoch(&SPACE, &mut s, epoch);
             let want = if epoch == 1 {

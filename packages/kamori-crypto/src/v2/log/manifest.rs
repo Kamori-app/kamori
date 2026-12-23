@@ -123,7 +123,8 @@ pub struct ManifestSection {
 impl ManifestSection {
     /// Refuses, with a parser's code, what no section may hold.
     pub(crate) fn check(&self) -> Result<(), ErrorCode> {
-        if self.manifest_seq == 0 || !is_module_id(self.module_id.as_bytes()) {
+        if self.manifest_seq == 0 || self.key_epoch == 0 || !is_module_id(self.module_id.as_bytes())
+        {
             return Err(ErrorCode::EncodingNonCanonical);
         }
         if self.members.len() > MANIFEST_MEMBER_MAX
@@ -196,7 +197,7 @@ impl ManifestSection {
     pub(crate) fn write(&self, w: &mut Writer) {
         w.counter64(self.manifest_seq)
             .fixed(&self.prev_manifest_hash)
-            .u32(self.key_epoch)
+            .counter(self.key_epoch)
             .fixed(&self.epoch_key_commitment)
             .bytes16(self.module_id.as_bytes())
             .keyed_list(32, &self.members, write_member)
@@ -206,7 +207,7 @@ impl ManifestSection {
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<ManifestSection, ErrorCode> {
         let manifest_seq = r.counter64()?;
         let prev_manifest_hash = read_hash(r)?;
-        let key_epoch = r.u32()?;
+        let key_epoch = r.counter()?;
         let epoch_key_commitment = read_hash(r)?;
         let module_id = r.bytes16(MODULE_ID_MAX_LEN)?;
         if !is_module_id(module_id) {
@@ -575,6 +576,13 @@ mod tests {
         let mut role = one.clone();
         role[first + 1] = 4;
         assert_eq!(parse(&role), Err(ErrorCode::EncodingUnknownEnum));
+        // Epoch zero, read and written.
+        let mut epoch = one.clone();
+        epoch[8 + 32..8 + 32 + 4].fill(0);
+        assert_eq!(parse(&epoch), Err(ErrorCode::EncodingNonCanonical));
+        let mut epoch = section(vec![member(1, 0)], vec![]);
+        epoch.key_epoch = 0;
+        assert_eq!(encode(&epoch), Err(ErrorCode::EncodingNonCanonical));
         // A bad module id.
         let mut module = one.clone();
         module[8 + 32 + 4 + 32 + 2] = b'P';

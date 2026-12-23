@@ -800,6 +800,22 @@ fn negative_entry_cases(
         patch(&body, at + 8 + 32 + 4 + 128, &[0x02]),
         EncodingUnknownEnum,
     );
+
+    // An epoch counts from 1, in the header and in the manifest.
+    push(
+        "key_epoch 0",
+        patch(&typical.body, 133, &[0; 4]),
+        EncodingNonCanonical,
+    );
+    push(
+        "a manifest with key_epoch 0",
+        patch(
+            &manifest_entry.body,
+            section_at(&manifest_entry.entry) + 8 + 32,
+            &[0; 4],
+        ),
+        EncodingNonCanonical,
+    );
     cases
 }
 
