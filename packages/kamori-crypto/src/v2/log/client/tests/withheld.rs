@@ -13,12 +13,12 @@ const WAITING: Option<EntryOutcome> = Some(EntryOutcome::Waiting);
 
 /// `o` writes o1, the checkpoint C over it, and A; `p` takes `o` out with the
 /// manifest X over C, closing `o`'s chain at A.
-struct Case {
-    w: World,
-    o1: Signed,
-    c: Signed,
-    a: Signed,
-    x: Signed,
+pub(super) struct Case {
+    pub(super) w: World,
+    pub(super) o1: Signed,
+    pub(super) c: Signed,
+    pub(super) a: Signed,
+    pub(super) x: Signed,
 }
 
 fn closing(at: &Signed) -> Closed {
@@ -30,7 +30,7 @@ fn closing(at: &Signed) -> Closed {
     }
 }
 
-fn case() -> Case {
+pub(super) fn case() -> Case {
     let mut w = world();
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
@@ -89,7 +89,7 @@ fn after(k: &Case, head: bool, list: &[&Signed]) -> SpaceView {
 
 /// The manifest after `prev` without the member `out`, whose chain it closes
 /// at its last entry.
-fn without(w: &World, prev: &Signed, out: &Signer) -> Draft {
+pub(super) fn without(w: &World, prev: &Signed, out: &Signer) -> Draft {
     let head = w.log.head(&chain_of(out));
     let account = out.certificate.account_identity_hash;
     next_manifest(w, prev, |m| {
@@ -105,14 +105,14 @@ fn without(w: &World, prev: &Signed, out: &Signer) -> Draft {
 }
 
 /// Two entries of a signer at the first place of its chain.
-fn forked(w: &World, who: fn(&World) -> &Signer, op: u128) -> [Signed; 2] {
+pub(super) fn forked(w: &World, who: fn(&World) -> &Signer, op: u128) -> [Signed; 2] {
     let mut log = w.log.clone();
     let mh = w.genesis.entry_ref.entry_hash;
     [op, op + 1].map(|op| log.sign(who(w), 1, opd(mh, op, vec![])))
 }
 
 /// The manifest after `prev` that closes the fork `f` of the member at `at`.
-fn mending(w: &World, prev: &Signed, at: usize, f: &[Signed; 2]) -> Draft {
+pub(super) fn mending(w: &World, prev: &Signed, at: usize, f: &[Signed; 2]) -> Draft {
     let chain = f[0].entry_ref.chain;
     let start = entry::chain_genesis(&SPACE, 1, &chain);
     let closed = fork_closed(chain, 0, start, &f[0], &f[1]);
@@ -124,7 +124,7 @@ fn mending(w: &World, prev: &Signed, at: usize, f: &[Signed; 2]) -> Draft {
 }
 
 /// `m` names an entry of `r` that is not given: withheld at the head.
-fn withheld(w: &mut World) -> [Signed; 2] {
+pub(super) fn withheld(w: &mut World) -> [Signed; 2] {
     let mh = w.genesis.entry_ref.entry_hash;
     let lost = w.log.append(&w.p, 1, opd(mh, 0xE13, vec![]));
     let mut draft = opd(mh, 0xE14, vec![]);

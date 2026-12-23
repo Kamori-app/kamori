@@ -266,8 +266,8 @@ struct GoingRound {
     /// What ends the round.
     anchor: Signed,
     /// Another entry of `q` at the place of its first that is cut, and one of
-    /// `p` at the place of the anchor: forks that some of the runs find, the
-    /// one the last alone and the other all but the last.
+    /// `p` at the place of the anchor: forks that some of the runs find, one of
+    /// them alone and all but one. Not `late`, that one is the last.
     forks: [Signed; 2],
 }
 
@@ -281,13 +281,20 @@ struct GoingRound {
 /// is not here, which holds back the first, and all is to be done again.
 ///
 /// Before that `q` cuts an entry of `m`, sent again too. The very first run,
-/// which is not of the round, refuses the second one.
-fn going_round(runs: u64) -> GoingRound {
+/// which is not of the round, refuses the second one. With `late` it cuts one of
+/// `p` as well: that run refuses the manifest of `p`, and the last of the round
+/// is another one.
+fn going_round(runs: u64, late: bool) -> GoingRound {
     let (mut w, q) = world_with_q();
     let g = w.genesis.clone();
     let sent = opd(g.entry_ref.entry_hash, 0xF00, vec![]);
     let sent = w.log.append(&w.m, 1, sent);
-    let base = next_manifest(&w, &g, |m| closes(m, start_of(&w.m)));
+    let base = next_manifest(&w, &g, |m| {
+        closes(m, start_of(&w.m));
+        if late {
+            closes(m, start_of(&w.p));
+        }
+    });
     let base = w.log.append(&q, 1, base);
     let mh = base.entry_ref.entry_hash;
     let again = w.log.append(&w.m, 2, opd(mh, 0xF00, vec![]));
@@ -295,6 +302,14 @@ fn going_round(runs: u64) -> GoingRound {
     // The last entry of the open segment of each, and the segment's number.
     let mut ends = [(g.entry_ref, 1), (base.entry_ref, 1), (start_of(&w.p), 1)];
     let mut given = vec![g, sent, base.clone(), again.clone()];
+    if late {
+        let before = opd(w.genesis.entry_ref.entry_hash, 0xF01, vec![]);
+        given.push(w.log.append(&w.p, 1, before));
+        let after = w.log.append(&w.p, 2, opd(mh, 0xF01, vec![]));
+        ends[2] = (after.entry_ref, 2);
+        given.push(after);
+    }
+    let (segment, first) = (ends[2].1, given.len() + 1);
     let mut last = base.clone();
     let mut by = 2;
     for seq in 3..=runs {
@@ -313,13 +328,13 @@ fn going_round(runs: u64) -> GoingRound {
         ends[turn].1 = seq;
         by = turn;
     }
-    let of_p = w.log.clone().append(&w.p, 1, opd(mh, 0xD01, vec![]));
+    let of_p = w.log.clone().append(&w.p, segment, opd(mh, 0xD01, vec![]));
     let anchor = opd(last.entry_ref.entry_hash, 0xE00, vec![]);
-    let anchor = w.log.append(&w.p, 1, anchor);
+    let anchor = w.log.append(&w.p, segment, anchor);
     let draft = next_manifest(&w, &last, |m| closes(m, anchor.entry_ref));
     given.push(w.log.append([&w.o, &q][by], ends[by].1, draft));
     // Applied before the last manifest came, the first would stay so.
-    let first = given.remove(5);
+    let first = given.remove(first);
     given.push(first);
     GoingRound {
         w,
@@ -339,8 +354,9 @@ fn a_round_of_many_runs_does_not_depend_on_more_manifests() {
             .into_iter()
             .chain(forks.map(move |fork| (runs, false, Some(fork))))
     });
-    for (runs, at_the_head, fork) in cases {
-        let t = going_round(runs);
+    let cases = cases.flat_map(|case| [(false, case), (true, case)]);
+    for (late, (runs, at_the_head, fork)) in cases {
+        let t = going_round(runs, late);
         let (w, mut given) = (t.w, t.given);
         if let Some(fork) = fork {
             given.insert(given.len() - 1, t.forks[fork].clone());
@@ -359,6 +375,16 @@ fn a_round_of_many_runs_does_not_depend_on_more_manifests() {
             _ => SpaceHealth::Ok,
         };
         assert_eq!(v.health(), health, "{runs} {fork:?}");
+        // No manifest closes a fork at the place another one closes already.
+        let causes = v.stop().expect("a stop").causes;
+        let causes: Vec<_> = causes.iter().map(StopCause::as_str).collect();
+        assert_eq!(causes[0], "access_change_pending");
+        match (fork, at_the_head) {
+            (Some(0), _) => assert_eq!(causes[1..], ["history_conflict"]),
+            (Some(_), _) => assert_eq!(causes[1..], ["history_invalid"]),
+            (_, true) => assert_eq!(causes[1..], ["change_missing"]),
+            _ => assert_eq!(causes.len(), 1),
+        }
         stays_the_same_with_more_manifests(&mut v, &w);
         let applied = Some(EntryOutcome::Applied);
         assert_eq!(v.outcome(&t.again.entry_ref), applied);
@@ -413,6 +439,9 @@ fn a_fork_closed_by_a_manifest_that_waits_for_an_anchor_goes_with_it() {
     assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Waiting));
     let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);
     assert_eq!(v.health(), fork);
+    let causes = v.stop().expect("a stop").causes;
+    let causes: Vec<_> = causes.iter().map(StopCause::as_str).collect();
+    assert_eq!(causes, ["access_change_pending", "history_conflict"]);
     stays_the_same_with_more_manifests(&mut v, &w);
     give(&mut v, &w, &anchor);
     assert_eq!(v.health(), SpaceHealth::Ok);
@@ -421,4 +450,105 @@ fn a_fork_closed_by_a_manifest_that_waits_for_an_anchor_goes_with_it() {
         let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
         assert_eq!(v.outcome(&s.entry_ref), cut);
     }
+}
+
+/// The causes the view tells, and the same with a fork in `r`'s chain given
+/// first.
+fn told_beside_a_fork(w: &World, log: &[&Signed]) -> [Vec<&'static str>; 2] {
+    told_beside(w, |w| &w.r, log)
+}
+
+fn told_beside(w: &World, of: fn(&World) -> &Signer, log: &[&Signed]) -> [Vec<&'static str>; 2] {
+    let fork = super::withheld::forked(w, of, 0xFE1);
+    [&[][..], &[&fork[0], &fork[1]]].map(|before: &[&Signed]| {
+        let mut v = view(w);
+        give(&mut v, w, &w.genesis);
+        before.iter().chain(log).for_each(|s| give(&mut v, w, s));
+        let causes = v.stop().map(|stop| stop.causes).unwrap_or_default();
+        causes.iter().map(StopCause::as_str).collect()
+    })
+}
+
+/// What the runs of a round tell is one stop: a fork that one of them finds,
+/// and what all of them do.
+#[test]
+fn the_causes_of_a_round_do_not_depend_on_its_last_run() {
+    let pending = "access_change_pending";
+    let (conflict, invalid) = ("history_conflict", "history_invalid");
+    // `p`'s chain is closed past its checkpoint: another error of one run
+    // alone waits, a fork at the closure does not.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let point = point_of_p(&mut w);
+    let mut second = opd(g.entry_ref.entry_hash, 0xF02, vec![]);
+    second.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let second = w.log.append(&w.p, 1, second);
+    let close = closed_past(&mut w, &g, &point, [0x66; 32]);
+    let wrong = wrong_point(&mut w, &point);
+    let told = told_beside_a_fork(&w, &[&close, &point, &wrong]);
+    assert_eq!(told, [vec![pending], vec![pending, conflict]]);
+    let told = told_beside_a_fork(&w, &[&close, &point, &second]);
+    let two = [vec![pending, invalid], vec![pending, conflict, invalid]];
+    assert_eq!(told, two);
+    // The same where the first of all runs is not of the round: `p` sends an
+    // entry again in the segment `q` opens for it, and signs the first
+    // manifest there; the second closes that segment past it.
+    let (mut w, q) = world_with_q();
+    let g = w.genesis.clone();
+    let sent = opd(g.entry_ref.entry_hash, 0xF03, vec![]);
+    let sent = w.log.append(&w.p, 1, sent);
+    let base = next_manifest(&w, &g, |m| closes(m, start_of(&w.p)));
+    let base = w.log.append(&q, 1, base);
+    let again = opd(base.entry_ref.entry_hash, 0xF03, vec![]);
+    let again = w.log.append(&w.p, 2, again);
+    let first = next_manifest(&w, &base, |_| {});
+    let first = w.log.append(&w.p, 2, first);
+    let past = EntryRef {
+        position: 3,
+        entry_hash: [0x66; 32],
+        ..first.entry_ref
+    };
+    let close = next_manifest(&w, &first, |m| closes(m, past));
+    let close = w.log.append(&w.o, 1, close);
+    let refused = next_manifest(&w, &close, |_| {});
+    let refused = w.log.clone().append(&w.m, 1, refused);
+    let third = opd(first.entry_ref.entry_hash, 0xF06, vec![]);
+    let third = w.log.append(&w.p, 2, third);
+    // An error of one run alone, and another entry at the closure. Applied
+    // before the second came, the first would stay so.
+    for (error, expected) in [
+        (&refused, &[vec![pending], vec![pending, conflict]]),
+        (&third, &two),
+    ] {
+        let round = [&sent, &base, &again, &close, error, &first];
+        assert_eq!(told_beside_a_fork(&w, &round), *expected);
+    }
+    // A manifest no run takes, for its signer in one and for its place in the
+    // other: `o` signs the first of the round before `m` is read.
+    let (mut w, q) = world_with_q();
+    let g = w.genesis.clone();
+    let base = next_manifest(&w, &g, |m| closes(m, g.entry_ref));
+    let base = w.log.append(&q, 1, base);
+    let first = next_manifest(&w, &base, |_| {});
+    let first = w.log.append(&w.o, 2, first);
+    let past = EntryRef {
+        position: 2,
+        entry_hash: [0x66; 32],
+        ..first.entry_ref
+    };
+    let close = next_manifest(&w, &first, |m| closes(m, past));
+    let close = w.log.append(&w.p, 1, close);
+    let other = next_manifest(&w, &base, |_| {});
+    let other = w.log.append(&w.m, 1, other);
+    let told = told_beside_a_fork(&w, &[&base, &close, &first]);
+    assert_eq!(told, [vec![pending], vec![pending, conflict]]);
+    let told = told_beside_a_fork(&w, &[&base, &close, &other, &first]);
+    assert_eq!(told, two);
+    // Nothing that is not here can end the round.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let point = point_of_p(&mut w);
+    let close = closed_past(&mut w, &g, &point, g.entry_ref.entry_hash);
+    let told = told_beside_a_fork(&w, &[&close, &point]);
+    assert_eq!(told, two);
 }

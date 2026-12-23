@@ -779,7 +779,29 @@ fn rest(v: &SpaceView) -> impl PartialEq + core::fmt::Debug + use<> {
         v.next_genesis(),
         v.seal_target(),
         v.rebase_pending(),
+        v.stop(),
     )
+}
+
+/// A stop is told exactly behind its two gates, with a cause; a manifest that
+/// waits leaves nothing to offer.
+fn tells_its_stop(v: &SpaceView) {
+    let gate = v.write_gate();
+    let stopped = [WriteGate::ManifestPending, WriteGate::SpaceStopped].contains(&gate);
+    let stop = v.stop();
+    assert_eq!(stop.is_some(), stopped);
+    let Some(stop) = stop else { return };
+    assert!(!stop.causes.is_empty());
+    let is_error = |c: &StopCause| {
+        matches!(
+            c,
+            StopCause::ServerBehind | StopCause::HistoryConflict { .. } | StopCause::HistoryInvalid
+        )
+    };
+    if stop.code.is_some() {
+        assert!(stop.causes.iter().any(is_error), "{stop:?}");
+    }
+    assert!(gate == WriteGate::SpaceStopped || stop.offers.is_empty());
 }
 
 /// What the runs came through.
@@ -907,6 +929,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             assert!(apart || was_apart || told[0] == told[1], "{what}: {told:?}");
             apart = false;
         }
+        tells_its_stop(&one);
         // At rest: what is there already changes nothing more.
         let before = (state(&one), rest(&one));
         one.evaluate();
