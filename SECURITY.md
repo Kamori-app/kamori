@@ -6,7 +6,7 @@ Do not rely on current builds as a secure production backup.
 ## Reporting a vulnerability
 
 Do not open a public issue for a suspected vulnerability. Before public beta,
-the project will activate `security@kamori.app` and publish its encryption key.
+the project will open a private reporting channel and name it in this file.
 Until that channel is operational, security reports are not accepted through a
 public fallback that could expose sensitive details.
 

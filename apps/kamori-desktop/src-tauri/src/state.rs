@@ -715,7 +715,8 @@ mod tests {
         );
         assert!(cache_path_in(Path::new("relative/folder")).is_err());
 
-        let state = DesktopState::new("https://api.kamori.app", &path, CACHE_KEY_ACCOUNT).unwrap();
+        let state =
+            DesktopState::new("https://api.kamori.oddbench.org", &path, CACHE_KEY_ACCOUNT).unwrap();
         state.set_backend("http://127.0.0.1:3000".to_string()).await;
         assert_eq!(state.cache_path(), path);
         assert_eq!(state.cache_key_account(), "local-cache-key");
@@ -725,7 +726,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_counts_are_recorded_for_the_matching_collection() {
-        let state = DesktopState::for_tests("https://api.kamori.app");
+        let state = DesktopState::for_tests("https://api.kamori.oddbench.org");
         let first_id = uuid::Uuid::new_v4();
         let second_id = uuid::Uuid::new_v4();
         for (id, name) in [(first_id, "First"), (second_id, "Second")] {

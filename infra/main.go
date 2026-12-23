@@ -121,7 +121,7 @@ func renderCloudEnv(secrets cloudEnvSecrets, endpoint, region, bucket string) st
 		composeEnvLine("KAMORI_VALKEY_URL", valkeyConnectionURL(secrets.valkeyPassword)) +
 		"KAMORI_VALKEY_KEY_PREFIX=kamori:production:\n" +
 		composeEnvLine("KAMORI_JWT_SECRET", secrets.jwtSecret) +
-		"KAMORI_JWT_ISSUER=https://api.kamori.app\n" +
+		"KAMORI_JWT_ISSUER=https://api.kamori.oddbench.org\n" +
 		"KAMORI_JWT_AUDIENCE=kamori-clients\n" +
 		"KAMORI_ACCESS_TOKEN_TTL_SECONDS=300\n" +
 		"KAMORI_REFRESH_TOKEN_TTL_SECONDS=7776000\n" +
@@ -129,17 +129,17 @@ func renderCloudEnv(secrets cloudEnvSecrets, endpoint, region, bucket string) st
 		"KAMORI_OPAQUE_SERVER_SETUP_FILE=/run/secrets/opaque-server-setup\n" +
 		"KAMORI_ALLOW_EPHEMERAL_OPAQUE_SETUP=false\n" +
 		"KAMORI_REFRESH_ROTATION_KEY_FILE=/run/secrets/refresh-rotation-key\n" +
-		"KAMORI_WEBAUTHN_RP_ID=kamori.app\n" +
-		"KAMORI_WEBAUTHN_RP_ORIGIN=https://app.kamori.app\n" +
+		"KAMORI_WEBAUTHN_RP_ID=kamori.oddbench.org\n" +
+		"KAMORI_WEBAUTHN_RP_ORIGIN=https://app.kamori.oddbench.org\n" +
 		"KAMORI_WEBAUTHN_RP_NAME=Kamori\n" +
-		"KAMORI_ADMIN_WEBAUTHN_RP_ORIGIN=https://admin.kamori.app\n" +
+		"KAMORI_ADMIN_WEBAUTHN_RP_ORIGIN=https://admin.kamori.oddbench.org\n" +
 		"KAMORI_ADMIN_WEBAUTHN_RP_NAME=Kamori Admin\n" +
 		composeEnvLine("KAMORI_ADMIN_TOTP_KEK", secrets.adminTotpKek) +
 		composeEnvLine("KAMORI_AUTH_TOTP_KEK", secrets.authTotpKek) +
 		"KAMORI_ENABLE_TOTP=true\n" +
-		"KAMORI_CORS_ALLOW_ORIGINS=https://app.kamori.app,tauri://localhost\n" +
-		"KAMORI_WEB_COOKIE_ORIGINS=https://app.kamori.app\n" +
-		"KAMORI_ADMIN_CORS_ALLOW_ORIGINS=https://admin.kamori.app\n" +
+		"KAMORI_CORS_ALLOW_ORIGINS=https://app.kamori.oddbench.org,tauri://localhost\n" +
+		"KAMORI_WEB_COOKIE_ORIGINS=https://app.kamori.oddbench.org\n" +
+		"KAMORI_ADMIN_CORS_ALLOW_ORIGINS=https://admin.kamori.oddbench.org\n" +
 		"KAMORI_CORS_ALLOW_METHODS=GET,POST,DELETE,OPTIONS\n" +
 		"KAMORI_CORS_ALLOW_HEADERS=authorization,content-type,accept,x-kamori-refresh-transport,x-kamori-csrf-token\n" +
 		"KAMORI_CORS_ALLOW_CREDENTIALS=true\n" +

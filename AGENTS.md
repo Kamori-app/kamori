@@ -20,7 +20,7 @@ Kamori is a monorepo using Bun workspaces + Turborepo and a Rust Cargo workspace
 - Local SQLite cache paths are fixed:
   - Desktop: `.kamori/local-cache.sqlite3`
     Relative to the app's local data folder (`app_local_data_dir()`, identifier
-    `app.kamori.desktop`), never the working directory. Its key is the keychain
+    `org.oddbench.kamori`), never the working directory. Its key is the keychain
     account `local-cache-key`; `.kamori/desktop.lock` next to it lets only one
     Kamori window open the cache.
   - Mobile: `.kamori/mobile-cache.sqlite3`

@@ -6,7 +6,7 @@ const encoded = (value) => new TextEncoder().encode(JSON.stringify(value));
 
 const creationOptions = {
   challenge: "AQID",
-  rp: { id: "kamori.app", name: "Kamori Admin" },
+  rp: { id: "kamori.oddbench.org", name: "Kamori Admin" },
   user: { id: "BAUG", name: "operator", displayName: "operator" },
   pubKeyCredParams: [{ alg: -7, type: "public-key" }],
 };

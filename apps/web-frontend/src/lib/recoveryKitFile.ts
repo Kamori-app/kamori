@@ -31,7 +31,7 @@ export function buildRecoveryKitText(username: string, phrase: string): string {
     "Never share this file. Keep it separately from your password and everyday device.",
     "Никому не передавайте файл. Храните его отдельно от пароля и основного устройства.",
     "",
-    "Recovery / Восстановление: https://app.kamori.app/app/recovery",
+    "Recovery / Восстановление: https://app.kamori.oddbench.org/app/recovery",
     "Kamori support cannot recreate these words.",
     "Поддержка Kamori не может восстановить эти слова.",
     "",

@@ -49,7 +49,7 @@
   <div class="flex items-center gap-3">
     <a
       class="text-xs text-slate/70 underline underline-offset-2"
-      href="https://github.com/Kamori-app/kamori/blob/main/LICENSE.md"
+      href="https://github.com/oddbench-org/kamori/blob/main/LICENSE.md"
       on:click|preventDefault={openLicense}
       target="_blank"
       rel="noreferrer"

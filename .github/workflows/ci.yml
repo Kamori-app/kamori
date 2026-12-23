@@ -496,7 +496,7 @@ jobs:
               exit $status
             fi
             echo "::warning::Attempt $attempt timed out waiting for the app; retrying."
-            xcrun simctl terminate "$UDID" app.kamori.mobile || true
+            xcrun simctl terminate "$UDID" org.oddbench.kamori.mobile || true
           done
           echo "::error::Every attempt timed out."
           exit 1

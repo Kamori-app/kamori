@@ -29,7 +29,7 @@
 		-Server
 	}
 
-	@api host api.kamori.app
+	@api host api.kamori.oddbench.org
 	handle @api {
 		# /metrics is only for Prometheus on the ops host (@prometheus
 		# below); on the public API host it does not exist.
@@ -37,7 +37,7 @@
 		reverse_proxy cloud:8080
 	}
 
-	@admin host admin.kamori.app
+	@admin host admin.kamori.oddbench.org
 	handle @admin {
 		header {
 			X-Frame-Options "DENY"
@@ -48,7 +48,7 @@
 		reverse_proxy admin:3000
 	}
 
-	@web host kamori.app app.kamori.app
+	@web host kamori.oddbench.org app.kamori.oddbench.org
 	handle @web {
 		header {
 			X-Frame-Options "DENY"

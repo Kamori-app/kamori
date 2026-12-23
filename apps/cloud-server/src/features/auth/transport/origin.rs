@@ -67,15 +67,15 @@ mod tests {
     #[test]
     fn origin_normalization_accepts_referer_paths_but_rejects_opaque_schemes() {
         assert_eq!(
-            normalize_origin("https://App.Kamori.App/settings?tab=security"),
-            Some("https://app.kamori.app".to_string())
+            normalize_origin("https://App.Kamori.Oddbench.Org/settings?tab=security"),
+            Some("https://app.kamori.oddbench.org".to_string())
         );
         assert_eq!(
             normalize_origin("http://[::1]:4173/app"),
             Some("http://[::1]:4173".to_string())
         );
-        assert!(normalize_origin("javascript://app.kamori.app").is_none());
-        assert!(normalize_origin("https://user@app.kamori.app").is_none());
+        assert!(normalize_origin("javascript://app.kamori.oddbench.org").is_none());
+        assert!(normalize_origin("https://user@app.kamori.oddbench.org").is_none());
     }
 
     #[test]

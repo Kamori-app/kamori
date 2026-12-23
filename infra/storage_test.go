@@ -31,8 +31,8 @@ func TestHetznerObjectStorageTopologyIsDerived(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bucket != "kamori-app-production-dr" {
-		t.Fatalf("Hetzner DR bucket = %q, want kamori-app-production-dr", bucket)
+	if bucket != "kamori-production-dr" {
+		t.Fatalf("Hetzner DR bucket = %q, want kamori-production-dr", bucket)
 	}
 }
 

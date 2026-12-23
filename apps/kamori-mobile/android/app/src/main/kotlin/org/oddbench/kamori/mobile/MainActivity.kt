@@ -1,4 +1,4 @@
-package app.kamori.mobile
+package org.oddbench.kamori.mobile
 
 import io.flutter.embedding.android.FlutterActivity
 

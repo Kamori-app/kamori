@@ -15,8 +15,8 @@ images=("$cloud_image" "$web_image" "$admin_image" "$edge_image")
 for index in "${!images[@]}"; do
   image=${images[$index]}
   repository=${expected_repositories[$index]}
-  if [[ ! "$image" =~ ^ghcr\.io/kamori-app/${repository}@sha256:[a-f0-9]{64}$ ]]; then
-    echo "deployment requires an immutable digest from ghcr.io/kamori-app/${repository}" >&2
+  if [[ ! "$image" =~ ^ghcr\.io/oddbench-org/${repository}@sha256:[a-f0-9]{64}$ ]]; then
+    echo "deployment requires an immutable digest from ghcr.io/oddbench-org/${repository}" >&2
     exit 2
   fi
 done

@@ -26,7 +26,7 @@ async function desktop(page: Page, restored = false, running = false, startFailu
   let pollAnswers: any[] = [];
   let logoutAnswer: any = { server_session_revoked: false, server_not_confirmed: false };
   // The page of the browser sign-in, as the desktop has checked it.
-  let startUri = "https://kamori.app/app?device_code=KMR-123";
+  let startUri = "https://kamori.oddbench.org/app?device_code=KMR-123";
   await page.exposeFunction("uiIpc", async (call: Call) => {
     calls.push(call);
     if (failures.has(call.command)) throw failure(failures.get(call.command)!);
@@ -135,7 +135,7 @@ test("restored desktop preserves cached controls through offline sync failure an
     { command: "sync_now", payload: {} },
   ]);
   expect(ipc.calls.slice(0, 3)).toEqual([
-    { command: "configure_backend", payload: { cloudBaseUrl: "https://api.kamori.app" } },
+    { command: "configure_backend", payload: { cloudBaseUrl: "https://api.kamori.oddbench.org" } },
     { command: "restore_session", payload: {} },
     { command: "apply_window_preferences", payload: { closeBehavior: "quit", showTrayIcon: false } },
   ]);
@@ -225,7 +225,7 @@ test("desktop license uses fixed native IPC and reports launch failure", async (
   const ipc = await desktop(page, true);
   const link = page.getByRole("link", { name: "License", exact: true });
   await expect(link).toHaveAttribute("target", "_blank");
-  await expect(link).toHaveAttribute("href", "https://github.com/Kamori-app/kamori/blob/main/LICENSE.md");
+  await expect(link).toHaveAttribute("href", "https://github.com/oddbench-org/kamori/blob/main/LICENSE.md");
   ipc.failures.set("open_license", "Synthetic browser unavailable");
   await link.click();
   await expect(page.getByRole("alert")).toHaveText("Synthetic browser unavailable");

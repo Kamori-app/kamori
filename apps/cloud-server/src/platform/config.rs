@@ -614,7 +614,7 @@ impl Config {
         let webauthn_rp_name =
             env::var("KAMORI_WEBAUTHN_RP_NAME").unwrap_or_else(|_| "Kamori".to_string());
         let admin_webauthn_rp_origin = env::var("KAMORI_ADMIN_WEBAUTHN_RP_ORIGIN")
-            .unwrap_or_else(|_| "https://admin.kamori.app".to_string());
+            .unwrap_or_else(|_| "https://admin.kamori.oddbench.org".to_string());
         let admin_webauthn_rp_name = env::var("KAMORI_ADMIN_WEBAUTHN_RP_NAME")
             .unwrap_or_else(|_| "Kamori Admin".to_string());
         let admin_totp_kek = Self::load_admin_totp_kek()?;
@@ -740,7 +740,7 @@ impl Config {
         );
         let admin_cors_allow_origins = Self::parse_csv_env(
             "KAMORI_ADMIN_CORS_ALLOW_ORIGINS",
-            &["https://admin.kamori.app"],
+            &["https://admin.kamori.oddbench.org"],
         );
         let cors_allow_methods = Self::parse_csv_env(
             "KAMORI_CORS_ALLOW_METHODS",
@@ -1312,10 +1312,10 @@ mod tests {
 
     #[test]
     fn cookie_domains_are_canonical_hostnames() {
-        assert!(Config::validate_cookie_domain("kamori.app").is_ok());
-        assert!(Config::validate_cookie_domain("api.kamori.app").is_ok());
-        assert!(Config::validate_cookie_domain(".kamori.app").is_err());
-        assert!(Config::validate_cookie_domain("https://kamori.app").is_err());
+        assert!(Config::validate_cookie_domain("kamori.oddbench.org").is_ok());
+        assert!(Config::validate_cookie_domain("api.kamori.oddbench.org").is_ok());
+        assert!(Config::validate_cookie_domain(".kamori.oddbench.org").is_err());
+        assert!(Config::validate_cookie_domain("https://kamori.oddbench.org").is_err());
         assert!(Config::validate_cookie_domain("127.0.0.1").is_err());
     }
 }

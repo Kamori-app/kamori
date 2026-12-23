@@ -4,7 +4,7 @@ Status: accepted
 
 ## Decision
 
-Canonical IDs are `app.kamori.desktop` and `app.kamori.mobile`. Desktop ships
+Canonical IDs are `org.oddbench.kamori` and `org.oddbench.kamori.mobile`. Desktop ships
 direct signed artifacts and a self-hosted signed Flatpak repository. Android
 ships Play AAB, Accrescent APKS, and a universal signed APK with one stable
 product certificate. iOS ships through TestFlight/App Store workflows.

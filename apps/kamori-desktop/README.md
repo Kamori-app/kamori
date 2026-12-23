@@ -11,7 +11,7 @@ Main responsibilities:
 - OPAQUE password sign-in and passkey sign-in entrypoints.
 - Passkey sign-in opens the trusted web origin for discoverable WebAuthn and
   returns through the short-lived device-authorization flow; the Tauri WebView
-  never claims the `kamori.app` WebAuthn origin.
+  never claims the `kamori.oddbench.org` WebAuthn origin.
 - Local bridge lifecycle control (`start`, `stop`, `status`, manual and periodic sync).
 - Copy-safe DAV setup details and dedicated credential rotation.
 - Strict conditional DAV mutations: existing resources require a matching
@@ -42,8 +42,8 @@ Key Rust command modules:
 Security/behavior notes:
 - Tauri command ACL is explicit in [`src-tauri/permissions/default.toml`](./src-tauri/permissions/default.toml).
 - SQLite cache path is fixed (non-editable): `.kamori/local-cache.sqlite3`,
-  relative to `app_local_data_dir()` (`app.kamori.desktop`; on macOS
-  `~/Library/Application Support/app.kamori.desktop/`), never the working
+  relative to `app_local_data_dir()` (`org.oddbench.kamori`; on macOS
+  `~/Library/Application Support/org.oddbench.kamori/`), never the working
   directory. Its key lives in the keychain account `local-cache-key`.
 - One instance: `.kamori/desktop.lock` is taken at launch; a second instance
   does not open the cache.

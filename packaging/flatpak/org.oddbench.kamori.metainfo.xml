@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>app.kamori.desktop</id>
+  <id>org.oddbench.kamori</id>
   <name>Kamori</name>
   <summary>Encrypted PIM client and local DAV bridge</summary>
   <metadata_license>CC0-1.0</metadata_license>
@@ -8,8 +8,8 @@
   <description>
     <p>Kamori connects to end-to-end encrypted calendar, task, and contact spaces and exposes an optional loopback-only CalDAV/CardDAV bridge.</p>
   </description>
-  <launchable type="desktop-id">app.kamori.desktop.desktop</launchable>
-  <url type="homepage">https://kamori.app</url>
+  <launchable type="desktop-id">org.oddbench.kamori.desktop</launchable>
+  <url type="homepage">https://github.com/oddbench-org/kamori</url>
   <provides>
     <binary>kamori</binary>
   </provides>
