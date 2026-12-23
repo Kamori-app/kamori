@@ -649,6 +649,33 @@ impl Writers {
         list
     }
 
+    /// Leaves of one entry only bad copies: more than are held for it before
+    /// its certificate comes, so it waits for one more, and that one or two.
+    /// The certificate, and the place it comes at.
+    fn refused_late(
+        &mut self,
+        r: &mut Random,
+        list: &mut Vec<Signed>,
+    ) -> Option<(usize, DeviceCertificate)> {
+        let of = list[r.below(list.len())].clone();
+        let device = of.entry.chain.device_id;
+        let certificate = self.certs.0.iter().position(|c| c.device_id == device)?;
+        list.retain(|s| s.entry_ref != of.entry_ref);
+        let bad = |n: u8| {
+            let mut copy = of.clone();
+            copy.signature = vec![20 + n; copy.signature.len()];
+            copy
+        };
+        let at = r.below(list.len() + 1);
+        let held = MAX_SIGNATURES as u8 + 1;
+        list.splice(at..at, (0..held).map(bad));
+        let known = at + usize::from(held);
+        for n in 0..1 + r.below(2) as u8 {
+            list.insert(known + r.below(list.len() + 1 - known), bad(held + n));
+        }
+        Some((known, self.certs.0.remove(certificate)))
+    }
+
     fn view(&self, own: Option<usize>, pins: Pins) -> SpaceView {
         let own = own.map(|who| OwnIdentity {
             device_id: self.signers[who].device_id(),
@@ -754,15 +781,18 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             _ => w.write(r),
         }
     }
-    let list = w.arrival(r);
+    let mut list = w.arrival(r);
+    // Some certificates come later than the entries they sign.
+    let mut later: Vec<(usize, DeviceCertificate)> = Vec::new();
+    if r.one_in(6) {
+        later.extend(w.refused_late(r, &mut list));
+    }
     let own = (!r.one_in(3)).then(|| r.below(w.signers.len()));
     let pins = w.pins(r);
     let [mut one, mut v] = [w.view(own, pins.clone()), w.view(own, pins)];
     v.probe_limit = limit;
     let head_at = r.below(list.len() + 1);
     let longest = [3, 8, list.len()][r.below(3)];
-    // Some certificates come later than the entries they sign.
-    let mut later: Vec<(usize, DeviceCertificate)> = Vec::new();
     for _ in 0..[0, 0, 1, 2][r.below(4)] {
         let certificate = w.certs.0.remove(r.below(w.certs.0.len()));
         later.push((r.below(list.len()), certificate));

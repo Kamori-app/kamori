@@ -540,6 +540,9 @@ pub struct SpaceView {
     open_closures: Keys,
     /// The runs that came to this, while there is such a closure.
     runs: Vec<CloudRun>,
+    /// The places in the last call of the copies that had an entry refused
+    /// which waited for a signature.
+    refused_at: Vec<usize>,
     /// How many times the generation was evaluated.
     #[cfg(test)]
     evaluations: usize,
@@ -628,6 +631,7 @@ impl SpaceView {
             close_lifted: false,
             open_closures: Keys::default(),
             runs: Vec::new(),
+            refused_at: Vec::new(),
             #[cfg(test)]
             evaluations: 0,
             #[cfg(test)]
@@ -665,9 +669,9 @@ impl SpaceView {
     /// A server that orders or repeats the entries for it can make that too
     /// few: with many stops or closures without anchors in one call, with many
     /// manifests after one, or with gaps filled that let closures act which
-    /// were here before. Entries nobody signed do not. From there on the view
-    /// is as if the closures had come before the entries of the same call and
-    /// acted all the time:
+    /// were here before. New entries that nobody signed do not. From there on
+    /// the view is as if the closures had come before the entries of the same
+    /// call and acted all the time:
     /// - entries at or below them wait that one by one are applied, or stay
     ///   applied that one by one were cut for a while and then wait, and a copy
     ///   sent again may be applied in the place of one that waits;
@@ -897,7 +901,8 @@ impl SpaceView {
 
     /// The places in `entries`, all of them taken over `before`, of those
     /// that may make a stopped space sound. What nobody signed does nothing,
-    /// and what follows it is no answer to it.
+    /// and what follows it is no answer to it; but an entry that waited for a
+    /// signature waits no more once a copy has it refused.
     fn revivals(&self, before: &Before, entries: &[(&[u8], &[u8])]) -> Vec<usize> {
         // A certificate first known in this call acts with its first entry,
         // whatever that is: on the items that waited for it, and on the
@@ -930,7 +935,7 @@ impl SpaceView {
             // Given again, a better signature may be what was missing: then
             // its hash is here already.
             let acts = signed(&item) && !here.stays_stopped_with(item);
-            if core::mem::take(&mut settled) || acts {
+            if core::mem::take(&mut settled) || acts || self.refused_at.binary_search(&at).is_ok() {
                 revivals.push(at);
             }
             if signed(&item) {
@@ -967,18 +972,24 @@ impl SpaceView {
         certificates: &dyn CertificateLookup,
     ) -> Vec<Result<(), ErrorCode>> {
         let mut first = true;
+        let mut refused_at = Vec::new();
         let answers: Vec<Result<(), ErrorCode>> = entries
             .iter()
-            .map(|(body, signature)| {
-                let i = self.take(body, signature, certificates)?;
+            .enumerate()
+            .map(|(at, (body, signature))| {
+                let (i, waited) = self.take(body, signature, certificates)?;
                 if core::mem::take(&mut first) {
                     self.verify(certificates);
                 } else {
                     check(&mut self.items[i], &mut self.certificates, certificates);
                 }
+                if waited && matches!(self.items[i].status, Status::Invalid(_)) {
+                    refused_at.push(at);
+                }
                 Ok(())
             })
             .collect();
+        self.refused_at = refused_at;
         // The certificates the manifests taken after the first one name.
         if !first && entries.len() > 1 {
             self.verify(certificates);
@@ -1047,14 +1058,15 @@ impl SpaceView {
     }
 
     /// Puts an entry among the items, neither checked nor evaluated; which
-    /// item it is. Only a copy that would push out a signature has those
-    /// held for the entry checked first.
+    /// item it is, and whether that was here and waited for a signature. Only
+    /// a copy that would push out a signature has those held for the entry
+    /// checked first.
     fn take(
         &mut self,
         body: &[u8],
         signature: &[u8],
         certificates: &dyn CertificateLookup,
-    ) -> Result<usize, ErrorCode> {
+    ) -> Result<(usize, bool), ErrorCode> {
         let entry = LogEntry::parse(body)?;
         let hash = entry::entry_hash(body);
         let entry_ref = entry.entry_ref(hash);
@@ -1070,6 +1082,7 @@ impl SpaceView {
             // The same entry again, or a better signature for it.
             Some(i) => {
                 let known = &mut self.items[i];
+                let waited = matches!(known.status, Status::Unverified);
                 // Only a signature of a possible length, and a few of them:
                 // the oldest goes first.
                 let possible = matches!(
@@ -1084,7 +1097,7 @@ impl SpaceView {
                         let overflowed = known.overflowed;
                         check(known, &mut self.certificates, certificates);
                         if matches!(known.status, Status::Verified) {
-                            return Ok(i);
+                            return Ok((i, waited));
                         }
                         // Refused ones are gone, and what was pushed out
                         // before them is still missing. Without the
@@ -1098,12 +1111,12 @@ impl SpaceView {
                     known.signatures.push(signature.to_vec());
                     known.status = Status::Unverified;
                 }
-                Ok(i)
+                Ok((i, waited))
             }
             None => {
                 self.by_body.insert(hash.to_vec(), self.items.len());
                 self.items.push(item);
-                Ok(self.items.len() - 1)
+                Ok((self.items.len() - 1, false))
             }
         }
     }

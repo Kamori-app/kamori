@@ -566,6 +566,61 @@ fn unsigned_entries_do_not_spend_the_search() {
 }
 
 #[test]
+fn a_copy_that_settles_an_entry_lets_the_space_go_on_inside_a_batch() {
+    // At the server's head `m`'s second entry waits, and the space with it.
+    // A bad copy too many was given for it before its certificate: the next
+    // one refuses it. Or it waits for the first, which came with a bad
+    // signature, until that comes with its own. In the same call `o` writes
+    // and closes `m`'s chain, and `p` stops the space.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0xF01, vec![]));
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0xF02, vec![]));
+    let op = w.log.append(&w.o, 1, opd(mh, 0xF11, vec![]));
+    let revokes = next_manifest(&w, &g, |m| closes(m, start_of(&w.m)));
+    let revokes = w.log.append(&w.o, 1, revokes);
+    let stop = unknown(&mut w);
+    let bad = |s: &Signed, n: u8| {
+        let signature = vec![n; crate::v2::sig::SIGNATURE_HYBRID_LEN];
+        Signed {
+            signature,
+            ..s.clone()
+        }
+    };
+    let none = Certs(vec![]);
+    for refused in [true, false] {
+        let settles = if refused { bad(&m2, 9) } else { m1.clone() };
+        let call = [&settles, &op, &revokes, &stop];
+        for order in 0..24 {
+            let mut left = call.to_vec();
+            let call: Vec<&Signed> = [order / 6, order / 2 % 3, order % 2, 0]
+                .map(|at| left.remove(at))
+                .to_vec();
+            let [mut one, mut v] = [view(&w), view(&w)];
+            for x in [&mut one, &mut v] {
+                give(x, &w, &g);
+                if refused {
+                    for n in 0..=MAX_SIGNATURES as u8 {
+                        x.ingest(&m2.body, &bad(&m2, n).signature, &none).unwrap();
+                    }
+                    give(x, &w, &m1);
+                } else {
+                    give(x, &w, &bad(&m1, 9));
+                    give(x, &w, &m2);
+                }
+                assert_eq!(x.outcome(&m2.entry_ref), Some(EntryOutcome::Waiting));
+                x.reached_server_head();
+                assert_eq!(x.health(), SpaceHealth::Withheld);
+            }
+            call.iter().for_each(|s| give(&mut one, &w, s));
+            give_batch(&mut v, &w.certs, &parts(&call));
+            assert_eq!(state(&v), state(&one), "{refused} {order}");
+        }
+    }
+}
+
+#[test]
 fn a_hostile_order_takes_no_more_than_the_limit() {
     // The space stops at once, and every second entry of `m` comes before
     // the one under it: any of them could let the space go on.
