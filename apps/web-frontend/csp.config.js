@@ -21,7 +21,7 @@ export function cspDirectives(apiOrigin) {
   return {
     page: {
       'default-src': ['self'],
-      'connect-src': ['self', api, 'https://api.github.com'],
+      'connect-src': ['self', api],
       'script-src': ['self', 'wasm-unsafe-eval'],
       'style-src': ['self', 'unsafe-inline'],
       'img-src': ['self', 'data:'],
