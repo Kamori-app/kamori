@@ -984,6 +984,27 @@ fn newer_revocation_over_a_refused_checkpoint() -> Vec<Value> {
     s.cases("stopped_until_update")
 }
 
+fn newer_revocation_over_another_attempt() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let attempt = w.log.sign(&w.p, 1, op_draft(mh, 0x906));
+    // The one the server took; not given.
+    w.log.append(&w.p, 1, op_draft(mh, 0x907));
+    let [revocation, _] = revocation_and_rival(&w, &genesis);
+    let revocation = w.log.append(&w.p, 1, with_tag(revocation, 0x8007));
+    let mut s = Scenario::new(
+        "newer_revocation_over_another_attempt",
+        "a server gives a refused attempt of a device for the place of the entry it took, and over it a newer writer's revocation that stands on the other one: that entry is missing, so the revocation waits as past a gap and the device writes nothing",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&attempt, APPLIED, ACCEPTED);
+    s.entry(&revocation, WAITING, "encoding_non_canonical");
+    s.write = Some("manifest_pending");
+    s.cases("ok")
+}
+
 pub fn log_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(waits_for_unknown_manifest_then_applies());
@@ -1056,6 +1077,7 @@ pub fn log_scenario_cases() -> Vec<Value> {
     cases.extend(ordinary_needs_newer_version_is_kept());
     cases.extend(control_unknown_critical_tag_stops_space());
     cases.extend(newer_revocation_over_a_refused_checkpoint());
+    cases.extend(newer_revocation_over_another_attempt());
     cases.extend(closure_scenario_cases());
     cases.extend(point_scenario_cases());
     cases.extend(own_store_scenario_cases());

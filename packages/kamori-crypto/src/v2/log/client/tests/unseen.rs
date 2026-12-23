@@ -195,6 +195,104 @@ fn a_newer_writers_manifest_that_is_refused_itself_stops_nothing() {
     }
 }
 
+/// An honest device may have signed two entries for one place (P08). The one
+/// the server does not give is what the revocation stands on: given the other,
+/// a newer writer's revocation waits, as past a gap. One that a closure of a
+/// lower level cuts is only dropped.
+#[test]
+fn another_entry_below_does_not_hide_a_newer_writers_revocation() {
+    for revoked in [false, true] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let mh = g.entry_ref.entry_hash;
+        let attempt = w.log.sign(&w.p, 1, opd(mh, 0xD25, vec![]));
+        w.log.append(&w.p, 1, opd(mh, 0xD26, vec![]));
+        let taken_out = w.log.append(&w.o, 1, without(&g, &w.p, start_of(&w.p)));
+        let mut newer = without(&g, &w.o, g.entry_ref);
+        if revoked {
+            newer = without(&taken_out, &w.r, start_of(&w.r));
+        }
+        newer.ext.set(0x8007, vec![1]);
+        let newer = w.log.append(&w.p, 1, newer);
+        if !revoked {
+            for order in orders(&[&g, &attempt, &newer]) {
+                shut(&w, &order, None);
+            }
+            continue;
+        }
+        for order in orders(&[&g, &attempt, &taken_out, &newer]) {
+            let mut v = view(&w);
+            order.iter().for_each(|s| give(&mut v, &w, s));
+            v.reached_server_head();
+            let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
+            assert_eq!(v.outcome(&newer.entry_ref), cut);
+            assert_eq!(v.write_gate(), WriteGate::Open);
+        }
+    }
+}
+
+/// No other entry is missing under one that names no start of its chain, or an
+/// entry of another chain: the rules refuse it, and it stops nothing.
+#[test]
+fn a_newer_writers_manifest_on_nothing_of_its_chain_is_refused() {
+    for first in [true, false] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let mh = g.entry_ref.entry_hash;
+        let elsewhere = w.log.append(&w.m, 1, opd(mh, 0xD27, vec![]));
+        let below = w.log.append(&w.p, 1, opd(mh, 0xD28, vec![]));
+        let (position, entry_hash) = match first {
+            true => (0, [0x77; 32]),
+            false => (1, elsewhere.entry_ref.entry_hash),
+        };
+        w.log.advance(&EntryRef {
+            position,
+            entry_hash,
+            ..below.entry_ref
+        });
+        let mut newer = without(&g, &w.o, g.entry_ref);
+        newer.ext.set(0x8007, vec![1]);
+        let newer = w.log.append(&w.p, 1, newer);
+        let mut list = vec![&g, &elsewhere, &newer];
+        if !first {
+            list.push(&below);
+        }
+        for order in orders(&list) {
+            let mut v = view(&w);
+            order.iter().for_each(|s| give(&mut v, &w, s));
+            let refused = Some(EntryOutcome::Rejected(ErrorCode::LogChainMismatch));
+            assert_eq!(v.outcome(&newer.entry_ref), refused);
+            assert_eq!(v.write_gate(), WriteGate::Open);
+        }
+    }
+}
+
+/// The own store has no server to hold the other entry back: it refuses a
+/// newer writer's manifest there as any other.
+#[test]
+fn another_entry_below_refuses_a_manifest_in_the_own_store() {
+    for newer in [true, false] {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let attempt = w.log.sign(&w.b, 1, opd(mh, 0xD25, vec![]));
+        w.log.append(&w.b, 1, opd(mh, 0xD26, vec![]));
+        let mut next = own::nm(&g, |_| {});
+        if newer {
+            next.ext.set(0x8007, vec![1]);
+        }
+        let next = w.log.append(&w.b, 1, next);
+        for order in orders(&[&attempt, &next]) {
+            let mut v = own::ov(None, None);
+            own::gv(&mut v, &w, &g);
+            order.iter().for_each(|s| own::gv(&mut v, &w, s));
+            let refused = Some(EntryOutcome::Rejected(ErrorCode::LogChainMismatch));
+            assert_eq!(v.outcome(&next.entry_ref), refused, "newer {newer}");
+            assert_eq!(v.health(), SpaceHealth::Ok, "newer {newer}");
+        }
+    }
+}
+
 /// Nor does a refused entry hide an unknown control kind above it.
 #[test]
 fn a_refused_entry_does_not_hide_an_unknown_control_kind_above_it() {

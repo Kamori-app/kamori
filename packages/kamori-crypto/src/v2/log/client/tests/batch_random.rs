@@ -8,7 +8,7 @@ use crate::v2::log::base::GenerationBase;
 /// How many logs, and the first of them; others with `KAMORI_BATCH_LOGS` and
 /// `KAMORI_BATCH_FROM`.
 const LOGS: u64 = 100;
-const FROM: u64 = 200;
+const FROM: u64 = 100;
 
 /// A xorshift: the same logs in every run.
 struct Random(u64);
@@ -409,14 +409,24 @@ impl Writers {
         }
     }
 
-    /// An entry of `who` this version does not know: it stops the space.
-    fn unknown(&mut self, who: usize) {
+    /// An entry of `who` this version cannot read, of an unknown kind or a
+    /// newer writer's manifest: it stops the space, over an entry this version
+    /// refuses too.
+    fn unknown(&mut self, r: &mut Random, who: usize) {
         let before = self.log.head(&self.chain(who));
+        if r.one_in(3) {
+            let mut refused = self.ordinary(r);
+            refused.key_epoch = 7;
+            let refused = self.sign(who, refused);
+            self.written(refused);
+        }
         let mh = self.manifest.entry_ref.entry_hash;
-        let s = self.sign(
-            who,
-            Draft::control(0x83, mh, Section::UnknownControl(vec![])),
-        );
+        let mut draft = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+        if r.one_in(2) {
+            draft = own::nm(&self.manifest, |_| {});
+            draft.ext.set(0x8007, vec![1]);
+        }
+        let s = self.sign(who, draft);
         self.written(s);
         self.stop = Some((who, before));
     }
@@ -432,14 +442,15 @@ impl Writers {
         self.late(r, 1);
         self.close(r, 0, 1, None);
         let who = 1 + r.below(2);
-        self.unknown(who);
+        self.unknown(r, who);
         self.point = point;
         let before = self.stop.take().map(|(_, before)| before);
         self.close(r, 0, who, before);
         if r.one_in(2) {
             self.write(r);
         }
-        self.unknown(r.below(3));
+        let who = r.below(3);
+        self.unknown(r, who);
     }
 
     /// The next entry of `who`, and the place before it.
@@ -576,7 +587,7 @@ impl Writers {
             // sometimes another one stops it again.
             self.close(r, usize::from(who == 0), who, Some(before));
             if r.one_in(3) {
-                self.unknown(owner);
+                self.unknown(r, owner);
             }
             return;
         }
@@ -601,7 +612,7 @@ impl Writers {
             }
             6 => self.renew(r, owner, who),
             7..=10 => self.checkpoint(r, owner),
-            11 => self.unknown(who),
+            11 => self.unknown(r, who),
             12 => {
                 // Two entries at one place.
                 let draft = self.ordinary(r);
@@ -804,6 +815,76 @@ fn tells_its_stop(v: &SpaceView) {
     assert!(gate == WriteGate::SpaceStopped || stop.offers.is_empty());
 }
 
+/// In the cloud an open gate hides no manifest with a good signature (2a
+/// «Запись при остановке»), read from the entries alone: every manifest
+/// under every entry is here, and one the rules did not take is past a closure
+/// of its own line, or a newer writer's that breaks a rule by itself: that
+/// line does not open its segment, it names less than its chain did, or its
+/// op id is taken.
+fn hides_no_manifest(v: &SpaceView, what: &str) {
+    if v.profile != Profile::Cloud || v.write_gate() != WriteGate::Open {
+        return;
+    }
+    let under = |e: &LogEntry| {
+        let item = v.by_body.get(&e.manifest_hash).map(|i| &v.items[i])?;
+        match &item.entry.section {
+            Section::Manifest(m) if matches!(item.status, Status::Verified) => {
+                Some((&item.entry, m))
+            }
+            _ => None,
+        }
+    };
+    // What an entry names, by number: its manifest and its checkpoint.
+    let named = |e: &LogEntry| {
+        let point = e.checkpoint_ref.and_then(|h| v.by_body.get(&h));
+        let point = point.and_then(|i| point_section(&v.items[i].entry));
+        let manifest = under(e).map(|(_, m)| m.manifest_seq);
+        (manifest, point.map(|c| c.checkpoint_seq))
+    };
+    for (item, outcome) in v.items.iter().zip(&v.outcomes) {
+        if !matches!(item.status, Status::Verified) || *outcome == EntryOutcome::Applied {
+            continue;
+        }
+        let (entry, place) = (&item.entry, &item.entry_ref);
+        let mut line: Vec<&ManifestSection> = Vec::new();
+        let mut at = entry;
+        while !v.is_seq_one(at) {
+            let Some((e, m)) = under(at) else {
+                panic!("{what}: open, and a manifest under {place:?} is not here");
+            };
+            line.push(m);
+            at = e;
+        }
+        if !matches!(entry.section, Section::Manifest(_)) {
+            continue;
+        }
+        let mut closed = line.iter().flat_map(|m| &m.closed_chains);
+        let cut = closed.any(|c| {
+            c.chain == entry.chain
+                && c.position < entry.position
+                && !rights::pure_self_closure(entry, c, line.first().copied())
+        });
+        let opened = line.first().is_some_and(|m| {
+            let mut devices = m.members.iter().flat_map(|m| &m.devices);
+            devices.any(|d| d.chain() == entry.chain)
+        });
+        let accepted = v.items.iter().zip(&v.outcomes);
+        let mut accepted = accepted.filter(|(_, o)| !matches!(o, EntryOutcome::Rejected(_)));
+        let (manifest, point) = named(entry);
+        let worse = accepted.any(|(x, _)| {
+            let r = &x.entry_ref;
+            let (m, p) = named(&x.entry);
+            let below = r.chain == place.chain && r.position < place.position;
+            let same_op = r.chain.device_id == place.chain.device_id
+                && r.entry_hash != place.entry_hash
+                && x.entry.op_id == entry.op_id;
+            same_op || below && (m > manifest || p > point)
+        });
+        let refused = newer_manifest(entry) && (!opened || worse || v.is_base_op(entry));
+        assert!(cut || refused, "{what}: open over {place:?}, {outcome:?}");
+    }
+}
+
 /// What the runs came through.
 #[derive(Debug, Default)]
 struct Seen {
@@ -930,6 +1011,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             apart = false;
         }
         tells_its_stop(&one);
+        hides_no_manifest(&one, &what);
         // At rest: what is there already changes nothing more.
         let before = (state(&one), rest(&one));
         one.evaluate();

@@ -4138,6 +4138,9 @@ impl SpaceView {
                 },
             },
             Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
+            Err(ErrorCode::LogChainMismatch) if self.below_is_withheld(run, entry) => {
+                Decision::Wait
+            }
             Err(ErrorCode::LogControlKindUnknown) => Decision::Stop,
             // Another entry at a closure's place: a fork.
             Err(ErrorCode::LogFork) => Decision::Integrity(ErrorCode::LogFork),
@@ -4347,6 +4350,17 @@ impl SpaceView {
             && code == ErrorCode::LogAfterCut
             && run.level(entry).is_some()
             && !run.cut(entry)
+    }
+
+    /// The server gave another entry for the place before `entry`, a control
+    /// entry this version cannot read, and not the one it stands on: an honest
+    /// device may have signed both (2a «Повтор после потерянного ответа»). It
+    /// waits, as past a gap; a manifest this version reads is an error there.
+    fn below_is_withheld(&self, run: &Run<'_>, entry: &LogEntry) -> bool {
+        self.profile == Profile::Cloud
+            && entry.is_unknown_control()
+            && entry.position > 1
+            && run.by_hash.get(&entry.prev_entry_hash).is_none()
     }
 
     /// An entry the server never takes, served anyway: in the cloud an
