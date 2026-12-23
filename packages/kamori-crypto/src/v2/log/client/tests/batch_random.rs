@@ -5,9 +5,10 @@ use super::batch::{give_batch, parts, state};
 use super::*;
 use crate::v2::log::base::GenerationBase;
 
-/// How many logs; more with `KAMORI_BATCH_LOGS`, from the log
-/// `KAMORI_BATCH_FROM` on.
+/// How many logs, and the first of them; others with `KAMORI_BATCH_LOGS` and
+/// `KAMORI_BATCH_FROM`.
 const LOGS: u64 = 100;
+const FROM: u64 = 100;
 
 /// A xorshift: the same logs in every run.
 struct Random(u64);
@@ -59,8 +60,8 @@ struct Writers {
 fn writers(profile: Profile) -> Writers {
     let (signers, log, certs, genesis) = match profile {
         Profile::Cloud => {
-            let w = world();
-            (vec![w.o, w.p, w.m, w.r], w.log, w.certs, w.genesis)
+            let (w, q) = world_with_q();
+            (vec![w.o, w.p, w.m, w.r, q], w.log, w.certs, w.genesis)
         }
         Profile::OwnStore => {
             let w = own::ow();
@@ -354,8 +355,8 @@ impl Writers {
         });
         let list: Vec<(EntryRef, &LogEntry)> = admitted.map(|s| (s.entry_ref, &s.entry)).collect();
         let owner = |e: &LogEntry| {
-            let mut signers = self.signers.iter().take(2);
-            signers.any(|s| s.device_id() == e.chain.device_id)
+            let mut signers = self.signers.iter().enumerate();
+            signers.any(|(k, s)| !matches!(k, 2 | 3) && s.device_id() == e.chain.device_id)
         };
         let base = self.reader.base_view(&owner);
         let state = crate::v2::log::state::compute_state(&list, base.as_ref())
@@ -441,8 +442,85 @@ impl Writers {
         self.unknown(r.below(3));
     }
 
+    /// The next entry of `who`, and the place before it.
+    fn next_entry(&mut self, r: &mut Random, who: usize) -> (Signed, EntryRef) {
+        let before = self.log.head(&self.chain(who));
+        let draft = self.ordinary(r);
+        (self.sign(who, draft), before)
+    }
+
+    /// `q` closes `o`'s chain on an entry that is not given yet, and then `p`
+    /// the member's on one more. `o`, who knows only the first of them, puts a
+    /// manifest in the place of the second, with the operation of the entry
+    /// that is missing: once it is here, the second is back. What came of the
+    /// member in between stays.
+    fn taken_over(&mut self, r: &mut Random) {
+        if self.profile != Profile::Cloud {
+            return;
+        }
+        let (anchor, _) = self.next_entry(r, 0);
+        self.close(r, 4, 0, Some(anchor.entry_ref));
+        let under = self.manifest.clone();
+        let member = [(); 2].map(|()| self.next_entry(r, 2).0);
+        let (hidden, _) = self.next_entry(r, 2);
+        let (segments, chain) = (self.segments.clone(), self.chain(1));
+        // Between the closure of `p`'s chain and `p`'s manifest, which would
+        // else be read as the one that closes it.
+        let (between, head) = self.next_entry(r, 1);
+        self.written(between);
+        self.close(r, 1, 2, Some(hidden.entry_ref));
+        let slot = manifest_section(&under.entry).and_then(|m| m.device(&chain.device_id));
+        if slot.is_some_and(|(_, slot)| slot.chain() == chain) {
+            let mut draft = own::nm(&under, |m| {
+                let seq = m.manifest_seq;
+                slots(m, chain.device_id).for_each(|slot| slot.chain_segment = seq);
+                m.closed_chains.push(Closed {
+                    chain,
+                    position: head.position,
+                    entry_hash: head.entry_hash,
+                    fork: None,
+                });
+                m.closed_chains.sort_by_key(|c| c.chain);
+            });
+            draft.op_id = Some(anchor.entry.op_id);
+            let over = self.sign(0, draft);
+            self.written(over.clone());
+            if own::applied(&self.reader, &over) {
+                self.segments = segments;
+                self.segments[1] = manifest_section(&over.entry).unwrap().manifest_seq;
+                self.manifest = over;
+            }
+        }
+        member.into_iter().for_each(|s| self.written(s));
+        self.written(anchor);
+        if r.one_in(2) {
+            self.late.push(hidden);
+        }
+    }
+
+    /// `p` cuts an entry of `o`, who sends it again in its next segment and
+    /// closes `p`'s chain on an entry that is not given; `p`'s manifest comes
+    /// after that. While it is held back, the entry sent again does not
+    /// count: the rules go round three runs.
+    fn sent_again(&mut self, r: &mut Random) {
+        let (first, before) = self.next_entry(r, 0);
+        self.written(first.clone());
+        self.close(r, 1, 0, Some(before));
+        let cut = self.all.pop().expect("an entry");
+        let mut draft = self.ordinary(r);
+        draft.op_id = Some(first.entry.op_id);
+        let again = self.sign(0, draft);
+        self.written(again);
+        let (hidden, _) = self.next_entry(r, 1);
+        self.close(r, 0, 1, Some(hidden.entry_ref));
+        self.written(cut);
+        if r.one_in(2) {
+            self.late.push(hidden);
+        }
+    }
+
     fn write(&mut self, r: &mut Random) {
-        // In the cloud the last one is a reader: its entries are refused.
+        // In the cloud the fourth is a reader: its entries are refused.
         let who = match r.below(8) {
             0 => r.below(self.signers.len()),
             _ => r.below(3),
@@ -513,7 +591,7 @@ impl Writers {
     }
 
     /// The entries as they arrive: some missing, some out of place, some
-    /// twice or with bad signatures.
+    /// twice or with bad signatures, and some that nobody signed.
     fn arrival(&self, r: &mut Random) -> Vec<Signed> {
         let mut list = self.all.clone();
         for _ in 0..r.below(4).min(list.len() - 1) {
@@ -559,6 +637,14 @@ impl Writers {
                 2 => list.insert(r.below(list.len() + 1), s.clone()),
                 _ => {}
             }
+        }
+        // Manifests nobody signed.
+        for _ in 0..[0, 0, 2, 5][r.below(4)] {
+            let (mut log, who) = (self.log.clone(), r.below(self.signers.len()));
+            let draft = own::nm(&self.under(r), |_| {});
+            let mut s = log.append(&self.signers[who], self.segments[who], draft);
+            s.signature = vec![9; s.signature.len()];
+            list.insert(r.below(list.len() + 1), s);
         }
         list
     }
@@ -663,6 +749,8 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
     for _ in 0..6 + r.below(18) {
         match r.below(40) {
             0 => w.stopped_twice(r),
+            1 => w.taken_over(r),
+            2 => w.sent_again(r),
             _ => w.write(r),
         }
     }
@@ -775,7 +863,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
 fn a_batch_leaves_the_view_as_its_entries_one_by_one_do() {
     let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
     let logs = number("KAMORI_BATCH_LOGS").unwrap_or(LOGS);
-    let from = number("KAMORI_BATCH_FROM").unwrap_or(0);
+    let from = number("KAMORI_BATCH_FROM").unwrap_or(FROM);
     let mut seen = Seen::default();
     for seed in from..from + logs {
         run(seed, BATCH_PROBES_MAX, &mut seen);
@@ -800,7 +888,7 @@ fn a_batch_leaves_the_view_as_its_entries_one_by_one_do() {
 #[test]
 fn a_search_cut_short_agrees_again_at_the_next_sound_state() {
     let mut seen = Seen::default();
-    for seed in 0..LOGS / 2 {
+    for seed in FROM..FROM + LOGS / 2 {
         run(seed, seed as usize % 4, &mut seen);
     }
     assert!(seen.not_compared > 0, "{seen:?}");
