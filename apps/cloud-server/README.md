@@ -547,6 +547,9 @@ Current migration chain:
   updates its space and account rows a fixed number of times.
 - `202612240001_erase_ended_session_addresses.sql` erases the client IP address
   and user agent of sessions that were renewed, revoked, or expired.
+- `202612240002_devices_of_deleted_accounts.sql` indexes the devices of deleted
+  accounts: only those whose operations stay in other people's spaces are kept,
+  until the last of these operations is gone.
 
 Run in dev:
 

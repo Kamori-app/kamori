@@ -565,6 +565,68 @@ async fn each_growing_table_is_cleaned_after_its_window() {
     f.finish().await;
 }
 
+/// The keys of a deleted account go once nothing they sign is left: here the
+/// space that held its operations is purged after the account is gone.
+#[tokio::test]
+async fn devices_of_a_deleted_account_go_with_the_last_of_their_operations() {
+    let f = Fixture::new().await;
+    let deleted = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, username, deleted_at) VALUES ($1, $2, now())")
+        .bind(deleted)
+        .bind(format!("deleted-{deleted}"))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut devices = Vec::new();
+    for (user, status) in [
+        (deleted, "revoked"),
+        (deleted, "revoked"),
+        (f.user, "active"),
+        (f.user, "revoked"),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform, status) VALUES ($1, $2, $3, $3, ''::bytea, 'web', $4)")
+            .bind(id).bind(user).bind(vec![1_u8; 32]).bind(status)
+            .execute(&f.pool).await.unwrap();
+        devices.push(id);
+    }
+    let [author, silent, active, removed] = devices[..] else {
+        unreachable!()
+    };
+    let (space, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO workspaces (id, owner_user_id, kind, encrypted_metadata) VALUES ($1, $2, 'personal', $3)")
+        .bind(workspace).bind(f.user).bind(vec![1_u8]).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO security_spaces (id, workspace_id, owner_user_id, encrypted_metadata) VALUES ($1, $2, $3, $4)")
+        .bind(space).bind(workspace).bind(f.user).bind(vec![1_u8]).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO operation_log (space_id, space_seq, stream_id, client_op_id, author_device_id, key_epoch, envelope_kind, cipher_suite, nonce, ciphertext, signature) VALUES ($1, 1, $1, $1, $2, 1, 'operation', 'xchacha20_poly1305', $3, $3, $4)")
+        .bind(space).bind(author).bind(vec![1_u8]).bind(vec![0_u8; 64]).execute(&f.pool).await.unwrap();
+
+    let report = f.cleanup().await;
+    assert_eq!(report.deleted_account_devices, 1);
+    assert!(f.present("devices", "id", author).await, "signs what stays");
+    assert!(!f.present("devices", "id", silent).await);
+
+    // The space goes to the trash and is purged there.
+    sqlx::query("UPDATE security_spaces SET status = 'deleted', deleted_at = now() - interval '29 days' WHERE id = $1")
+        .bind(space).execute(&f.pool).await.unwrap();
+    super::prepare_deletions(&f.state).await.unwrap();
+    assert_eq!(f.cleanup().await.deleted_account_devices, 0);
+    assert!(f.present("devices", "id", author).await, "can be restored");
+    sqlx::query("UPDATE security_spaces SET deleted_at = now() - interval '31 days' WHERE id = $1")
+        .bind(space)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    super::prepare_deletions(&f.state).await.unwrap();
+    assert_eq!(f.cleanup().await.deleted_account_devices, 1);
+    assert!(!f.present("devices", "id", author).await);
+
+    // An account that still exists keeps its devices.
+    assert!(f.present("devices", "id", active).await);
+    assert!(f.present("devices", "id", removed).await);
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn an_expired_chain_is_cleaned_in_one_pass() {
     let f = Fixture::new().await;
@@ -590,7 +652,7 @@ async fn cleanup_deletes_in_batches() {
     assert_eq!(report.security_events, 2500);
     assert_eq!(
         report.batches,
-        8 + 3,
+        9 + 3,
         "one empty batch per other table, 1000+1000+500 here"
     );
     assert_eq!(

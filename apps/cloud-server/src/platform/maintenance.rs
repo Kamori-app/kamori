@@ -223,6 +223,8 @@ pub struct CleanupReport {
     pub egress_quarter_hour_buckets: u64,
     pub egress_month_buckets: u64,
     pub security_events: u64,
+    /// Devices of deleted accounts that no remaining operation names.
+    pub deleted_account_devices: u64,
     /// Tables whose pass stopped early on a lock conflict (the cleanup lost
     /// to a concurrent writer and leaves the rest to the next pass).
     pub stopped: Vec<&'static str>,
@@ -322,6 +324,21 @@ const SECURITY_EVENTS: &str = r#"
         ORDER BY created_at
         LIMIT $1
         FOR UPDATE SKIP LOCKED)"#;
+/// Deleting an account keeps the devices whose operations stay in other
+/// people's spaces, because their keys verify them (`delete_user`). When such
+/// a space is purged, the devices nothing names any more go as well. A deleted
+/// account's devices are all revoked, so no operation of theirs can arrive.
+const DELETED_ACCOUNT_DEVICES: &str = r#"
+    DELETE FROM devices
+    WHERE id IN (
+        SELECT d.id FROM devices d
+        JOIN users u ON u.id = d.user_id
+        WHERE u.deleted_at IS NOT NULL
+          AND d.status = 'revoked'
+          AND NOT EXISTS (
+              SELECT 1 FROM operation_log o WHERE o.author_device_id = d.id)
+        LIMIT $1
+        FOR UPDATE OF d SKIP LOCKED)"#;
 
 /// Runs one cleanup statement in batches of 1000 rows, at most 10 batches.
 ///
@@ -433,6 +450,13 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
         .await?;
         report.security_events =
             clean_table(state, "security_events", SECURITY_EVENTS, &mut report).await?;
+        report.deleted_account_devices = clean_table(
+            state,
+            "deleted_account_devices",
+            DELETED_ACCOUNT_DEVICES,
+            &mut report,
+        )
+        .await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;

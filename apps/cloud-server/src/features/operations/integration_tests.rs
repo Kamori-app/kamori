@@ -1948,3 +1948,6 @@ mod final_lock_regressions {
     use super::*;
     include!("lock_regressions.rs");
 }
+
+#[path = "account_deletion_tests.rs"]
+mod account_deletion;
