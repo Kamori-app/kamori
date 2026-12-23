@@ -501,8 +501,8 @@ pub(crate) async fn issue_token(
     sqlx::query(
         r#"
         INSERT INTO admin_sessions (
-            id, admin_user_id, token_hash, session_kind, expires_at, user_agent, ip_address
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            id, admin_user_id, token_hash, session_kind, expires_at
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(Uuid::new_v4())
@@ -510,10 +510,9 @@ pub(crate) async fn issue_token(
     .bind(hash)
     .bind(kind)
     .bind(expires_at)
-    .bind(user_agent)
-    .bind(ip_address)
     .execute(pool)
     .await?;
+    // Only the log keeps the address: the session row is gone in 30 days.
     sqlx::query(
         r#"
         INSERT INTO admin_audit_log (

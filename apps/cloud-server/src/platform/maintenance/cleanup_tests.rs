@@ -12,6 +12,9 @@ use super::{
     CLEANUP_LOCK, CleanupReport, DELETED_ACCOUNT_DEVICES, ENDED_SESSION_ADDRESSES,
     cleanup_expired_rows,
 };
+use crate::features::admin::repositories::{
+    authorize_token, consume_reauth_token, issue_token, revoke_session_token,
+};
 use crate::features::auth::repositories::{RefreshRotation, rotate_refresh_token};
 use crate::platform::{state::AppState, test_support::required_test_database_url};
 
@@ -23,6 +26,20 @@ struct Fixture {
     schema: String,
     state: AppState,
     user: Uuid,
+}
+
+/// The migrations before `version`.
+fn migrations_before(version: i64) -> sqlx::migrate::Migrator {
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < version)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
 }
 
 impl Fixture {
@@ -94,6 +111,14 @@ impl Fixture {
     async fn stamp(&self, id: Uuid) {
         sqlx::query("UPDATE refresh_tokens SET user_agent = 'Kamori-Test/1.0', ip_address = '203.0.113.7' WHERE id = $1")
             .bind(id).execute(&self.pool).await.unwrap();
+    }
+
+    /// An active operator with the id of the fixture's user.
+    async fn operator(&self) -> Uuid {
+        sqlx::query("INSERT INTO admin_users (id, username, totp_secret_ciphertext, status) VALUES ($1, 'admin', $2, 'active')")
+            .bind(self.user).bind(vec![1_u8; 42])
+            .execute(&self.pool).await.unwrap();
+        self.user
     }
 
     async fn has_address(&self, id: Uuid) -> bool {
@@ -237,17 +262,7 @@ async fn an_expired_session_loses_its_address_and_stays_in_the_reuse_window() {
 
 #[tokio::test]
 async fn the_first_cleanup_erases_the_addresses_of_sessions_that_already_ended() {
-    let before = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            MIGRATOR
-                .iter()
-                .filter(|migration| migration.version < 202612240001)
-                .cloned()
-                .collect(),
-        ),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    let f = Fixture::migrated_by(&before).await;
+    let f = Fixture::migrated_by(&migrations_before(202612240001)).await;
     let (live, _) = f.token("10 days").await;
     let (rotated, rotated_token) = f.token("5 days").await;
     f.link(rotated, live).await;
@@ -463,14 +478,7 @@ async fn each_growing_table_is_cleaned_after_its_window() {
     let (token_in, _) = f.token("-30 days +1 hour").await;
     let (token_out, _) = f.token("-30 days -1 hour").await;
     // admin sessions: expiry and revocation both count
-    sqlx::query(
-        "INSERT INTO admin_users (id, username, totp_secret_ciphertext) VALUES ($1, 'admin', $2)",
-    )
-    .bind(f.user)
-    .bind(vec![1_u8; 42])
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    f.operator().await;
     let mut sessions = Vec::new();
     for (expires, revoked) in [
         ("-30 days +1 hour", None),
@@ -874,5 +882,79 @@ async fn every_reference_to_a_device_is_known_to_the_account_deletion() {
     ]
     .map(|(table, action)| (table.to_owned(), action.to_owned()));
     assert_eq!(references, expected);
+    f.finish().await;
+}
+
+/// The address of an operator's sign-in is in the log. The session keeps none,
+/// but its columns stay for one release: between `migrate` and the restart the
+/// previous server still fills them.
+#[tokio::test]
+async fn operator_sessions_lose_their_address_and_the_previous_server_still_signs_in() {
+    let previous_sign_in = "INSERT INTO admin_sessions (id, admin_user_id, token_hash, session_kind, expires_at, user_agent, ip_address) VALUES ($1, $2, $3, 'session', now() + interval '15 minutes', 'Kamori-Test/1.0', '203.0.113.7')";
+    let f = Fixture::migrated_by(&migrations_before(202612240006)).await;
+    let operator = f.operator().await;
+    let before = Uuid::new_v4();
+    sqlx::query(previous_sign_in)
+        .bind(before)
+        .bind(operator)
+        .bind(vec![1_u8; 32])
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    MIGRATOR.run(&f.pool).await.unwrap();
+    issue_token(
+        &f.pool,
+        operator,
+        "session",
+        time::Duration::minutes(15),
+        Some("Kamori-Test/1.0"),
+        Some("203.0.113.7"),
+    )
+    .await
+    .unwrap();
+
+    let sessions: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT user_agent, ip_address FROM admin_sessions")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions, [(None, None), (None, None)]);
+    sqlx::query(previous_sign_in)
+        .bind(Uuid::new_v4())
+        .bind(operator)
+        .bind(vec![2_u8; 32])
+        .execute(&f.pool)
+        .await
+        .expect("the previous server signs an operator in");
+    f.finish().await;
+}
+
+/// The next release drops both columns while this one still runs on the other
+/// node, so nothing here may name them.
+#[tokio::test]
+async fn operator_sessions_and_the_cleanup_work_without_the_address_columns() {
+    let f = Fixture::new().await;
+    let operator = f.operator().await;
+    sqlx::query("ALTER TABLE admin_sessions DROP COLUMN user_agent, DROP COLUMN ip_address")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut tokens = Vec::new();
+    for kind in ["session", "reauth"] {
+        let ttl = time::Duration::minutes(5);
+        let issued = issue_token(&f.pool, operator, kind, ttl, None, None).await;
+        tokens.push(issued.unwrap().token);
+    }
+
+    let session = authorize_token(&f.pool, &tokens[0], "session").await;
+    assert_eq!(session.unwrap().expect("a live session").id, operator);
+    assert!(
+        consume_reauth_token(&f.pool, &tokens[1], operator)
+            .await
+            .unwrap()
+    );
+    assert!(revoke_session_token(&f.pool, &tokens[0]).await.unwrap());
+    f.cleanup().await;
     f.finish().await;
 }
