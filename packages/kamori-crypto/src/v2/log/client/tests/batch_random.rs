@@ -907,10 +907,11 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
         .filter(|(_, o)| !is_out(o))
         .filter_map(|(i, _)| manifest_section(&i.entry))
         .collect();
-    let seq = |e: &LogEntry| {
+    let named = |e: &LogEntry| {
         let i = v.by_body.get(&e.manifest_hash)?;
-        manifest_section(&v.items[i].entry).map(|m| m.manifest_seq)
+        manifest_section(&v.items[i].entry)
     };
+    let seq = |e: &LogEntry| named(e).map(|m| m.manifest_seq);
     for (item, outcome) in all() {
         let (entry, place) = (&item.entry, &item.entry_ref);
         let verified = matches!(item.status, Status::Verified);
@@ -944,7 +945,16 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
                 && x.entry_ref.chain.device_id == place.chain.device_id
                 && x.entry.op_id == entry.op_id
         });
-        let reason = closed || !opened || held || same_op || v.is_base_op(entry);
+        // A rival of the manifest it names gave its device a new certificate.
+        let other_certificate = named(entry).is_some_and(|m| {
+            let mut devices = m.members.iter().flat_map(|m| &m.devices);
+            devices.any(|d| {
+                d.chain() == place.chain
+                    && d.device_certificate_hash != entry.device_certificate_hash
+            })
+        });
+        let own_fault = other_certificate || same_op || v.is_base_op(entry);
+        let reason = closed || !opened || held || own_fault;
         assert!(reason, "{what}: goes on over {place:?}, {outcome:?}");
     }
 }
