@@ -6,6 +6,7 @@ pub mod base;
 pub mod bounds;
 pub mod checkpoint;
 pub mod client;
+mod covered;
 pub mod entry;
 mod keys;
 pub mod manifest;

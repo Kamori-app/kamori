@@ -238,7 +238,8 @@ impl LogEntry {
         Ok(w.finish())
     }
 
-    fn check(&self) -> Result<(), ErrorCode> {
+    /// What [`LogEntry::encode`] refuses.
+    pub(super) fn check(&self) -> Result<(), ErrorCode> {
         let kind_matches = match &self.section {
             Section::Ordinary(_) => (0x01..=0x7F).contains(&self.content_kind),
             Section::GenerationClose => self.content_kind == KIND_GENERATION_CLOSE,

@@ -18,6 +18,8 @@ const ACCOUNT_B: [u8; 32] = [0xB2; 32];
 const ACCOUNT_C: [u8; 32] = [0xC3; 32];
 const ACCOUNT_D: [u8; 32] = [0xD4; 32];
 
+mod changed;
+
 /// The devices of the tests: the owner `o` (account A), the editor `m` and its
 /// second device `m2` (account B), the reader `r` (account C), a device `d`
 /// of account D, and `n` of account B that serves another module.
@@ -200,6 +202,7 @@ fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result
         inherited: &c.inherited,
         device_accounts: &c.listed.accounts,
         last_certificates: &c.listed.certificates,
+        prev_passed: false,
     };
     let Section::Manifest(next) = &entry.section else {
         unreachable!()
@@ -1017,6 +1020,27 @@ fn unknown_certificate_waits() {
     assert_eq!(run(&w, &w.m, &p, &n), Err(LogReferenceUnknown));
 }
 
+/// What a member may not do is refused at once: no certificate changes that.
+#[test]
+fn a_member_that_may_not_is_refused_before_an_unknown_certificate() {
+    let w = world();
+    let p = prev(&w);
+    let mut adding = next_of(&p);
+    let mut stranger = slot(&w.m2, 3);
+    stranger.device_certificate_hash = [0xAB; 32];
+    member_of(&mut adding, ACCOUNT_B).devices.push(stranger);
+    // Another member's role, after its own account in the list.
+    let mut n = adding.clone();
+    member_of(&mut n, ACCOUNT_C).sources = vec![direct(Role::Editor)];
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+    // Its own open device out of the space without a closure.
+    let mut n = adding.clone();
+    let mine = &mut member_of(&mut n, ACCOUNT_B).devices;
+    mine.retain(|d| d.device_id != w.m.device_id());
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+    assert_eq!(run(&w, &w.m, &p, &adding), Err(LogReferenceUnknown));
+}
+
 // What waits for document 2b.
 
 #[test]
@@ -1397,6 +1421,7 @@ fn genesis(
         inherited: &[],
         device_accounts: &c.listed.accounts,
         last_certificates: &c.listed.certificates,
+        prev_passed: false,
     };
     let Section::Manifest(section) = &e.section else {
         unreachable!()

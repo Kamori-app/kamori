@@ -426,8 +426,8 @@ fn own_closure(w: &mut World, first: &Signed, prev: [u8; 32], seq: u64, more: bo
 
 /// Whether a frontier at `first` covers `closing` with its segment.
 fn covered_with_segment(w: &World, first: &Signed, closing: &Signed) -> bool {
-    let mut set = vec![first.entry_ref];
-    add_self_closing(&mut set, &[first.entry_ref], &w.store, &w.store).unwrap();
+    let set = Covered::of(&[first.entry_ref]);
+    let set = set.up_to(&[first.entry_ref], &w.store, &w.store).unwrap();
     set.contains(&closing.entry_ref)
 }
 

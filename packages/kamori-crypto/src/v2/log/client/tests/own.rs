@@ -3899,8 +3899,8 @@ fn a_rollback_is_judged_by_the_branch_of_the_manifest() {
     let g = w.g.clone();
     let renewed = w.c.reissued(|_| {});
     w.certs.0.push(renewed.certificate.clone());
-    let renewal = w.log.append(&w.b, 1, nm(&g, |m| with_slot(m, &renewed, 1)));
-    let beside = w.log.append(&w.a, 1, reopening(&g, &w.c, 2));
+    let renewal = w.log.append(&w.a, 1, nm(&g, |m| with_slot(m, &renewed, 1)));
+    let beside = w.log.append(&w.b, 1, reopening(&g, &w.c, 2));
     let rollback = w.log.append(&w.b, 1, reopening(&renewal, &w.c, 3));
     let all = [&g, &renewal, &beside, &rollback];
     for order in [[0, 1, 2, 3], [0, 2, 1, 3], [3, 2, 1, 0], [2, 0, 3, 1]] {

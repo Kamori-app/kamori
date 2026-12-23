@@ -50,6 +50,13 @@ impl Keys {
         from.next().is_some_and(|(key, _)| key.starts_with(prefix))
     }
 
+    /// The values of the keys that start with `prefix`, in key order.
+    pub(crate) fn under(&self, prefix: &[u8]) -> Vec<usize> {
+        let from = self.0.range(prefix.to_vec()..);
+        let under = from.take_while(|(key, _)| key.starts_with(prefix));
+        under.map(|(_, value)| *value).collect()
+    }
+
     /// The values of the keys `earlier` has not.
     pub(crate) fn new_since(&self, earlier: &Keys) -> Vec<usize> {
         let new = self.0.iter().filter(|(k, _)| earlier.get(k).is_none());

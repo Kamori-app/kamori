@@ -19,6 +19,8 @@ pub const REPLACES_PREFIX_SET: u8 = 0x01;
 /// Stream modes of the state.
 const MODE_GRAPH: u8 = 0x01;
 const MODE_VERSION_VECTOR: u8 = 0x02;
+/// The count of the streams of a state and its empty `ext`.
+pub(crate) const STATE_FRAME: u64 = 4 + 4;
 
 /// The section of a checkpoint entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,59 +120,91 @@ pub struct CheckpointState {
     pub ext: Tlv,
 }
 
+impl StreamState {
+    fn check(&self) -> Result<(), ErrorCode> {
+        let real = |r: &EntryRef| {
+            r.position != 0 && !r.chain.device_id.is_nil() && r.chain.chain_segment != 0
+        };
+        if self.stream_id.is_nil() {
+            return Err(ErrorCode::EncodingNonCanonical);
+        }
+        let ok = match &self.view {
+            StreamView::Graph { branches, snapshot } => {
+                ascending(branches.iter().map(|b| b.op))?;
+                branches
+                    .iter()
+                    .all(|b| real(&b.entry) && !b.op.device_id.is_nil() && !b.op.op_id.is_nil())
+                    && snapshot.as_ref().is_none_or(real)
+            }
+            StreamView::VersionVector { heads } => {
+                ascending(heads.iter().map(|h| h.chain))?;
+                heads.iter().all(real)
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(ErrorCode::EncodingNonCanonical)
+        }
+    }
+
+    fn write(&self, w: &mut Writer) {
+        w.uuid(&self.stream_id);
+        match &self.view {
+            StreamView::Graph { branches, snapshot } => {
+                w.u8(MODE_GRAPH)
+                    .keyed_list(32, branches, |w, b| {
+                        w.uuid(&b.op.device_id).uuid(&b.op.op_id);
+                        b.entry.write(w);
+                    })
+                    .optional(snapshot.as_ref(), |w, r| r.write(w));
+            }
+            StreamView::VersionVector { heads } => {
+                w.u8(MODE_VERSION_VECTOR)
+                    .keyed_list(ENTRY_REF_KEY_LEN, heads, |w, r| r.write(w));
+            }
+        }
+    }
+
+    /// The bytes of this stream in the state ([`state_bytes`]).
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, ErrorCode> {
+        self.check()?;
+        let mut w = Writer::new();
+        self.write(&mut w);
+        Ok(w.finish())
+    }
+}
+
+/// The length of the state of `streams`: their count, the streams and an empty
+/// `ext`.
+pub(crate) fn state_len(streams: &[&[u8]]) -> u64 {
+    STATE_FRAME + streams.iter().map(|s| s.len() as u64).sum::<u64>()
+}
+
+/// The bytes of the state of `streams`, each encoded by itself, ascending by
+/// id: what [`CheckpointState::encode`] gives for them.
+pub(crate) fn state_bytes(streams: &[&[u8]]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(streams.len() as u32);
+    for stream in streams {
+        w.fixed(stream);
+    }
+    w.ext(&Tlv::default()).finish()
+}
+
 impl CheckpointState {
     fn check(&self) -> Result<(), ErrorCode> {
         ascending(self.streams.iter().map(|s| s.stream_id))?;
         super::entry::check_ext(&self.ext)?;
-        let real = |r: &EntryRef| {
-            r.position != 0 && !r.chain.device_id.is_nil() && r.chain.chain_segment != 0
-        };
-        for stream in &self.streams {
-            if stream.stream_id.is_nil() {
-                return Err(ErrorCode::EncodingNonCanonical);
-            }
-            let ok = match &stream.view {
-                StreamView::Graph { branches, snapshot } => {
-                    ascending(branches.iter().map(|b| b.op))?;
-                    branches
-                        .iter()
-                        .all(|b| real(&b.entry) && !b.op.device_id.is_nil() && !b.op.op_id.is_nil())
-                        && snapshot.as_ref().is_none_or(real)
-                }
-                StreamView::VersionVector { heads } => {
-                    ascending(heads.iter().map(|h| h.chain))?;
-                    heads.iter().all(real)
-                }
-            };
-            if !ok {
-                return Err(ErrorCode::EncodingNonCanonical);
-            }
-        }
-        Ok(())
+        self.streams.iter().try_for_each(StreamState::check)
     }
 
     /// The state bytes; refuses what [`CheckpointState::parse`] refuses.
     pub fn encode(&self) -> Result<Vec<u8>, ErrorCode> {
         self.check()?;
         let mut w = Writer::new();
-        w.keyed_list(16, &self.streams, |w, stream| {
-            w.uuid(&stream.stream_id);
-            match &stream.view {
-                StreamView::Graph { branches, snapshot } => {
-                    w.u8(MODE_GRAPH)
-                        .keyed_list(32, branches, |w, b| {
-                            w.uuid(&b.op.device_id).uuid(&b.op.op_id);
-                            b.entry.write(w);
-                        })
-                        .optional(snapshot.as_ref(), |w, r| r.write(w));
-                }
-                StreamView::VersionVector { heads } => {
-                    w.u8(MODE_VERSION_VECTOR)
-                        .keyed_list(ENTRY_REF_KEY_LEN, heads, |w, r| r.write(w));
-                }
-            }
-        })
-        .ext(&self.ext);
+        w.keyed_list(16, &self.streams, |w, stream| stream.write(w))
+            .ext(&self.ext);
         let bytes = w.finish();
         if bytes.len() as u64 > CHECKPOINT_STATE_MAX_BYTES {
             return Err(ErrorCode::CheckpointStateTooLarge);

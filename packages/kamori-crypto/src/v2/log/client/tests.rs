@@ -4,6 +4,7 @@ use super::*;
 use crate::v2::identity::DeviceCertificate;
 use crate::v2::log::checkpoint::REPLACES_PREFIX_NONE;
 use crate::v2::log::manifest::{DeviceSlot, Member, Role, Source, SourceKind};
+use crate::v2::log::state::order_stream;
 use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
 
 const SPACE: Uuid = Uuid::from_u128(1);
@@ -1326,6 +1327,7 @@ mod alarm;
 mod anchor;
 mod batch;
 mod batch_random;
+mod kept;
 mod lapse;
 mod own;
 mod place;

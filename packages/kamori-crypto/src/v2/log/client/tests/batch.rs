@@ -417,6 +417,96 @@ fn one_bad_copy_too_many_given_with_the_certificate_is_refused() {
     assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
 }
 
+/// The search for the last sound state takes the same entries again and again:
+/// each signature is checked once in a call, a good one, a bad one and one
+/// that waited for the certificate.
+#[test]
+fn a_call_checks_each_signature_once() {
+    for stop in [0, 9, 19] {
+        let mut w = world();
+        let mh = w.genesis.entry_ref.entry_hash;
+        let early = w.log.append(&w.m, 1, opd(mh, 0xF10, vec![]));
+        let mut all: Vec<Signed> = (0..20u128)
+            .map(|n| w.log.append(&w.o, 1, opd(mh, 0xF20 + n, vec![])))
+            .collect();
+        all[stop] = unknown(&mut w);
+        all.insert(4, unsigned(w.log.append(&w.m, 1, opd(mh, 0xF11, vec![]))));
+        let mut v = view(&w);
+        give(&mut v, &w, &w.genesis);
+        let none = Certs(vec![]);
+        v.ingest(&early.body, &early.signature, &none).unwrap();
+        let before = (v.signatures.checked, v.evaluations);
+        let list: Vec<&Signed> = all.iter().collect();
+        give_batch(&mut v, &w.certs, &parts(&list));
+        assert!(v.stopped());
+        assert!(
+            v.evaluations - before.1 > 2,
+            "stop {stop}: {}",
+            v.evaluations - before.1
+        );
+        // The entries of the call and the one that waited.
+        let checked = v.signatures.checked - before.0;
+        assert_eq!(checked, all.len() + 1, "stop {stop}");
+        assert!(v.signatures.found.is_none());
+        // Nothing is kept for the next call.
+        let before = v.signatures.checked;
+        give_batch(&mut v, &w.certs, &parts(&[&all[4], &all[4]]));
+        assert_eq!(v.signatures.checked, before + 1, "stop {stop}");
+    }
+}
+
+/// Entries that wait for a signature may be many and large: a call that is
+/// taken back changes their signatures and status, and copies no body.
+#[test]
+fn a_call_taken_back_copies_no_body() {
+    let mut w = world();
+    let mh = w.genesis.entry_ref.entry_hash;
+    let early = w.log.append(&w.m, 1, opd(mh, 0xF12, vec![]));
+    let bad = unsigned(w.log.append(&w.m, 1, opd(mh, 0xF13, vec![])));
+    let ops: Vec<Signed> = (0..3u128)
+        .map(|n| w.log.append(&w.o, 1, opd(mh, 0xF14 + n, vec![])))
+        .collect();
+    let stop = unknown(&mut w);
+    let mut v = view(&w);
+    give(&mut v, &w, &w.genesis);
+    v.ingest(&early.body, &early.signature, &Certs(vec![]))
+        .unwrap();
+    give(&mut v, &w, &bad);
+    let bodies =
+        |v: &SpaceView| -> Vec<_> { v.items[1..3].iter().map(|i| i.body.as_ptr()).collect() };
+    let (before, evaluations) = (bodies(&v), v.evaluations);
+    let list = parts(&[&ops[0], &ops[1], &stop, &ops[2]]);
+    give_batch(&mut v, &w.certs, &list);
+    assert!(v.stopped() && v.evaluations - evaluations > 2);
+    assert_eq!(bodies(&v), before);
+    assert_eq!(v.outcome(&early.entry_ref), Some(EntryOutcome::Applied));
+    let outcome = v.outcome(&bad.entry_ref);
+    assert!(
+        matches!(outcome, Some(EntryOutcome::Rejected(_))),
+        "{outcome:?}"
+    );
+}
+
+/// A call taken back leaves nothing of what it took.
+#[test]
+fn a_call_taken_back_forgets_what_it_took() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let next = next_manifest(&w, &g, |_| {});
+    let next = w.log.append(&w.o, 1, next);
+    let waits = opd(next.entry_ref.entry_hash, 0xF18, vec![]);
+    let waits = w.log.append(&w.m, 1, waits);
+    let mut v = view(&w);
+    give(&mut v, &w, &g);
+    give(&mut v, &w, &waits);
+    let (before, was) = (v.before(), (v.taken.clone(), state(&v)));
+    assert_eq!(was.0, [true, false]);
+    give(&mut v, &w, &next);
+    assert_eq!(v.taken, [true; 3]);
+    v.take_back(&before);
+    assert_eq!((v.taken.clone(), state(&v)), was);
+}
+
 /// `n` entries of `o` over the genesis with the control entries `make` gives
 /// at some places, and the evaluations a view with the genesis takes for them
 /// in one call; the call leaves it as they would one by one.
@@ -1206,9 +1296,11 @@ fn told_after(
 }
 
 #[test]
-fn an_entry_blocked_and_then_held_back_is_told_as_rolled_back() {
+fn an_entry_blocked_before_a_stop_is_told_as_blocked() {
     // A closure takes the parent of `p`'s entry away, so that it is blocked;
-    // the next entry stops the space, and what is not applied then waits.
+    // the next entry stops the space, which changes nothing before it: the
+    // parent is cut, so nothing is left to wait for (2a «Ретроактивность»,
+    // «Граф потока»).
     let mut w = world();
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
@@ -1222,9 +1314,10 @@ fn an_entry_blocked_and_then_held_back_is_told_as_rolled_back() {
     let calls: [&[&Signed]; 2] = [&[&g, &m1, &m2, &child], &[&closure, &unknown]];
     for (v, told) in told_after([view(&w), view(&w)], &w.certs, calls) {
         assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
-        assert_eq!(v.outcome(&child.entry_ref), Some(EntryOutcome::Waiting));
-        assert_eq!(told.rolled_back, vec![m2.entry_ref, child.entry_ref]);
-        assert_eq!(told.blocked, vec![]);
+        let blocked = Some(EntryOutcome::BlockedCausalHistory);
+        assert_eq!(v.outcome(&child.entry_ref), blocked);
+        assert_eq!(told.rolled_back, vec![m2.entry_ref]);
+        assert_eq!(told.blocked, vec![child.entry_ref]);
         assert_eq!(told.reordered_streams, vec![STREAM]);
     }
 }
