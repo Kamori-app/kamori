@@ -534,6 +534,7 @@ struct Before {
     unsettled: [Vec<(usize, Item)>; 3],
     certificates: Kept,
     outcomes: Vec<EntryOutcome>,
+    taken: Vec<bool>,
     admitted: Vec<bool>,
     last_good: Option<Pins>,
     health: SpaceHealth,
@@ -576,6 +577,9 @@ pub struct SpaceView {
     certificates: Kept,
     reached_head: bool,
     outcomes: Vec<EntryOutcome>,
+    /// The entries that act, one without a place in its stream too: what stays
+    /// when the space stops ([`Pass::taken`]).
+    taken: Vec<bool>,
     /// Which entries the rules admit, before a stop holds them back: what the
     /// pins record, whatever the order of arrival.
     admitted: Vec<bool>,
@@ -585,7 +589,7 @@ pub struct SpaceView {
     /// The cloud: [`WriteGate::ManifestPending`] holds, by what the rules say
     /// and not by what a stop lets through.
     manifest_pending: bool,
-    /// The hashes applied when the space stopped; nothing else is applied
+    /// The hashes `taken` when the space stopped; nothing else is applied
     /// while it stays stopped.
     frozen: Option<Keys>,
     manifests: Vec<usize>,
@@ -693,6 +697,7 @@ impl SpaceView {
             certificates: Kept::default(),
             reached_head: false,
             outcomes: Vec::new(),
+            taken: Vec::new(),
             admitted: Vec::new(),
             last_good: None,
             health,
@@ -1092,6 +1097,7 @@ impl SpaceView {
             }),
             certificates: self.certificates.clone(),
             outcomes: self.outcomes.clone(),
+            taken: self.taken.clone(),
             admitted: self.admitted.clone(),
             last_good: self.last_good.clone(),
             health: self.health,
@@ -1126,6 +1132,7 @@ impl SpaceView {
     fn take_back(&mut self, before: &Before) {
         self.take_back_entries(before);
         self.outcomes = before.outcomes.clone();
+        self.taken = before.taken.clone();
         self.admitted = before.admitted.clone();
         self.last_good = before.last_good.clone();
         self.health = before.health;
@@ -2325,6 +2332,7 @@ impl SpaceView {
         // generation (2b «Доверие к составу `seq 1`»).
         let Some(trusted) = self.pins.as_ref().map(|p| p.trusted_genesis) else {
             self.outcomes = vec![EntryOutcome::Waiting; self.items.len()];
+            self.taken = vec![false; self.items.len()];
             self.admitted = vec![false; self.items.len()];
             return;
         };
@@ -2378,17 +2386,17 @@ impl SpaceView {
         } else {
             // From the moment the space stops (in the cloud, or in the own
             // store by any other error), nothing new is applied and nothing
-            // new acts: the run takes only what was applied then.
+            // new acts: the run takes only what was taken then. An entry
+            // without a place in its stream was: its chain went on past it, and
+            // what was applied there stays (2a «Обнаружение сокрытия»).
             let frozen = match self.frozen.take() {
                 Some(frozen) => frozen,
                 None => {
-                    let mut applied = Keys::default();
-                    for (i, outcome) in self.outcomes.iter().enumerate() {
-                        if *outcome == EntryOutcome::Applied {
-                            applied.insert(self.items[i].entry_ref.entry_hash.to_vec(), 0);
-                        }
+                    let mut taken = Keys::default();
+                    for (item, _) in self.items.iter().zip(&self.taken).filter(|(_, t)| **t) {
+                        taken.insert(item.entry_ref.entry_hash.to_vec(), 0);
                     }
-                    applied
+                    taken
                 }
             };
             let pass = self.settle(&ix, Some(&frozen));
@@ -2396,6 +2404,7 @@ impl SpaceView {
             pass
         };
         self.outcomes = pass.out;
+        self.taken = pass.taken;
         self.admitted = admitted;
         self.health = health;
         self.manifests = admitted_manifests;
@@ -3706,6 +3715,8 @@ impl SpaceView {
         }
         self.hold_what_names(ix, &out, &mut held);
 
+        let taken = out.iter().map(|o| *o == EntryOutcome::Applied).collect();
+
         // The graph of each stream over the applied ordinary entries.
         let mut streams = Keys::default();
         let mut members: Vec<(Uuid, Vec<usize>)> = Vec::new();
@@ -3809,6 +3820,7 @@ impl SpaceView {
 
         Pass {
             out,
+            taken,
             refused: refused_in_place,
             runs: Vec::new(),
             behind_sibling,
@@ -5628,6 +5640,9 @@ struct CloudRun {
 /// What one run of the rules gave.
 struct Pass {
     out: Vec<EntryOutcome>,
+    /// The entries the rules let act, before the streams are ordered: applied,
+    /// or without a place in their stream, which waits or is blocked in `out`.
+    taken: Vec<bool>,
     /// The entries this one run refused in their place. In `out` they cannot
     /// be told from those that never had their turn and are cut behind a
     /// closure.
@@ -5679,6 +5694,9 @@ impl Pass {
             if o != x {
                 *o = EntryOutcome::Waiting;
             }
+        }
+        for (t, x) in self.taken.iter_mut().zip(&other.taken) {
+            *t &= x;
         }
         self.forked |= other.forked;
         self.integrity = match (self.integrity, other.integrity) {

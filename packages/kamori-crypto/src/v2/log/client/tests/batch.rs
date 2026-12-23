@@ -1206,9 +1206,11 @@ fn told_after(
 }
 
 #[test]
-fn an_entry_blocked_and_then_held_back_is_told_as_rolled_back() {
+fn an_entry_blocked_before_a_stop_is_told_as_blocked() {
     // A closure takes the parent of `p`'s entry away, so that it is blocked;
-    // the next entry stops the space, and what is not applied then waits.
+    // the next entry stops the space, which changes nothing before it: the
+    // parent is cut, so nothing is left to wait for (2a «Ретроактивность»,
+    // «Граф потока»).
     let mut w = world();
     let g = w.genesis.clone();
     let mh = g.entry_ref.entry_hash;
@@ -1222,9 +1224,10 @@ fn an_entry_blocked_and_then_held_back_is_told_as_rolled_back() {
     let calls: [&[&Signed]; 2] = [&[&g, &m1, &m2, &child], &[&closure, &unknown]];
     for (v, told) in told_after([view(&w), view(&w)], &w.certs, calls) {
         assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
-        assert_eq!(v.outcome(&child.entry_ref), Some(EntryOutcome::Waiting));
-        assert_eq!(told.rolled_back, vec![m2.entry_ref, child.entry_ref]);
-        assert_eq!(told.blocked, vec![]);
+        let blocked = Some(EntryOutcome::BlockedCausalHistory);
+        assert_eq!(v.outcome(&child.entry_ref), blocked);
+        assert_eq!(told.rolled_back, vec![m2.entry_ref]);
+        assert_eq!(told.blocked, vec![child.entry_ref]);
         assert_eq!(told.reordered_streams, vec![STREAM]);
     }
 }

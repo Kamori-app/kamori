@@ -618,6 +618,35 @@ impl Writers {
         }
     }
 
+    /// An edit over a parent nobody gives, or one that comes late, more of the
+    /// same chain after it, and mostly what stops the space.
+    fn over_a_missing_parent(&mut self, r: &mut Random) {
+        let (who, other) = (r.below(3), r.below(3));
+        let mut missing = OpRef {
+            device_id: self.signers[other].device_id(),
+            op_id: Uuid::from_u128(0x7820),
+        };
+        if other != who && r.one_in(2) {
+            let (late, _) = self.next_entry(r, other);
+            missing = op_of(&late);
+            self.late.push(late);
+        }
+        let mut draft = self.ordinary(r);
+        if let Section::Ordinary(section) = &mut draft.section {
+            section.parents = vec![missing];
+        }
+        let over = self.sign(who, draft);
+        self.written(over);
+        for _ in 0..1 + r.below(3) {
+            let (next, _) = self.next_entry(r, who);
+            self.written(next);
+        }
+        if !r.one_in(4) {
+            let who = r.below(3);
+            self.unknown(r, who);
+        }
+    }
+
     fn write(&mut self, r: &mut Random) {
         // In the cloud the fourth is a reader: its entries are refused.
         let who = match r.below(8) {
@@ -940,6 +969,32 @@ fn hides_no_manifest(v: &SpaceView, what: &str) {
     }
 }
 
+/// What a view tells before an entry comes, for [`keeps_what_was_applied`].
+fn before_an_entry(v: &SpaceView) -> (Vec<EntryOutcome>, Option<Pins>) {
+    (v.outcomes.clone(), v.last_good.clone())
+}
+
+/// In the cloud an entry that stops the space, or finds it stopped, takes
+/// nothing away that was applied, and nothing is applied then that was not (2a
+/// «Обнаружение сокрытия»). One may act on a sound space first, a closure that
+/// holds back what the stop was cut by, and stop it by that: the space was
+/// sound once more in between.
+fn keeps_what_was_applied(
+    v: &SpaceView,
+    (was, good): &(Vec<EntryOutcome>, Option<Pins>),
+    what: &str,
+) {
+    if v.profile != Profile::Cloud || !v.stopped() || v.last_good != *good {
+        return;
+    }
+    let applied = |o: Option<&EntryOutcome>| o == Some(&EntryOutcome::Applied);
+    for (i, now) in v.outcomes.iter().enumerate() {
+        let (place, before) = (&v.items[i].entry_ref, was.get(i));
+        let same = applied(Some(now)) == applied(before);
+        assert!(same, "{what}: {place:?} was {before:?}, is {now:?}");
+    }
+}
+
 /// The own store goes on over a newer writer's manifest only for a reason of
 /// that manifest: a closure or a seal of its chain, a close of the generation, a
 /// broken rule of its own, a broken chain or a refused manifest below it. A
@@ -1053,6 +1108,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
     match r.below(20) {
         0 => w.over_a_refused_newer(r),
         1 => w.over_a_closed_fork(r),
+        2 | 3 => w.over_a_missing_parent(r),
         _ => {}
     }
     for _ in 0..6 + r.below(18) {
@@ -1111,7 +1167,9 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         let evaluations = v.evaluations;
         seen.given_to_a_stopped += usize::from(v.stopped());
         for s in &call {
+            let before = before_an_entry(&one);
             one.ingest(&s.body, &s.signature, &w.certs).unwrap();
+            keeps_what_was_applied(&one, &before, &format!("log {seed}"));
         }
         give_batch(&mut v, &w.certs, &parts(&call));
         let spent = v.evaluations - evaluations;
