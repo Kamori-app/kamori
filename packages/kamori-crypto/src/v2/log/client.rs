@@ -440,7 +440,16 @@ impl ManifestHistory for UpTo<'_, '_> {
     }
     fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
         let accepted = self.run.accepted;
-        accepted.at(chain, Some(self.seq.saturating_add(1)))
+        let found = accepted.at(chain, Some(self.seq.saturating_add(1)));
+        #[cfg(test)]
+        {
+            let read = self.run.manifests.iter();
+            let read = read.filter_map(|&i| manifest_section(&self.run.items[i].entry));
+            let read = read.filter(|m| m.manifest_seq <= self.seq);
+            let mut read = read.flat_map(|m| &m.closed_chains);
+            assert!(read.all(|c| c.chain != *chain || found.contains(&c)));
+        }
+        found
     }
     fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
         let seq = seq.min(self.seq.saturating_add(1));
