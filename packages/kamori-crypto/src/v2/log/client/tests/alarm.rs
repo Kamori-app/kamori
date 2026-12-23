@@ -37,7 +37,11 @@ fn reply() -> Reply {
         position: 100,
         entry_hash: [0x77; 32],
     };
-    let m2t = w.log.append(&w.b, 1, revoking(&g, ac, far));
+    // Of two manifests of a level the smaller hash leads: `m2` stays on the
+    // main branch.
+    let m2t = grind(&mut w.log, &w.b, 1, &revoking(&g, ac, far), |s| {
+        s.entry_ref.entry_hash > m2.entry_ref.entry_hash
+    });
     let b2 = w
         .log
         .append(&w.b, 1, opd(m2t.entry_ref.entry_hash, 0x7102, vec![]));

@@ -24,7 +24,7 @@ pub const MANIFEST_MEMBER_RATE: u32 = 4;
 /// The owner's lease on manifest changes, in seconds; enforced at hookup.
 pub const OWNER_LEASE_SECONDS: u32 = 120;
 /// The largest `body` of a manifest entry.
-pub const MANIFEST_BODY_WORST: usize = 221_992;
+pub const MANIFEST_BODY_WORST: usize = 222_024;
 /// The largest `body` of a checkpoint entry.
 pub const CHECKPOINT_BODY_WORST: usize = 184_615;
 /// The most candidate manifests in the own store's pins (2b «Закрепления»);
@@ -76,6 +76,7 @@ mod tests {
 
     #[test]
     fn bounds_fit_body_limit() {
+        assert_eq!(MANIFEST_BODY_WORST, 222_024);
         const { assert!(MANIFEST_BODY_WORST < 262_144) };
         const { assert!(CHECKPOINT_BODY_WORST < 262_144) };
         const { assert!(MANIFEST_BODY_WORST <= ROTATION_MANIFEST_MAX_BYTES) };
@@ -85,8 +86,8 @@ mod tests {
     #[test]
     fn worst_sizes_follow_from_fields() {
         // 2a «Состав»: 2 048 members with two sources and no devices (64 B each),
-        // 512 fork closures (137 B each), the constant part (86 B).
-        let manifest_section = 2_048 * 64 + MANIFEST_CLOSED_CHAIN_MAX * 137 + 86;
+        // 512 fork closures (137 B each), the constant part (118 B).
+        let manifest_section = 2_048 * 64 + MANIFEST_CLOSED_CHAIN_MAX * 137 + 118;
         let manifest = HEADER + SEEN_HEADS_MAX * ENTRY_REF + manifest_section + EXT_WORST;
         assert_eq!(manifest, MANIFEST_BODY_WORST);
         // 2a «Контрольная точка»: the constant part (85 B) and 2 560 frontier refs.
@@ -222,6 +223,7 @@ mod tests {
                 manifest_seq: 2,
                 prev_manifest_hash: [3; 32],
                 key_epoch: 1,
+                epoch_key_commitment: [0xEC; 32],
                 module_id: "m".repeat(32),
                 members,
                 closed_chains,

@@ -18,7 +18,9 @@ use kamori_crypto::v2::log::manifest::{
 use kamori_crypto::v2::log::rebase;
 use kamori_crypto::v2::log::rights;
 use kamori_crypto::v2::log::state::{BaseView, StateSize, carry_op_id, compute_state};
-use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+use kamori_crypto::v2::log::testkit::{
+    Draft, LogBuilder, Signed, Signer, epoch_commitment, set_epoch,
+};
 use kamori_crypto::v2::log::transition::{
     self, CertificateLookup, EntryLookup, Profile, TransitionContext,
 };
@@ -87,6 +89,7 @@ fn genesis_manifest() -> ManifestSection {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&id(SPACE), 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&id(SPACE), 1),
         module_id: "pim".into(),
         members: vec![
             Member {
@@ -460,6 +463,12 @@ fn transition_cases() -> Vec<Value> {
             devices: vec![slot(&reader, 2)],
         })
     });
+    // A new account comes with a new epoch.
+    let admit_reader = {
+        let mut m = add_reader.clone();
+        set_epoch(&id(SPACE), &mut m, 2);
+        m
+    };
     let own_device = next(&|m| {
         m.members[1].devices.push(slot(&member_second(), 2));
         m.members[1].devices.sort_by_key(|d| d.device_id);
@@ -480,10 +489,10 @@ fn transition_cases() -> Vec<Value> {
     vec![
         transition_case(
             1,
-            "the owner adds a reader with one device; recipients are members and devices",
+            "the owner adds a reader with one device and opens the next key epoch; recipients are members and devices",
             TransitionCase {
                 prev: &first,
-                entry: sign(&owner, add_reader.clone()),
+                entry: sign(&owner, admit_reader.clone()),
                 certificates: vec![&owner, &member, &reader],
                 server_heads: None,
             },
@@ -517,7 +526,7 @@ fn transition_cases() -> Vec<Value> {
             TransitionCase {
                 prev: &first,
                 entry: sign(&owner, {
-                    let mut m = add_reader.clone();
+                    let mut m = admit_reader.clone();
                     m.manifest_seq = 3;
                     m
                 }),
@@ -531,7 +540,7 @@ fn transition_cases() -> Vec<Value> {
             "an editor adds another member",
             TransitionCase {
                 prev: &first,
-                entry: sign(&member, add_reader.clone()),
+                entry: sign(&member, add_reader),
                 certificates: vec![&owner, &member, &reader],
                 server_heads: None,
             },
@@ -542,7 +551,7 @@ fn transition_cases() -> Vec<Value> {
             "a new device whose certificate is not known yet",
             TransitionCase {
                 prev: &first,
-                entry: sign(&owner, add_reader),
+                entry: sign(&owner, admit_reader),
                 certificates: all(),
                 server_heads: None,
             },

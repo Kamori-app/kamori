@@ -8,7 +8,9 @@ use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
 use crate::v2::log::checkpoint::{self, REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET};
 use crate::v2::log::manifest::{DeviceSlot, ForkProof, Member, Role, Source, SourceKind};
 use crate::v2::log::state::compute_state;
-use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, sign_body};
+use crate::v2::log::testkit::{
+    Draft, LogBuilder, Signed, Signer, epoch_commitment, set_epoch, sign_body,
+};
 
 const SPACE: Uuid = Uuid::from_u128(1);
 const STREAM: Uuid = Uuid::from_u128(0x50);
@@ -80,6 +82,7 @@ fn world_with(state_limit: u64) -> World {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![
             Member {
@@ -164,17 +167,29 @@ impl World {
     }
 
     /// The genesis of generation 2 after `close`, signed by `who`, with the
-    /// members of generation 1.
+    /// members of generation 1; it opens the next epoch.
     fn next_genesis(&self, close: &Signed, who: Who) -> Signed {
+        self.next_genesis_with(close, who, |_| {})
+    }
+
+    fn next_genesis_with(
+        &self,
+        close: &Signed,
+        who: Who,
+        edit: impl FnOnce(&mut ManifestSection),
+    ) -> Signed {
         let mut section = self.genesis.clone();
         section.prev_manifest_hash =
             manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
+        set_epoch(&SPACE, &mut section, close.entry.key_epoch + 1);
+        edit(&mut section);
+        let epoch = section.key_epoch;
         let draft = Draft::control(
             entry::KIND_MANIFEST,
             section.prev_manifest_hash,
             Section::Manifest(section),
         );
-        LogBuilder::new(SPACE, 2).append(self.signer(who), 1, draft)
+        LogBuilder::new(SPACE, 2).append(self.signer(who), 1, draft.in_epoch(epoch))
     }
 
     /// `close_generation` with `point`, `close` and `genesis`; the builder
@@ -415,6 +430,27 @@ fn check_2_key_epoch_is_the_current_one() {
     draft.key_epoch = 2;
     let signed = w.sign(Who::M, draft);
     assert_eq!(w.send(&signed), Err(ManifestStale));
+}
+
+/// A manifest that opens an epoch is still in the epoch before; what comes
+/// under it is in the new one.
+#[test]
+fn check_2_the_epoch_a_manifest_opens_starts_after_it() {
+    let mut w = world();
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    set_epoch(&SPACE, &mut next, 2);
+    let rotation = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    let early = w.sign(Who::O, rotation.clone().in_epoch(2));
+    assert_eq!(w.send(&early), Err(ManifestStale));
+    let rotation = w.sign(Who::O, rotation);
+    assert_eq!(w.send(&rotation), Ok(rotation.entry_ref));
+    w.mh = rotation.entry_ref.entry_hash;
+    let old = w.op(Who::M);
+    assert_eq!(w.send(&old), Err(ManifestStale));
+    let new = w.sign(Who::M, Draft::ordinary(w.mh, STREAM, vec![]).in_epoch(2));
+    assert_eq!(w.send(&new), Ok(new.entry_ref));
 }
 
 #[test]
@@ -1358,7 +1394,7 @@ fn close_generation_is_one_transaction() {
     let op = log.append(
         &w.m,
         1,
-        Draft::ordinary(genesis.entry_ref.entry_hash, STREAM, vec![]),
+        Draft::ordinary(genesis.entry_ref.entry_hash, STREAM, vec![]).in_epoch(2),
     );
     assert_eq!(
         next.append(&[(&op.body, &op.signature)], &[], &w.certs, &|_| Some(64)),
@@ -1370,6 +1406,32 @@ fn close_generation_is_one_transaction() {
     assert_eq!(base.point, point.entry);
     assert_eq!(base.close, close.entry);
     assert_eq!(base.point_manifests.len(), 1);
+}
+
+/// The genesis of the next generation opens the next epoch with another key:
+/// with the epoch before, two more, or the commitment before it is refused,
+/// and the generation stays open.
+#[test]
+fn the_next_generation_opens_the_next_epoch() {
+    let mut w = world();
+    w.write(Who::M);
+    let point = w.point(1, None);
+    let close = w.close_after(&point);
+    let kept = w.genesis.epoch_key_commitment;
+    let refused: [fn(&mut ManifestSection, [u8; 32]); 3] = [
+        |s, kept| (s.key_epoch, s.epoch_key_commitment) = (1, kept),
+        |s, kept| s.epoch_key_commitment = kept,
+        |s, _| s.key_epoch = 3,
+    ];
+    for edit in refused {
+        let genesis = w.next_genesis_with(&close, Who::O, |s| edit(s, kept));
+        assert_eq!(
+            w.close_generation(&point, &close, &genesis).err(),
+            Some(ManifestChangeNotPermitted)
+        );
+    }
+    let genesis = w.next_genesis(&close, Who::O);
+    assert!(w.close_generation(&point, &close, &genesis).is_ok());
 }
 
 /// The server never meets rule 3 for a revoked device's manifest past its
@@ -1459,7 +1521,8 @@ fn genesis_by_editor(w: &World, anchor: &[u8; 32]) -> Signed {
     let section = ManifestSection {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 2, anchor),
-        key_epoch: 1,
+        key_epoch: 2,
+        epoch_key_commitment: epoch_commitment(&SPACE, 2),
         module_id: "pim".into(),
         members: vec![Member {
             account_identity_hash: [0xB2; 32],
@@ -1476,7 +1539,8 @@ fn genesis_by_editor(w: &World, anchor: &[u8; 32]) -> Signed {
             entry::KIND_MANIFEST,
             section.prev_manifest_hash,
             Section::Manifest(section),
-        ),
+        )
+        .in_epoch(2),
     )
 }
 
@@ -1529,18 +1593,7 @@ fn a_closed_generation_is_not_closed_again_with_another_genesis() {
     let genesis = w.next_genesis(&close, Who::O);
     assert!(w.close_generation(&point, &close, &genesis).is_ok());
     // Another genesis of the same author: other members.
-    let mut section = w.genesis.clone();
-    section.members.truncate(1);
-    section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
-    let other = LogBuilder::new(SPACE, 2).append(
-        &w.o,
-        1,
-        Draft::control(
-            entry::KIND_MANIFEST,
-            section.prev_manifest_hash,
-            Section::Manifest(section),
-        ),
-    );
+    let other = w.next_genesis_with(&close, Who::O, |s| s.members.truncate(1));
     assert_ne!(other.entry_ref.entry_hash, genesis.entry_ref.entry_hash);
     let again = w.close_generation(&point, &close, &other);
     assert!(again.is_err(), "a second generation 2 with another genesis");
@@ -1628,18 +1681,7 @@ fn a_closed_generation_answers_its_own_close_as_a_replay() {
         Some(SignatureInvalid)
     );
     // Another genesis after the same close: the generation is closed.
-    let mut section = w.genesis.clone();
-    section.members.truncate(1);
-    section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
-    let other = LogBuilder::new(SPACE, 2).append(
-        &w.o,
-        1,
-        Draft::control(
-            entry::KIND_MANIFEST,
-            section.prev_manifest_hash,
-            Section::Manifest(section),
-        ),
-    );
+    let other = w.next_genesis_with(&close, Who::O, |s| s.members.truncate(1));
     assert_eq!(
         w.close_generation(&point, &close, &other).err(),
         Some(GenerationClosed)
@@ -1673,13 +1715,13 @@ fn an_op_id_of_a_base_branch_is_refused() {
         next.append(&[(&s.body, &s.signature)], &[], &w.certs, &|_| Some(64))
     };
     // `m`'s operation is a branch of the base: its op id is taken.
-    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    let mut d = Draft::ordinary(mh, STREAM, vec![]).in_epoch(2);
     d.op_id = Some(first.entry.op_id);
     let again = log.sign(&w.m, 1, d);
     assert_eq!(send(&mut next, &again), vec![Err(LogOpIdConflict)]);
     // The op id of the carry, from a member without the owner role: a plain
     // root of the stream, taken.
-    let mut d = Draft::ordinary(mh, STREAM, vec![]);
+    let mut d = Draft::ordinary(mh, STREAM, vec![]).in_epoch(2);
     d.content_kind = entry::KIND_SNAPSHOT;
     d.op_id = Some(crate::v2::log::state::carry_op_id(
         &next.base.as_ref().unwrap().anchor(),

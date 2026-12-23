@@ -5,7 +5,7 @@ use crate::v2::identity::DeviceCertificate;
 use crate::v2::log::checkpoint::REPLACES_PREFIX_NONE;
 use crate::v2::log::manifest::{DeviceSlot, Member, Role, Source, SourceKind};
 use crate::v2::log::state::order_stream;
-use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, epoch_commitment, set_epoch};
 
 const SPACE: Uuid = Uuid::from_u128(1);
 const STREAM: Uuid = Uuid::from_u128(0x50);
@@ -55,6 +55,7 @@ fn world() -> World {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![
             member([0xA1; 32], Role::Owner, &o),
@@ -745,6 +746,7 @@ fn next_manifest(w: &World, prev: &Signed, edit: impl FnOnce(&mut ManifestSectio
         prev.entry_ref.entry_hash,
         Section::Manifest(next),
     )
+    .in_epoch(before.key_epoch)
 }
 fn opd(mh: [u8; 32], op: u128, parents: Vec<OpRef>) -> Draft {
     let mut d = Draft::ordinary(mh, STREAM, parents);
@@ -1256,7 +1258,7 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
         });
         assert!(r.iter().all(|x| x.is_ok()), "{r:?}");
     }
-    let genesis = next_genesis_of(&all[0], &all[8], &w.o, 0x7830);
+    let genesis = cloud_genesis_of(&all[0], &all[8], &w.o, 0x7830);
     let r = s.close_generation(
         (&all[7].body[..], &all[7].signature[..]),
         (&all[8].body[..], &all[8].signature[..]),
@@ -1594,20 +1596,88 @@ fn closed_first_generation(w: &mut World) -> (Signed, Signed, Signed, Vec<u8>) {
     (op, point, close, state)
 }
 
-/// The genesis of generation 2 after `close`: the members of `genesis`,
-/// signed by `signer` with `op_id`.
+/// The genesis of generation 2 of the own store after `close`: the members
+/// of `genesis` and the epoch of `close`, signed by `signer` with `op_id`.
 fn next_genesis_of(genesis: &Signed, close: &Signed, signer: &Signer, op: u128) -> Signed {
+    next_genesis_in(genesis, close, close.entry.key_epoch, signer, op)
+}
+
+/// The same in the cloud, where it opens the next epoch.
+fn cloud_genesis_of(genesis: &Signed, close: &Signed, signer: &Signer, op: u128) -> Signed {
+    next_genesis_in(genesis, close, close.entry.key_epoch + 1, signer, op)
+}
+
+fn next_genesis_in(
+    genesis: &Signed,
+    close: &Signed,
+    epoch: u32,
+    signer: &Signer,
+    op: u128,
+) -> Signed {
     let Section::Manifest(mut section) = genesis.entry.section.clone() else {
         unreachable!()
     };
     section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
+    set_epoch(&SPACE, &mut section, epoch);
     let mut d = Draft::control(
         entry::KIND_MANIFEST,
         section.prev_manifest_hash,
         Section::Manifest(section),
-    );
+    )
+    .in_epoch(epoch);
     d.op_id = Some(Uuid::from_u128(op));
     LogBuilder::new(SPACE, 2).append(signer, 1, d)
+}
+
+/// The view of generation 1 names the genesis that opens the next epoch, and
+/// none that keeps the epoch or its commitment, as the own store's does.
+#[test]
+fn the_cloud_names_only_a_genesis_of_the_next_epoch() {
+    let mut w = world();
+    let (op, point, close, _) = closed_first_generation(&mut w);
+    let g = w.genesis.clone();
+    let mut v = view(&w);
+    for s in [&g, &op, &point, &close] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    let kept = next_genesis_of(&g, &close, &w.o, 0x7811);
+    let skipped = next_genesis_in(&g, &close, 3, &w.o, 0x7812);
+    for s in [&kept, &skipped] {
+        v.ingest_next_genesis(&s.body, &s.signature, &w.certs)
+            .unwrap();
+        assert_eq!(v.next_genesis(), None);
+    }
+    let next = cloud_genesis_of(&g, &close, &w.o, 0x7813);
+    v.ingest_next_genesis(&next.body, &next.signature, &w.certs)
+        .unwrap();
+    assert_eq!(v.next_genesis(), Some(next.entry_ref.entry_hash));
+}
+
+/// A manifest that opens an epoch names the epoch before in its header; what
+/// comes under it is in the new one.
+#[test]
+fn entries_under_a_new_epoch_name_it() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let rotation = next_manifest(&w, &g, |m| set_epoch(&SPACE, m, 2));
+    let rotation = w.log.append(&w.o, 1, rotation);
+    assert_eq!(rotation.entry.key_epoch, 1);
+    let mh = rotation.entry_ref.entry_hash;
+    let new = w.log.append(&w.m, 1, opd(mh, 0x7821, vec![]).in_epoch(2));
+    let old = w.log.append(&w.p, 1, opd(mh, 0x7822, vec![]));
+    let mut v = view(&w);
+    for s in [&g, &rotation, &new] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&new.entry_ref), Some(EntryOutcome::Applied));
+    give(&mut v, &w, &old);
+    assert_eq!(
+        v.outcome(&old.entry_ref),
+        Some(EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted))
+    );
 }
 
 #[test]
@@ -1659,13 +1729,14 @@ fn the_next_generation_starts_from_its_base() {
     }
     v.reached_server_head();
     let anchor = close.entry_ref.entry_hash;
-    let genesis = next_genesis_of(&g, &close, &w.o, 0x7810);
+    let genesis = cloud_genesis_of(&g, &close, &w.o, 0x7810);
     v.ingest_next_genesis(&genesis.body, &genesis.signature, &w.certs)
         .unwrap();
     assert_eq!(v.next_genesis(), Some(genesis.entry_ref.entry_hash));
     let mut log = LogBuilder::new(SPACE, 2);
     log.advance(&genesis.entry_ref);
-    let op2 = log.append(&w.m, 1, opd(genesis.entry_ref.entry_hash, 0x7811, vec![]));
+    let op2 = opd(genesis.entry_ref.entry_hash, 0x7811, vec![]);
+    let op2 = log.append(&w.m, 1, op2.in_epoch(2));
     let pins = Pins::succeeding(&v.pins().unwrap(), genesis.entry_ref.entry_hash).unwrap();
     let base = GenerationBase::verify(
         &anchor,
@@ -1843,7 +1914,7 @@ fn cloud_generation_2(w: &mut World, ops: &[u128]) -> (SpaceView, LogBuilder, Si
     }
     v.reached_server_head();
     let anchor = close.entry_ref.entry_hash;
-    let genesis = next_genesis_of(&g, &close, &w.o, 0x7290);
+    let genesis = cloud_genesis_of(&g, &close, &w.o, 0x7290);
     v.ingest_next_genesis(&genesis.body, &genesis.signature, &w.certs)
         .unwrap();
     let pins = Pins::succeeding(&v.pins().unwrap(), genesis.entry_ref.entry_hash).unwrap();
@@ -1878,7 +1949,8 @@ fn an_op_id_of_a_base_branch_is_rejected_or_discarded() {
     // The cloud: the server had to refuse it.
     let mut w = world();
     let (mut v, mut log, genesis, _) = cloud_generation_2(&mut w, &[0x7201]);
-    let again = log.append(&w.m, 1, opd(genesis.entry_ref.entry_hash, 0x7201, vec![]));
+    let again = opd(genesis.entry_ref.entry_hash, 0x7201, vec![]);
+    let again = log.append(&w.m, 1, again.in_epoch(2));
     give(&mut v, &w, &again);
     v.reached_server_head();
     assert_eq!(
@@ -1950,12 +2022,10 @@ fn a_partly_based_edit_is_blocked_at_once() {
     let mut w = world();
     let (mut v, mut log, genesis, anchor) = cloud_generation_2(&mut w, &[0x7301, 0x7302]);
     let mh = genesis.entry_ref.entry_hash;
-    let part = log.append(&w.m, 1, opd(mh, 0x7303, vec![opref(&w.m, 0x7301)]));
-    let whole = log.append(
-        &w.m,
-        1,
-        opd(mh, 0x7304, vec![opref(&w.m, 0x7301), opref(&w.m, 0x7302)]),
-    );
+    let part = opd(mh, 0x7303, vec![opref(&w.m, 0x7301)]);
+    let part = log.append(&w.m, 1, part.in_epoch(2));
+    let whole = opd(mh, 0x7304, vec![opref(&w.m, 0x7301), opref(&w.m, 0x7302)]);
+    let whole = log.append(&w.m, 1, whole.in_epoch(2));
     give(&mut v, &w, &part);
     give(&mut v, &w, &whole);
     // Before the server's head: a part of the base is blocked at once, the
@@ -1965,7 +2035,7 @@ fn a_partly_based_edit_is_blocked_at_once() {
         Some(EntryOutcome::BlockedCausalHistory)
     );
     assert_eq!(v.outcome(&whole.entry_ref), Some(EntryOutcome::Waiting));
-    let mut d = opd(mh, 0, vec![]);
+    let mut d = opd(mh, 0, vec![]).in_epoch(2);
     d.content_kind = entry::KIND_SNAPSHOT;
     d.op_id = Some(crate::v2::log::state::carry_op_id(&anchor, &STREAM));
     let carry = log.append(&w.o, 1, d);
@@ -1998,8 +2068,9 @@ fn a_served_genesis_of_another_anchor_is_an_integrity_error() {
         Section::Manifest(section),
     );
     d.op_id = Some(Uuid::from_u128(0x7402));
-    let other = log.append(&w.p, 1, d);
-    let under = log.append(&w.m, 1, opd(other.entry_ref.entry_hash, 0x7403, vec![]));
+    let other = log.append(&w.p, 1, d.in_epoch(2));
+    let under = opd(other.entry_ref.entry_hash, 0x7403, vec![]);
+    let under = log.append(&w.m, 1, under.in_epoch(2));
     give(&mut v, &w, &other);
     give(&mut v, &w, &under);
     v.reached_server_head();

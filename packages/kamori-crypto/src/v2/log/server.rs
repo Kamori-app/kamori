@@ -772,12 +772,17 @@ impl ServerSpace {
                 ),
                 None => None,
             };
-            let previous = self.base.as_ref().zip(author).map(|(base, certificate)| {
-                transition::PreviousClose {
-                    close: &base.close,
-                    certificate,
-                }
-            });
+            let previous = self
+                .base
+                .as_ref()
+                .zip(author)
+                .and_then(|(base, certificate)| {
+                    Some(transition::PreviousClose {
+                        close: &base.close,
+                        certificate,
+                        last_commitment: base.last_commitment()?,
+                    })
+                });
             transition::check_genesis_manifest(entry, next, &self.anchor, previous.as_ref(), &ctx)?;
             return Ok(None);
         };

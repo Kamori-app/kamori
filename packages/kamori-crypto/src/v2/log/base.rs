@@ -33,6 +33,16 @@ impl GenerationBase {
         self.anchor
     }
 
+    /// The commitment to the key of the last epoch of the generation before,
+    /// from the manifest `K` names: `verify` checked that it is of the epoch
+    /// of `X`, and one epoch has one commitment.
+    pub(crate) fn last_commitment(&self) -> Option<[u8; 32]> {
+        match &self.point_manifests.first()?.section {
+            Section::Manifest(m) => Some(m.epoch_key_commitment),
+            _ => None,
+        }
+    }
+
     /// Checks a base given as bytes, each signed entry as `(body,
     /// signature)`, against `anchor`. `previous_pins` are the pins of
     /// generation `g − 1`, when the device has them.
@@ -75,6 +85,12 @@ impl GenerationBase {
             _ => return Err(ErrorCode::CheckpointMismatch),
         };
         if entry::entry_hash(point_manifests[0]) != point.0.manifest_hash {
+            return Err(ErrorCode::CheckpointMismatch);
+        }
+        // It is of the epoch `X` is in: the next genesis is checked against
+        // the epoch of `X` and the commitment of this manifest.
+        if !matches!(&manifests[0].section, Section::Manifest(m) if m.key_epoch == close.0.key_epoch)
+        {
             return Err(ErrorCode::CheckpointMismatch);
         }
         if let (Some(pins), Some(main)) = (previous_pins, manifests.get(1)) {
@@ -138,7 +154,7 @@ mod tests {
     };
     use crate::v2::log::pins::{Finality, GenesisSource};
     use crate::v2::log::state::compute_state;
-    use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, sign_body};
+    use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, epoch_commitment, sign_body};
     use crate::v2::tlv::Tlv;
 
     const SPACE: Uuid = Uuid::from_u128(1);
@@ -178,6 +194,7 @@ mod tests {
             manifest_seq: 1,
             prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
             key_epoch: 1,
+            epoch_key_commitment: epoch_commitment(&SPACE, 1),
             module_id: "pim".into(),
             members: vec![Member {
                 account_identity_hash: [0xA1; 32],
@@ -323,6 +340,7 @@ mod tests {
         assert_eq!(base.point, c.point.entry);
         assert_eq!(base.state, CheckpointState::parse(&c.state).unwrap());
         assert_eq!(base.point_manifests, vec![c.genesis.entry.clone()]);
+        assert_eq!(base.last_commitment(), Some(epoch_commitment(&SPACE, 1)));
         // With the pins of generation 1 that hold the second body.
         let held = previous_pins(&c, &[&c.second]);
         let s: &[u8] = &c.second.body;
@@ -347,6 +365,16 @@ mod tests {
         // `X` names another checkpoint.
         let mut e = c.close.entry.clone();
         e.checkpoint_ref = Some([0x44; 32]);
+        let other = resign(&c.o, &e);
+        let a = other.entry_ref.entry_hash;
+        assert_eq!(
+            check(&c, &a, &c.point, &other, &c.state, &[g], None),
+            mismatch
+        );
+        // `X` in another epoch than the manifest `K` names: the genesis is
+        // checked against both.
+        let mut e = c.close.entry.clone();
+        e.key_epoch = 2;
         let other = resign(&c.o, &e);
         let a = other.entry_ref.entry_hash;
         assert_eq!(

@@ -6,15 +6,32 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, OrdinarySection, Section};
+use super::manifest::ManifestSection;
 use crate::purpose::Purpose;
 use crate::v2::identity::DeviceCertificate;
 use crate::v2::kem_key::KemPublicKey;
-use crate::v2::log_kind;
 use crate::v2::sig::{self, SigAlg, SigningKey};
 use crate::v2::tlv::Tlv;
+use crate::v2::{epoch, kdf, log_kind};
 
 /// The service scope of every test certificate.
 pub const SCOPE: &str = "https://api.kamori.app";
+
+/// The key of epoch `epoch` of every test space.
+pub fn epoch_key(epoch: u32) -> [u8; 32] {
+    kdf::sha256(&epoch.to_be_bytes())
+}
+
+/// The commitment of `space_id` to the key of `epoch`.
+pub fn epoch_commitment(space_id: &Uuid, epoch: u32) -> [u8; 32] {
+    epoch::key_commitment(&epoch_key(epoch), space_id, epoch)
+}
+
+/// Moves `section` of `space_id` to `epoch`, its commitment with it.
+pub fn set_epoch(space_id: &Uuid, section: &mut ManifestSection, epoch: u32) {
+    section.key_epoch = epoch;
+    section.epoch_key_commitment = epoch_commitment(space_id, epoch);
+}
 
 /// A device with a key from a fixed seed and its certificate.
 pub struct Signer {
@@ -144,6 +161,14 @@ impl Draft {
 }
 
 impl Draft {
+    /// The same draft in `epoch`; without this a draft is in the first one.
+    pub fn in_epoch(self, epoch: u32) -> Draft {
+        Draft {
+            key_epoch: epoch,
+            ..self
+        }
+    }
+
     /// A chain seal (`0x85`) of the generation close `close`: its section
     /// names the close, its header the close's checkpoint (2b «Печать
     /// цепочки»).

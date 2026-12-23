@@ -261,6 +261,7 @@ fn the_own_store_takes_no_genesis_of_another_account() {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 2, &x.entry_ref.entry_hash),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![member([0xB2; 32], Role::Owner, &taken)],
         closed_chains: vec![],

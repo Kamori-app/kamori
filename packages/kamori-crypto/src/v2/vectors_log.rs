@@ -52,6 +52,7 @@ fn manifest_json(m: &ManifestSection) -> Value {
         "manifest_seq": m.manifest_seq,
         "prev_manifest_hash": hex_of(&m.prev_manifest_hash),
         "key_epoch": m.key_epoch,
+        "epoch_key_commitment": hex_of(&m.epoch_key_commitment),
         "module_id": m.module_id,
         "members": m.members.iter().map(|member| json!({
             "account_identity_hash": hex_of(&member.account_identity_hash),

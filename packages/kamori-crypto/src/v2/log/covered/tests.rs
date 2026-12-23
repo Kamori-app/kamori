@@ -233,6 +233,7 @@ fn start(last: Role) -> World {
         manifest_seq: 1,
         prev_manifest_hash: [1; 32],
         key_epoch: 1,
+        epoch_key_commitment: [0xEC; 32],
         module_id: "pim".into(),
         members: vec![
             member(0, Role::Owner),

@@ -10,7 +10,7 @@ use crate::v2::log::checkpoint::{self, REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET
 use crate::v2::log::entry::{self, ChainId, Section};
 use crate::v2::log::manifest::{self, DeviceSlot, Member, Role, Source, SourceKind};
 use crate::v2::log::state::compute_state;
-use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+use crate::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, epoch_commitment};
 use crate::v2::tlv::Tlv;
 
 const SPACE: Uuid = Uuid::from_u128(1);
@@ -96,6 +96,7 @@ fn world() -> World {
         manifest_seq: 1,
         prev_manifest_hash: genesis,
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![
             Member {

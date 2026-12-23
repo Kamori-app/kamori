@@ -10,7 +10,9 @@ use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Se
 use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ForkProof, ManifestSection, Member, Role, Source, SourceKind,
 };
-use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, sign_body};
+use kamori_crypto::v2::log::testkit::{
+    Draft, LogBuilder, Signed, Signer, epoch_commitment, sign_body,
+};
 use kamori_crypto::v2::tlv::Tlv;
 use kamori_crypto::v2::vectors::{log_entry_json, log_state_json};
 use serde_json::{Value, json};
@@ -60,6 +62,7 @@ fn genesis_manifest() -> ManifestSection {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&id(SPACE), 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&id(SPACE), 1),
         module_id: "pim".into(),
         members: vec![
             Member {
@@ -634,11 +637,11 @@ fn negative_entry_cases(
     );
     push(
         "a module id with a capital",
-        patch(&body, at + 8 + 32 + 4 + 2, b"P"),
+        patch(&body, at + 8 + 32 + 4 + 32 + 2, b"P"),
         EncodingNonCanonical,
     );
     // The owner's member: hash, generation, then the sources list.
-    let sources_at = at + 8 + 32 + 4 + 2 + 3 + 4 + 32 + 4;
+    let sources_at = at + 8 + 32 + 4 + 32 + 2 + 3 + 4 + 32 + 4;
     let Section::Manifest(section) = &manifest_entry.entry.section else {
         unreachable!()
     };
@@ -658,7 +661,7 @@ fn negative_entry_cases(
         patch(&body, sources_at + 4 + 1, &[0x04]),
         EncodingUnknownEnum,
     );
-    let members_count_at = at + 8 + 32 + 4 + 2 + 3;
+    let members_count_at = at + 8 + 32 + 4 + 32 + 2 + 3;
     push(
         "members out of order",
         patch(&body, members_count_at + 4, &[0xC3; 32]),

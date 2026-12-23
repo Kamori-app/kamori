@@ -1335,11 +1335,13 @@ impl SpaceView {
     /// `g + 1`, whatever became of the close.
     fn genesis_of(&self, close: usize) -> Option<[u8; 32]> {
         let close = &self.items[close];
+        let named = self.by_body.get(&close.entry.manifest_hash)?;
         let previous = transition::PreviousClose {
             close: &close.entry,
             certificate: self
                 .certificates
                 .certificate(&close.entry.device_certificate_hash)?,
+            last_commitment: manifest_section(&self.items[named].entry)?.epoch_key_commitment,
         };
         let ctx = TransitionContext {
             profile: self.profile,
@@ -1475,6 +1477,7 @@ impl SpaceView {
             certificate: self
                 .certificates
                 .certificate(&base.close.device_certificate_hash)?,
+            last_commitment: base.last_commitment()?,
         })
     }
 

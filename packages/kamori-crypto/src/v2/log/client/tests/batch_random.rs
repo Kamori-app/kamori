@@ -8,7 +8,7 @@ use crate::v2::log::base::GenerationBase;
 /// How many logs, and the first of them; others with `KAMORI_BATCH_LOGS` and
 /// `KAMORI_BATCH_FROM`.
 const LOGS: u64 = 100;
-const FROM: u64 = 300;
+const FROM: u64 = 600;
 
 /// A xorshift: the same logs in every run.
 struct Random(u64);
@@ -116,7 +116,7 @@ impl Writers {
         let close = self.sign(0, own::closed(mh, &point));
         self.written(close.clone());
         self.reader.reached_server_head();
-        let genesis = next_genesis_of(&first, &close, &self.signers[0], 0x7810);
+        let genesis = self.next_genesis(&first, &close, 0);
         let anchor = close.entry_ref.entry_hash;
         let base = GenerationBase::verify(
             &anchor,
@@ -147,9 +147,43 @@ impl Writers {
         }
     }
 
+    /// The genesis of generation 2 after `close`, by `by`.
+    fn next_genesis(&self, first: &Signed, close: &Signed, by: usize) -> Signed {
+        let of = match self.profile {
+            Profile::Cloud => cloud_genesis_of,
+            Profile::OwnStore => next_genesis_of,
+        };
+        of(first, close, &self.signers[by], 0x7810)
+    }
+
+    /// Opens the next epoch in `m`, in the cloud and now and then: from a
+    /// writer who is no owner it is refused.
+    fn rotates(&self, r: &mut Random, m: &mut ManifestSection) {
+        if self.profile == Profile::Cloud && r.one_in(4) {
+            set_epoch(&SPACE, m, m.key_epoch + 1);
+        }
+    }
+
+    /// `draft` in the epoch of the manifest it names, or of the last one: a
+    /// draft of the first epoch is one whose epoch nobody set.
+    fn in_its_epoch(&self, draft: Draft) -> Draft {
+        if draft.key_epoch != 1 {
+            return draft;
+        }
+        let named = self
+            .all
+            .iter()
+            .find(|s| s.entry_ref.entry_hash == draft.manifest_hash);
+        match &named.unwrap_or(&self.manifest).entry.section {
+            Section::Manifest(m) => draft.in_epoch(m.key_epoch),
+            _ => draft,
+        }
+    }
+
     /// The next entry of `who`; whether it is given to anybody is the
     /// caller's to say.
-    fn sign(&mut self, who: usize, mut draft: Draft) -> Signed {
+    fn sign(&mut self, who: usize, draft: Draft) -> Signed {
+        let mut draft = self.in_its_epoch(draft);
         let point = self.point.as_ref().map(|p| p.entry_ref.entry_hash);
         draft.checkpoint_ref = draft.checkpoint_ref.or(point);
         self.log
@@ -212,7 +246,7 @@ impl Writers {
                 draft.op_id = Some(crate::v2::log::state::carry_op_id(&base.anchor(), &STREAM));
             }
         }
-        draft
+        self.in_its_epoch(draft)
     }
 
     /// The manifest the next one stands on: the last, seldom an earlier one,
@@ -301,6 +335,7 @@ impl Writers {
             }
             m.closed_chains.push(closed);
             m.closed_chains.sort_by_key(|c| c.chain);
+            self.rotates(r, m);
         });
         if let Some(s) = self.offer(r, by, draft) {
             if stays {
@@ -318,6 +353,7 @@ impl Writers {
             for slot in slots(m, next.device_id()) {
                 slot.device_certificate_hash = next.certificate_hash;
             }
+            self.rotates(r, m);
         });
         if let Some(s) = self.offer(r, by, draft) {
             self.manifest = s;
@@ -402,7 +438,7 @@ impl Writers {
             return;
         };
         if self.base.is_none() {
-            let genesis = next_genesis_of(&self.all[0], &close, &self.signers[by], 0x7810);
+            let genesis = self.next_genesis(&self.all[0], &close, by);
             self.next.push(genesis);
         }
         for who in 0..self.signers.len() {
@@ -679,7 +715,7 @@ impl Writers {
                 self.close(r, by, who, None);
             }
             5 => {
-                let draft = own::nm(&self.under(r), |_| {});
+                let draft = own::nm(&self.under(r), |m| self.rotates(r, m));
                 self.manifest = self.offer(r, owner, draft).unwrap_or(self.manifest.clone());
             }
             6 => self.renew(r, owner, who),
@@ -1114,11 +1150,13 @@ struct Seen {
     evaluations: usize,
     most_evaluations: usize,
     /// Logs that end with closures of two chains or more, a checkpoint, a
-    /// generation close, an entry of generation 2 applied.
+    /// generation close, an entry of generation 2, one of a later epoch of
+    /// generation 1 applied.
     closures: usize,
     points: usize,
     closes: usize,
     second: usize,
+    rotated: usize,
 }
 
 fn run(seed: u64, limit: usize, seen: &mut Seen) {
@@ -1248,6 +1286,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
     seen.points += applied(|e| point_section(e).is_some());
     seen.closes += applied(|e| matches!(e.section, Section::GenerationClose));
     seen.second += applied(|e| e.log_generation == 2 && matches!(e.section, Section::Ordinary(_)));
+    seen.rotated += applied(|e| e.log_generation == 1 && e.key_epoch > 1);
     if apart {
         // What was missing comes: the anchors too.
         w.certs.0.extend(later.into_iter().map(|(_, c)| c));
@@ -1290,6 +1329,7 @@ fn a_batch_leaves_the_view_as_its_entries_one_by_one_do() {
     let [closures, points] = [seen.closures, seen.points].map(|n| n as u64);
     assert!(closures * 25 > logs && points * 10 > logs, "{seen:?}");
     assert!(seen.closes > 0 && seen.second > 0, "{seen:?}");
+    assert!(seen.rotated > 0, "{seen:?}");
 }
 
 #[test]

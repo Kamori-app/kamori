@@ -577,13 +577,12 @@ fn manifests_of_another_start_only_stop_the_space() {
         let w = world();
         let mut other = world();
         let mut start = manifest_section(&w.genesis.entry).unwrap().clone();
-        start.key_epoch = 2;
+        start.epoch_key_commitment = [0x5E; 32];
         let mut draft = Draft::control(
             entry::KIND_MANIFEST,
             start.prev_manifest_hash,
             Section::Manifest(start),
         );
-        draft.key_epoch = 2;
         if newer {
             draft.ext.set(0x8007, vec![1]);
         }

@@ -25,6 +25,7 @@ pub(super) fn ow() -> Ow {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![me],
         closed_chains: vec![],
@@ -85,6 +86,7 @@ pub(super) fn nm(prev: &Signed, edit: impl FnOnce(&mut ManifestSection)) -> Draf
         prev.entry_ref.entry_hash,
         Section::Manifest(next),
     )
+    .in_epoch(before.key_epoch)
 }
 /// Appends with op ids tried until `pred` holds.
 pub(super) fn grind(
@@ -1282,7 +1284,11 @@ fn a_closure_with_an_unknown_anchor_does_not_undo_a_revocation() {
             position: 100,
             entry_hash: [0x77; 32],
         };
-        let m2t = w.log.append(&w.b, 1, revoking(&g, ac, far));
+        // Of two manifests of a level the smaller hash leads: `m2` stays on
+        // the main branch.
+        let m2t = grind(&mut w.log, &w.b, 1, &revoking(&g, ac, far), |s| {
+            s.entry_ref.entry_hash > m2.entry_ref.entry_hash
+        });
         let b2 = w
             .log
             .append(&w.b, 1, opd(m2t.entry_ref.entry_hash, 0x7102, vec![]));
@@ -2054,6 +2060,7 @@ fn a_second_genesis_does_not_replace_the_trusted_one() {
             manifest_seq: 1,
             prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
             key_epoch: 1,
+            epoch_key_commitment: epoch_commitment(&SPACE, 1),
             module_id: "pim".into(),
             members: vec![member(ACC, Role::Owner, &t)],
             closed_chains: vec![],
@@ -2258,6 +2265,7 @@ fn second_genesis(w: &mut Ow, s: &Signer, seg: u64, smaller: bool) -> Signed {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![member(ACC, Role::Owner, s)],
         closed_chains: vec![],
@@ -2465,6 +2473,7 @@ fn genesis_by(s: &Signer, account: [u8; 32]) -> Draft {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![member(account, Role::Owner, s)],
         closed_chains: vec![],
@@ -3036,6 +3045,7 @@ fn a_newer_writers_genesis_stops_the_space() {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![member(ACC, Role::Owner, &a)],
         closed_chains: vec![],
@@ -3501,8 +3511,8 @@ fn a_draft_is_checked_before_it_is_signed() {
         va.check_draft_manifest(&w.log.sign(&w.a, 1, writing(other)).entry, &w.certs),
         Err(ErrorCode::CutBelowHistory)
     );
-    // An epoch change waits for plan B.
-    let epoch = nm(&m2a, |m| m.key_epoch += 1);
+    // The own store changes no epoch yet.
+    let epoch = nm(&m2a, |m| set_epoch(&SPACE, m, 2));
     assert_eq!(
         va.check_draft_manifest(&w.log.sign(&w.a, 1, epoch).entry, &w.certs),
         Err(ErrorCode::ManifestChangeNotPermitted)
