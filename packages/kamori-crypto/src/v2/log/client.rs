@@ -2917,45 +2917,46 @@ impl SpaceView {
             prefer: &none,
             close: CloseRule::Served,
         };
-        let mut closing: Vec<usize> = Vec::new();
-        let mut pass = self.walk(ix, &closing, allowed, &order);
-        // Each round changes the set of manifests, so there are at most as
-        // many rounds as manifests; the check after the walk takes the rest.
-        let rounds = self
-            .items
-            .iter()
-            .filter(|i| i.entry.content_kind == entry::KIND_MANIFEST)
-            .count();
+        // Each run is given the manifests the one before it accepted. They
+        // are one line from the genesis, so there are not many different
+        // sets, and the runs come to one that was accepted before.
+        let mut accepted: Vec<Vec<usize>> = Vec::new();
         let mut before: Option<Pass> = None;
-        for _ in 0..rounds {
-            if pass.manifests == closing {
-                break;
+        let (mut pass, same) = loop {
+            let given = accepted.last().map_or(&[][..], |set| set);
+            let pass = self.walk(ix, given, allowed, &order);
+            let same = accepted.iter().position(|set| *set == pass.manifests);
+            accepted.push(pass.manifests.clone());
+            if let Some(same) = same {
+                break (pass, same);
             }
-            closing = pass.manifests.clone();
-            before = Some(std::mem::replace(
-                &mut pass,
-                self.walk(ix, &closing, allowed, &order),
-            ));
-        }
-        if pass.manifests == closing {
+            before = Some(pass);
+        };
+        // The runs after that one, up to the last, go round.
+        let last = accepted.len() - 1;
+        if same + 1 == last {
             return pass;
         }
+        // They are read as one: which of them comes last tells nothing. The
+        // last two are here, and a round is seldom longer.
+        if let Some(other) = &before {
+            pass.agree(other, ix);
+        }
+        for given in &accepted[same..last - 2] {
+            pass.agree(&self.walk(ix, given, allowed, &order), ix);
+        }
         // A closure whose anchor has not come makes what it holds back flip
-        // with the manifests that close: the last two runs, which alternate,
-        // are read as one. Without such a closure, closures undo each other:
-        // no sound state.
+        // with the manifests that close. Without one, closures undo each
+        // other: no sound state.
         let unknown_anchor = pass
             .manifests
             .iter()
-            .chain(&closing)
+            .chain(&pass.alternating)
             .filter_map(|&i| manifest_section(&self.items[i].entry))
             .flat_map(|m| &m.closed_chains)
             .any(|c| c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none());
-        match before {
-            Some(other) if unknown_anchor => pass.agree(&other, ix),
-            _ => {
-                pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
-            }
+        if !unknown_anchor {
+            pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
         }
         pass
     }
@@ -5116,8 +5117,8 @@ struct Pass {
     /// The manifests of the run: in the own store the candidates, less what
     /// a generation close cut.
     manifests: Vec<usize>,
-    /// The manifests only one of two alternating runs accepts: they wait, and
-    /// their closures act (`Pass::agree`).
+    /// The manifests only some runs of a round accept, some of them twice:
+    /// they wait, and their closures act (`SpaceView::settle_cloud`).
     alternating: Vec<usize>,
     /// The own store's candidates, before any generation close: what the
     /// recount remembers.
@@ -5129,11 +5130,14 @@ struct Pass {
 }
 
 impl Pass {
-    /// Makes this run what it and `other` have in common, the two the cloud's
-    /// rules alternate between. What only one of them finds waits for the
+    /// Makes this run what it and `other` have in common, two of those the
+    /// cloud's rules go round. What only one of them finds waits for the
     /// anchor, but for a fork: another hash at the place of a closure is one,
-    /// anchor or not (2a, rule 3). Nothing is read from one run alone: which
-    /// of them came last tells only how many manifests were given.
+    /// anchor or not (2a, rule 3).
+    ///
+    /// `held` and `dangling` stay as they are. Two runs of a round differ in
+    /// a manifest, and it waits now. No stop holds it back, since no run
+    /// accepts what stands past a stop: the space waits, whatever they say.
     fn agree(&mut self, other: &Pass, ix: &Index) {
         for (o, x) in self.out.iter_mut().zip(&other.out) {
             if o != x {
@@ -5147,9 +5151,6 @@ impl Pass {
             _ => None,
         };
         self.stopped &= other.stopped;
-        for (held, x) in self.held.iter_mut().zip(&other.held) {
-            *held &= x;
-        }
         let marked = |list: &[usize]| {
             let mut marks = vec![false; ix.out.len()];
             list.iter().for_each(|&m| marks[m] = true);
@@ -5157,8 +5158,10 @@ impl Pass {
         };
         let (ours, theirs) = (marked(&self.manifests), marked(&other.manifests));
         let all = self.manifests.iter().chain(&other.manifests).copied();
-        self.alternating = all.filter(|&m| ours[m] != theirs[m]).collect();
+        self.alternating
+            .extend(all.filter(|&m| ours[m] != theirs[m]));
         self.manifests.retain(|&m| theirs[m]);
+        // What applies in both stands in the same order in both.
         for (_, order) in &mut self.orders {
             order.retain(|hash| {
                 let i = ix.by_hash.get(hash);
@@ -5166,7 +5169,6 @@ impl Pass {
             });
         }
         self.orders.retain(|(_, order)| !order.is_empty());
-        self.dangling = true;
     }
 }
 

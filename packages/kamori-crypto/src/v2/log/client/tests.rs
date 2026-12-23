@@ -1002,6 +1002,48 @@ fn chain_of(s: &Signer) -> ChainId {
         chain_segment: 1,
     }
 }
+/// The place before the first entry of segment 1 of `signer`.
+fn start_of(signer: &Signer) -> EntryRef {
+    let chain = chain_of(signer);
+    let entry_hash = entry::chain_genesis(&SPACE, 1, &chain);
+    EntryRef {
+        chain,
+        position: 0,
+        entry_hash,
+    }
+}
+
+/// A world with one more owner, whose chain comes last.
+fn world_with_q() -> (World, Signer) {
+    let mut w = world();
+    let q = Signer::new(6, [0xE5; 32], Uuid::from_u128(0x50), &["pim"]);
+    let mut section = manifest_section(&w.genesis.entry).unwrap().clone();
+    section.members.push(member([0xE5; 32], Role::Owner, &q));
+    w.log = LogBuilder::new(SPACE, 1);
+    let before = section.prev_manifest_hash;
+    let draft = Draft::control(entry::KIND_MANIFEST, before, Section::Manifest(section));
+    w.genesis = w.log.append(&w.o, 1, draft);
+    w.certs.0.push(q.certificate.clone());
+    (w, q)
+}
+
+/// Adds to `m` a closure at `at`; the device goes on in its next segment.
+fn closes(m: &mut ManifestSection, at: EntryRef) {
+    let seq = m.manifest_seq;
+    for slot in m.members.iter_mut().flat_map(|member| &mut member.devices) {
+        if slot.device_id == at.chain.device_id {
+            slot.chain_segment = seq;
+        }
+    }
+    m.closed_chains.push(Closed {
+        chain: at.chain,
+        position: at.position,
+        entry_hash: at.entry_hash,
+        fork: None,
+    });
+    m.closed_chains.sort_by_key(|c| c.chain);
+}
+
 fn point_over(w: &World, seq: u64, prev: Option<[u8; 32]>, admitted: &[&Signed]) -> CpS {
     let list: Vec<(EntryRef, &LogEntry)> =
         admitted.iter().map(|s| (s.entry_ref, &s.entry)).collect();
