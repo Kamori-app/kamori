@@ -14,8 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # then rebuild only Kamori crates, while Cargo.lock or manifest changes still
 # invalidate the dependency cache. Keep every workspace manifest present so
 # Cargo resolves the exact same locked graph as the final build. A manifest's
-# declared targets need a file too: the vector generator of kamori-crypto gets
-# a placeholder that stays for the final build, which never compiles it.
+# declared targets need a file too: both examples of kamori-crypto, the vector
+# generator and the speed test, get placeholders that stay for the final build,
+# which never compiles them.
 COPY Cargo.toml Cargo.lock ./
 COPY packages/crypto-core-lib/Cargo.toml packages/crypto-core-lib/Cargo.toml
 COPY packages/kamori-crypto/Cargo.toml packages/kamori-crypto/Cargo.toml
@@ -32,6 +33,7 @@ RUN install -d packages/crypto-core-lib/src packages/kamori-crypto/src \
     && printf 'pub fn dependency_cache_placeholder() {}\n' \
         > packages/kamori-crypto/src/lib.rs \
     && printf 'fn main() {}\n' > packages/kamori-crypto/examples/gen_vectors.rs \
+    && printf 'fn main() {}\n' > packages/kamori-crypto/examples/log_speed.rs \
     && printf 'pub fn dependency_cache_placeholder() {}\n' \
         > packages/kamori-engine/src/lib.rs \
     && printf 'pub fn dependency_cache_placeholder() {}\n' \

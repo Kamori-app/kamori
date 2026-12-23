@@ -5,7 +5,7 @@
 use uuid::Uuid;
 
 use super::bounds::{PARENTS_MAX, SEEN_HEADS_MAX};
-use super::checkpoint::CheckpointSection;
+use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
 use super::manifest::ManifestSection;
 use crate::labels;
 use crate::v2::codec::{self, Reader, Writer};
@@ -178,6 +178,19 @@ impl LogEntry {
         self.ext.has_critical()
             || matches!(&self.section,
                 Section::Ordinary(s) if s.aead_suite != AEAD_SUITE_XCHACHA20_POLY1305)
+    }
+
+    /// Whether this is a control entry this version cannot read: of an unknown
+    /// kind, a newer writer's (2b M-4), or a checkpoint that replaces a prefix
+    /// (4Б). It stops the space until an update.
+    pub(crate) fn is_unknown_control(&self) -> bool {
+        let known = matches!(
+            self.content_kind,
+            KIND_MANIFEST | KIND_CHECKPOINT | KIND_GENERATION_CLOSE | KIND_CHAIN_SEAL
+        );
+        let replaces = matches!(&self.section,
+            Section::Checkpoint(c) if c.replaces_prefix != REPLACES_PREFIX_NONE);
+        self.content_kind >= 0x80 && (self.needs_newer_version() || !known || replaces)
     }
 
     /// The body of this entry. Refuses, with the code a parser would give, what

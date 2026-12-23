@@ -3,15 +3,18 @@
 //!
 //! The view is a function of the set of entries it was given: every call that
 //! adds something runs the whole generation again, so the order of arrival
-//! does not change what is applied. Only what stops the whole space (an
-//! unknown control kind, `integrity-withheld`, an integrity error) depends on
-//! the moment: from it on nothing new is applied.
+//! does not change what is applied. In the cloud two things depend on the
+//! moment: what stops the whole space (a control entry this version cannot
+//! read, `integrity-withheld`, an integrity error), from which on nothing new
+//! is applied, and a closure whose anchor is not here, which leaves what was
+//! applied before it acted. [`SpaceView::ingest_batch`] tells what a batch
+//! may change in that.
 
 use uuid::Uuid;
 
 use super::base::GenerationBase;
 use super::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX, PINS_MANIFEST_MAX};
-use super::checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE};
+use super::checkpoint::CheckpointSection;
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key, uuid_key};
 use super::manifest::{self, Closed, ManifestSection, Role};
@@ -21,6 +24,9 @@ use super::rights::{self, ManifestHistory};
 use super::state::{BaseBranches, BaseView, Over, StreamOrder, order_stream};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
 use crate::v2::error::ErrorCode;
+
+mod stop;
+pub use stop::{SpaceStop, StopAction, StopCause};
 
 /// What became of one entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,15 +86,26 @@ pub struct Alarm {
 }
 
 /// Whether the device may write to the space. When several gates hold,
-/// `write_gate` names the first of: `GenesisUntrusted`, `Alarm`,
-/// `OwnSegmentClosed`, `PinsFull` (a revoked device writes not even a
-/// generation close). The other stops (an integrity error, withheld, an
-/// update needed) the engine reads from `health()`, as in 2a.
+/// `write_gate` names the first of: `GenesisUntrusted`, `ManifestPending`,
+/// `SpaceStopped`, `Alarm`, `OwnSegmentClosed`, `PinsFull` (a revoked device
+/// writes not even a generation close). The own store's other stops (an
+/// integrity error, an update needed) the engine reads from `health()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteGate {
     Open,
     /// No pins: no trusted genesis (2b «Доверие к составу `seq 1`»).
     GenesisUntrusted,
+    /// The cloud: the device knows of a manifest the rules do not accept yet,
+    /// or the last pinned one is not among those they accept. It may be a
+    /// revocation, so the device signs and sends nothing, not even a manifest
+    /// (an honest server takes none but on top of the current one), before
+    /// the server's head too (2a «Запись при остановке»).
+    ManifestPending,
+    /// The cloud: withheld, an integrity error or an unknown control kind.
+    /// The device writes nothing but a manifest that adds no rights, on top
+    /// of the last manifest and with the last checkpoint the rules accept
+    /// (2a «Запись при остановке»).
+    SpaceStopped,
     /// The own store's alarm: nothing but the files `missing_pinned` names
     /// goes back to the store (2b «Пересчёт против закреплений»).
     Alarm,
@@ -105,11 +122,19 @@ pub enum WriteGate {
     PinsFull,
 }
 
-/// What changed for the engine since the last `take_changes`.
+/// What changed for the engine since the last `take_changes`: the state then
+/// against the state now. What came and went in between is not told, so it
+/// does not matter in how many calls the entries came. Any other change of an
+/// outcome (an entry that is new, applies now, or waits after it was blocked)
+/// is in no list: the engine asks for the outcome.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
+    /// Applied then; now neither applied nor blocked.
     pub rolled_back: Vec<EntryRef>,
+    /// `BlockedCausalHistory` now and not then. One that was applied is to be
+    /// undone like one rolled back.
     pub blocked: Vec<EntryRef>,
+    /// Streams whose order then is not the start of their order now.
     pub reordered_streams: Vec<Uuid>,
     /// The own store's pinned preliminary close is taken away by the whole
     /// read, or replaced by another: the close the device went to `g + 1`
@@ -123,7 +148,15 @@ pub struct Changes {
 /// Signatures kept for one entry while its certificate is unknown.
 pub(crate) const MAX_SIGNATURES: usize = 4;
 
-#[derive(Clone)]
+/// The evaluations one [`SpaceView::ingest_batch`] may spend, beside the first,
+/// on finding the states inside its batch that count.
+const BATCH_PROBES_MAX: usize = 32;
+
+/// How often one evaluation may read the entries to come to rest
+/// ([`SpaceView::evaluate`]).
+const REREADS_MAX: usize = 4;
+
+#[derive(Clone, PartialEq, Eq)]
 enum Status {
     /// Its certificate is not known yet.
     Unverified,
@@ -229,6 +262,42 @@ impl Run<'_> {
             .any(|m| rights::carries_below(m, closed, seq))
     }
 
+    /// The manifest the manifest `entry` stands on, accepted or not, a newer
+    /// writer's too.
+    fn stands_on(&self, entry: &LogEntry) -> Option<&ManifestSection> {
+        let named = self.by_hash.get(&entry.manifest_hash)?;
+        match &self.items[named].entry.section {
+            Section::Manifest(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The level of the manifest `entry` (none for another kind): one above the
+    /// manifest it names, or while that is not here what it says itself.
+    fn level(&self, entry: &LogEntry) -> Option<u64> {
+        let Section::Manifest(own) = &entry.section else {
+            return None;
+        };
+        let before = self.stands_on(entry);
+        Some(before.map_or(own.manifest_seq, |m| m.manifest_seq.saturating_add(1)))
+    }
+
+    /// Whether in the cloud a closure cuts `entry` from its place (rule 3): any
+    /// closure under it; for a manifest only one that a manifest of a lower
+    /// level carries, and it takes its own signer out past that. The closures
+    /// of its own level do not cut it: of two manifests of one level neither
+    /// may hide the other.
+    fn cut(&self, entry: &LogEntry) -> bool {
+        let closures = match self.level(entry) {
+            Some(level) => self.closures_below(&entry.chain, level),
+            None => self.closures(&entry.chain),
+        };
+        closures.iter().any(|c| {
+            c.position < entry.position
+                && !rights::pure_self_closure(entry, c, self.stands_on(entry))
+        })
+    }
+
     /// The closures of the manifests of a run below level `seq`.
     fn closures_below(&self, chain: &ChainId, seq: u64) -> Vec<&Closed> {
         self.closing
@@ -256,6 +325,25 @@ impl ManifestHistory for Main<'_, '_> {
     }
     fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
         self.run.closed_below(closed, seq)
+    }
+}
+
+/// The manifests of a run for one of level `seq`, whatever it says of its
+/// level: only the closures of the levels below count for it (rule 3).
+struct OfLevel<'r, 'a> {
+    run: &'r Run<'a>,
+    seq: u64,
+}
+
+impl ManifestHistory for OfLevel<'_, '_> {
+    fn manifest(&self, manifest_hash: &[u8; 32]) -> Option<&ManifestSection> {
+        self.run.named(manifest_hash)
+    }
+    fn closures(&self, chain: &ChainId) -> Vec<&Closed> {
+        self.run.closures_below(chain, self.seq)
+    }
+    fn closed_below(&self, closed: &Closed, _: u64) -> bool {
+        self.run.closed_below(closed, self.seq)
     }
 }
 
@@ -437,6 +525,30 @@ impl ManifestHistory for Run<'_> {
     }
 }
 
+/// The part of a view that taking entries may change ([`SpaceView::before`]).
+struct Before {
+    /// How many items there were; what came after them goes.
+    items: usize,
+    /// The items, evidence and next geneses not verified: only their
+    /// signatures and status may change.
+    unsettled: [Vec<(usize, Item)>; 3],
+    certificates: Kept,
+    outcomes: Vec<EntryOutcome>,
+    admitted: Vec<bool>,
+    last_good: Option<Pins>,
+    health: SpaceHealth,
+    manifest_pending: bool,
+    frozen: Option<Keys>,
+    manifests: Vec<usize>,
+    level_candidates: Vec<usize>,
+    orders: Vec<(Uuid, Vec<[u8; 32]>)>,
+    pins_full: bool,
+    sealed: Option<usize>,
+    close_lifted: bool,
+    open_closures: Keys,
+    runs: Vec<CloudRun>,
+}
+
 /// The client's view of one space in one generation.
 pub struct SpaceView {
     profile: Profile,
@@ -470,6 +582,9 @@ pub struct SpaceView {
     /// The pins of the last sound state.
     last_good: Option<Pins>,
     health: SpaceHealth,
+    /// The cloud: [`WriteGate::ManifestPending`] holds, by what the rules say
+    /// and not by what a stop lets through.
+    manifest_pending: bool,
     /// The hashes applied when the space stopped; nothing else is applied
     /// while it stays stopped.
     frozen: Option<Keys>,
@@ -479,7 +594,11 @@ pub struct SpaceView {
     level_candidates: Vec<usize>,
     /// The placed order of each stream, for `reordered_streams`.
     orders: Vec<(Uuid, Vec<[u8; 32]>)>,
-    changes: Changes,
+    /// `outcomes` and `orders` at the last `take_changes`.
+    told_outcomes: Vec<EntryOutcome>,
+    told_orders: Vec<(Uuid, Vec<[u8; 32]>)>,
+    /// [`Changes::generation_reopened`], not told yet.
+    generation_reopened: bool,
     /// The own store's alarm of the last whole read; it stands until a
     /// whole read without it, or «continue».
     alarm: Option<Alarm>,
@@ -495,6 +614,28 @@ pub struct SpaceView {
     /// The pinned generation close is here, and the whole set applies it
     /// no more (nor waits for it).
     close_lifted: bool,
+    /// The closures some run of the rules accepts while their anchor is not
+    /// here, by chain, position and hash, each with the first manifest of that
+    /// run that carries it: those after it inherit it.
+    open_closures: Keys,
+    /// The runs that came to this, while there is such a closure.
+    runs: Vec<CloudRun>,
+    /// The places in the last call of the copies that had an entry refused
+    /// which waited for a signature.
+    refused_at: Vec<usize>,
+    /// How many times the generation was evaluated.
+    #[cfg(test)]
+    evaluations: usize,
+    /// `BATCH_PROBES_MAX`, less in the tests.
+    #[cfg(test)]
+    probe_limit: usize,
+    /// How many times that limit cut a search short.
+    #[cfg(test)]
+    limited: usize,
+    /// How many times the parents of a stream's blocked entries were looked
+    /// for.
+    #[cfg(test)]
+    parent_searches: core::cell::Cell<usize>,
 }
 
 impl SpaceView {
@@ -555,17 +696,32 @@ impl SpaceView {
             admitted: Vec::new(),
             last_good: None,
             health,
+            // The pinned manifest is not read yet.
+            manifest_pending: profile == Profile::Cloud,
             frozen: None,
             manifests: Vec::new(),
             level_candidates: Vec::new(),
             orders: Vec::new(),
-            changes: Changes::default(),
+            told_outcomes: Vec::new(),
+            told_orders: Vec::new(),
+            generation_reopened: false,
             alarm: None,
             candidate_limit: PINS_MANIFEST_MAX,
             pins_full: false,
             head_limit: FRONTIER_MAX,
             sealed: None,
             close_lifted: false,
+            open_closures: Keys::default(),
+            runs: Vec::new(),
+            refused_at: Vec::new(),
+            #[cfg(test)]
+            evaluations: 0,
+            #[cfg(test)]
+            probe_limit: BATCH_PROBES_MAX,
+            #[cfg(test)]
+            limited: 0,
+            #[cfg(test)]
+            parent_searches: core::cell::Cell::new(0),
         })
     }
 
@@ -577,6 +733,424 @@ impl SpaceView {
         signature: &[u8],
         certificates: &dyn CertificateLookup,
     ) -> Result<(), ErrorCode> {
+        self.ingest_batch(&[(body, signature)], certificates)
+            .into_iter()
+            .collect()
+    }
+
+    /// Takes entries (body, signature), each as [`SpaceView::ingest`] does,
+    /// and answers in their order. What the view tells after the call is what
+    /// it would tell had they come one by one, [`Changes`] included.
+    ///
+    /// Only in the cloud does it matter when an entry came: a stopped space
+    /// keeps what was applied at its last sound state, and a closure without
+    /// its anchor what was applied before it acted. A batch with neither is
+    /// one check and one evaluation. In any other the moment is looked for,
+    /// with at most `BATCH_PROBES_MAX` evaluations more.
+    ///
+    /// A server that orders or repeats the entries for it can make that too
+    /// few: with many stops or closures without anchors in one call, with many
+    /// manifests after one, or with gaps filled that let closures act which
+    /// were here before. New entries that nobody signed do not. From there on
+    /// the view is as if the closures had come before the entries of the same
+    /// call and acted all the time:
+    /// - entries at or below them wait that one by one are applied, or stay
+    ///   applied that one by one were cut for a while and then wait, and a copy
+    ///   sent again may be applied in the place of one that waits;
+    /// - a fork found only past such an entry is not found, so the space may
+    ///   be sound, and take what comes, where one by one it is stopped;
+    /// - a stopped space may stay at an earlier sound state, with an entry
+    ///   still applied that a later one revokes.
+    ///
+    /// The server could have led the view there by that order alone. The
+    /// health is the same again once the anchors are here, and the rest once
+    /// the space is sound too.
+    pub fn ingest_batch(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> Vec<Result<(), ErrorCode>> {
+        #[cfg(not(test))]
+        let mut probes = BATCH_PROBES_MAX;
+        #[cfg(test)]
+        let mut probes = self.probe_limit;
+        self.take_batch(entries, certificates, &mut probes)
+    }
+
+    /// [`SpaceView::ingest_batch`] with `probes` evaluations left to spend.
+    fn take_batch(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+        probes: &mut usize,
+    ) -> Vec<Result<(), ErrorCode>> {
+        // The own store's state is a function of the set and the pins.
+        if entries.len() < 2 || self.profile == Profile::OwnStore {
+            return self.take_all(entries, certificates);
+        }
+        let before = self.before();
+        let answers = self.take_all(entries, certificates);
+        if !self.stopped() {
+            let Some(at) = self.held_back(&before) else {
+                return answers;
+            };
+            // What came before that entry, it alone, and what came after it;
+            // or two halves, when it was here and something in the call
+            // changed what it does.
+            let body = &self.items[at].body;
+            let parts = match entries.iter().position(|(b, _)| b == body) {
+                Some(at) => [&entries[..at], &entries[at..=at], &entries[at + 1..]],
+                None => {
+                    let (first, second) = entries.split_at(entries.len() / 2);
+                    [first, second, &[]]
+                }
+            };
+            let evaluations = parts.iter().filter(|part| !part.is_empty()).count();
+            if self.spend(probes, evaluations) {
+                self.take_back(&before);
+                for part in parts {
+                    self.take_batch(part, certificates, probes);
+                }
+            }
+            return answers;
+        }
+        let revivals = self.revivals(&before, entries);
+        if !sound(before.health) && revivals.is_empty() {
+            return answers;
+        }
+        let open = self.closed_before_the_anchor(&before);
+        // Of the two parts below; the halving counts its own.
+        if !self.spend(probes, 2) {
+            return answers;
+        }
+        self.take_back(&before);
+        let last = self.last_sound(&before, entries, &revivals, certificates, probes);
+        let (first, rest) = entries.split_at(last.unwrap_or(0));
+        self.take_batch(first, certificates, probes);
+        // Over what is applied now more of the rest may be sound than over
+        // `before`: a closure without its anchor does not hold it back.
+        if open && !first.is_empty() {
+            self.take_batch(rest, certificates, probes);
+        } else {
+            self.take_all(rest, certificates);
+        }
+        answers
+    }
+
+    /// The entry around which a call that ends with a closure without its
+    /// anchor has to be looked at more closely, if any. What was applied while
+    /// the closure did not act stays applied, and what was cut then is held
+    /// back after: it matters when the closure began to act, and whether it
+    /// stopped for a while. So the entry is the manifest of a closure that did
+    /// not act at `before`. If one did, it is also an entry the runs of the
+    /// rules read in another way than at `before` ([`SpaceView::read_anew`]).
+    ///
+    /// Of several, the first that came in this call. To look once too often
+    /// costs evaluations only. An entry is looked at in the call that changes
+    /// what it does, not in every one until the anchor comes.
+    fn held_back(&self, before: &Before) -> Option<usize> {
+        let mut found = self.open_closures.new_since(&before.open_closures);
+        self.read_anew(before, &mut found);
+        found.into_iter().min_by_key(|&at| (at < before.items, at))
+    }
+
+    /// Adds to `found` where the runs of the last evaluation part from those
+    /// at `before`, if both are kept: the entries a run refuses that it did
+    /// not, the first of each chain, and the manifests it accepts that it did
+    /// not.
+    ///
+    /// With none of them no entry of the call changed the others for a while.
+    /// If one did, take the first run that was other in between, and in it the
+    /// first entry that was applied then and is refused now. What keeps it out
+    /// now did so at `before` too, since it was refused there as well. So in
+    /// between something applied ahead of it had put that out, and is refused
+    /// now itself: then it was not the first.
+    fn read_anew(&self, before: &Before, found: &mut Vec<usize>) {
+        for (run, was) in self.runs.iter().zip(&before.runs) {
+            let refused = (0..run.refused.len()).filter(|&i| run.refused[i]);
+            found.extend(refused.filter(|&i| {
+                let below = &self.items[i].entry.prev_entry_hash;
+                was.refused.get(i) != Some(&true)
+                    && !self.by_body.get(below).is_some_and(|b| run.refused[b])
+            }));
+            // Two lines from one genesis: where they part they stay apart.
+            let both = run.accepted.iter().zip(&was.accepted);
+            let same = both.take_while(|(a, b)| a == b).count();
+            found.extend(&run.accepted[same..]);
+        }
+    }
+
+    /// Whether some closure may have been here without its anchor during the
+    /// call. That the anchor was given before is not enough: until its
+    /// signature and the manifests it stands on are here too, it does not
+    /// count. One that was applied did; any other is taken for missing, which
+    /// costs evaluations only.
+    fn closed_before_the_anchor(&self, before: &Before) -> bool {
+        self.items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Verified))
+            .filter_map(|item| manifest_section(&item.entry))
+            .flat_map(|m| &m.closed_chains)
+            .any(|c| {
+                let anchor = self.by_body.get(&c.entry_hash);
+                let outcome = anchor.and_then(|i| before.outcomes.get(i));
+                c.position > 0 && outcome != Some(&EntryOutcome::Applied)
+            })
+    }
+
+    /// Takes `n` of `probes`, if there are as many.
+    fn spend(&mut self, probes: &mut usize, n: usize) -> bool {
+        let enough = *probes >= n;
+        if enough {
+            *probes -= n;
+        } else {
+            #[cfg(test)]
+            {
+                self.limited += 1;
+            }
+        }
+        enough
+    }
+
+    /// The length of the longest prefix of `entries` that leaves the space
+    /// sound, `None` if there is none; all of them stop it. The view stands
+    /// at `before`, and does again after. Between two neighbours of
+    /// `revivals` a stopped space stays stopped, so one probe judges the
+    /// start of a stretch, and halving finds where a sound one ends.
+    fn last_sound(
+        &mut self,
+        before: &Before,
+        entries: &[(&[u8], &[u8])],
+        revivals: &[usize],
+        certificates: &dyn CertificateLookup,
+        probes: &mut usize,
+    ) -> Option<usize> {
+        // What halving takes at most.
+        let halving = (usize::BITS - entries.len().leading_zeros()) as usize;
+        let mut good = sound(before.health).then_some(0);
+        let mut bad = entries.len();
+        for start in revivals.iter().rev().map(|i| i + 1) {
+            if start == bad {
+                continue;
+            }
+            if *probes <= halving {
+                #[cfg(test)]
+                {
+                    self.limited += 1;
+                }
+                break;
+            }
+            *probes -= 1;
+            if self.probe(before, &entries[..start], certificates) {
+                good = Some(start);
+                break;
+            }
+            bad = start;
+        }
+        let mut good = good?;
+        while bad - good > 1 && self.spend(probes, 1) {
+            let middle = good + (bad - good) / 2;
+            if self.probe(before, &entries[..middle], certificates) {
+                good = middle;
+            } else {
+                bad = middle;
+            }
+        }
+        Some(good)
+    }
+
+    /// Whether `entries` over `before` leave the space sound. Only the
+    /// entries are taken, and taken back.
+    fn probe(
+        &mut self,
+        before: &Before,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            self.evaluations += 1;
+        }
+        self.take_and_verify(entries, certificates);
+        let trusted = self.pins.as_ref().map(|p| p.trusted_genesis);
+        let is_sound = trusted.is_none_or(|trusted| {
+            let ix = self.index(&trusted);
+            sound(self.health_of(&ix, &self.settle(&ix, None)))
+        });
+        self.take_back_entries(before);
+        is_sound
+    }
+
+    /// The places in `entries`, all of them taken over `before`, of those
+    /// that may make a stopped space sound. What nobody signed does nothing,
+    /// and what follows it is no answer to it; but an entry that waited for a
+    /// signature waits no more once a copy has it refused.
+    fn revivals(&self, before: &Before, entries: &[(&[u8], &[u8])]) -> Vec<usize> {
+        // A certificate first known in this call acts with its first entry,
+        // whatever that is: on the items that waited for it, and on the
+        // manifests that name it.
+        let mut settled = self.certificates.list.len() != before.certificates.list.len();
+        let lists = [&self.items, &self.evidence, &self.next_geneses];
+        for (list, unsettled) in lists.into_iter().zip(&before.unsettled) {
+            settled |= unsettled
+                .iter()
+                .any(|(i, item)| list[*i].status != item.status);
+        }
+        let signed = |item: &&Item| matches!(item.status, Status::Verified);
+        let mut here = Here::default();
+        self.items[..before.items]
+            .iter()
+            .chain(&self.evidence)
+            .chain(&self.next_geneses)
+            .filter(signed)
+            .for_each(|item| here.add(item));
+        for head in self.pins.iter().flat_map(|p| &p.chain_heads) {
+            here.named.insert(head.entry_hash.to_vec(), 0);
+        }
+        let mut revivals = Vec::new();
+        for (at, (body, _)) in entries.iter().enumerate() {
+            // Bytes that are no entry change nothing.
+            let Some(i) = self.by_body.get(&entry::entry_hash(body)) else {
+                continue;
+            };
+            let item = &self.items[i];
+            // Given again, a better signature may be what was missing: then
+            // its hash is here already.
+            let acts = signed(&item) && !here.stays_stopped_with(item);
+            if core::mem::take(&mut settled) || acts || self.refused_at.binary_search(&at).is_ok() {
+                revivals.push(at);
+            }
+            if signed(&item) {
+                here.add(item);
+            }
+        }
+        revivals
+    }
+
+    /// Whether the last evaluation holds back what is new.
+    fn stopped(&self) -> bool {
+        !sound(self.health)
+    }
+
+    /// The entries in one check and one evaluation.
+    fn take_all(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> Vec<Result<(), ErrorCode>> {
+        let answers = self.take_and_verify(entries, certificates);
+        if answers.iter().any(Result::is_ok) {
+            self.evaluate();
+        }
+        answers
+    }
+
+    /// Puts the entries among the items, checked as if each came alone: the
+    /// first lets every entry that waits for its certificate be checked, and
+    /// each one after it is checked as it comes.
+    fn take_and_verify(
+        &mut self,
+        entries: &[(&[u8], &[u8])],
+        certificates: &dyn CertificateLookup,
+    ) -> Vec<Result<(), ErrorCode>> {
+        let mut first = true;
+        let mut refused_at = Vec::new();
+        let answers: Vec<Result<(), ErrorCode>> = entries
+            .iter()
+            .enumerate()
+            .map(|(at, (body, signature))| {
+                let (i, waited) = self.take(body, signature, certificates)?;
+                if core::mem::take(&mut first) {
+                    self.verify(certificates);
+                } else {
+                    check(&mut self.items[i], &mut self.certificates, certificates);
+                }
+                if waited && matches!(self.items[i].status, Status::Invalid(_)) {
+                    refused_at.push(at);
+                }
+                Ok(())
+            })
+            .collect();
+        self.refused_at = refused_at;
+        // The certificates the manifests taken after the first one name.
+        if !first && entries.len() > 1 {
+            self.verify(certificates);
+        }
+        answers
+    }
+
+    /// What a batch may change, to take it back.
+    fn before(&self) -> Before {
+        Before {
+            items: self.items.len(),
+            unsettled: [&self.items, &self.evidence, &self.next_geneses].map(|list| {
+                list.iter()
+                    .enumerate()
+                    .filter(|(_, item)| !matches!(item.status, Status::Verified))
+                    .map(|(i, item)| (i, item.clone()))
+                    .collect()
+            }),
+            certificates: self.certificates.clone(),
+            outcomes: self.outcomes.clone(),
+            admitted: self.admitted.clone(),
+            last_good: self.last_good.clone(),
+            health: self.health,
+            manifest_pending: self.manifest_pending,
+            frozen: self.frozen.clone(),
+            manifests: self.manifests.clone(),
+            level_candidates: self.level_candidates.clone(),
+            orders: self.orders.clone(),
+            pins_full: self.pins_full,
+            sealed: self.sealed,
+            close_lifted: self.close_lifted,
+            open_closures: self.open_closures.clone(),
+            runs: self.runs.clone(),
+        }
+    }
+
+    /// The entries as they were at `before`, and the certificates.
+    fn take_back_entries(&mut self, before: &Before) {
+        for item in self.items.drain(before.items..) {
+            self.by_body.remove(&item.entry_ref.entry_hash);
+        }
+        let lists = [&mut self.items, &mut self.evidence, &mut self.next_geneses];
+        for (list, unsettled) in lists.into_iter().zip(&before.unsettled) {
+            for (i, item) in unsettled {
+                list[*i] = item.clone();
+            }
+        }
+        self.certificates = before.certificates.clone();
+    }
+
+    /// The view as it was at `before`.
+    fn take_back(&mut self, before: &Before) {
+        self.take_back_entries(before);
+        self.outcomes = before.outcomes.clone();
+        self.admitted = before.admitted.clone();
+        self.last_good = before.last_good.clone();
+        self.health = before.health;
+        self.manifest_pending = before.manifest_pending;
+        self.frozen = before.frozen.clone();
+        self.manifests = before.manifests.clone();
+        self.level_candidates = before.level_candidates.clone();
+        self.orders = before.orders.clone();
+        self.pins_full = before.pins_full;
+        self.sealed = before.sealed;
+        self.close_lifted = before.close_lifted;
+        self.open_closures = before.open_closures.clone();
+        self.runs = before.runs.clone();
+    }
+
+    /// Puts an entry among the items, neither checked nor evaluated; which
+    /// item it is, and whether that was here and waited for a signature. Only
+    /// a copy that would push out a signature has those held for the entry
+    /// checked first.
+    fn take(
+        &mut self,
+        body: &[u8],
+        signature: &[u8],
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(usize, bool), ErrorCode> {
         let entry = LogEntry::parse(body)?;
         let hash = entry::entry_hash(body);
         let entry_ref = entry.entry_ref(hash);
@@ -592,6 +1166,7 @@ impl SpaceView {
             // The same entry again, or a better signature for it.
             Some(i) => {
                 let known = &mut self.items[i];
+                let waited = matches!(known.status, Status::Unverified);
                 // Only a signature of a possible length, and a few of them:
                 // the oldest goes first.
                 let possible = matches!(
@@ -603,21 +1178,31 @@ impl SpaceView {
                     && !known.signatures.iter().any(|s| s == signature)
                 {
                     if known.signatures.len() >= MAX_SIGNATURES {
-                        known.signatures.remove(0);
-                        known.overflowed = true;
+                        let overflowed = known.overflowed;
+                        check(known, &mut self.certificates, certificates);
+                        if matches!(known.status, Status::Verified) {
+                            return Ok((i, waited));
+                        }
+                        // Refused ones are gone, and what was pushed out
+                        // before them is still missing. Without the
+                        // certificate they are all here.
+                        known.overflowed = overflowed;
+                        if known.signatures.len() >= MAX_SIGNATURES {
+                            known.signatures.remove(0);
+                            known.overflowed = true;
+                        }
                     }
                     known.signatures.push(signature.to_vec());
                     known.status = Status::Unverified;
                 }
+                Ok((i, waited))
             }
             None => {
                 self.by_body.insert(hash.to_vec(), self.items.len());
                 self.items.push(item);
+                Ok((self.items.len() - 1, false))
             }
         }
-        self.verify(certificates);
-        self.evaluate();
-        Ok(())
     }
 
     /// Takes an entry that proves a fork, given beside a manifest. It is
@@ -897,7 +1482,7 @@ impl SpaceView {
         if let Some((h, Finality::Preliminary)) = before
             && now != Some(h)
         {
-            self.changes.generation_reopened = true;
+            self.generation_reopened = true;
         }
     }
 
@@ -922,6 +1507,10 @@ impl SpaceView {
     pub fn write_gate(&self) -> WriteGate {
         if self.pins.is_none() {
             WriteGate::GenesisUntrusted
+        } else if self.manifest_pending {
+            WriteGate::ManifestPending
+        } else if self.profile == Profile::Cloud && self.stopped() {
+            WriteGate::SpaceStopped
         } else if self.alarm.is_some() {
             WriteGate::Alarm
         } else if self.own_segment_closed() {
@@ -1649,7 +2238,31 @@ impl SpaceView {
     }
 
     pub fn take_changes(&mut self) -> Changes {
-        core::mem::take(&mut self.changes)
+        let mut changes = Changes {
+            generation_reopened: core::mem::take(&mut self.generation_reopened),
+            ..Changes::default()
+        };
+        for (i, before) in self.told_outcomes.iter().enumerate() {
+            let now = self.outcomes[i];
+            if now == *before {
+                continue;
+            }
+            if now == EntryOutcome::BlockedCausalHistory {
+                changes.blocked.push(self.items[i].entry_ref);
+            } else if *before == EntryOutcome::Applied {
+                changes.rolled_back.push(self.items[i].entry_ref);
+            }
+        }
+        for (stream_id, before) in &self.told_orders {
+            // A stream with nothing placed any more has no order.
+            let now = self.orders.iter().find(|(id, _)| id == stream_id);
+            if !now.map_or(before.is_empty(), |(_, order)| order.starts_with(before)) {
+                changes.reordered_streams.push(*stream_id);
+            }
+        }
+        self.told_outcomes = self.outcomes.clone();
+        self.told_orders = self.orders.clone();
+        changes
     }
 
     fn verify(&mut self, certificates: &dyn CertificateLookup) {
@@ -1673,49 +2286,41 @@ impl SpaceView {
             .chain(self.evidence.iter_mut())
             .chain(self.next_geneses.iter_mut())
         {
-            if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
-                continue;
-            }
-            let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash)
-            else {
-                continue;
-            };
-            // A certificate is the key of one device: another device's one
-            // cannot sign in this chain, and such an entry takes no place.
-            if certificate.device_id != item.entry.chain.device_id {
-                item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
-                continue;
-            }
-            let mut status = Status::Invalid(ErrorCode::SignatureInvalid);
-            for signature in &item.signatures {
-                match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
-                    Ok(_) => {
-                        status = Status::Verified;
-                        // An entry of a fork proof may name a certificate
-                        // no manifest given names (2b «Замена сертификата в
-                        // составе»).
-                        self.certificates
-                            .keep(&item.entry.device_certificate_hash, certificates);
-                        break;
-                    }
-                    Err(code) => status = Status::Invalid(code),
-                }
-            }
-            // Checked and refused: a later copy is checked on its own. If a
-            // signature was pushed out unchecked, the entry waits for one.
-            if !matches!(status, Status::Verified) {
-                item.signatures.clear();
-                if item.overflowed {
-                    item.overflowed = false;
-                    continue;
-                }
-            }
-            item.status = status;
+            check(item, &mut self.certificates, certificates);
         }
     }
 
-    /// The whole generation again, from the entries given so far.
+    /// The whole generation again, from the entries given so far; and again
+    /// while a closure without its anchor would spare other entries over the
+    /// last good state this left than over the one it was read with. So the
+    /// next call finds nothing to change that it did not bring, and a restart
+    /// from the pins finds the same.
     fn evaluate(&mut self) {
+        #[cfg(test)]
+        {
+            self.evaluations += 1;
+        }
+        for _ in 0..REREADS_MAX {
+            let before = self.last_good.clone();
+            self.evaluate_once();
+            if self.spared(before.as_ref()) == self.spared(self.last_good.as_ref()) {
+                break;
+            }
+        }
+    }
+
+    /// The heads of `good` in the chains that a closure without its anchor
+    /// closes: it holds back nothing they confirm ([`Run::rights`]).
+    fn spared(&self, good: Option<&Pins>) -> Vec<EntryRef> {
+        if self.profile != Profile::Cloud || self.open_closures.is_empty() {
+            return Vec::new();
+        }
+        let heads = good.iter().flat_map(|pins| &pins.chain_heads);
+        let closed = |h: &&EntryRef| self.open_closures.has_prefix(&chain_key(&h.chain));
+        heads.filter(closed).copied().collect()
+    }
+
+    fn evaluate_once(&mut self) {
         // No trusted genesis: nothing is applied, nothing starts the
         // generation (2b «Доверие к составу `seq 1`»).
         let Some(trusted) = self.pins.as_ref().map(|p| p.trusted_genesis) else {
@@ -1724,8 +2329,10 @@ impl SpaceView {
             return;
         };
         let ix = self.index(&trusted);
-        let full = self.settle(&ix, None);
+        let mut full = self.settle(&ix, None);
         let health = self.health_of(&ix, &full);
+        let waits_for_manifest =
+            self.profile == Profile::Cloud && !self.waiting_for_manifests(&ix, &full).is_empty();
         let admitted: Vec<bool> = full
             .out
             .iter()
@@ -1736,6 +2343,20 @@ impl SpaceView {
         let level_candidates = full.candidates.clone();
         let sealed = full.sealed;
         let close_lifted = self.pinned_close_lifted(&ix, &full.out).is_some();
+        let runs = core::mem::take(&mut full.runs);
+        let mut open_closures = Keys::default();
+        // Of every run, not of the last alone: what a closure holds back on
+        // the way depends on what was applied before, and so may the result.
+        for &i in runs.iter().rev().flat_map(|run| run.accepted.iter().rev()) {
+            let closures = manifest_section(&self.items[i].entry).map(|m| &m.closed_chains);
+            for c in closures.into_iter().flatten() {
+                if c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none() {
+                    let mut key = place_key(&c.chain, c.position);
+                    key.extend_from_slice(&c.entry_hash);
+                    open_closures.insert(key, i);
+                }
+            }
+        }
         // A candidate of the set the pins have no place for.
         let pins_full = self.profile == Profile::OwnStore
             && self
@@ -1774,7 +2395,6 @@ impl SpaceView {
             self.frozen = Some(frozen);
             pass
         };
-        self.record_changes(&pass.out, &pass.orders);
         self.outcomes = pass.out;
         self.admitted = admitted;
         self.health = health;
@@ -1783,6 +2403,12 @@ impl SpaceView {
         self.pins_full = pins_full;
         self.sealed = sealed;
         self.close_lifted = close_lifted;
+        self.runs = if open_closures.is_empty() {
+            Vec::new()
+        } else {
+            runs
+        };
+        self.open_closures = open_closures;
         self.orders = pass.orders;
         // After every field above: the pins read them. In the own store,
         // remembered only from a read that has the earlier session's
@@ -1793,6 +2419,106 @@ impl SpaceView {
         {
             self.last_good = self.current_pins(false);
         }
+        self.manifest_pending = waits_for_manifest
+            || (self.profile == Profile::Cloud && self.lost_manifest().is_some());
+    }
+
+    /// The entries that tell of a manifest the rules do not accept yet (2a
+    /// «Запись при остановке», (а) and (б)): a manifest that waits, and an
+    /// entry that waits under a manifest that is not here or waits itself.
+    /// `pass` is what the rules say, not what a stop lets through.
+    ///
+    /// A manifest the rules refuse (another start of the generation too) waits
+    /// for nothing, nor does one at a place still forked or one that stands on
+    /// such a manifest: that is the integrity error alone. A newer writer's
+    /// manifest that is only refused is no such error (2b M-4), and what stands
+    /// on it waits. One past a closure of its signer's chain is dropped, and
+    /// tells of nothing, unless a manifest under it is not here: that one may
+    /// be a rival of the closure's own.
+    fn waiting_for_manifests(&self, ix: &Index, pass: &Pass) -> Vec<usize> {
+        let out = &pass.out;
+        let mut list: Vec<usize> = (0..out.len())
+            .filter(|&i| {
+                out[i] == EntryOutcome::Waiting && matches!(self.items[i].status, Status::Verified)
+            })
+            .collect();
+        let dropped = |&i: &usize| ix.unplaced[i] && out[i] != EntryOutcome::Waiting;
+        let told = (0..out.len()).filter(dropped);
+        if list.is_empty() {
+            return told.collect();
+        }
+        let is_manifest = |i: usize| self.items[i].entry.content_kind == entry::KIND_MANIFEST;
+        // The manifest an entry names, and what the rules say of it.
+        let named = |i: usize| {
+            self.by_body
+                .get(&self.items[i].entry.manifest_hash)
+                .filter(|&j| is_manifest(j) && matches!(self.items[j].status, Status::Verified))
+                .map(|j| (j, out[j]))
+        };
+        let place = |i: usize| {
+            let r = &self.items[i].entry_ref;
+            place_key(&r.chain, r.position)
+        };
+        // By manifest: whether it waits for something, once known.
+        let mut known: Vec<Option<bool>> = vec![None; out.len()];
+        // A fork that a closure ended is no error: each side was judged alone.
+        let mut forked = Keys::default();
+        for &i in &pass.open_forks {
+            forked.insert(place(i), i);
+            known[i] = Some(false);
+        }
+        // Refused as any entry, with no integrity error, as another start or
+        // a fork is.
+        let only_refused = |i: usize| {
+            let item = &self.items[i];
+            newer_manifest(&item.entry)
+                && ix.by_hash.get(&item.entry_ref.entry_hash).is_some()
+                && forked.get(&place(i)).is_none()
+        };
+        let mut waits = |start: usize| {
+            let mut path = Vec::new();
+            let mut at = start;
+            let found = loop {
+                if let Some(found) = known[at] {
+                    break found;
+                }
+                known[at] = Some(true);
+                path.push(at);
+                match named(at) {
+                    Some((below, EntryOutcome::Waiting)) => at = below,
+                    Some((below, EntryOutcome::Rejected(code)))
+                        if code != ErrorCode::LogAfterCut && !only_refused(below) =>
+                    {
+                        break false;
+                    }
+                    _ => break true,
+                }
+            };
+            for i in path {
+                known[i] = Some(found);
+            }
+            found
+        };
+        list.retain(|&i| match named(i) {
+            _ if is_manifest(i) => waits(i),
+            Some((manifest, EntryOutcome::Waiting)) => waits(manifest),
+            Some(_) => false,
+            None => true,
+        });
+        list.extend(told);
+        list
+    }
+
+    /// The last manifest the pins hold, when it is not among those the rules
+    /// accept (2a «Запись при остановке», (в)): of the earlier session, or of
+    /// the last sound state, which the next session starts from.
+    fn lost_manifest(&self) -> Option<[u8; 32]> {
+        let pins = self.pins.iter().chain(&self.last_good);
+        let (_, hash) = pins
+            .flat_map(|p| &p.manifests)
+            .max_by_key(|(seq, _)| *seq)?;
+        let admitted = self.by_body.get(hash).is_some_and(|i| self.admitted[i]);
+        (!admitted).then_some(*hash)
     }
 
     /// The own store's recount against the view's pins `P` (2b «Пересчёт
@@ -2139,6 +2865,7 @@ impl SpaceView {
             chain_index: Keys::default(),
             integrity: None,
             forks: Vec::new(),
+            unplaced: vec![false; self.items.len()],
         };
         for (i, item) in self.items.iter().enumerate() {
             let r = &item.entry_ref;
@@ -2185,6 +2912,7 @@ impl SpaceView {
                 // Its manifests are not all here: it waits, with no place,
                 // but it can prove a fork.
                 Status::Verified if lineages[i] == Lineage::Unknown => {
+                    ix.unplaced[i] = true;
                     ix.proof_only.insert(r.entry_hash.to_vec(), i);
                     continue;
                 }
@@ -2447,53 +3175,52 @@ impl SpaceView {
             prefer: &none,
             close: CloseRule::Served,
         };
-        let mut closing: Vec<usize> = Vec::new();
-        let mut pass = self.walk(ix, &closing, allowed, &order);
-        // Each round changes the set of manifests, so there are at most as
-        // many rounds as manifests; the check after the walk takes the rest.
-        let rounds = self
-            .items
-            .iter()
-            .filter(|i| i.entry.content_kind == entry::KIND_MANIFEST)
-            .count();
+        // Each run is given the manifests the one before it accepted. They
+        // are one line from the genesis, so there are not many different
+        // sets, and the runs come to one that was accepted before.
+        let mut runs: Vec<CloudRun> = Vec::new();
         let mut before: Option<Pass> = None;
-        for _ in 0..rounds {
-            if pass.manifests == closing {
-                break;
+        let (mut pass, same) = loop {
+            let given = runs.last().map_or(&[][..], |run| &run.accepted);
+            let mut pass = self.walk(ix, given, allowed, &order);
+            let accepted = pass.manifests.clone();
+            let same = runs.iter().position(|run| run.accepted == accepted);
+            let refused = core::mem::take(&mut pass.refused);
+            runs.push(CloudRun { accepted, refused });
+            if let Some(same) = same {
+                break (pass, same);
             }
-            closing = pass.manifests.clone();
-            before = Some(std::mem::replace(
-                &mut pass,
-                self.walk(ix, &closing, allowed, &order),
-            ));
-        }
-        if pass.manifests == closing {
+            before = Some(pass);
+        };
+        // The runs after that one, up to the last, go round.
+        let last = runs.len() - 1;
+        if same + 1 == last {
+            pass.runs = runs;
             return pass;
         }
+        // They are read as one: which of them comes last tells nothing. The
+        // last two are here, and a round is seldom longer.
+        if let Some(other) = &before {
+            pass.agree(other, ix);
+        }
+        for run in &runs[same..last - 2] {
+            pass.agree(&self.walk(ix, &run.accepted, allowed, &order), ix);
+        }
+        pass.runs = runs;
         // A closure whose anchor has not come makes what it holds back flip
-        // with the manifests that close: all that differs waits for the
-        // anchor. Without such a closure, closures undo each other: no sound
-        // state.
+        // with the manifests that close. Without one, closures undo each
+        // other: no sound state.
         let unknown_anchor = pass
             .manifests
             .iter()
-            .chain(&closing)
+            .chain(&pass.alternating)
             .filter_map(|&i| manifest_section(&self.items[i].entry))
             .flat_map(|m| &m.closed_chains)
             .any(|c| c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none());
-        match before {
-            Some(other) if unknown_anchor => {
-                for (o, x) in pass.out.iter_mut().zip(&other.out) {
-                    if o != x {
-                        *o = EntryOutcome::Waiting;
-                    }
-                }
-                pass.manifests.retain(|i| other.manifests.contains(i));
-                pass.dangling = true;
-            }
-            _ => {
-                pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
-            }
+        if !unknown_anchor {
+            pass.integrity.get_or_insert(ErrorCode::LogAfterCut);
+            // The error of the round, whatever its runs found.
+            pass.broken = vec![pass.alternating.clone()];
         }
         pass
     }
@@ -2519,6 +3246,10 @@ impl SpaceView {
             }
         }
         let mut integrity: Option<ErrorCode> = None;
+        let mut forked = false;
+        let mut open_forks = Vec::new();
+        let mut at_closures = Vec::new();
+        let mut broken = Vec::new();
         let chains = &ix.chains;
         let chain_order = ix.chain_index.values();
 
@@ -2592,10 +3323,20 @@ impl SpaceView {
                         (Some(Verdict::Forked), _) => Decision::Integrity(ErrorCode::LogFork),
                         (Some(Verdict::Discarded), _) => Decision::Discard,
                         (Some(Verdict::Waits), _) => Decision::Wait,
-                        // A refusal holds for the rest of the chain.
-                        (None, Some(code)) => Decision::Reject(code),
-                        (None, None) => self.decide(&run, i, (last_seq[c], last_point[c]), &ops),
+                        // A refusal holds for the rest of the chain. But in the
+                        // cloud a closure that does not cut a manifest does not
+                        // hide it by cutting an entry under it either; and a
+                        // control entry this version cannot read is judged by
+                        // itself: what is refused under it may be good by the
+                        // newer rules.
+                        (None, Some(code))
+                            if !self.judged_alone(&run, ix, i, code, order.levels) =>
+                        {
+                            Decision::Reject(code)
+                        }
+                        (None, _) => self.decide(&run, i, (last_seq[c], last_point[c]), &ops),
                     };
+                    let decision = self.served_manifest(&run, i, decision);
                     // Under a newer writer's manifest, directly or through
                     // manifests not accepted: the entry stops only when that
                     // manifest stands at its chain's stop; refused, cut or
@@ -2655,6 +3396,12 @@ impl SpaceView {
                             out[i] = EntryOutcome::Rejected(code);
                             refused[c] = Some(code);
                             integrity.get_or_insert(code);
+                            if code == ErrorCode::LogFork {
+                                forked = true;
+                                at_closures.push(i);
+                            } else {
+                                broken.push(i);
+                            }
                         }
                         Decision::Apply { seq, kind } => {
                             out[i] = EntryOutcome::Applied;
@@ -2698,12 +3445,36 @@ impl SpaceView {
             }
         }
 
+        let refused_in_place = self
+            .items
+            .iter()
+            .zip(&out)
+            .map(|(item, o)| {
+                matches!(o, EntryOutcome::Rejected(_)) && matches!(item.status, Status::Verified)
+            })
+            .collect();
+
         // Nothing past the frontier of the generation's last checkpoint
         // counts in this generation (2a «generation-close»).
         if let Some(at) = close {
-            // The earlier session's pins: the server served these before.
-            let pinned = self.ancestors(ix, self.pins.iter());
             let named = self.items[at].entry.checkpoint_ref;
+            let run = Run {
+                items: &self.items,
+                by_hash: &ix.by_hash,
+                places: &ix.places,
+                proof_only: &ix.proof_only,
+                manifests: &manifests,
+                manifest_index: &manifest_index,
+                closing,
+                allowed,
+                confirmed: &confirmed,
+                points: &points,
+                main: &main,
+                decided: &[],
+                stuck,
+                prefer,
+                close: order.close,
+            };
             if let Some(p) = points
                 .iter()
                 .find(|p| Some(self.items[p.i].entry_ref.entry_hash) == named)
@@ -2723,15 +3494,12 @@ impl SpaceView {
                     if matches!(out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
                         && matches!(item.status, Status::Verified)
                     {
-                        // The rules admit it, the pins confirm it, or the server
-                        // took it from the own device: an honest server holds
-                        // nothing past the final frontier, so the frontier is
-                        // below what it served.
-                        let held = out[i] == EntryOutcome::Applied
-                            || pinned.get(&item.entry_ref.entry_hash).is_some()
-                            || self.own_device == Some(item.entry.chain.device_id);
-                        if held && self.profile == Profile::Cloud {
+                        // Unless a closure of a manifest cuts it, an honest
+                        // server holds nothing past the final frontier: that is
+                        // below what it served. What waits may be a revocation.
+                        if self.profile == Profile::Cloud && !run.cut(&item.entry) {
                             integrity.get_or_insert(ErrorCode::CheckpointMismatch);
+                            broken.push(i);
                         }
                         out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
                     }
@@ -2778,22 +3546,14 @@ impl SpaceView {
                         ErrorCode::LogReferenceUnknown => EntryOutcome::Waiting,
                         code => EntryOutcome::Rejected(code),
                     };
+                    forked |= code == ErrorCode::LogFork;
                 }
             }
         }
 
         // A fork is gone when a closure below it cuts both entries; the one
         // that did not hold the place is cut as well. Otherwise: a fork.
-        // What waits past an accepted closure never comes back: it is cut
-        // (a self-closing manifest past it is applied, not waiting).
-        for (i, item) in self.items.iter().enumerate() {
-            if out[i] == EntryOutcome::Waiting
-                && matches!(item.status, Status::Verified)
-                && self.cut_of(&manifests, closing, &item.entry_ref).is_some()
-            {
-                out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
-            }
-        }
+        // What waits past an accepted closure never comes back: it is cut.
         {
             let run = Run {
                 items: &self.items,
@@ -2812,39 +3572,69 @@ impl SpaceView {
                 prefer,
                 close: order.close,
             };
+            for (i, item) in self.items.iter().enumerate() {
+                if out[i] != EntryOutcome::Waiting || !matches!(item.status, Status::Verified) {
+                    continue;
+                }
+                // The own store's manifests are judged by their levels.
+                let cut = match self.profile {
+                    Profile::Cloud => run.cut(&item.entry),
+                    Profile::OwnStore => {
+                        self.cut_of(&manifests, closing, &item.entry_ref).is_some()
+                    }
+                };
+                if cut {
+                    out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+                }
+            }
             for &i in &ix.forks {
                 let r = &self.items[i].entry_ref;
-                // A fork is gone when a closure cuts both: only the entry at
-                // the place that is the self-closing manifest of that very
-                // closure survives it. An own store's candidate standing
-                // behind the closure does not hold the fork (2b «Развилка на
-                // месте состава»).
+                // A fork is gone when a closure cuts both. In the cloud each of
+                // them is judged as any other entry: a closure that does not
+                // cut a manifest does not hide it as a side of a fork either.
+                // In the own store only the entry at the place that is the
+                // self-closing manifest of that very closure survives it. A
+                // candidate standing behind the closure does not hold the fork
+                // (2b «Развилка на месте состава»).
                 let holder = ix.places.get(&place_key(&r.chain, r.position));
-                let closed = closing
-                    .iter()
-                    .chain(manifests.iter())
-                    .filter_map(|&m| manifest_section(&self.items[m].entry))
-                    .flat_map(|m| &m.closed_chains)
-                    .any(|c| {
-                        c.chain == r.chain
-                            && c.position < r.position
-                            && !holder.is_some_and(|h| {
-                                out[h] == EntryOutcome::Applied
-                                    && rights::self_closing(&self.items[h].entry, c, &run, &run)
-                            })
-                    });
+                let closed = match self.profile {
+                    Profile::Cloud => [Some(i), holder]
+                        .into_iter()
+                        .flatten()
+                        .all(|k| run.cut(&self.items[k].entry)),
+                    Profile::OwnStore => closing
+                        .iter()
+                        .chain(manifests.iter())
+                        .filter_map(|&m| manifest_section(&self.items[m].entry))
+                        .flat_map(|m| &m.closed_chains)
+                        .any(|c| {
+                            c.chain == r.chain
+                                && c.position < r.position
+                                && !holder.is_some_and(|h| {
+                                    out[h] == EntryOutcome::Applied
+                                        && rights::self_closing(&self.items[h].entry, c, &run, &run)
+                                })
+                        }),
+                };
                 if !closed {
+                    forked = true;
                     integrity.get_or_insert(ErrorCode::LogFork);
+                    open_forks.push(i);
                 } else if !candidates.contains(&i) {
                     out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
                 }
             }
         }
 
-        // The own device's entries cut by a closure (2a «Закрытие»): a fork
-        // closure, or any closure in the own store, sends them back to its
-        // queue; in the cloud a plain closure below an entry the server took
-        // broke `cut_stale`.
+        if let Some(i) = self.another_under_a_closure(ix, &manifests) {
+            forked = true;
+            integrity.get_or_insert(ErrorCode::LogFork);
+            at_closures.push(i);
+        }
+
+        // The own device's entries cut by a closure go back to its queue (2a
+        // «Закрытие»). The server may have taken one before, in the cloud: it
+        // broke `cut_stale`, or lost the manifest for a while.
         if let Some(own) = self.own_device {
             for (i, item) in self.items.iter().enumerate() {
                 // The segment's own certificate, as an accepted manifest
@@ -2875,19 +3665,12 @@ impl SpaceView {
                 if out[i] != EntryOutcome::Rejected(ErrorCode::LogAfterCut) {
                     continue;
                 }
-                match self.cut_of(&manifests, closing, &item.entry_ref) {
-                    Some(closed) if closed.fork.is_some() || self.profile == Profile::OwnStore => {
-                        out[i] = EntryOutcome::ReturnedToQueue;
-                    }
-                    Some(_) => {
-                        integrity.get_or_insert(ErrorCode::CutStale);
-                    }
-                    // Past the frontier of a generation close: in the own
-                    // store nobody refused it, so it goes back to the queue.
-                    None if self.profile == Profile::OwnStore => {
-                        out[i] = EntryOutcome::ReturnedToQueue;
-                    }
-                    None => {}
+                // Past the frontier of a generation close there is no closure:
+                // in the own store nobody refused it, so it goes back as well.
+                if self.profile == Profile::OwnStore
+                    || self.cut_of(&manifests, closing, &item.entry_ref).is_some()
+                {
+                    out[i] = EntryOutcome::ReturnedToQueue;
                 }
             }
         }
@@ -2900,7 +3683,8 @@ impl SpaceView {
         };
         let stopped = stops.iter().any(|&(_, i, under)| stands(i, under));
         // Entries a stop holds back wait for an update, not for the server:
-        // the chain from the stop on, as long as it has no gap.
+        // the chain from the stop on, as long as it has no gap, and what names
+        // one of them.
         let mut held = vec![false; out.len()];
         for &(c, i, under) in &stops {
             if !stands(i, under) {
@@ -2920,6 +3704,7 @@ impl SpaceView {
                 position += 1;
             }
         }
+        self.hold_what_names(ix, &out, &mut held);
 
         // The graph of each stream over the applied ordinary entries.
         let mut streams = Keys::default();
@@ -2971,7 +3756,12 @@ impl SpaceView {
                 .map(|&i| (self.items[i].entry_ref, &self.items[i].entry))
                 .collect();
             let order = order_stream(&entries, base.as_ref());
-            let missing = self.waits_for_parents(ix, &out, &order, &owner);
+            // It reads the whole set, and most streams have nothing blocked.
+            let missing = if order.blocked.is_empty() {
+                Vec::new()
+            } else {
+                self.waits_for_parents(ix, &out, &order, &owner)
+            };
             for (blocked, waits) in order.blocked.iter().zip(missing) {
                 if let Some(i) = ix.by_hash.get(&blocked.entry_hash) {
                     // A parent not given yet: the entry waits; in the cloud,
@@ -3019,15 +3809,64 @@ impl SpaceView {
 
         Pass {
             out,
+            refused: refused_in_place,
+            runs: Vec::new(),
             behind_sibling,
             integrity,
+            forked,
+            open_forks,
+            at_closures,
+            broken: vec![broken],
             stopped,
             held,
             manifests,
+            alternating: Vec::new(),
             candidates: candidates.to_vec(),
             orders,
             dangling,
             sealed: None,
+        }
+    }
+
+    /// Marks what waits for an update because it names an entry that does: as
+    /// its manifest, its checkpoint or the entry before it, and so on. One
+    /// that names an entry that is not here too waits for the server as well,
+    /// and is not marked.
+    fn hold_what_names(&self, ix: &Index, out: &[EntryOutcome], held: &mut [bool]) {
+        let mut queue: Vec<usize> = (0..held.len()).filter(|&i| held[i]).collect();
+        if queue.is_empty() {
+            return;
+        }
+        // By entry: those that wait and name it.
+        let mut named_by: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
+        for (i, item) in self.items.iter().enumerate() {
+            let waits = out[i] == EntryOutcome::Waiting && !held[i] && !ix.unplaced[i];
+            if !waits || !matches!(item.status, Status::Verified) {
+                continue;
+            }
+            let entry = &item.entry;
+            let point = entry.checkpoint_ref.as_ref();
+            for hash in [&entry.manifest_hash, &entry.prev_entry_hash]
+                .into_iter()
+                .chain(point)
+            {
+                if let Some(j) = ix.by_hash.get(hash) {
+                    named_by[j].push(i);
+                }
+            }
+        }
+        let given = self.given_evidence();
+        while let Some(j) = queue.pop() {
+            for &i in &named_by[j] {
+                if held[i] {
+                    continue;
+                }
+                let (refs, hashes) = self.not_here(&self.items[i], &given, true);
+                held[i] = refs.is_empty() && hashes.is_empty();
+                if held[i] {
+                    queue.push(i);
+                }
+            }
         }
     }
 
@@ -3103,80 +3942,80 @@ impl SpaceView {
         .then_some(close)
     }
 
+    /// Where the entries do not bear out the pins of an earlier session:
+    /// `log_fork` for another entry at a pinned place, and once the head is
+    /// read `log_reference_regressed` for nothing there.
+    fn pin_faults(&self, ix: &Index, pass: &Pass) -> Vec<ErrorCode> {
+        let mut list = Vec::new();
+        let Some(pins) = &self.pins else {
+            return list;
+        };
+        for pinned in &pins.chain_heads {
+            // Either entry of a fork at the place may be the pinned one;
+            // the fork itself is the walk's to judge.
+            let either = ix.forks.iter().any(|&j| self.items[j].entry_ref == *pinned);
+            match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
+                Some(i) if self.items[i].entry_ref.entry_hash != pinned.entry_hash && !either => {
+                    list.push(ErrorCode::LogFork);
+                }
+                None if self.reached_head => list.push(ErrorCode::LogReferenceRegressed),
+                _ => {}
+            }
+        }
+        // The pinned manifest and checkpoint: the same entry at their seq,
+        // and none lower once the head is read.
+        let applied = |seq_of: &dyn Fn(&LogEntry) -> Option<u64>| -> Vec<(u64, [u8; 32])> {
+            self.items
+                .iter()
+                .zip(&pass.out)
+                .filter(|(_, o)| **o == EntryOutcome::Applied)
+                .filter_map(|(item, _)| seq_of(&item.entry).map(|s| (s, item.entry_ref.entry_hash)))
+                .collect()
+        };
+        let manifests = applied(&|e| manifest_section(e).map(|m| m.manifest_seq));
+        let points = applied(&|e| point_section(e).map(|c| c.checkpoint_seq));
+        let pinned = pins
+            .manifests
+            .iter()
+            .map(|m| (*m, &manifests))
+            .chain(pins.checkpoint.map(|c| (c, &points)));
+        for ((seq, hash), here) in pinned {
+            // A newer writer's pinned manifest is here: the space stops.
+            let reached = here.iter().any(|(s, _)| *s >= seq)
+                || ix
+                    .by_hash
+                    .get(&hash)
+                    .is_some_and(|i| newer_manifest(&self.items[i].entry));
+            match self.profile {
+                Profile::Cloud if here.iter().any(|(s, h)| *s == seq && *h != hash) => {
+                    list.push(ErrorCode::LogFork);
+                }
+                Profile::Cloud if self.reached_head && !reached => {
+                    list.push(ErrorCode::LogReferenceRegressed);
+                }
+                // In the own store an honest race leaves several manifests at
+                // a level, and a pinned checkpoint may lose its place to a
+                // sibling or to a closure, with those on top of it: the entry
+                // is still there, only not used. The recount judges the
+                // manifests.
+                Profile::OwnStore
+                    if self.reached_head && !reached && ix.by_hash.get(&hash).is_none() =>
+                {
+                    list.push(ErrorCode::LogReferenceRegressed);
+                }
+                _ => {}
+            }
+        }
+        list
+    }
+
     /// The state of the space after a run.
     fn health_of(&self, ix: &Index, pass: &Pass) -> SpaceHealth {
         if self.alarm.is_some() {
             return SpaceHealth::IntegrityError(ErrorCode::ManifestFork);
         }
         let mut integrity = ix.integrity.or(pass.integrity);
-        // Pins of an earlier session: the same content at every pinned place,
-        // nothing below a pin once the head is read.
-        if let Some(pins) = &self.pins {
-            for pinned in &pins.chain_heads {
-                // Either entry of a fork at the place may be the pinned one;
-                // the fork itself is the walk's to judge.
-                let forked = ix.forks.iter().any(|&j| self.items[j].entry_ref == *pinned);
-                match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
-                    Some(i)
-                        if self.items[i].entry_ref.entry_hash != pinned.entry_hash && !forked =>
-                    {
-                        integrity.get_or_insert(ErrorCode::LogFork);
-                    }
-                    None if self.reached_head => {
-                        integrity.get_or_insert(ErrorCode::LogReferenceRegressed);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // The pinned manifest and checkpoint: the same entry at their seq,
-        // and none lower once the head is read.
-        if let Some(pins) = &self.pins {
-            let applied = |seq_of: &dyn Fn(&LogEntry) -> Option<u64>| -> Vec<(u64, [u8; 32])> {
-                self.items
-                    .iter()
-                    .zip(&pass.out)
-                    .filter(|(_, o)| **o == EntryOutcome::Applied)
-                    .filter_map(|(item, _)| {
-                        seq_of(&item.entry).map(|s| (s, item.entry_ref.entry_hash))
-                    })
-                    .collect()
-            };
-            let manifests = applied(&|e| manifest_section(e).map(|m| m.manifest_seq));
-            let points = applied(&|e| point_section(e).map(|c| c.checkpoint_seq));
-            let pinned = pins
-                .manifests
-                .iter()
-                .map(|m| (*m, &manifests))
-                .chain(pins.checkpoint.map(|c| (c, &points)));
-            for ((seq, hash), list) in pinned {
-                // A newer writer's pinned manifest is here: the space stops.
-                let reached = list.iter().any(|(s, _)| *s >= seq)
-                    || ix
-                        .by_hash
-                        .get(&hash)
-                        .is_some_and(|i| newer_manifest(&self.items[i].entry));
-                match self.profile {
-                    Profile::Cloud if list.iter().any(|(s, h)| *s == seq && *h != hash) => {
-                        integrity.get_or_insert(ErrorCode::LogFork);
-                    }
-                    Profile::Cloud if self.reached_head && !reached => {
-                        integrity.get_or_insert(ErrorCode::LogReferenceRegressed);
-                    }
-                    // In the own store an honest race leaves several
-                    // manifests at a level, and a pinned checkpoint may lose
-                    // its place to a sibling or to a closure, with those on
-                    // top of it: the entry is still there, only not used.
-                    // The recount below judges the manifests.
-                    Profile::OwnStore
-                        if self.reached_head && !reached && ix.by_hash.get(&hash).is_none() =>
-                    {
-                        integrity.get_or_insert(ErrorCode::LogReferenceRegressed);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        integrity = integrity.or(self.pin_faults(ix, pass).first().copied());
         // A final generation close in the pins of the earlier session stays:
         // the device may have gone on to the next generation, which stands
         // on it, and may delete the files of this one. A closure that cuts
@@ -3313,12 +4152,11 @@ impl SpaceView {
         if self.profile == Profile::Cloud && matches!(entry.section, Section::ChainSeal(_)) {
             return Decision::Integrity(ErrorCode::LogKindNotAccepted);
         }
-        // Only a set from the start of the generation, until 4Б.
-        let replaces = matches!(&entry.section,
-            Section::Checkpoint(c) if c.replaces_prefix != REPLACES_PREFIX_NONE);
-        let checked = match run.rights(entry, &self.items[i].entry_ref.entry_hash) {
-            Ok(()) if replaces => Err(ErrorCode::LogKindNotAccepted),
-            other => other,
+        // Of a newer writer's manifest only the level is known here.
+        let newer = run.level(entry).filter(|_| self.profile == Profile::Cloud);
+        let checked = match newer {
+            Some(seq) => rights::check_entry_rights(entry, &OfLevel { run, seq }, run),
+            None => run.rights(entry, &self.items[i].entry_ref.entry_hash),
         };
         match checked {
             Ok(()) => match &entry.section {
@@ -3360,6 +4198,9 @@ impl SpaceView {
                 },
             },
             Err(ErrorCode::LogReferenceUnknown) => Decision::Wait,
+            Err(ErrorCode::LogChainMismatch) if self.below_is_withheld(run, entry) => {
+                Decision::Wait
+            }
             Err(ErrorCode::LogControlKindUnknown) => Decision::Stop,
             // Another entry at a closure's place: a fork.
             Err(ErrorCode::LogFork) => Decision::Integrity(ErrorCode::LogFork),
@@ -3546,12 +4387,76 @@ impl SpaceView {
         None
     }
 
+    /// Whether the entry `i` is judged though its chain was refused with `code`
+    /// below it. In the own store a manifest refused below it, or a broken link,
+    /// refuses it as it does any other (rule 1 of the `levels`); what only
+    /// waits below it refuses nothing.
+    fn judged_alone(
+        &self,
+        run: &Run<'_>,
+        ix: &Index,
+        i: usize,
+        code: ErrorCode,
+        levels: Option<&Levels>,
+    ) -> bool {
+        let entry = &self.items[i].entry;
+        if entry.is_unknown_control() {
+            let refused = |levels: &Levels| match self.chain_before(ix, entry) {
+                Ok(before) => before
+                    .iter()
+                    .any(|&j| levels.verdicts[j].is_some_and(Verdict::refuses_chain)),
+                Err(verdict) => verdict.refuses_chain(),
+            };
+            return !levels.is_some_and(refused);
+        }
+        self.profile == Profile::Cloud
+            && code == ErrorCode::LogAfterCut
+            && run.level(entry).is_some()
+            && !run.cut(entry)
+    }
+
+    /// The server gave another entry for the place before `entry`, a control
+    /// entry this version cannot read, and not the one it stands on: an honest
+    /// device may have signed both (2a «Повтор после потерянного ответа»). It
+    /// waits, as past a gap; a manifest this version reads is an error there.
+    fn below_is_withheld(&self, run: &Run<'_>, entry: &LogEntry) -> bool {
+        self.profile == Profile::Cloud
+            && entry.is_unknown_control()
+            && entry.position > 1
+            && run.by_hash.get(&entry.prev_entry_hash).is_none()
+    }
+
     /// An entry the server never takes, served anyway: in the cloud an
     /// integrity error; in the own store, with no server, only refused.
     fn served(&self, code: ErrorCode) -> Decision {
         match self.profile {
             Profile::Cloud => Decision::Integrity(code),
             Profile::OwnStore => Decision::Reject(code),
+        }
+    }
+
+    /// What the refusal of the manifest `i` means in the cloud (2a
+    /// «Линейность»). Past a closure of a lower level it is only dropped,
+    /// whatever else is wrong with it: a revoked device does not stop the space
+    /// by one signature. Any other the server had to refuse, for its place in
+    /// the log too: an integrity error. One that only a closure of its own
+    /// level is in the way of came second to that level. A newer writer's
+    /// manifest is refused as any entry (2b M-4).
+    fn served_manifest(&self, run: &Run<'_>, i: usize, decision: Decision) -> Decision {
+        let entry = &self.items[i].entry;
+        match decision {
+            Decision::Reject(code) | Decision::Integrity(code)
+                if self.profile == Profile::Cloud && manifest_section(entry).is_some() =>
+            {
+                if run.cut(entry) {
+                    Decision::Reject(ErrorCode::LogAfterCut)
+                } else if code == ErrorCode::LogAfterCut {
+                    Decision::Integrity(ErrorCode::ManifestStale)
+                } else {
+                    Decision::Integrity(code)
+                }
+            }
+            decision => decision,
         }
     }
 
@@ -3566,62 +4471,8 @@ impl SpaceView {
         is_genesis: bool,
         seq: u64,
     ) -> Decision {
-        let points: Vec<usize> = run.points.iter().map(|p| p.i).collect();
-        let history = self.history_positions(run.manifests, &points);
-        let before: Vec<usize> = (1..entry.position)
-            .map_while(|position| run.places.get(&place_key(&entry.chain, position)))
-            .collect();
-        let seen = self.signer_seen(&before);
-        let frontiers: Vec<&[EntryRef]> = points
-            .iter()
-            .filter_map(|&p| point_section(&self.items[p].entry))
-            .map(|c| c.frontier.as_slice())
-            .collect();
-        let listed = self.listed_devices(run.manifests, next);
-        let proofs = Proofs {
-            run,
-            evidence: &self.evidence,
-        };
-        let ctx = TransitionContext {
-            profile: self.profile,
-            space_id: self.space_id,
-            log_generation: self.log_generation,
-            certificates: &self.certificates,
-            entries: &proofs,
-            accepted_frontiers: &frontiers,
-            history_positions: &history,
-            signer_seen: &seen,
-            server_heads: None,
-            inherited: &[],
-            device_accounts: &listed.accounts,
-            last_certificates: &listed.certificates,
-        };
-        let checked = if is_genesis {
-            transition::check_genesis_manifest(
-                entry,
-                next,
-                &self.anchor,
-                self.previous_close().as_ref(),
-                &ctx,
-            )
-        } else {
-            let tip = run
-                .manifests
-                .last()
-                .map(|&t| self.items[t].entry_ref.entry_hash);
-            if tip != Some(entry.manifest_hash) || next.prev_manifest_hash != entry.manifest_hash {
-                // A second manifest after one already accepted: the server
-                // takes only one on top of the current one.
-                return Decision::Integrity(ErrorCode::ManifestStale);
-            }
-            match run.manifest(&entry.manifest_hash) {
-                Some(prev) => run
-                    .rights(entry, hash)
-                    .and_then(|()| transition::check_transition(prev, entry, next, &ctx)),
-                None => return Decision::Wait,
-            }
-        };
-        match checked {
+        let line = self.line(run, &entry.chain, entry.position);
+        match self.check_next(run, &line, entry, hash, next, is_genesis) {
             // Monotonicity counts the manifest an entry names (2a «Модель
             // журнала»): a manifest names the one before it.
             Ok(()) => Decision::Apply {
@@ -3633,6 +4484,78 @@ impl SpaceView {
             // an integrity error.
             Err(code) => Decision::Integrity(code),
         }
+    }
+
+    /// What the next manifest of the cloud, at `position` of `chain`, is
+    /// checked against, whatever it changes.
+    fn line(&self, run: &Run<'_>, chain: &ChainId, position: u64) -> Line<'_> {
+        let points: Vec<usize> = run.points.iter().map(|p| p.i).collect();
+        let before: Vec<usize> = (1..position)
+            .map_while(|position| run.places.get(&place_key(chain, position)))
+            .collect();
+        Line {
+            history: self.history_positions(run.manifests, &points),
+            seen: self.signer_seen(&before),
+            frontiers: points
+                .iter()
+                .filter_map(|&p| point_section(&self.items[p].entry))
+                .map(|c| c.frontier.as_slice())
+                .collect(),
+        }
+    }
+
+    /// The rules of the manifest `next` in `entry` after those `run` accepts.
+    fn check_next(
+        &self,
+        run: &Run<'_>,
+        line: &Line<'_>,
+        entry: &LogEntry,
+        hash: &[u8; 32],
+        next: &ManifestSection,
+        is_genesis: bool,
+    ) -> Result<(), ErrorCode> {
+        let listed = self.listed_devices(run.manifests, next);
+        let proofs = Proofs {
+            run,
+            evidence: &self.evidence,
+        };
+        let ctx = TransitionContext {
+            profile: self.profile,
+            space_id: self.space_id,
+            log_generation: self.log_generation,
+            certificates: &self.certificates,
+            entries: &proofs,
+            accepted_frontiers: &line.frontiers,
+            history_positions: &line.history,
+            signer_seen: &line.seen,
+            server_heads: None,
+            inherited: &[],
+            device_accounts: &listed.accounts,
+            last_certificates: &listed.certificates,
+        };
+        if is_genesis {
+            return transition::check_genesis_manifest(
+                entry,
+                next,
+                &self.anchor,
+                self.previous_close().as_ref(),
+                &ctx,
+            );
+        }
+        let tip = run
+            .manifests
+            .last()
+            .map(|&t| self.items[t].entry_ref.entry_hash);
+        if tip != Some(entry.manifest_hash) || next.prev_manifest_hash != entry.manifest_hash {
+            // A second manifest after one already accepted: the server
+            // takes only one on top of the current one.
+            return Err(ErrorCode::ManifestStale);
+        }
+        let prev = run
+            .manifest(&entry.manifest_hash)
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        run.rights(entry, hash)?;
+        transition::check_transition(prev, entry, next, &ctx)
     }
 
     /// The own store's manifests, level by level and without iterations (2a
@@ -3756,22 +4679,13 @@ impl SpaceView {
         for &j in before {
             let earlier = &self.items[j].entry;
             match verdicts[j] {
-                None | Some(Verdict::Candidate | Verdict::Refused(ErrorCode::LogAfterCut)) => {}
-                Some(Verdict::Refused(code)) => return Some(Verdict::Refused(code)),
+                Some(verdict) if verdict.refuses_chain() => return Some(verdict),
+                None | Some(Verdict::Candidate | Verdict::Refused(_)) => {}
                 Some(_) => return Some(Verdict::Waits),
             }
             // An unknown control kind, or a newer writer's control entry,
             // stops its chain until an update.
-            if earlier.content_kind >= 0x80
-                && (earlier.needs_newer_version()
-                    || !matches!(
-                        earlier.content_kind,
-                        entry::KIND_MANIFEST
-                            | entry::KIND_CHECKPOINT
-                            | entry::KIND_GENERATION_CLOSE
-                            | entry::KIND_CHAIN_SEAL
-                    ))
-            {
+            if earlier.is_unknown_control() {
                 return Some(Verdict::Waits);
             }
         }
@@ -4130,6 +5044,8 @@ impl SpaceView {
         order: &StreamOrder,
         owner: &dyn Fn(&LogEntry) -> bool,
     ) -> Vec<bool> {
+        #[cfg(test)]
+        self.parent_searches.set(self.parent_searches.get() + 1);
         let blocked = &order.blocked;
         // Given: verified and not waiting itself. A placed parent counts as
         // neither hard nor soft.
@@ -4254,6 +5170,64 @@ impl SpaceView {
             .find(|c| c.chain == r.chain && c.position < r.position)
     }
 
+    /// An entry that holds the place of a closure or one under it and is not
+    /// the one the closure names (2a, rule 3): a fork, be it that the entry
+    /// named is not here or waits. A closure names every entry under it
+    /// through the links of the chain, as far down as these are here. Past the
+    /// lowest closure of a chain, which may stand before its first entry,
+    /// everything is dropped, whatever it is.
+    fn another_under_a_closure(&self, ix: &Index, manifests: &[usize]) -> Option<usize> {
+        let mut closures: Vec<&Closed> = Vec::new();
+        let mut lowest = Keys::default();
+        let mut before: &[Closed] = &[];
+        for &i in manifests {
+            let Some(section) = manifest_section(&self.items[i].entry) else {
+                continue;
+            };
+            for c in &section.closed_chains {
+                // Most are those of the manifest before it.
+                let inherited = before.binary_search_by_key(&c.chain, |b| b.chain);
+                if inherited.is_ok_and(|k| before[k] == *c) {
+                    continue;
+                }
+                let key = chain_key(&c.chain);
+                match lowest.get(&key) {
+                    Some(k) if closures[k].position <= c.position => {}
+                    _ => {
+                        lowest.insert(key, closures.len());
+                    }
+                }
+                closures.push(c);
+            }
+            before = &section.closed_chains;
+        }
+        let mut passed = vec![false; self.items.len()];
+        closures.iter().find_map(|c| {
+            let lowest = lowest
+                .get(&chain_key(&c.chain))
+                .map_or(0, |k| closures[k].position);
+            let (mut position, mut hash) = (c.position, c.entry_hash);
+            while position > 0 {
+                if position <= lowest
+                    && let Some(i) = ix.places.get(&place_key(&c.chain, position))
+                    && self.items[i].entry_ref.entry_hash != hash
+                {
+                    return Some(i);
+                }
+                // The hash vouches for the link, whatever else the entry lacks.
+                let i = self.by_body.get(&hash)?;
+                let item = &self.items[i];
+                let there = item.entry_ref.chain == c.chain && item.entry_ref.position == position;
+                if !there || core::mem::replace(&mut passed[i], true) {
+                    return None;
+                }
+                hash = item.entry.prev_entry_hash;
+                position -= 1;
+            }
+            None
+        })
+    }
+
     /// The own store's main branch (2a «Развилка составов»): at each level the
     /// manifest with the smaller hash among those after the main one below.
     /// Empty in the cloud.
@@ -4344,51 +5318,139 @@ impl SpaceView {
         }
         list
     }
+}
 
-    fn record_changes(&mut self, out: &[EntryOutcome], orders: &[(Uuid, Vec<[u8; 32]>)]) {
-        for (i, before) in self.outcomes.iter().enumerate() {
-            let now = out[i];
-            let entry_ref = self.items[i].entry_ref;
-            // Whatever leaves the applied: the engine undoes it.
-            if *before == EntryOutcome::Applied
-                && now != EntryOutcome::Applied
-                && now != EntryOutcome::BlockedCausalHistory
-            {
-                self.changes.rolled_back.push(entry_ref);
-            }
-            if now == EntryOutcome::BlockedCausalHistory && *before != now {
-                self.changes.blocked.push(entry_ref);
+/// Whether a space of this health takes what is new.
+fn sound(health: SpaceHealth) -> bool {
+    matches!(
+        health,
+        SpaceHealth::Ok | SpaceHealth::Syncing | SpaceHealth::GenesisUntrusted
+    )
+}
+
+/// What the entries here say that a later one could be the answer to.
+#[derive(Default)]
+struct Here {
+    /// Each chain, and in `tops` the highest position taken in it.
+    chains: Keys,
+    tops: Vec<u64>,
+    ops: Keys,
+    /// Every hash an entry or a pinned head names, and the entries' own.
+    named: Keys,
+}
+
+impl Here {
+    /// Whether a stopped space stays stopped when `item` comes, whatever it
+    /// is: an ordinary entry adds no manifest, closure or checkpoint, and
+    /// this one is found by no lookup of the entries here, so their outcomes
+    /// stay and only reasons to stop may be added. For that
+    /// - its body and its hash are new and nobody names it;
+    /// - its place is above every place taken in its chain. That it follows
+    ///   no entry here (`prev_entry_hash`) is not enough: it could take the
+    ///   place under an entry of another branch;
+    /// - its `device_id ‖ op_id` is new. In a later segment it could be
+    ///   applied before an entry here, which would then be refused.
+    ///
+    /// Its parents do not matter: past the server's head an entry without
+    /// them is blocked, which stops nothing.
+    fn stays_stopped_with(&self, item: &Item) -> bool {
+        let e = &item.entry;
+        matches!(e.section, Section::Ordinary(_))
+            && self.named.get(&item.entry_ref.entry_hash).is_none()
+            && self
+                .chains
+                .get(&chain_key(&e.chain))
+                .is_none_or(|c| self.tops[c] < e.position)
+            && self.ops.get(&own_op_key(e)).is_none()
+    }
+
+    fn add(&mut self, item: &Item) {
+        let e = &item.entry;
+        let chain = chain_key(&e.chain);
+        match self.chains.get(&chain) {
+            Some(c) => self.tops[c] = self.tops[c].max(e.position),
+            None => {
+                self.chains.insert(chain, self.tops.len());
+                self.tops.push(e.position);
             }
         }
-        // A stream the rollback emptied is ordered again too.
-        for (stream_id, before) in &self.orders {
-            if !before.is_empty()
-                && !orders.iter().any(|(id, _)| id == stream_id)
-                && !self.changes.reordered_streams.contains(stream_id)
-            {
-                self.changes.reordered_streams.push(*stream_id);
+        self.ops.insert(own_op_key(e), 0);
+        let mut name = |hash: &[u8; 32]| {
+            self.named.insert(hash.to_vec(), 0);
+        };
+        name(&item.entry_ref.entry_hash);
+        name(&e.prev_entry_hash);
+        name(&e.manifest_hash);
+        e.checkpoint_ref.iter().for_each(&mut name);
+        e.seen_heads.iter().for_each(|r| name(&r.entry_hash));
+        match &e.section {
+            Section::Manifest(m) => {
+                name(&m.prev_manifest_hash);
+                for c in &m.closed_chains {
+                    name(&c.entry_hash);
+                    if let Some(fork) = &c.fork {
+                        name(&fork.hash_a);
+                        name(&fork.hash_b);
+                    }
+                }
             }
-        }
-        for (stream_id, order) in orders {
-            let Some((_, before)) = self.orders.iter().find(|(id, _)| id == stream_id) else {
-                continue;
-            };
-            let mut earlier = Keys::default();
-            for hash in before {
-                earlier.insert(hash.to_vec(), 0);
+            Section::Checkpoint(c) => {
+                name(&c.prev_checkpoint_hash);
+                c.frontier.iter().for_each(|r| name(&r.entry_hash));
             }
-            let kept: Vec<&[u8; 32]> = order
-                .iter()
-                .filter(|h| earlier.get(h.as_slice()).is_some())
-                .collect();
-            let reordered = kept.len() != before.len()
-                || kept.iter().zip(before).any(|(a, b)| *a != b)
-                || order.iter().take(before.len()).ne(before.iter());
-            if reordered && !self.changes.reordered_streams.contains(stream_id) {
-                self.changes.reordered_streams.push(*stream_id);
-            }
+            Section::ChainSeal(close) => name(&close.entry_hash),
+            Section::Ordinary(_) | Section::GenerationClose | Section::UnknownControl(_) => {}
         }
     }
+}
+
+/// The key of the operation `entry` is.
+fn own_op_key(entry: &LogEntry) -> Vec<u8> {
+    op_key(&OpRef {
+        device_id: entry.chain.device_id,
+        op_id: entry.op_id,
+    })
+}
+
+/// Checks the signatures of `item`, if it is not verified yet and its
+/// certificate is given, and keeps the certificate of a verified one.
+fn check(item: &mut Item, kept: &mut Kept, certificates: &dyn CertificateLookup) {
+    if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
+        return;
+    }
+    let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash) else {
+        return;
+    };
+    // A certificate is the key of one device: another device's one
+    // cannot sign in this chain, and such an entry takes no place.
+    if certificate.device_id != item.entry.chain.device_id {
+        item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
+        return;
+    }
+    let mut status = Status::Invalid(ErrorCode::SignatureInvalid);
+    for signature in &item.signatures {
+        match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
+            Ok(_) => {
+                status = Status::Verified;
+                // An entry of a fork proof may name a certificate
+                // no manifest given names (2b «Замена сертификата в
+                // составе»).
+                kept.keep(&item.entry.device_certificate_hash, certificates);
+                break;
+            }
+            Err(code) => status = Status::Invalid(code),
+        }
+    }
+    // Checked and refused: a later copy is checked on its own. If a
+    // signature was pushed out unchecked, the entry waits for one.
+    if !matches!(status, Status::Verified) {
+        item.signatures.clear();
+        if item.overflowed {
+            item.overflowed = false;
+            return;
+        }
+    }
+    item.status = status;
 }
 
 /// The entries of the log and, for a fork proof only, those given beside a
@@ -4437,6 +5499,8 @@ struct Index {
     integrity: Option<ErrorCode>,
     /// Verified entries at a place another one holds.
     forks: Vec<usize>,
+    /// By item: a verified entry, the manifests under it not all here.
+    unplaced: Vec<bool>,
 }
 
 /// Which closures a manifest of the own device on top of the main branch's
@@ -4491,6 +5555,14 @@ enum Verdict {
     Discarded,
 }
 
+impl Verdict {
+    /// Whether the manifest refuses the rest of its author's chain with it: any
+    /// refusal but a cut (rule 1 of the `levels`).
+    fn refuses_chain(self) -> bool {
+        matches!(self, Verdict::Refused(code) if code != ErrorCode::LogAfterCut)
+    }
+}
+
 /// The own store's manifests, decided level by level.
 struct Levels {
     /// By item; `None` for what is no manifest of this generation.
@@ -4538,17 +5610,51 @@ impl Seals {
     }
 }
 
+/// What the next manifest of the cloud is checked against ([`SpaceView::line`]).
+struct Line<'a> {
+    history: Vec<(ChainId, u64)>,
+    seen: Vec<(ChainId, u64)>,
+    frontiers: Vec<&'a [EntryRef]>,
+}
+
+/// One run of the cloud's rules: the manifests it accepted, whose closures the
+/// next one knows from the start, and the entries it refused in their place.
+#[derive(Clone)]
+struct CloudRun {
+    accepted: Vec<usize>,
+    refused: Vec<bool>,
+}
+
 /// What one run of the rules gave.
 struct Pass {
     out: Vec<EntryOutcome>,
+    /// The entries this one run refused in their place. In `out` they cannot
+    /// be told from those that never had their turn and are cut behind a
+    /// closure.
+    refused: Vec<bool>,
+    /// The cloud's runs up to this one.
+    runs: Vec<CloudRun>,
     /// The checkpoints that wait only for a sibling that goes first.
     behind_sibling: Keys,
+    /// The first integrity error found.
     integrity: Option<ErrorCode>,
+    /// A fork was found, first or not, or on an entry applied before the
+    /// closure it contradicts.
+    forked: bool,
+    /// The forks no closure closes: the entry without the place.
+    open_forks: Vec<usize>,
+    /// The entries at a closure's place that are not the one it names.
+    at_closures: Vec<usize>,
+    /// The entries behind any other integrity error, a list for each run.
+    broken: Vec<Vec<usize>>,
     stopped: bool,
     held: Vec<bool>,
     /// The manifests of the run: in the own store the candidates, less what
     /// a generation close cut.
     manifests: Vec<usize>,
+    /// The manifests only some runs of a round accept, some of them twice:
+    /// they wait, and their closures act (`SpaceView::settle_cloud`).
+    alternating: Vec<usize>,
     /// The own store's candidates, before any generation close: what the
     /// recount remembers.
     candidates: Vec<usize>,
@@ -4556,6 +5662,59 @@ struct Pass {
     dangling: bool,
     /// The own store's close whose seals acted in the run (an item).
     sealed: Option<usize>,
+}
+
+impl Pass {
+    /// Makes this run what it and `other` have in common, two of those the
+    /// cloud's rules go round. What only one of them finds waits for the
+    /// anchor, but for a fork: another hash at the place of a closure is one,
+    /// anchor or not (2a, rule 3).
+    ///
+    /// `held` and `dangling` stay as they are. Two runs of a round differ in
+    /// a manifest, and it waits now. No stop holds it back, since no run
+    /// accepts what stands past a stop or names what does: the space waits,
+    /// whatever they say.
+    fn agree(&mut self, other: &Pass, ix: &Index) {
+        for (o, x) in self.out.iter_mut().zip(&other.out) {
+            if o != x {
+                *o = EntryOutcome::Waiting;
+            }
+        }
+        self.forked |= other.forked;
+        self.integrity = match (self.integrity, other.integrity) {
+            _ if self.forked => Some(ErrorCode::LogFork),
+            (Some(a), Some(b)) => Some(if a.as_str() < b.as_str() { a } else { b }),
+            _ => None,
+        };
+        for (ours, theirs) in [
+            (&mut self.open_forks, &other.open_forks),
+            (&mut self.at_closures, &other.at_closures),
+        ] {
+            ours.extend(theirs);
+            ours.sort_unstable();
+            ours.dedup();
+        }
+        self.broken.extend(other.broken.iter().cloned());
+        self.stopped &= other.stopped;
+        let marked = |list: &[usize]| {
+            let mut marks = vec![false; ix.out.len()];
+            list.iter().for_each(|&m| marks[m] = true);
+            marks
+        };
+        let (ours, theirs) = (marked(&self.manifests), marked(&other.manifests));
+        let all = self.manifests.iter().chain(&other.manifests).copied();
+        self.alternating
+            .extend(all.filter(|&m| ours[m] != theirs[m]));
+        self.manifests.retain(|&m| theirs[m]);
+        // What applies in both stands in the same order in both.
+        for (_, order) in &mut self.orders {
+            order.retain(|hash| {
+                let i = ix.by_hash.get(hash);
+                i.is_some_and(|i| self.out[i] == EntryOutcome::Applied)
+            });
+        }
+        self.orders.retain(|(_, order)| !order.is_empty());
+    }
 }
 
 enum Decision {
@@ -4646,7 +5805,7 @@ impl EntryLookup for NoEntries {
 }
 
 /// Certificates kept by hash.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Kept {
     index: Keys,
     list: Vec<crate::v2::identity::DeviceCertificate>,

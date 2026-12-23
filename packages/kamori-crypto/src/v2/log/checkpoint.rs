@@ -13,7 +13,7 @@ use crate::v2::kdf;
 use crate::v2::tlv::Tlv;
 
 /// `replaces_prefix`: `0x00`; `0x01` is defined for 4Б and parses, but the
-/// checks of this version refuse it.
+/// server of this version refuses it and the client waits for an update.
 pub const REPLACES_PREFIX_NONE: u8 = 0x00;
 pub const REPLACES_PREFIX_SET: u8 = 0x01;
 /// Stream modes of the state.

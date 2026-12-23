@@ -107,16 +107,7 @@ pub fn check_entry_rights(
     // A control entry of a newer writer is read as an unknown control kind
     // (2b M-4); the server refuses its `ext` before this.
     let known = || {
-        if entry.content_kind >= 0x80
-            && (entry.needs_newer_version()
-                || !matches!(
-                    entry.content_kind,
-                    entry::KIND_MANIFEST
-                        | entry::KIND_CHECKPOINT
-                        | entry::KIND_GENERATION_CLOSE
-                        | entry::KIND_CHAIN_SEAL
-                ))
-        {
+        if entry.is_unknown_control() {
             Err(ErrorCode::LogControlKindUnknown)
         } else {
             Ok(())
