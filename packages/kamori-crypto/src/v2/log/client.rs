@@ -4328,8 +4328,9 @@ impl SpaceView {
     }
 
     /// Whether the entry `i` is judged though its chain was refused with `code`
-    /// below it. In the own store a manifest refused below it holds it as it
-    /// holds any other (rule 1 of the `levels`).
+    /// below it. In the own store a manifest refused below it, or a broken link,
+    /// refuses it as it does any other (rule 1 of the `levels`); what only
+    /// waits below it refuses nothing.
     fn judged_alone(
         &self,
         run: &Run<'_>,
@@ -4340,11 +4341,13 @@ impl SpaceView {
     ) -> bool {
         let entry = &self.items[i].entry;
         if entry.is_unknown_control() {
-            let held = |levels: &Levels| {
-                let before = self.chain_before(ix, entry);
-                before.map_or(true, |b| self.held_by_chain(&b, &levels.verdicts).is_some())
+            let refused = |levels: &Levels| match self.chain_before(ix, entry) {
+                Ok(before) => before
+                    .iter()
+                    .any(|&j| levels.verdicts[j].is_some_and(Verdict::refuses_chain)),
+                Err(verdict) => verdict.refuses_chain(),
             };
-            return !levels.is_some_and(held);
+            return !levels.is_some_and(refused);
         }
         self.profile == Profile::Cloud
             && code == ErrorCode::LogAfterCut
@@ -4616,8 +4619,8 @@ impl SpaceView {
         for &j in before {
             let earlier = &self.items[j].entry;
             match verdicts[j] {
-                None | Some(Verdict::Candidate | Verdict::Refused(ErrorCode::LogAfterCut)) => {}
-                Some(Verdict::Refused(code)) => return Some(Verdict::Refused(code)),
+                Some(verdict) if verdict.refuses_chain() => return Some(verdict),
+                None | Some(Verdict::Candidate | Verdict::Refused(_)) => {}
                 Some(_) => return Some(Verdict::Waits),
             }
             // An unknown control kind, or a newer writer's control entry,
@@ -5490,6 +5493,14 @@ enum Verdict {
     Forked,
     /// Invalid: its author's chain goes no further.
     Discarded,
+}
+
+impl Verdict {
+    /// Whether the manifest refuses the rest of its author's chain with it: any
+    /// refusal but a cut (rule 1 of the `levels`).
+    fn refuses_chain(self) -> bool {
+        matches!(self, Verdict::Refused(code) if code != ErrorCode::LogAfterCut)
+    }
 }
 
 /// The own store's manifests, decided level by level.

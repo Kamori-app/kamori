@@ -271,18 +271,21 @@ fn a_newer_writers_manifest_on_nothing_of_its_chain_is_refused() {
 /// newer writer's manifest there as any other.
 #[test]
 fn another_entry_below_refuses_a_manifest_in_the_own_store() {
-    for newer in [true, false] {
+    // Right below it, or under one more entry that stands on it.
+    for (newer, between) in [(true, false), (false, false), (true, true), (false, true)] {
         let mut w = own::ow();
         let g = w.g.clone();
         let mh = g.entry_ref.entry_hash;
         let attempt = w.log.sign(&w.b, 1, opd(mh, 0xD25, vec![]));
         w.log.append(&w.b, 1, opd(mh, 0xD26, vec![]));
+        let more = between.then(|| w.log.append(&w.b, 1, opd(mh, 0xD29, vec![])));
         let mut next = own::nm(&g, |_| {});
         if newer {
             next.ext.set(0x8007, vec![1]);
         }
         let next = w.log.append(&w.b, 1, next);
-        for order in orders(&[&attempt, &next]) {
+        let list: Vec<&Signed> = [&attempt, &next].into_iter().chain(&more).collect();
+        for order in orders(&list) {
             let mut v = own::ov(None, None);
             own::gv(&mut v, &w, &g);
             order.iter().for_each(|s| own::gv(&mut v, &w, s));
@@ -312,11 +315,11 @@ fn a_refused_entry_does_not_hide_an_unknown_control_kind_above_it() {
 /// The own store has no gate: it stops until an update.
 #[test]
 fn a_refused_entry_does_not_hide_a_newer_writers_manifest_in_the_own_store() {
-    for (way, revoked) in [(0, false), (1, false), (0, true), (1, true)] {
+    for (way, revoked) in (0..3).flat_map(|way| [(way, false), (way, true)]) {
         let mut w = own::ow();
         let g = w.g.clone();
         let mh = g.entry_ref.entry_hash;
-        let refused = if way == 0 {
+        let refused = if way != 1 {
             let mut edit = opd(mh, 0xD21, vec![]);
             edit.key_epoch = 7;
             edit
@@ -330,10 +333,13 @@ fn a_refused_entry_does_not_hide_a_newer_writers_manifest_in_the_own_store() {
         let [b, c] = [&w.b, &w.c].map(|s| own::ch(s, 1));
         let closing = w.log.append(&w.a, 1, own::revoking(&g, b, own::gen0(&b)));
         let under = if revoked { &closing } else { &g };
+        // A manifest that applies over the refused entry holds nothing either.
+        let taken = (way == 2).then(|| w.log.append(&w.b, 1, own::nm(&g, |_| {})));
         let mut newer = own::revoking(under, c, own::gen0(&c));
         newer.ext.set(0x8007, vec![1]);
         let newer = w.log.append(&w.b, 1, newer);
         let mut list = vec![&refused, &newer];
+        list.extend(&taken);
         let mut health = SpaceHealth::StoppedUntilUpdate;
         if revoked {
             list.push(&closing);
@@ -348,27 +354,118 @@ fn a_refused_entry_does_not_hide_a_newer_writers_manifest_in_the_own_store() {
     }
 }
 
+/// What this version cannot read may lie refused below it too, alone or over a
+/// refused edit: both profiles stop over the same log, as with nothing below.
+/// Only the cloud has a gate for that (2a «Запись при остановке»).
+#[test]
+fn a_refused_unreadable_entry_hides_nothing_above_it_in_either_profile() {
+    let unknown = |mh| Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let tagged = |mut draft: Draft| {
+        draft.ext.set(0x8007, vec![1]);
+        draft
+    };
+    for (below, revocation) in (0..5).flat_map(|b| [(b, true), (b, false)]) {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let mut refused = match below {
+            0 => vec![],
+            1 => vec![opd(mh, 0xD31, vec![])],
+            2 => vec![unknown(mh)],
+            3 => vec![tagged(own::nm(&g, |_| {}))],
+            _ => vec![opd(mh, 0xD31, vec![]), unknown(mh)],
+        };
+        refused.iter_mut().for_each(|d| d.key_epoch = 7);
+        let refused: Vec<Signed> = refused
+            .into_iter()
+            .map(|d| w.log.append(&w.b, 1, d))
+            .collect();
+        let c = own::ch(&w.c, 1);
+        let top = match revocation {
+            true => tagged(own::revoking(&g, c, own::gen0(&c))),
+            false => unknown(mh),
+        };
+        let top = w.log.append(&w.b, 1, top);
+        let list: Vec<&Signed> = refused.iter().chain([&top]).collect();
+        for order in orders(&list) {
+            for profile in [Profile::Cloud, Profile::OwnStore] {
+                let pins = Some(own::created());
+                let mut v = SpaceView::new(profile, SPACE, 1, [0; 32], None, None, pins).unwrap();
+                own::gv(&mut v, &w, &g);
+                order.iter().for_each(|s| own::gv(&mut v, &w, s));
+                let what = format!("{profile:?}, below {below}, revocation {revocation}");
+                for _ in 0..2 {
+                    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate, "{what}");
+                    let waits = Some(EntryOutcome::Waiting);
+                    assert_eq!(v.outcome(&top.entry_ref), waits, "{what}");
+                    if profile == Profile::Cloud {
+                        assert_ne!(v.write_gate(), WriteGate::Open, "{what}");
+                    }
+                    v.reached_server_head();
+                }
+            }
+        }
+    }
+}
+
+/// A manifest that waits below it is not refused, so nothing above it is: all
+/// of them wait.
+#[test]
+fn a_manifest_that_waits_below_leaves_a_newer_writers_one_waiting() {
+    for refused in [true, false] {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mut edit = opd(g.entry_ref.entry_hash, 0xD32, vec![]);
+        edit.key_epoch = if refused { 7 } else { 1 };
+        let edit = w.log.append(&w.b, 1, edit);
+        let mut waits = own::nm(&g, |_| {});
+        waits.checkpoint_ref = Some([0x77; 32]);
+        let waits = w.log.append(&w.b, 1, waits);
+        let mut newer = own::nm(&g, |_| {});
+        newer.ext.set(0x8007, vec![1]);
+        let newer = w.log.append(&w.b, 1, newer);
+        for order in orders(&[&edit, &waits, &newer]) {
+            let mut v = own::ov(None, None);
+            own::gv(&mut v, &w, &g);
+            order.iter().for_each(|s| own::gv(&mut v, &w, s));
+            for s in [&waits, &newer] {
+                assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Waiting));
+            }
+            assert_eq!(v.health(), SpaceHealth::Syncing);
+        }
+    }
+}
+
 /// A refused manifest before it holds its author's chain (2a «Развилка
 /// составов», rule 1), a newer writer's manifest as any other.
 #[test]
 fn a_refused_manifest_holds_a_newer_writers_one_in_the_own_store() {
-    let mut w = own::ow();
-    let g = w.g.clone();
-    let edit = opd(g.entry_ref.entry_hash, 0xD24, vec![]);
-    let edit = w.log.append(&w.b, 1, edit);
-    let mut again = own::nm(&g, |_| {});
-    again.op_id = Some(Uuid::from_u128(0xD24));
-    let again = w.log.append(&w.b, 1, again);
-    let mut newer = own::nm(&g, |_| {});
-    newer.ext.set(0x8007, vec![1]);
-    let newer = w.log.append(&w.b, 1, newer);
-    for order in orders(&[&edit, &again, &newer]) {
-        let mut v = own::ov(None, None);
-        own::gv(&mut v, &w, &g);
-        order.iter().for_each(|s| own::gv(&mut v, &w, s));
-        let refused = Some(EntryOutcome::Rejected(ErrorCode::LogOpIdConflict));
-        assert_eq!(v.outcome(&again.entry_ref), refused);
-        assert_eq!(v.health(), SpaceHealth::Ok);
+    // An unreadable entry between the two is held as well, and changes nothing.
+    for between in [false, true] {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let edit = w.log.append(&w.b, 1, opd(mh, 0xD24, vec![]));
+        let mut again = own::nm(&g, |_| {});
+        again.op_id = Some(Uuid::from_u128(0xD24));
+        let mut list = vec![edit, w.log.append(&w.b, 1, again)];
+        if between {
+            let unknown = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+            list.push(w.log.append(&w.b, 1, unknown));
+        }
+        let mut newer = own::nm(&g, |_| {});
+        newer.ext.set(0x8007, vec![1]);
+        list.push(w.log.append(&w.b, 1, newer));
+        for order in orders(&list.iter().collect::<Vec<_>>()) {
+            let mut v = own::ov(None, None);
+            own::gv(&mut v, &w, &g);
+            order.iter().for_each(|s| own::gv(&mut v, &w, s));
+            for s in &list[1..] {
+                let refused = Some(EntryOutcome::Rejected(ErrorCode::LogOpIdConflict));
+                assert_eq!(v.outcome(&s.entry_ref), refused);
+            }
+            assert_eq!(v.health(), SpaceHealth::Ok);
+        }
     }
 }
 

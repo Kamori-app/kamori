@@ -8,7 +8,7 @@ use crate::v2::log::base::GenerationBase;
 /// How many logs, and the first of them; others with `KAMORI_BATCH_LOGS` and
 /// `KAMORI_BATCH_FROM`.
 const LOGS: u64 = 100;
-const FROM: u64 = 100;
+const FROM: u64 = 300;
 
 /// A xorshift: the same logs in every run.
 struct Random(u64);
@@ -416,6 +416,10 @@ impl Writers {
         let before = self.log.head(&self.chain(who));
         if r.one_in(3) {
             let mut refused = self.ordinary(r);
+            if r.one_in(3) {
+                let mh = self.manifest.entry_ref.entry_hash;
+                refused = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+            }
             refused.key_epoch = 7;
             let refused = self.sign(who, refused);
             self.written(refused);
@@ -885,6 +889,66 @@ fn hides_no_manifest(v: &SpaceView, what: &str) {
     }
 }
 
+/// The own store goes on over a newer writer's manifest only for a reason of
+/// that manifest: a closure or a seal of its chain, a close of the generation, a
+/// broken rule of its own, a broken chain or a refused manifest below it. A
+/// refused entry of another kind below it is none.
+fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
+    let goes_on = matches!(v.health(), SpaceHealth::Ok | SpaceHealth::Syncing);
+    if v.profile != Profile::OwnStore || !goes_on || v.alarm().is_some() {
+        return;
+    }
+    let all = || v.items.iter().zip(&v.outcomes);
+    let is_out = |o: &EntryOutcome| !matches!(o, EntryOutcome::Applied | EntryOutcome::Waiting);
+    if all().any(|(i, _)| matches!(i.entry.section, Section::GenerationClose)) {
+        return;
+    }
+    let sections: Vec<&ManifestSection> = all()
+        .filter(|(_, o)| !is_out(o))
+        .filter_map(|(i, _)| manifest_section(&i.entry))
+        .collect();
+    let seq = |e: &LogEntry| {
+        let i = v.by_body.get(&e.manifest_hash)?;
+        manifest_section(&v.items[i].entry).map(|m| m.manifest_seq)
+    };
+    for (item, outcome) in all() {
+        let (entry, place) = (&item.entry, &item.entry_ref);
+        let verified = matches!(item.status, Status::Verified);
+        if !verified || !newer_manifest(entry) || !is_out(outcome) {
+            continue;
+        }
+        let closed = sections.iter().any(|m| {
+            let mut closures = m.closed_chains.iter();
+            closures.any(|c| c.chain == place.chain && c.position < place.position)
+        });
+        let opened = sections.iter().all(|m| {
+            let mut devices = m.members.iter().flat_map(|m| &m.devices);
+            devices.any(|d| d.chain() == place.chain)
+        });
+        // Down its chain by the links.
+        let (mut at, mut held) = (entry, false);
+        while at.position > 1 && !held {
+            let below = v.by_body.get(&at.prev_entry_hash);
+            let Some(i) = below.filter(|i| v.items[*i].entry_ref.chain == place.chain) else {
+                held = true;
+                break;
+            };
+            at = &v.items[i].entry;
+            held = manifest_section(at).is_some() && is_out(&v.outcomes[i]);
+            // It names less than its chain did, or its op id is taken.
+            held |= !is_out(&v.outcomes[i])
+                && (seq(at) > seq(entry) || at.checkpoint_ref != entry.checkpoint_ref);
+        }
+        let same_op = all().any(|(x, _)| {
+            x.entry_ref.entry_hash != place.entry_hash
+                && x.entry_ref.chain.device_id == place.chain.device_id
+                && x.entry.op_id == entry.op_id
+        });
+        let reason = closed || !opened || held || same_op || v.is_base_op(entry);
+        assert!(reason, "{what}: goes on over {place:?}, {outcome:?}");
+    }
+}
+
 /// What the runs came through.
 #[derive(Debug, Default)]
 struct Seen {
@@ -1012,6 +1076,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         }
         tells_its_stop(&one);
         hides_no_manifest(&one, &what);
+        goes_on_for_a_reason(&one, &what);
         // At rest: what is there already changes nothing more.
         let before = (state(&one), rest(&one));
         one.evaluate();

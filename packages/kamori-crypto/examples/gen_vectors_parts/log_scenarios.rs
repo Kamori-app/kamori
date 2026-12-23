@@ -4350,6 +4350,32 @@ fn own_store_revoked_device_newer_manifest_does_not_stop() -> Vec<Value> {
     s.cases("ok")
 }
 
+fn own_store_newer_revocation_over_a_refused_unknown_kind() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let mut unknown = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    unknown.key_epoch = 7;
+    let unknown = w.log.append(&b, 1, unknown);
+    let (cc, cid) = (chain(&c, 1), c.device_id());
+    let revocation = after(&w, &genesis, |next| {
+        revoke(next, cid, cc, &chain_start(cc));
+    });
+    let revocation = w.log.append(&b, 1, with_tag(revocation, 0x8007));
+    let mut s = own_scenario(
+        "own_store_newer_revocation_over_a_refused_unknown_kind",
+        "a device signs an entry of an unknown control kind that the rules refuse for its epoch, and a newer writer's revocation over it: what is refused below does not hide the revocation, the space stops until an update",
+        &w,
+        &[&b, &c],
+    );
+    s.entry(&genesis, APPLIED, NOT_SENT);
+    s.entry(&unknown, "rejected:log_author_not_permitted", NOT_SENT);
+    s.entry(&revocation, WAITING, NOT_SENT);
+    s.reached_server_head();
+    s.pins_held = true;
+    s.cases("stopped_until_update")
+}
+
 fn own_store_fork_at_pinned_manifest_keeps_revocation() -> Vec<Value> {
     let (mut w, b, c) = own_world();
     let genesis = w.genesis();
@@ -4850,6 +4876,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_late_revocation_device_c());
     cases.extend(own_store_revoked_device_stops_writing());
     cases.extend(own_store_revoked_device_newer_manifest_does_not_stop());
+    cases.extend(own_store_newer_revocation_over_a_refused_unknown_kind());
     cases.extend(own_store_fork_at_pinned_manifest_keeps_revocation());
     cases.extend(own_store_two_manifests_at_one_place());
     cases.extend(own_store_fork_at_manifest_place_closed());
