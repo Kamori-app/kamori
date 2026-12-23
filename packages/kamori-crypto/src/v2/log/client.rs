@@ -3350,10 +3350,23 @@ impl SpaceView {
         let mut main = self.main_branch(&manifests);
         let mut close: Option<Closing> = None;
         let mut behind_sibling = Keys::default();
+        // The manifests of the run, by item; the last place is for one that is
+        // not here. Until the manifest an entry names is there, its chain
+        // waits, whatever else the walk accepts: it is not asked every round.
+        let not_here = self.items.len();
+        let mut acts = vec![false; not_here + 1];
+        for &m in &manifests {
+            acts[m] = true;
+        }
+        let mut waits_for: Vec<Option<usize>> = vec![None; chains.len()];
         let mut moved = true;
         while moved {
             moved = false;
             for &c in &chain_order {
+                let waits = waits_for[c].is_some_and(|m| !acts[m]);
+                if waits && !cfg!(test) {
+                    continue;
+                }
                 while !halted[c] && stop_at[c].is_none() {
                     let place = place_key(&chains[c], next[c]);
                     let Some(i) = ix.places.get(&place) else {
@@ -3447,6 +3460,15 @@ impl SpaceView {
                         }
                         _ => decision,
                     };
+                    #[cfg(test)]
+                    assert!(!waits || matches!(decision, Decision::Wait));
+                    if matches!(decision, Decision::Wait)
+                        && (verdict.is_none() && refused[c].is_none())
+                        && (under.is_none() && run.named(&entry.manifest_hash).is_none())
+                    {
+                        let named = ix.by_hash.get(&entry.manifest_hash);
+                        waits_for[c] = Some(named.unwrap_or(not_here));
+                    }
                     // Why a checkpoint waits is read from its last decision:
                     // one that waited for a sibling and now waits for
                     // something else holds no sibling back.
@@ -3519,6 +3541,7 @@ impl SpaceView {
                                     manifest_index
                                         .insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
                                     manifests.push(i);
+                                    acts[i] = true;
                                     #[cfg(test)]
                                     assert_eq!(
                                         manifest_section(entry).map(|m| m.manifest_seq),
