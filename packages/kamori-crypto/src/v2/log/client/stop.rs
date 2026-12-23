@@ -79,8 +79,9 @@ struct Ground<'a> {
     ix: &'a Index,
     pass: &'a Pass,
     manifest_index: Keys,
-    points: Vec<Point>,
+    points: Vec<usize>,
     none: Keys,
+    nothing: Covered,
 }
 
 /// A manifest on top of the last one the rules accept, not signed: what
@@ -313,13 +314,13 @@ impl SpaceView {
             .filter(|&i| pass.out[i] == EntryOutcome::Applied && seq(i).is_some())
             .collect();
         points.sort_by_key(|&i| seq(i));
-        let point = |i| Point { i, set: Vec::new() };
         Ground {
             ix,
             pass,
             manifest_index,
-            points: points.into_iter().map(point).collect(),
+            points,
             none: Keys::default(),
+            nothing: Covered::default(),
         }
     }
 
@@ -347,6 +348,7 @@ impl SpaceView {
             allowed: None,
             confirmed: &on.none,
             points: &on.points,
+            covered: &on.nothing,
             main: &[],
             decided: &[],
             stuck: &on.none,

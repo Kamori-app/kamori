@@ -4,7 +4,7 @@
 
 use uuid::Uuid;
 
-use super::checkpoint::{Branch, CheckpointState, StreamState, StreamView};
+use super::checkpoint::{Branch, CheckpointState, STATE_FRAME, StreamState, StreamView};
 use super::entry::{self, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, index_key, op_key, uuid_key};
 use crate::labels;
@@ -48,7 +48,7 @@ fn op_of(entry: &LogEntry) -> OpRef {
     }
 }
 
-fn stream_of(entry: &LogEntry) -> Option<Uuid> {
+pub(crate) fn stream_of(entry: &LogEntry) -> Option<Uuid> {
     match &entry.section {
         Section::Ordinary(section) => Some(section.stream_id),
         _ => None,
@@ -183,18 +183,24 @@ impl BaseBranches {
     }
 }
 
-/// A base and the role of an entry's author, for one computation.
-struct Resolver<'a> {
-    branches: BaseBranches,
-    owner_signed: &'a dyn Fn(&LogEntry) -> bool,
+/// A [`BaseView`] with the branches of its state in one index, which a caller
+/// that reads the base more than once keeps.
+pub(crate) struct Resolver<'a> {
+    pub(crate) branches: &'a BaseBranches,
+    pub(crate) owner_signed: &'a dyn Fn(&LogEntry) -> bool,
 }
 
-impl<'a> Resolver<'a> {
-    fn of(view: Option<&BaseView<'a>>) -> Option<Resolver<'a>> {
-        view.map(|v| Resolver {
-            branches: BaseBranches::new(*v.anchor, v.state),
+impl BaseView<'_> {
+    /// `f` with the branches of `view` in one index.
+    pub(crate) fn resolved<T>(
+        view: Option<&BaseView<'_>>,
+        f: impl FnOnce(Option<&Resolver<'_>>) -> T,
+    ) -> T {
+        let Some(v) = view else { return f(None) };
+        f(Some(&Resolver {
+            branches: &BaseBranches::new(*v.anchor, v.state),
             owner_signed: v.owner_signed,
-        })
+        }))
     }
 }
 
@@ -234,7 +240,15 @@ fn wanted(
 /// a part of them is not placed; an entry whose op is a base branch is not
 /// placed either.
 pub fn order_stream(entries: &[(EntryRef, &LogEntry)], base: Option<&BaseView<'_>>) -> StreamOrder {
-    let ordered = order_indices(entries, Resolver::of(base).as_ref());
+    BaseView::resolved(base, |base| order_resolved(entries, base))
+}
+
+/// [`order_stream`] over a base whose branches are at hand.
+pub(crate) fn order_resolved(
+    entries: &[(EntryRef, &LogEntry)],
+    base: Option<&Resolver<'_>>,
+) -> StreamOrder {
+    let ordered = order_indices(entries, base);
     StreamOrder {
         placed: ordered.placed.iter().map(|&i| entries[i].0).collect(),
         blocked: ordered.blocked.iter().map(|&i| entries[i].0).collect(),
@@ -362,7 +376,7 @@ fn order_indices(entries: &[(EntryRef, &LogEntry)], base: Option<&Resolver<'_>>)
 }
 
 /// The state of one stream's entries (2a «Контрольная точка», `state`).
-fn stream_state(
+pub(crate) fn stream_state(
     stream_id: Uuid,
     entries: &[(EntryRef, &LogEntry)],
     base: Option<&Resolver<'_>>,
@@ -434,7 +448,10 @@ pub fn compute_state(
     set: &[(EntryRef, &LogEntry)],
     base: Option<&BaseView<'_>>,
 ) -> CheckpointState {
-    let resolver = Resolver::of(base);
+    BaseView::resolved(base, |base| state_resolved(set, base))
+}
+
+fn state_resolved(set: &[(EntryRef, &LogEntry)], base: Option<&Resolver<'_>>) -> CheckpointState {
     let mut by_stream = Keys::default();
     let mut streams: Vec<(Uuid, Vec<(EntryRef, &LogEntry)>)> = Vec::new();
     for (r, e) in set {
@@ -452,14 +469,11 @@ pub fn compute_state(
         streams: by_stream
             .values()
             .iter()
-            .map(|&at| stream_state(streams[at].0, &streams[at].1, resolver.as_ref()))
+            .map(|&at| stream_state(streams[at].0, &streams[at].1, base))
             .collect(),
         ext: Tlv::default(),
     }
 }
-
-/// The count of `streams` and the empty `ext`.
-const STATE_FRAME: u64 = 4 + 4;
 
 /// What the place of one graph entry depends on.
 #[derive(Clone)]
