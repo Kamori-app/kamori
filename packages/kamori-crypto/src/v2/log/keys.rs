@@ -39,6 +39,29 @@ impl Keys {
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether some key starts with `prefix`.
+    pub(crate) fn has_prefix(&self, prefix: &[u8]) -> bool {
+        let mut from = self.0.range(prefix.to_vec()..);
+        from.next().is_some_and(|(key, _)| key.starts_with(prefix))
+    }
+
+    /// The values of the keys that start with `prefix`, in key order.
+    pub(crate) fn under(&self, prefix: &[u8]) -> Vec<usize> {
+        let from = self.0.range(prefix.to_vec()..);
+        let under = from.take_while(|(key, _)| key.starts_with(prefix));
+        under.map(|(_, value)| *value).collect()
+    }
+
+    /// The values of the keys `earlier` has not.
+    pub(crate) fn new_since(&self, earlier: &Keys) -> Vec<usize> {
+        let new = self.0.iter().filter(|(k, _)| earlier.get(k).is_none());
+        new.map(|(_, v)| *v).collect()
+    }
 }
 
 /// The key of a chain: `device_id ‖ u64(chain_segment)`, in `ChainId` order.

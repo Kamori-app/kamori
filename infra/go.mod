@@ -1,14 +1,14 @@
-module kamori.app/infra
+module kamori.oddbench.org/infra
 
 go 1.26.6
 
 require (
-	github.com/pulumi/pulumi-hcloud/sdk v1.44.0
+	github.com/pulumi/pulumi-hcloud/sdk v1.45.0
 	github.com/pulumi/pulumi-random/sdk/v4 v4.21.6
 	github.com/pulumi/pulumi-terraform-provider/sdks/go/minio/v3 v3.38.5
 	github.com/pulumi/pulumi-terraform-provider/sdks/go/porkbun v0.0.0-00010101000000-000000000000
 	github.com/pulumi/pulumi-tls/sdk/v5 v5.6.3
-	github.com/pulumi/pulumi/sdk/v3 v3.281.0
+	github.com/pulumi/pulumi/sdk/v3 v3.282.0
 	golang.org/x/crypto v0.62.0
 	gopkg.in/yaml.v3 v3.0.1
 )

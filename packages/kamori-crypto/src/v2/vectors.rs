@@ -43,11 +43,11 @@ mod log_scenarios;
 /// The field spelling of the log vector files, for the vector generator.
 #[cfg(feature = "vectors")]
 pub use log_cases::{log_entry_json, log_state_json, pins_json};
-/// The client and server runs of a log scenario, for the permutation tests.
-#[cfg(feature = "vectors")]
-pub use log_scenarios::run_client_steps;
 #[cfg(feature = "vectors")]
 pub use log_scenarios::run_server_steps;
+/// The client and server runs of a log scenario, for the permutation tests.
+#[cfg(feature = "vectors")]
+pub use log_scenarios::{run_client_calls, run_client_steps};
 
 /// The only format number of the vector files.
 const FORMAT: u64 = 1;

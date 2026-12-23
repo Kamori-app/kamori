@@ -10,7 +10,12 @@ import (
 )
 
 const (
-	publicDNSDomain        = "kamori.app"
+	// The registered domain, the zone that Porkbun serves.
+	registeredDomain = "oddbench.org"
+	// The label of the product inside that zone.
+	productDNSLabel = "kamori"
+
+	publicDNSDomain        = productDNSLabel + "." + registeredDomain
 	acmeChallengeDNSName   = "_acme-challenge"
 	publicDNSTTL           = 600
 	hetznerNameserverCount = 3
@@ -46,6 +51,15 @@ func publicDNSResourceName(subdomain string) string {
 	return subdomain
 }
 
+// porkbunSubdomain turns a name relative to publicDNSDomain into one relative
+// to registeredDomain, as the Porkbun API expects.
+func porkbunSubdomain(name string) string {
+	if name == "" {
+		return productDNSLabel
+	}
+	return name + "." + productDNSLabel
+}
+
 func acmeDelegationSubdomain(subdomain string) string {
 	if subdomain == "" {
 		return acmeChallengeDNSName
@@ -61,7 +75,7 @@ func provisionPublicTLS(
 	hcloudOpts := pulumi.Provider(hcloudProvider)
 
 	certificateZone, err := hcloud.NewZone(ctx, "certificate-dns-zone", &hcloud.ZoneArgs{
-		Name:             pulumi.String(publicDNSDomain),
+		Name:             pulumi.String(registeredDomain),
 		Mode:             pulumi.String("primary"),
 		Ttl:              pulumi.Int(publicDNSTTL),
 		DeleteProtection: pulumi.Bool(true),
@@ -88,8 +102,8 @@ func provisionPublicTLS(
 		resourceName := publicDNSResourceName(subdomain)
 		for index := 0; index < hetznerNameserverCount; index++ {
 			delegation, err := porkbun.NewDnsRecord(ctx, fmt.Sprintf("acme-delegation-%s-%d", resourceName, index+1), &porkbun.DnsRecordArgs{
-				Domain:    pulumi.String(publicDNSDomain),
-				Subdomain: pulumi.String(delegationName),
+				Domain:    pulumi.String(registeredDomain),
+				Subdomain: pulumi.String(porkbunSubdomain(delegationName)),
 				Type:      pulumi.String("NS"),
 				Content:   assignedNameservers.Index(pulumi.Int(index)),
 				Ttl:       pulumi.Float64(publicDNSTTL).ToFloat64PtrOutput(),
@@ -140,8 +154,8 @@ func provisionPublicDNSRecords(
 				resourceOptions = append(resourceOptions, pulumi.Protect(true))
 			}
 			_, err := porkbun.NewDnsRecord(ctx, "public-"+resourceName+"-"+record.name, &porkbun.DnsRecordArgs{
-				Domain:    pulumi.String(publicDNSDomain),
-				Subdomain: pulumi.String(subdomain),
+				Domain:    pulumi.String(registeredDomain),
+				Subdomain: pulumi.String(porkbunSubdomain(subdomain)),
 				Type:      pulumi.String(record.typeName),
 				Content:   record.content,
 				Ttl:       pulumi.Float64(publicDNSTTL).ToFloat64PtrOutput(),

@@ -65,8 +65,13 @@ pub struct TransitionContext<'a> {
     pub device_accounts: &'a [(Uuid, [u8; 32])],
     /// The device, account and certificate hash of the slot each of those
     /// devices held in the most recent manifest of the line that listed it
-    /// (2b «Откат сертификата запрещён»).
+    /// (2b «Откат сертификата запрещён»). The rule names the devices in a
+    /// checkpoint's manifest too: nothing compares with those yet, so the
+    /// genesis of the next generation may roll a certificate back.
     pub last_certificates: &'a [(Uuid, [u8; 32], [u8; 32])],
+    /// The manifest before this one passed these rules with these very
+    /// `certificates`: a slot it holds too is not looked up again.
+    pub prev_passed: bool,
 }
 
 /// `device_accounts` and `last_certificates` of a `TransitionContext`.
@@ -74,6 +79,20 @@ pub struct TransitionContext<'a> {
 pub(crate) struct LineDevices {
     pub accounts: Vec<(Uuid, [u8; 32])>,
     pub certificates: Vec<(Uuid, [u8; 32], [u8; 32])>,
+}
+
+#[cfg(test)]
+impl LineDevices {
+    /// Both say the same of every device.
+    pub(crate) fn same_as(&self, other: &LineDevices) {
+        let sorted = |listed: &LineDevices| {
+            let (mut accounts, mut last) = (listed.accounts.clone(), listed.certificates.clone());
+            accounts.sort();
+            last.sort();
+            (accounts, last)
+        };
+        assert_eq!(sorted(self), sorted(other));
+    }
 }
 
 /// What the manifests `line`, oldest first, say of the devices `next` opens
@@ -88,7 +107,7 @@ pub(crate) fn devices_of_line(line: &[&ManifestSection], next: &ManifestSection)
         }
     }
     let mut found = LineDevices::default();
-    if opened.len() == 0 {
+    if opened.is_empty() {
         return found;
     }
     for member in line.iter().flat_map(|m| &m.members) {
@@ -107,6 +126,62 @@ pub(crate) fn devices_of_line(line: &[&ManifestSection], next: &ManifestSection)
         }
     }
     found
+}
+
+/// Every device the manifests of a line listed: `devices_of_line` without a
+/// pass over the line.
+#[derive(Default)]
+pub(crate) struct LineIndex {
+    index: Keys,
+    list: Vec<Listed>,
+}
+
+struct Listed {
+    device_id: Uuid,
+    /// The account that had it first.
+    account: [u8; 32],
+    /// The account and the certificate of its last slot.
+    last: ([u8; 32], [u8; 32]),
+}
+
+impl LineIndex {
+    /// Adds the devices of `next`, which stands on `before`.
+    pub(crate) fn note(&mut self, before: Option<&ManifestSection>, next: &ManifestSection) {
+        for (member, slot) in new_slots(before, next) {
+            let account = member.account_identity_hash;
+            let last = (account, slot.device_certificate_hash);
+            match self.index.get(slot.device_id.as_bytes()) {
+                Some(i) => self.list[i].last = last,
+                None => {
+                    self.index
+                        .insert(uuid_key(&slot.device_id), self.list.len());
+                    self.list.push(Listed {
+                        device_id: slot.device_id,
+                        account,
+                        last,
+                    });
+                }
+            }
+        }
+    }
+
+    /// What `devices_of_line` says of the line and `next`.
+    pub(crate) fn opened_by(&self, next: &ManifestSection) -> LineDevices {
+        let mut found = LineDevices::default();
+        for slot in next.members.iter().flat_map(|m| &m.devices) {
+            if slot.chain_segment == next.manifest_seq
+                && let Some(i) = self.index.get(slot.device_id.as_bytes())
+            {
+                let listed = &self.list[i];
+                let (account, certificate) = listed.last;
+                found.accounts.push((listed.device_id, listed.account));
+                found
+                    .certificates
+                    .push((listed.device_id, account, certificate));
+            }
+        }
+        found
+    }
 }
 
 /// The `generation-close` of the generation before and the certificate of
@@ -218,10 +293,13 @@ pub fn check_transition(
         _ => return Err(ErrorCode::LogAuthorNotPermitted),
     };
     if signer.role() != Role::Owner {
-        check_member_rights(prev, next, signer, ctx)?;
+        check_member_rights(prev, next, signer)?;
     }
     check_accounts(next, ctx)?;
-    check_devices(prev, next)?;
+    let devices = check_devices(prev, next);
+    #[cfg(test)]
+    assert_eq!(devices, whole::check_devices(prev, next));
+    devices?;
     // An owner keeps an open device: without one nobody signs a checkpoint,
     // a generation close or a manifest again (2a «Кто меняет состав»). Before
     // the closures: a manifest that loses the last owner is refused for that,
@@ -236,7 +314,10 @@ pub fn check_transition(
     check_closures(prev, entry, next, ctx)?;
     // Last: an unknown certificate makes the check wait, so every refusal
     // that does not need one comes first.
-    check_devices_known(Some(prev), next, ctx)
+    let known = check_devices_known(Some(prev), next, ctx);
+    #[cfg(test)]
+    assert_eq!(known, whole::check_devices_known(Some(prev), next, ctx));
+    known
 }
 
 /// Whether `next` after `prev` is a closing manifest of the own store (2b
@@ -312,6 +393,9 @@ pub fn check_recipients(section: &ManifestSection) -> Result<(), ErrorCode> {
 /// Invariant 9: a device id stays with the account it had in the line of
 /// manifests, removed or not (2b «Допуск»).
 fn check_accounts(next: &ManifestSection, ctx: &TransitionContext<'_>) -> Result<(), ErrorCode> {
+    if ctx.device_accounts.is_empty() {
+        return Ok(());
+    }
     let index = index_of(ctx.device_accounts.iter().map(|(device, _)| device));
     for member in &next.members {
         for slot in &member.devices {
@@ -332,6 +416,9 @@ fn check_no_rollback(
     section: &ManifestSection,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
+    if ctx.last_certificates.is_empty() {
+        return Ok(());
+    }
     let index = index_of(ctx.last_certificates.iter().map(|(device, _, _)| device));
     for member in &section.members {
         for slot in &member.devices {
@@ -388,30 +475,26 @@ fn check_devices_known(
     section: &ManifestSection,
     ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
-    let before = prev.map(devices_of);
-    for member in &section.members {
-        for slot in &member.devices {
-            let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
-            if certificate.device_id != slot.device_id
-                || certificate.account_identity_hash != member.account_identity_hash
-                || !certificate.device_modules.contains(&section.module_id)
-            {
-                return Err(ErrorCode::ManifestChangeNotPermitted);
-            }
-            let replaced = before
-                .as_ref()
-                .and_then(|(devices, index)| {
-                    let i = index.get(&uuid_key(&slot.device_id))?;
-                    Some(devices[i].1)
-                })
-                .filter(|old| old.chain_segment == slot.chain_segment);
-            if let Some(old) = replaced {
-                check_follows(
-                    &old.device_certificate_hash,
-                    &slot.device_certificate_hash,
-                    ctx.certificates,
-                )?;
-            }
+    let before = prev.map(|prev| Devices::apart(prev, section));
+    let passed = prev.filter(|_| ctx.prev_passed);
+    for (member, slot) in new_slots(passed, section) {
+        let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
+        if certificate.device_id != slot.device_id
+            || certificate.account_identity_hash != member.account_identity_hash
+            || !certificate.device_modules.contains(&section.module_id)
+        {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
+        let replaced = before
+            .as_ref()
+            .and_then(|devices| Some(devices.get(&slot.device_id)?.1))
+            .filter(|old| old.chain_segment == slot.chain_segment);
+        if let Some(old) = replaced {
+            check_follows(
+                &old.device_certificate_hash,
+                &slot.device_certificate_hash,
+                ctx.certificates,
+            )?;
         }
     }
     check_no_rollback(section, ctx)
@@ -429,11 +512,12 @@ fn known<'a>(
 
 /// What a member that is not an owner may change: for its own account only,
 /// add a device, close a segment of its own device (2a «Кто меняет состав»).
+/// Whether an added device is the account's is `check_devices_known`'s to
+/// judge: it needs the certificate, and no refusal here waits for one.
 fn check_member_rights(
     prev: &ManifestSection,
     next: &ManifestSection,
     signer: &Member,
-    ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     let account = signer.account_identity_hash;
     let own = |device_id: &Uuid| signer.devices.iter().any(|d| d.device_id == *device_id);
@@ -469,28 +553,20 @@ fn check_member_rights(
         {
             return Err(ErrorCode::LogAuthorNotPermitted);
         }
-        for slot in &after.devices {
-            let full = prev.closed_chains.len() >= MANIFEST_MEMBER_ADD_CLOSED_LIMIT;
-            match before
+        // 64 places are the owner's. A device reopened in a new segment takes a
+        // place like an added one, after a fork too: a member could fork its
+        // own chain at will. The closure itself is never blocked; past the
+        // limit an owner reopens the device.
+        let kept = |slot: &DeviceSlot| {
+            before
                 .devices
                 .iter()
-                .find(|d| d.device_id == slot.device_id)
-            {
-                Some(old) if old.chain_segment == slot.chain_segment => continue,
-                // A device reopened in a new segment takes a place like an
-                // added one, after a fork too: a member could fork its own
-                // chain at will. The closure itself is never blocked; past the
-                // limit an owner reopens the device.
-                Some(_) if full => return Err(ErrorCode::ManifestChangeNotPermitted),
-                Some(_) => continue,
-                // 64 places are the owner's.
-                None if full => return Err(ErrorCode::ManifestChangeNotPermitted),
-                None => {}
-            }
-            let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
-            if certificate.account_identity_hash != account {
-                return Err(ErrorCode::ManifestChangeNotPermitted);
-            }
+                .any(|d| d.device_id == slot.device_id && d.chain_segment == slot.chain_segment)
+        };
+        if prev.closed_chains.len() >= MANIFEST_MEMBER_ADD_CLOSED_LIMIT
+            && !after.devices.iter().all(kept)
+        {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
         }
     }
     Ok(())
@@ -502,14 +578,19 @@ fn check_member_rights(
 /// judge: it needs both certificates.
 fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), ErrorCode> {
     let refused = Err(ErrorCode::ManifestChangeNotPermitted);
-    let (before, before_index) = devices_of(prev);
-    let (after, after_index) = devices_of(next);
-    for (member, slot) in &before {
+    let before = Devices::apart(prev, next);
+    let after = Devices::apart(next, prev);
+    // A member that stays as it is keeps its segments: none may be closed.
+    if !next.closed_chains.is_empty()
+        && both(prev, next)
+            .flat_map(|member| &member.devices)
+            .any(|slot| next.closure(&slot.chain()).is_some())
+    {
+        return refused;
+    }
+    for (member, slot) in &before.list {
         let closed = next.closure(&slot.chain()).is_some();
-        let found = after_index
-            .get(&uuid_key(&slot.device_id))
-            .map(|i| after[i]);
-        match found {
+        match after.get(&slot.device_id) {
             None if !closed => return refused,
             None => {}
             Some((next_member, _))
@@ -528,10 +609,8 @@ fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), E
             Some(_) => {}
         }
     }
-    for (_, slot) in &after {
-        if before_index.get(&uuid_key(&slot.device_id)).is_none()
-            && slot.chain_segment != next.manifest_seq
-        {
+    for (_, slot) in &after.list {
+        if before.get(&slot.device_id).is_none() && slot.chain_segment != next.manifest_seq {
             return refused;
         }
     }
@@ -540,16 +619,86 @@ fn check_devices(prev: &ManifestSection, next: &ManifestSection) -> Result<(), E
 
 /// The devices of a manifest with their members, and an index by device id:
 /// a lookup per device, not a scan, for up to 2 048 devices.
-fn devices_of(section: &ManifestSection) -> (Vec<(&Member, &DeviceSlot)>, Keys) {
-    let mut devices = Vec::new();
-    let mut index = Keys::default();
+struct Devices<'a> {
+    list: Vec<(&'a Member, &'a DeviceSlot)>,
+    index: Keys,
+}
+
+impl<'a> Devices<'a> {
+    /// Those of the members of `section` that `other` does not hold as they
+    /// are. A device has one member (`check`), so what is asked of it here is
+    /// never with a member both hold.
+    fn apart(section: &'a ManifestSection, other: &ManifestSection) -> Devices<'a> {
+        let mut same = both(section, other).peekable();
+        let mut devices = Devices {
+            list: Vec::new(),
+            index: Keys::default(),
+        };
+        for member in &section.members {
+            if same.next_if(|s| core::ptr::eq(*s, member)).is_some() {
+                continue;
+            }
+            for slot in &member.devices {
+                devices
+                    .index
+                    .insert(uuid_key(&slot.device_id), devices.list.len());
+                devices.list.push((member, slot));
+            }
+        }
+        devices
+    }
+
+    fn get(&self, device_id: &Uuid) -> Option<(&'a Member, &'a DeviceSlot)> {
+        let i = self.index.get(device_id.as_bytes())?;
+        Some(self.list[i])
+    }
+}
+
+/// The members of `section` that `other` holds as they are: both lists stand
+/// in the order of the accounts (`check`).
+fn both<'a>(
+    section: &'a ManifestSection,
+    other: &ManifestSection,
+) -> impl Iterator<Item = &'a Member> {
+    let mut other = other.members.iter().peekable();
+    section.members.iter().filter(move |member| {
+        let account = &member.account_identity_hash;
+        while other
+            .next_if(|o| o.account_identity_hash < *account)
+            .is_some()
+        {}
+        other.peek() == Some(member)
+    })
+}
+
+/// The slots of `section` that `before` does not hold under the same account,
+/// with their members: all of them without `before`.
+fn new_slots<'a>(
+    before: Option<&ManifestSection>,
+    section: &'a ManifestSection,
+) -> Vec<(&'a Member, &'a DeviceSlot)> {
+    let mut old = before.map_or(&[][..], |b| &b.members).iter().peekable();
+    let mut new = Vec::new();
     for member in &section.members {
+        let account = &member.account_identity_hash;
+        while old
+            .next_if(|o| o.account_identity_hash < *account)
+            .is_some()
+        {}
+        let same = old.peek().filter(|o| o.account_identity_hash == *account);
+        let slots = same.map_or(&[][..], |o| &o.devices);
+        if slots == member.devices {
+            continue;
+        }
+        let mut slots = slots.iter().peekable();
         for slot in &member.devices {
-            index.insert(uuid_key(&slot.device_id), devices.len());
-            devices.push((member, slot));
+            while slots.next_if(|s| s.device_id < slot.device_id).is_some() {}
+            if slots.peek() != Some(&slot) {
+                new.push((member, slot));
+            }
         }
     }
-    (devices, index)
+    new
 }
 
 /// The position listed for `chain`.
@@ -675,6 +824,9 @@ fn check_plain_closure(
 /// are of the closed segment at `fork_position`, after the closure's hash,
 /// signed with the segment's key (`check_segment_key`). The lookup holds only
 /// entries whose signature is verified under the certificate they name.
+///
+/// In the cloud neither is a manifest: a closure cuts no manifest of its own
+/// level (2a, rule 3), so it does not end such a fork, a new generation does.
 fn check_fork_closure(
     closed: &Closed,
     proof: &ForkProof,
@@ -696,6 +848,9 @@ fn check_fork_closure(
             .entries
             .by_hash(hash)
             .ok_or(ErrorCode::LogReferenceUnknown)?;
+        if ctx.profile == Profile::Cloud && forked.content_kind == entry::KIND_MANIFEST {
+            return Err(ErrorCode::ForkProofInvalid);
+        }
         if forked.space_id != ctx.space_id
             || forked.log_generation != ctx.log_generation
             || forked.chain != closed.chain
@@ -746,3 +901,5 @@ fn check_segment_key(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod whole;

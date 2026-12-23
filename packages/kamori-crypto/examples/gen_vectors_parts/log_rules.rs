@@ -393,6 +393,7 @@ fn transition_case(
         inherited: &[],
         device_accounts: &[],
         last_certificates: &[],
+        prev_passed: false,
     };
     let next = manifest_of(&c.entry.entry);
     let result =

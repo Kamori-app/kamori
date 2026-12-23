@@ -18,8 +18,8 @@ RUN rm -rf node_modules apps/*/node_modules packages/*/node_modules tests/*/node
 
 FROM dependencies AS builder
 COPY . .
-ARG VITE_KAMORI_API_BASE_URL=https://api.kamori.app
-ARG VITE_KAMORI_WEB_APP_URL=https://app.kamori.app/app
+ARG VITE_KAMORI_API_BASE_URL=https://api.kamori.oddbench.org
+ARG VITE_KAMORI_WEB_APP_URL=https://app.kamori.oddbench.org/app
 ENV VITE_KAMORI_API_BASE_URL=$VITE_KAMORI_API_BASE_URL
 ENV VITE_KAMORI_WEB_APP_URL=$VITE_KAMORI_WEB_APP_URL
 RUN bun run --filter web-frontend build
@@ -28,7 +28,7 @@ RUN bun run --filter web-frontend build
 RUN test -s apps/web-frontend/build/worker-csp.json
 
 FROM node:24-alpine AS runtime
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 ORIGIN=https://app.kamori.app
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 ORIGIN=https://app.kamori.oddbench.org
 WORKDIR /workspace/apps/web-frontend
 COPY --from=runtime-dependencies /workspace/node_modules /workspace/node_modules
 COPY --from=runtime-dependencies /workspace/apps/web-frontend/node_modules ./node_modules

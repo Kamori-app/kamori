@@ -88,7 +88,7 @@ iOS distribution signing (required only when the iOS job is enabled):
 - `IOS_CERTIFICATE`: base64 Apple Distribution `.p12`;
 - `IOS_CERTIFICATE_PASSWORD`;
 - `IOS_PROVISIONING_PROFILE`: base64 App Store distribution
-  `.mobileprovision` for `app.kamori.mobile`;
+  `.mobileprovision` for `org.oddbench.kamori.mobile`;
 - `IOS_KEYCHAIN_PASSWORD`: a random, workflow-only temporary keychain
   password;
 - shared `APPLE_TEAM_ID` from the macOS section.

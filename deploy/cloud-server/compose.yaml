@@ -78,7 +78,7 @@ services:
   web:
     image: ${WEB_IMAGE:?WEB_IMAGE is required}
     environment:
-      ORIGIN: https://app.kamori.app
+      ORIGIN: https://app.kamori.oddbench.org
       PROTOCOL_HEADER: x-forwarded-proto
       HOST_HEADER: x-forwarded-host
       XFF_DEPTH: "2"
@@ -99,7 +99,7 @@ services:
   admin:
     image: ${ADMIN_IMAGE:?ADMIN_IMAGE is required}
     environment:
-      ORIGIN: https://admin.kamori.app
+      ORIGIN: https://admin.kamori.oddbench.org
       PROTOCOL_HEADER: x-forwarded-proto
       HOST_HEADER: x-forwarded-host
       XFF_DEPTH: "2"

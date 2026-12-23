@@ -64,6 +64,10 @@ log-server = []
 name = "gen_vectors"
 required-features = ["vectors"]
 
+[[example]]
+name = "log_speed"
+required-features = ["vectors"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `OsRng` reads the browser's entropy through both getrandom generations.
 getrandom02 = { package = "getrandom", version = "0.2.17", features = ["js"] }

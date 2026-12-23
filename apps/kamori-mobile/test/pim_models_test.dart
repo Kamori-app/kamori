@@ -216,7 +216,7 @@ void main() {
       organization: 'Kamori',
       jobTitle: 'Engineer',
       birthday: '1990-08-28',
-      url: 'https://kamori.app',
+      url: 'https://kamori.oddbench.org',
       favorite: true,
     );
 

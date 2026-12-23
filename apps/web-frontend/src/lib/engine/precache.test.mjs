@@ -39,14 +39,14 @@ describe("the cached pages", () => {
     // However many addresses a site sends a window to, the cache keeps one copy of
     // each page: the app shell, and the start page.
     for (const path of ["/app", "/app/", "/app?n=1", "/app?n=2", "/app/calendar/2026-12-09", "/app/x?y=z#h"]) {
-      expect(navigationCacheKey(new URL(path, "https://kamori.app"))).toBe("/app");
+      expect(navigationCacheKey(new URL(path, "https://kamori.oddbench.org"))).toBe("/app");
     }
     for (const path of ["/", "/?lang=ru", "/?n=12345"]) {
-      expect(navigationCacheKey(new URL(path, "https://kamori.app"))).toBe("/");
+      expect(navigationCacheKey(new URL(path, "https://kamori.oddbench.org"))).toBe("/");
     }
     // Only the app and the start page are kept: anything else is not stored.
     for (const path of ["/application", "/other", "/apps"]) {
-      expect(navigationCacheKey(new URL(path, "https://kamori.app"))).toBeNull();
+      expect(navigationCacheKey(new URL(path, "https://kamori.oddbench.org"))).toBeNull();
     }
   });
 });
