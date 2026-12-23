@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use super::super::entry::{ChainId, EntryRef, LogEntry};
 use super::super::keys::{Keys, chain_key};
 use super::super::manifest::ManifestSection;
+use super::super::transition::LineIndex;
 use super::closures::new_closures;
 
 /// The highest position named of each chain.
@@ -44,6 +45,8 @@ pub(super) struct Line<'a> {
     pub(super) history: Cow<'a, [(ChainId, u64)]>,
     pub(super) seen: Cow<'a, [(ChainId, u64)]>,
     pub(super) frontiers: Cow<'a, [&'a [EntryRef]]>,
+    /// The devices the line listed; `None`: read them from the line.
+    pub(super) devices: Option<&'a LineIndex>,
 }
 
 /// The same, kept by a walk of the cloud.
@@ -53,6 +56,7 @@ pub(super) struct Grown<'a> {
     frontiers: Vec<&'a [EntryRef]>,
     /// The last accepted manifest.
     last: Option<&'a ManifestSection>,
+    devices: LineIndex,
     signers: Keys,
     seen: Vec<Seen>,
 }
@@ -71,6 +75,7 @@ impl<'a> Grown<'a> {
         for closed in new_closures(before, &section.closed_chains) {
             self.history.note(closed.chain, closed.position);
         }
+        self.devices.note(self.last, section);
         self.last = Some(section);
     }
 
@@ -114,6 +119,7 @@ impl<'a> Grown<'a> {
             history: Cow::Borrowed(&self.history.list),
             seen: Cow::Borrowed(seen.map_or(&[], |s| &s.heads.list)),
             frontiers: Cow::Borrowed(&self.frontiers),
+            devices: Some(&self.devices),
         }
     }
 }

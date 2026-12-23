@@ -1338,6 +1338,7 @@ impl SpaceView {
             inherited: &[],
             device_accounts: &[],
             last_certificates: &[],
+            prev_passed: false,
         };
         self.next_geneses
             .iter()
@@ -4681,6 +4682,7 @@ impl SpaceView {
         Line {
             history: self.history_positions(run.manifests, run.points).into(),
             seen: self.signer_seen(&before).into(),
+            devices: None,
             frontiers: run
                 .points
                 .iter()
@@ -4700,7 +4702,12 @@ impl SpaceView {
         next: &ManifestSection,
         is_genesis: bool,
     ) -> Result<(), ErrorCode> {
-        let listed = self.listed_devices(run.manifests, next);
+        let listed = match line.devices {
+            Some(devices) => devices.opened_by(next),
+            None => self.listed_devices(run.manifests, next),
+        };
+        #[cfg(test)]
+        listed.same_as(&self.listed_devices(run.manifests, next));
         let proofs = Proofs {
             run,
             evidence: &self.evidence,
@@ -4718,6 +4725,7 @@ impl SpaceView {
             inherited: &[],
             device_accounts: &listed.accounts,
             last_certificates: &listed.certificates,
+            prev_passed: true,
         };
         if is_genesis {
             return transition::check_genesis_manifest(
@@ -4987,6 +4995,7 @@ impl SpaceView {
             inherited: &inherited,
             device_accounts: &listed.accounts,
             last_certificates: &listed.certificates,
+            prev_passed: true,
         };
         match prev {
             None => transition::check_genesis_manifest(

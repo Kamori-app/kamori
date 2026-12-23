@@ -758,6 +758,8 @@ impl ServerSpace {
             inherited: &[],
             device_accounts: &listed.accounts,
             last_certificates: &listed.certificates,
+            // The caller's certificates may be others than they were.
+            prev_passed: false,
         };
         let Some(current) = current else {
             // From generation 2 on, the author of the close of the

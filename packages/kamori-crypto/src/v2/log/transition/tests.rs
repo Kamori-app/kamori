@@ -18,6 +18,8 @@ const ACCOUNT_B: [u8; 32] = [0xB2; 32];
 const ACCOUNT_C: [u8; 32] = [0xC3; 32];
 const ACCOUNT_D: [u8; 32] = [0xD4; 32];
 
+mod changed;
+
 /// The devices of the tests: the owner `o` (account A), the editor `m` and its
 /// second device `m2` (account B), the reader `r` (account C), a device `d`
 /// of account D, and `n` of account B that serves another module.
@@ -200,6 +202,7 @@ fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result
         inherited: &c.inherited,
         device_accounts: &c.listed.accounts,
         last_certificates: &c.listed.certificates,
+        prev_passed: false,
     };
     let Section::Manifest(next) = &entry.section else {
         unreachable!()
@@ -1418,6 +1421,7 @@ fn genesis(
         inherited: &[],
         device_accounts: &c.listed.accounts,
         last_certificates: &c.listed.certificates,
+        prev_passed: false,
     };
     let Section::Manifest(section) = &e.section else {
         unreachable!()
