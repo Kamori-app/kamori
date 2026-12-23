@@ -490,6 +490,81 @@ fn a_stop_in_a_batch_of_500_takes_a_few_evaluations() {
     assert!(again <= 14, "{again}");
 }
 
+/// `s` with a signature nobody made.
+fn unsigned(s: Signed) -> Signed {
+    let signature = vec![3; crate::v2::sig::SIGNATURE_HYBRID_LEN];
+    Signed { signature, ..s }
+}
+
+/// An unsigned entry far up `o`'s chain.
+fn far_up(w: &World) -> Signed {
+    let mh = w.genesis.entry_ref.entry_hash;
+    let mut log = w.log.clone();
+    log.advance(&EntryRef {
+        position: 1 << 40,
+        ..w.genesis.entry_ref
+    });
+    unsigned(log.append(&w.o, 1, opd(mh, 0xF00, vec![])))
+}
+
+#[test]
+fn an_unsigned_entry_far_up_a_chain_does_not_make_the_search_dear() {
+    let first = |far: bool| {
+        evaluations(500, false, |w, at| match at {
+            0 if far => Some(far_up(w)),
+            1 => Some(unknown(w)),
+            _ => None,
+        })
+    };
+    assert_eq!(first(true), first(false));
+}
+
+#[test]
+fn unsigned_entries_do_not_spend_the_search() {
+    // `p` stops the space, and `o` writes on. Then it closes `p`'s chain below
+    // the stop and `m`'s after `m1`, stops the space again, and writes on: in
+    // between it was sound, for two entries.
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(mh, 0xF01, vec![]));
+    let m2 = w.log.append(&w.m, 1, opd(mh, 0xF02, vec![]));
+    let mut call = vec![unknown(&mut w)];
+    call.extend((0..11).map(|op| w.log.append(&w.o, 1, opd(mh, 0xF11 + op, vec![]))));
+    let away = next_manifest(&w, &g, |m| closes(m, start_of(&w.p)));
+    let away = w.log.append(&w.o, 1, away);
+    let revokes = next_manifest(&w, &away, |m| closes(m, m1.entry_ref));
+    let revokes = w.log.append(&w.o, 1, revokes);
+    let again = Section::UnknownControl(vec![]);
+    let again = Draft::control(0x83, revokes.entry_ref.entry_hash, again);
+    let again = w.log.append(&w.o, 1, again);
+    let mh = revokes.entry_ref.entry_hash;
+    call.extend([away, revokes, again]);
+    call.extend((0..5).map(|op| w.log.append(&w.o, 1, opd(mh, 0xF31 + op, vec![]))));
+    let mut log = w.log.clone();
+    for op in 0..40 {
+        let mut draft = next_manifest(&w, &g, |_| {});
+        draft.op_id = Some(Uuid::from_u128(0x9000 + op));
+        call.push(unsigned(log.append(&w.r, 1, draft)));
+    }
+    let [mut one, mut v] = [view(&w), view(&w)];
+    for x in [&mut one, &mut v] {
+        let given = [&g, &m1, &m2, &far_up(&w)];
+        given.iter().for_each(|s| give(x, &w, s));
+    }
+    call.iter().for_each(|s| give(&mut one, &w, s));
+    let before = v.evaluations;
+    give_batch(&mut v, &w.certs, &parts(&call.iter().collect::<Vec<_>>()));
+    assert_eq!(state(&v), state(&one));
+    let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
+    assert_eq!(v.outcome(&m2.entry_ref), cut);
+    assert_eq!(v.limited, 0);
+    // The whole, twice what the last entries that may change something leave,
+    // and the two parts.
+    let spent = v.evaluations - before;
+    assert!(spent <= 5, "{spent}");
+}
+
 #[test]
 fn a_hostile_order_takes_no_more_than_the_limit() {
     // The space stops at once, and every second entry of `m` comes before

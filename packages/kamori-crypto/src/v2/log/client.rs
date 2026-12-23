@@ -665,8 +665,9 @@ impl SpaceView {
     /// A server that orders or repeats the entries for it can make that too
     /// few: with many stops or closures without anchors in one call, with many
     /// manifests after one, or with gaps filled that let closures act which
-    /// were here before. From there on the view is as if the closures had come
-    /// before the entries of the same call and acted all the time:
+    /// were here before. Entries nobody signed do not. From there on the view
+    /// is as if the closures had come before the entries of the same call and
+    /// acted all the time:
     /// - entries at or below them wait that one by one are applied, or stay
     ///   applied that one by one were cut for a while and then wait, and a copy
     ///   sent again may be applied in the place of one that waits;
@@ -895,7 +896,8 @@ impl SpaceView {
     }
 
     /// The places in `entries`, all of them taken over `before`, of those
-    /// that may make a stopped space sound.
+    /// that may make a stopped space sound. What nobody signed does nothing,
+    /// and what follows it is no answer to it.
     fn revivals(&self, before: &Before, entries: &[(&[u8], &[u8])]) -> Vec<usize> {
         // A certificate first known in this call acts with its first entry,
         // whatever that is: on the items that waited for it, and on the
@@ -907,18 +909,17 @@ impl SpaceView {
                 .iter()
                 .any(|(i, item)| list[*i].status != item.status);
         }
+        let signed = |item: &&Item| matches!(item.status, Status::Verified);
         let mut here = Here::default();
-        for item in self.items[..before.items]
+        self.items[..before.items]
             .iter()
             .chain(&self.evidence)
             .chain(&self.next_geneses)
-        {
-            here.add(item);
-        }
+            .filter(signed)
+            .for_each(|item| here.add(item));
         for head in self.pins.iter().flat_map(|p| &p.chain_heads) {
             here.named.insert(head.entry_hash.to_vec(), 0);
         }
-        let mut known = before.items;
         let mut revivals = Vec::new();
         for (at, (body, _)) in entries.iter().enumerate() {
             // Bytes that are no entry change nothing.
@@ -926,14 +927,14 @@ impl SpaceView {
                 continue;
             };
             let item = &self.items[i];
-            // Given again: a better signature may be what was missing.
-            let again = i < known;
-            if core::mem::take(&mut settled) || again || !here.stays_stopped_with(item) {
+            // Given again, a better signature may be what was missing: then
+            // its hash is here already.
+            let acts = signed(&item) && !here.stays_stopped_with(item);
+            if core::mem::take(&mut settled) || acts {
                 revivals.push(at);
             }
-            if !again {
+            if signed(&item) {
                 here.add(item);
-                known += 1;
             }
         }
         revivals
