@@ -3647,6 +3647,14 @@ impl SpaceView {
             main = self.main_branch(&manifests);
         }
 
+        // Every closure the run accepted is known from here on.
+        #[cfg(test)]
+        {
+            let hash = |&m: &usize| self.items[m].entry_ref.entry_hash;
+            let hashes: Vec<[u8; 32]> = manifests.iter().map(hash).collect();
+            assert!(closures.are_of(&hashes, false) && accepted.are_of(&hashes, true));
+        }
+
         // A closure accepted after an entry was applied still binds it.
         {
             let run = Run {

@@ -66,6 +66,14 @@ impl<'a> Closures<'a> {
         self.sections.push(section);
     }
 
+    /// Whether these are the closures of the manifests with `hashes`: all of
+    /// them, and with `only` no others.
+    #[cfg(test)]
+    pub(super) fn are_of(&self, hashes: &[[u8; 32]], only: bool) -> bool {
+        let here = |hash: &[u8; 32]| self.manifests.get(hash).is_some();
+        hashes.iter().all(here) && (!only || self.sections.len() == hashes.len())
+    }
+
     fn of(&self, chain: &ChainId) -> &[Carried<'a>] {
         let at = self.chains.get(&chain_key(chain));
         at.map_or(&[], |at| &self.by_chain[at])
