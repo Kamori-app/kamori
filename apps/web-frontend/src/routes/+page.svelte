@@ -46,7 +46,7 @@
             eyebrow: "Private work, without a readable cloud copy",
             hero: "Your calendar, contacts and tasks belong to your devices.",
             intro:
-                "Kamori is an offline-first personal organizer. Its first-party apps encrypt every operation before sync; the hosted service stores the ciphertext and passes it between your devices.",
+                "Kamori is an offline-first personal organizer. Its apps encrypt every entry on your device; our server stores it encrypted and passes it to your other devices.",
             start: "Create an account",
             seeApps: "See the apps",
             available: "Web · Desktop · Android · iOS coming soon",
@@ -63,9 +63,9 @@
                 ["DAV when useful", "The desktop app can provide a localhost-only CalDAV/CardDAV endpoint for established desktop clients."],
             ],
             approachLabel: "02 / How it works",
-            approachTitle: "Plaintext stops at the device boundary.",
+            approachTitle: "Kamori sends your content only encrypted.",
             paths: [
-                ["First-party apps", "Edit offline on web, desktop or mobile"],
+                ["First-party apps", "Edit on web or mobile, even offline"],
                 ["Device crypto", "Sign and encrypt operations locally"],
                 ["Kamori Cloud", "Store and relay opaque encrypted records"],
                 ["Your other devices", "Verify, decrypt and merge locally"],
@@ -78,10 +78,10 @@
             downloadsBody:
                 "Registration starts on the web. Desktop and mobile apps are sign-in only and use the same encrypted account state.",
             webTitle: "Web organizer",
-            webBody: "The fastest way to start. First-party calendar, task and contact views, available from any modern browser.",
+            webBody: "The fastest way to start. First-party calendar, task and contact views, available from any modern browser. Without a network it works while the page stays open.",
             webAction: "Use Kamori on the web",
             desktopTitle: "Desktop control center",
-            desktopBody: "Native organizer and sync controls for macOS, Windows and Linux, plus the optional local DAV bridge.",
+            desktopBody: "Sync controls for macOS, Windows and Linux, plus an optional bridge to your calendar or contacts app.",
             desktopAction: "Desktop releases",
             mobileTitle: "Mobile organizer",
             mobileBody: "The offline-first Android app is available now. The iOS release is coming soon. Optional system projection is per collection and can be disabled again.",
@@ -95,7 +95,7 @@
             securityLabel: "04 / Security",
             securityTitle: "Claims should be inspectable.",
             securityBody:
-                "Kamori uses OPAQUE password authentication, passkeys on the web, device-held keys and a signed encrypted operation log. We document the limits too: timing, membership, IP addresses and traffic volume are visible to the service.",
+                "Kamori uses OPAQUE password authentication, passkeys on the web, device-held keys and a signed encrypted operation log. There are limits too: the service sees when you sync, who you share with, your IP address and how much data you store and send.",
             securityLinks: ["Security & privacy paper", "Architecture", "Responsible disclosure", "Roadmap"],
             sharingTitle: "Sharing without permanent links",
             sharingBody:
@@ -103,8 +103,8 @@
             questionsLabel: "05 / Questions",
             questionsTitle: "The short version.",
             faq: [
-                ["Can Kamori read my organizer data?", "Not if the server follows the protocol: it stores encrypted operations, and decryption keys are opened only on authorized devices. Protection from a malicious server is not complete yet, and the service sees some metadata; the security & privacy paper describes both."],
-                ["Do I need a DAV application?", "No. The web, desktop and mobile apps are full first-party clients. DAV is an optional desktop compatibility feature."],
+                ["Can Kamori read my organizer data?", "No, as long as the server works as described: your entries are encrypted on your device, and only your devices and the people you share with can open them. If someone took over the server, protection is not complete yet. We also see service data, such as your username, IP address and sync times. The security & privacy paper has the details."],
+                ["Do I need a DAV application?", "No. The web and mobile apps are complete organizers. You need DAV only to use another calendar or contacts app on a computer."],
                 ["Does mobile run a localhost server?", "No. Android and iOS use native system calendar/contact APIs for optional projection; Kamori does not keep a mobile localhost DAV server alive."],
                 ["Can I self-host?", "The server and web client are AGPL-3.0-only. Self-hosting is planned after the hosted MVP; the current server documentation is available for contributors."],
             ],
@@ -129,7 +129,7 @@
             eyebrow: "Личные данные — без читаемой копии в облаке",
             hero: "Календарь, контакты и задачи принадлежат вашим устройствам.",
             intro:
-                "Kamori — офлайн-органайзер. Официальные приложения шифруют каждую операцию до синхронизации; hosted-сервис хранит шифротекст и передаёт его между вашими устройствами.",
+                "Kamori — офлайн-органайзер. Приложения шифруют каждую запись на вашем устройстве, а наш сервер хранит её зашифрованной и передаёт на другие ваши устройства.",
             start: "Создать аккаунт",
             seeApps: "Посмотреть приложения",
             available: "Веб · Desktop · Android · iOS скоро",
@@ -141,14 +141,14 @@
             productBody:
                 "Источник истины — зашифрованный журнал операций. DAV не определяет облачную модель: это только локальная desktop-проекция для совместимости.",
             productItems: [
-                ["Нативно по умолчанию", "Календари, задачи и контакты доступны в официальных клиентах Kamori с полноценной офлайн-работой."],
+                ["Нативно по умолчанию", "Календари, задачи и контакты доступны в официальных клиентах Kamori, с правкой без сети."],
                 ["Системный доступ по желанию", "Android и iOS проецируют выбранные коллекции в системный календарь или контакты только после явного согласия."],
                 ["DAV, когда он полезен", "Desktop-приложение может открыть localhost-only CalDAV/CardDAV endpoint для привычных программ."],
             ],
             approachLabel: "02 / Как это работает",
-            approachTitle: "Открытые данные не покидают устройство.",
+            approachTitle: "Kamori отправляет содержимое только зашифрованным.",
             paths: [
-                ["Официальные приложения", "Редактирование офлайн в вебе, desktop или mobile"],
+                ["Официальные приложения", "Правка в вебе и на телефоне, в том числе без сети"],
                 ["Криптография на устройстве", "Локальная подпись и шифрование операций"],
                 ["Kamori Cloud", "Хранение и передача непрозрачных зашифрованных записей"],
                 ["Другие ваши устройства", "Локальная проверка, расшифровка и слияние"],
@@ -161,10 +161,10 @@
             downloadsBody:
                 "Регистрация начинается в вебе. Desktop и mobile предназначены только для входа и используют то же зашифрованное состояние аккаунта.",
             webTitle: "Веб-органайзер",
-            webBody: "Самый быстрый старт. Официальные календари, задачи и контакты в любом современном браузере.",
+            webBody: "Самый быстрый старт. Официальные календари, задачи и контакты в любом современном браузере. Без сети работает, пока страница открыта.",
             webAction: "Открыть Kamori в вебе",
             desktopTitle: "Desktop-центр управления",
-            desktopBody: "Нативный органайзер и управление синхронизацией на macOS, Windows и Linux, плюс необязательный локальный DAV-мост.",
+            desktopBody: "Управление синхронизацией на macOS, Windows и Linux и необязательный мост к вашему приложению календаря или контактов.",
             desktopAction: "Desktop-релизы",
             mobileTitle: "Мобильный органайзер",
             mobileBody: "Офлайн-приложение для Android уже доступно. Релиз для iOS скоро. Системная проекция включается отдельно для коллекций и всегда может быть отключена.",
@@ -178,7 +178,7 @@
             securityLabel: "04 / Безопасность",
             securityTitle: "Заявления должны быть проверяемыми.",
             securityBody:
-                "Kamori использует OPAQUE-аутентификацию по паролю, passkeys в вебе, ключи на устройствах и подписанный зашифрованный журнал операций. Мы документируем и ограничения: сервису видны время, состав участников, IP-адреса и объём трафика.",
+                "Kamori использует OPAQUE-аутентификацию по паролю, passkeys в вебе, ключи на устройствах и подписанный зашифрованный журнал операций. Есть и ограничения: сервис видит, когда вы синхронизируетесь, с кем делитесь, ваш IP-адрес и объём данных.",
             securityLinks: ["White paper о безопасности", "Архитектура", "Сообщить об уязвимости", "Роадмап"],
             sharingTitle: "Шаринг без вечных ссылок",
             sharingBody:
@@ -186,8 +186,8 @@
             questionsLabel: "05 / Вопросы",
             questionsTitle: "Коротко о главном.",
             faq: [
-                ["Может ли Kamori читать мои данные?", "Нет, если сервер соблюдает протокол: он хранит зашифрованные операции, а ключи расшифровки открываются только на авторизованных устройствах. Защита от вредоносного сервера пока неполная, и часть метаданных сервис видит; и то и другое описано в white paper о безопасности."],
-                ["Мне обязательно нужно DAV-приложение?", "Нет. Веб, desktop и mobile — полноценные официальные клиенты. DAV нужен только как дополнительная desktop-совместимость."],
+                ["Может ли Kamori читать мои данные?", "Нет, пока сервер работает так, как описано: записи шифруются на вашем устройстве, и открыть их могут только ваши устройства и люди, с которыми вы поделились. Если сервер захватят, полной защиты пока нет. Мы также видим служебные данные: имя пользователя, IP-адрес, время синхронизации. Подробности — в документе о безопасности."],
+                ["Мне обязательно нужно DAV-приложение?", "Нет. Веб и мобильное приложение — полноценные органайзеры. DAV нужен, только если вы хотите пользоваться на компьютере другим приложением календаря или контактов."],
                 ["На мобильном работает localhost-сервер?", "Нет. Android и iOS используют системные API календаря и контактов для необязательной проекции; Kamori не держит мобильный localhost DAV-сервер."],
                 ["Можно ли развернуть Kamori самостоятельно?", "Сервер и веб-клиент распространяются под AGPL-3.0-only. Self-hosting запланирован после hosted MVP; текущая серверная документация доступна контрибьюторам."],
             ],
@@ -268,7 +268,7 @@
     <title>Kamori — encrypted organizer</title>
     <meta
         name="description"
-        content="Offline-first encrypted calendars, tasks and contacts for web, desktop and Android. iOS is coming soon."
+        content="Encrypted calendars, tasks and contacts for web and Android, with a desktop bridge to other apps. iOS is coming soon."
     />
 </svelte:head>
 
