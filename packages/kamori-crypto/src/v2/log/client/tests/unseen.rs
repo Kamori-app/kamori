@@ -88,3 +88,21 @@ fn a_closure_under_a_fork_does_not_hide_the_revocation_there() {
         }
     }
 }
+
+/// The revocation waits for a checkpoint; `o` closes the generation below it.
+#[test]
+fn a_generation_close_does_not_hide_a_revocation_that_waits() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let section = first_point(&w);
+    let mut revocation = without(&g, &w.o, g.entry_ref);
+    revocation.checkpoint_ref = Some([0x77; 32]);
+    let revocation = w.log.append(&w.p, 1, revocation);
+    let draft = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section));
+    let point = w.log.append(&w.o, 1, draft);
+    let close = w.log.append(&w.o, 1, own::closed(mh, &point));
+    for order in orders(&[&g, &revocation, &point, &close]) {
+        shut(&w, &order, None);
+    }
+}

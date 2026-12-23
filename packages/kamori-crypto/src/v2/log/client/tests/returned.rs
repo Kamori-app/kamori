@@ -116,3 +116,73 @@ fn a_pinned_own_entry_a_closure_cuts_goes_back_and_goes_again() {
         assert_eq!(last.write_gate(), WriteGate::Open);
     }
 }
+
+/// Past the frontier of a generation close no closure of a manifest cuts it:
+/// the server took the entry and closed the generation without it, an integrity
+/// error, and nothing goes back.
+#[test]
+fn an_own_entry_past_a_generation_close_does_not_go_back() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let section = Section::Checkpoint(first_point(&w));
+    let edit = w.log.append(&w.m, 1, opd(mh, 0xE11, vec![]));
+    let point = Draft::control(entry::KIND_CHECKPOINT, mh, section);
+    let point = w.log.append(&w.o, 1, point);
+    let close = w.log.append(&w.o, 1, own::closed(mh, &point));
+    for order in orders(&[&g, &edit, &point, &close]) {
+        let mut v = sv(&w, Profile::Cloud, Some(w.m.device_id()), None);
+        order.iter().for_each(|s| give(&mut v, &w, s));
+        let error = SpaceHealth::IntegrityError(ErrorCode::CheckpointMismatch);
+        assert_eq!(v.health(), error);
+        // What was applied before the stop stays.
+        let outcome = v.outcome(&edit.entry_ref);
+        assert_ne!(outcome, RETURNED);
+        if order[3].entry_ref == edit.entry_ref {
+            let after_cut = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+            assert_eq!(outcome, Some(after_cut));
+        }
+    }
+}
+
+/// What a closure of a manifest cuts is dropped, or goes back to the own
+/// queue, in a closed generation as in an open one: behind a gap too, and
+/// pinned or not.
+#[test]
+fn a_generation_close_is_no_error_for_what_a_manifest_cuts() {
+    let mut k = cut(false);
+    let g = k.w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let over = k.w.log.append(&k.w.m, 1, opd(mh, 0xE03, vec![]));
+    let now = k.close.entry_ref.entry_hash;
+    let mut section = point_over(&k.w, 1, None, &[&k.kept]);
+    for head in &mut section.frontier {
+        if head.chain == chain_of(&k.w.m) {
+            *head = k.kept.entry_ref;
+        }
+    }
+    let point = Draft::control(entry::KIND_CHECKPOINT, now, Section::Checkpoint(section));
+    let point = k.w.log.append(&k.w.o, 1, point);
+    let last = k.w.log.append(&k.w.o, 1, own::closed(now, &point));
+    let pinned = earlier(&k.w, vec![over.entry_ref]);
+    for (own, pins, outcome) in [
+        (&k.w.m, None, RETURNED),
+        (&k.w.m, Some(pinned.clone()), RETURNED),
+        (
+            &k.w.r,
+            Some(pinned),
+            Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut)),
+        ),
+    ] {
+        for order in orders(&[&k.close, &point, &last, &over]) {
+            let mut v = of(&k, own, pins.clone());
+            [&g, &k.kept]
+                .into_iter()
+                .chain(order)
+                .for_each(|s| give(&mut v, &k.w, s));
+            assert_eq!(v.outcome(&last.entry_ref), APPLIED);
+            assert_eq!(v.outcome(&over.entry_ref), outcome);
+            assert_eq!(v.health(), SpaceHealth::Ok);
+        }
+    }
+}

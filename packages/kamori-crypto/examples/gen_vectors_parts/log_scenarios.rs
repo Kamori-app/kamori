@@ -2405,6 +2405,39 @@ fn entry_past_generation_close_served() -> Vec<Value> {
     s.cases("integrity_error:checkpoint_mismatch")
 }
 
+fn generation_close_below_a_revocation() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    // It names a checkpoint that is given to nobody.
+    let [mut revocation, _] = revocation_and_rival(&w, &genesis);
+    revocation.checkpoint_ref = Some([0x77; 32]);
+    let revocation = w.log.append(&w.p, 1, revocation);
+    let point = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &m1]);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0x904);
+    let mut s = Scenario::new(
+        "generation_close_below_a_revocation",
+        "a revocation waits for its checkpoint, and the device it takes out closes the generation below it: no closure of a manifest cuts the revocation, and an honest server holds nothing past the final frontier, so it is an integrity error while the revocation waits too",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry(&revocation, WAITING, "log_reference_unknown");
+    s.entry_in(&point, APPLIED, ACCEPTED, 1);
+    s.entry_in(&close, WAITING, ACCEPTED, 1);
+    s.next_genesis(&next, ACCEPTED, 1);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("integrity_error:checkpoint_mismatch")
+}
+
 fn generation_close_without_genesis_refused_cloud() -> Vec<Value> {
     let (w, genesis, m1, point, close, _) = closed_generation();
     let mut s = Scenario::new(
@@ -3009,6 +3042,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(space_state_full());
     cases.extend(generation_close());
     cases.extend(entry_past_generation_close_served());
+    cases.extend(generation_close_below_a_revocation());
     cases.extend(generation_close_without_genesis_refused_cloud());
     cases.extend(generation_closed_refuses_entries());
     cases.extend(next_generation_genesis_not_by_close_author());

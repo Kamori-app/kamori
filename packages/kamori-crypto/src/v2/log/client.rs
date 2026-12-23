@@ -3428,9 +3428,24 @@ impl SpaceView {
         // Nothing past the frontier of the generation's last checkpoint
         // counts in this generation (2a «generation-close»).
         if let Some(at) = close {
-            // The earlier session's pins: the server served these before.
-            let pinned = self.ancestors(ix, self.pins.iter());
             let named = self.items[at].entry.checkpoint_ref;
+            let run = Run {
+                items: &self.items,
+                by_hash: &ix.by_hash,
+                places: &ix.places,
+                proof_only: &ix.proof_only,
+                manifests: &manifests,
+                manifest_index: &manifest_index,
+                closing,
+                allowed,
+                confirmed: &confirmed,
+                points: &points,
+                main: &main,
+                decided: &[],
+                stuck,
+                prefer,
+                close: order.close,
+            };
             if let Some(p) = points
                 .iter()
                 .find(|p| Some(self.items[p.i].entry_ref.entry_hash) == named)
@@ -3450,14 +3465,10 @@ impl SpaceView {
                     if matches!(out[i], EntryOutcome::Applied | EntryOutcome::Waiting)
                         && matches!(item.status, Status::Verified)
                     {
-                        // The rules admit it, the pins confirm it, or the server
-                        // took it from the own device: an honest server holds
-                        // nothing past the final frontier, so the frontier is
-                        // below what it served.
-                        let held = out[i] == EntryOutcome::Applied
-                            || pinned.get(&item.entry_ref.entry_hash).is_some()
-                            || self.own_device == Some(item.entry.chain.device_id);
-                        if held && self.profile == Profile::Cloud {
+                        // Unless a closure of a manifest cuts it, an honest
+                        // server holds nothing past the final frontier: that is
+                        // below what it served. What waits may be a revocation.
+                        if self.profile == Profile::Cloud && !run.cut(&item.entry) {
                             integrity.get_or_insert(ErrorCode::CheckpointMismatch);
                             broken.push(i);
                         }
