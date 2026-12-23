@@ -348,6 +348,8 @@ struct Both {
     set: Vec<EntryRef>,
     /// The manifests it was read with.
     read: usize,
+    /// How many states were not compared again.
+    held: usize,
 }
 
 impl Both {
@@ -367,20 +369,35 @@ impl Both {
             owner_signed: &owner,
         });
         let view = view.as_ref();
-        let state = whole::next_state(&self.set, &frontier, w, w, view);
-        let state = state.map_or_else(|_| Vec::new(), |(_, state)| state);
-        let section = CheckpointSection {
-            checkpoint_seq: 1,
-            prev_checkpoint_hash: [5; 32],
-            frontier,
-            replaces_prefix: REPLACES_PREFIX_NONE,
-            state_len: state.len() as u64,
-            state_sha256: if other_state {
-                [6; 32]
-            } else {
-                kdf::sha256(&state)
-            },
+        // The section a frontier signs with the state the whole set gives.
+        let signed = |frontier: &[EntryRef]| {
+            let state = whole::next_state(&self.set, frontier, w, w, view);
+            let state = state.map_or_else(|_| Vec::new(), |(_, state)| state);
+            CheckpointSection {
+                checkpoint_seq: 1,
+                prev_checkpoint_hash: [5; 32],
+                frontier: frontier.to_vec(),
+                replaces_prefix: REPLACES_PREFIX_NONE,
+                state_len: state.len() as u64,
+                state_sha256: kdf::sha256(&state),
+            }
         };
+        // Another state: none at all, or the one of a head less.
+        let honest = signed(match other_state {
+            true => &frontier[..frontier.len().saturating_sub(1)],
+            false => &frontier,
+        });
+        let mut section = CheckpointSection {
+            frontier,
+            ..honest.clone()
+        };
+        if other_state {
+            match section.frontier.len() % 3 {
+                0 => section.state_sha256 = [6; 32],
+                1 => section.state_len += 1,
+                _ => {}
+            }
+        }
         let mut closed = Vec::new();
         for k in self.read..w.shown {
             let before = k.checked_sub(1).map(|b| &w.manifests[b].1);
@@ -389,14 +406,22 @@ impl Both {
             closed.extend(new.map(|c| c.chain));
         }
         let whole = whole::next_set(&self.set, &section, w, w, view);
-        let added = BaseView::resolved(view, |base| {
-            self.covered.next(&section, w, w, base, &closed)
-        });
+        let next = |section: &CheckpointSection, held| {
+            BaseView::resolved(view, |base| {
+                self.covered.next(section, w, w, base, &closed, held)
+            })
+        };
+        // That a comparison held is known here, of this very state or of the
+        // other one.
+        let held = next(&honest, None).ok().and_then(|added| added.step);
+        let added = next(&section, held);
         let given = added.as_ref().map(|added| self.covered.with(added));
         assert_eq!(given, whole.as_ref().cloned());
         self.set = whole?;
         self.read = w.shown;
-        added
+        let added = added?;
+        self.held += usize::from(held.is_some() && added.step == held);
+        Ok(added)
     }
 }
 
@@ -409,6 +434,7 @@ struct Seen {
     lost: usize,
     /// The set was read anew: an entry named as past a closure came into it.
     came_in: usize,
+    held: usize,
 }
 
 fn line_of_checkpoints(seed: u64, seen: &mut Seen) {
@@ -445,6 +471,7 @@ fn line_of_checkpoints(seed: u64, seen: &mut Seen) {
         }
         both.covered.take(added);
     }
+    seen.held += both.held;
 }
 
 #[test]
@@ -453,7 +480,7 @@ fn each_checkpoint_adds_what_the_whole_set_gives() {
     for seed in 0..2_000 {
         line_of_checkpoints(seed, &mut seen);
     }
-    let each = [seen.lost, seen.came_in];
+    let each = [seen.lost, seen.came_in, seen.held];
     assert!(
         seen.taken > 2_000 && each.iter().all(|n| *n > 0),
         "{seen:?}"
@@ -506,4 +533,50 @@ fn both_sides_of_a_fork_stay_for_one_checkpoint() {
     both.covered.take(added);
     assert_eq!(both.set, [genesis, last, closing]);
     assert!(both.covered.hashes().get(&other.entry_hash).is_none());
+}
+
+/// The same streams change in the same way over two states: what held over one
+/// says nothing of the other.
+#[test]
+fn a_comparison_that_held_says_nothing_of_another_state_before() {
+    let mut w = start(Role::Editor);
+    let genesis = w.list[0];
+    let mut write = |c: usize| {
+        let mut e = blank(chain(c), w.after(chain(c), None), c);
+        e.manifest_hash = genesis.entry_hash;
+        if let Section::Ordinary(section) = &mut e.section {
+            section.stream_id = stream(c);
+        }
+        w.add(e)
+    };
+    let (one, two, next) = (write(1), write(2), write(3));
+    w.shown = 1;
+    let section = |frontier: Vec<EntryRef>, before: &[EntryRef]| {
+        let state = whole::next_state(before, &frontier, &w, &w, None);
+        let state = state.unwrap().1;
+        CheckpointSection {
+            checkpoint_seq: 1,
+            prev_checkpoint_hash: [5; 32],
+            frontier,
+            replaces_prefix: REPLACES_PREFIX_NONE,
+            state_len: state.len() as u64,
+            state_sha256: kdf::sha256(&state),
+        }
+    };
+    let after = |first: EntryRef| {
+        let mut covered = Covered::default();
+        let section = section(vec![genesis, first], &[]);
+        covered.take(covered.next(&section, &w, &w, None, &[], None).unwrap());
+        covered
+    };
+    let (over_one, over_two) = (after(one), after(two));
+    let right = section(vec![genesis, one, next], &over_one.set());
+    let added = over_one.next(&right, &w, &w, None, &[], None).unwrap();
+    assert!(added.step.is_some());
+    let held = CheckpointSection {
+        frontier: vec![genesis, two, next],
+        ..right
+    };
+    let refused = over_two.next(&held, &w, &w, None, &[], added.step);
+    assert_eq!(refused.err(), Some(ErrorCode::CheckpointMismatch));
 }

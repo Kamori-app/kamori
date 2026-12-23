@@ -283,7 +283,7 @@ pub fn check_checkpoint(
     let prev = prev.map(|p| (p.entry_hash, p.section));
     check_header(entry, section, prev, manifests, entries)?;
     let added = BaseView::resolved(base, |base| {
-        covered.next(section, manifests, entries, base, &[])
+        covered.next(section, manifests, entries, base, &[], None)
     })?;
     Ok(covered.with(&added))
 }

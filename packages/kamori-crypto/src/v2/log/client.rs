@@ -10,6 +10,8 @@
 //! applied before it acted. [`SpaceView::ingest_batch`] tells what a batch
 //! may change in that.
 
+use std::cell::RefCell;
+
 use uuid::Uuid;
 
 use super::base::GenerationBase;
@@ -30,7 +32,7 @@ mod closures;
 mod line;
 mod stop;
 use closures::Closures;
-use line::{Grown, Highest, Line};
+use line::{Grown, Held, Highest, Line};
 pub use stop::{SpaceStop, StopAction, StopCause};
 
 /// What became of one entry.
@@ -619,6 +621,10 @@ pub struct SpaceView {
     open_closures: Keys,
     /// The runs that came to this, while there is such a closure.
     runs: Vec<CloudRun>,
+    /// The comparisons of the checkpoints' states that held. A call taken back
+    /// leaves them: they say nothing of what was applied, and an item that
+    /// comes to the same place later puts its own there.
+    held: Held,
     /// The places in the last call of the copies that had an entry refused
     /// which waited for a signature.
     refused_at: Vec<usize>,
@@ -714,6 +720,7 @@ impl SpaceView {
             close_lifted: false,
             open_closures: Keys::default(),
             runs: Vec::new(),
+            held: Held::default(),
             refused_at: Vec::new(),
             #[cfg(test)]
             evaluations: 0,
@@ -2423,6 +2430,7 @@ impl SpaceView {
             self.frozen = Some(frozen);
             pass
         };
+        self.held = ix.held.into_inner();
         self.outcomes = pass.out;
         self.taken = pass.taken;
         self.admitted = admitted;
@@ -2914,6 +2922,7 @@ impl SpaceView {
             unplaced: vec![false; self.items.len()],
             confirmed: Keys::default(),
             newer: Vec::new(),
+            held: RefCell::new(self.held.clone()),
         };
         for (i, item) in self.items.iter().enumerate() {
             let r = &item.entry_ref;
@@ -3335,8 +3344,7 @@ impl SpaceView {
         let mut ops = Keys::default();
         let mut points: Vec<usize> = Vec::new();
         let mut covered = Covered::default();
-        // What the cloud's next manifest is checked against.
-        let mut grown = Grown::default();
+        let mut grown = Grown::new(&ix.held);
         let mut last_point = vec![0u64; chains.len()];
         // The own store's main branch; empty in the cloud.
         let mut main = self.main_branch(&manifests);
@@ -3524,6 +3532,9 @@ impl SpaceView {
                                     }
                                 }
                                 Applied::Point(added) => {
+                                    if let Some(step) = added.step {
+                                        grown.held.borrow_mut().note(i, step);
+                                    }
                                     points.push(i);
                                     covered.take(*added);
                                     if let Some(section) = point_section(entry) {
@@ -4310,7 +4321,7 @@ impl SpaceView {
         };
         match checked {
             Ok(()) => match &entry.section {
-                Section::Checkpoint(section) => self.decide_point(run, i, section, seq),
+                Section::Checkpoint(section) => self.decide_point(run, grown, i, section, seq),
                 // Right after the checkpoint it names, the last accepted.
                 Section::GenerationClose => {
                     let last = run.points.last();
@@ -4427,6 +4438,7 @@ impl SpaceView {
     fn decide_point(
         &self,
         run: &Run<'_>,
+        grown: &Grown<'_>,
         i: usize,
         section: &CheckpointSection,
         seq: u64,
@@ -4464,9 +4476,10 @@ impl SpaceView {
             // in the own store, on the main branch.
             let owner = |e: &LogEntry| rights::owner_signed(manifests, e);
             let base = self.resolver(&owner);
+            let held = grown.held.borrow().get(i);
             let next = run
                 .covered
-                .next(section, manifests, run, base.as_ref(), &closed);
+                .next(section, manifests, run, base.as_ref(), &closed, held);
             #[cfg(test)]
             self.same_as_whole(run.covered, section, manifests, run, &owner, &next);
             next
@@ -5225,7 +5238,7 @@ impl SpaceView {
         rights::check_header(entry, section, prev, &view, run)?;
         let owner = |e: &LogEntry| rights::owner_signed(&view, e);
         let base = self.resolver(&owner);
-        let added = covered.next(section, &view, run, base.as_ref(), &[])?;
+        let added = covered.next(section, &view, run, base.as_ref(), &[], None)?;
         Ok(covered.with(&added))
     }
 
@@ -5747,6 +5760,8 @@ struct Index {
     /// By item: the newer writer's manifest under a manifest
     /// (`SpaceView::newer_manifests`).
     newer: Vec<Option<usize>>,
+    /// `SpaceView::held`, which the walks add to.
+    held: RefCell<Held>,
 }
 
 /// Which closures a manifest of the own device on top of the main branch's

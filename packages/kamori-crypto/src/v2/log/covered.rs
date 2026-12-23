@@ -36,6 +36,8 @@ pub(crate) struct Covered {
     /// Two entries of the set stand at one place: the next set holds the
     /// later one.
     doubled: bool,
+    /// The SHA-256 of the state, once a checkpoint that holds signed it.
+    signed: Option<[u8; 32]>,
 }
 
 /// One stream of the state.
@@ -61,6 +63,9 @@ pub(crate) struct Addition {
     /// The streams that changed.
     parts: Vec<Part>,
     doubled: bool,
+    signed: Option<[u8; 32]>,
+    /// Names the comparison of the state that held ([`Covered::step`]).
+    pub(crate) step: Option<[u8; 32]>,
 }
 
 impl Covered {
@@ -128,6 +133,7 @@ impl Covered {
     /// checkpoint before close; the rights of their entries are read again.
     /// Any other answer a longer list of manifests leaves as it was: a closure
     /// is never lifted, and the first one in an entry's way stays the first.
+    /// `held`: a comparison of the state that held before is not made again.
     pub(crate) fn next(
         &self,
         section: &CheckpointSection,
@@ -135,11 +141,12 @@ impl Covered {
         entries: &dyn EntryLookup,
         base: Option<&Resolver<'_>>,
         closed: &[ChainId],
+        held: Option<[u8; 32]>,
     ) -> Result<Addition, ErrorCode> {
         if self.doubled {
             let set: Vec<EntryRef> = self.places.values().iter().map(|&i| self.set[i]).collect();
             let before = Covered::of(&set);
-            let mut added = before.next(section, manifests, entries, base, closed)?;
+            let mut added = before.next(section, manifests, entries, base, closed, None)?;
             added.before = Some(before);
             return Ok(added);
         }
@@ -166,7 +173,11 @@ impl Covered {
         self.check_closed(&mut added, &read, manifests, entries)?;
         let lost = self.admit(&mut added, &read, manifests, entries, closed)?;
         self.order_streams(&mut added, &lost, entries, base)?;
-        self.check_state(&added, section)?;
+        added.step = self.step(&added, section);
+        if added.step.is_none() || added.step != held {
+            self.check_state(&added, section)?;
+        }
+        added.signed = Some(section.state_sha256);
         Ok(added)
     }
 
@@ -201,6 +212,7 @@ impl Covered {
         }
         self.unread = false;
         self.doubled = added.doubled;
+        self.signed = added.signed;
     }
 
     /// The entry at position `j` of the new set.
@@ -454,6 +466,29 @@ impl Covered {
             });
         }
         Ok(())
+    }
+
+    /// The hash of all that [`Covered::check_state`] compares: the state
+    /// before, by its hash, the changed parts and what `section` signs. `None`
+    /// when no checkpoint signed the state before, or a changed part has no
+    /// bytes.
+    fn step(&self, added: &Addition, section: &CheckpointSection) -> Option<[u8; 32]> {
+        if added.whole {
+            return None;
+        }
+        let mut bytes = self.signed?.to_vec();
+        bytes.extend_from_slice(&section.state_sha256);
+        bytes.extend_from_slice(&section.state_len.to_be_bytes());
+        for part in &added.parts {
+            bytes.extend_from_slice(part.stream_id.as_bytes());
+            bytes.push(u8::from(!part.entries.is_empty()));
+            if !part.entries.is_empty() {
+                let part = part.bytes.as_ref().ok()?;
+                bytes.extend_from_slice(&index_key(part.len()));
+                bytes.extend_from_slice(part);
+            }
+        }
+        Some(kdf::sha256(&bytes))
     }
 
     /// The state with the changed parts is the one `section` signs.

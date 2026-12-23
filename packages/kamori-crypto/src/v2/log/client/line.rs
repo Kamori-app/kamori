@@ -3,9 +3,10 @@
 //! all of them, so a walk keeps it and adds what each accepted entry brings.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use super::super::entry::{ChainId, EntryRef, LogEntry};
-use super::super::keys::{Keys, chain_key};
+use super::super::keys::{Keys, chain_key, index_key};
 use super::super::manifest::ManifestSection;
 use super::super::transition::LineIndex;
 use super::closures::new_closures;
@@ -49,9 +50,36 @@ pub(super) struct Line<'a> {
     pub(super) devices: Option<&'a LineIndex>,
 }
 
-/// The same, kept by a walk of the cloud.
-#[derive(Default)]
+/// The last comparison of each checkpoint's state that held
+/// ([`Covered::next`](super::super::covered::Covered::next)), by item: the
+/// state is hashed whole, and every walk of every evaluation asks again. One
+/// hash for a checkpoint, whatever a walk makes of those before it.
+#[derive(Clone, Default)]
+pub(super) struct Held {
+    points: Keys,
+    steps: Vec<[u8; 32]>,
+}
+
+impl Held {
+    pub(super) fn get(&self, i: usize) -> Option<[u8; 32]> {
+        self.points.get(&index_key(i)).map(|at| self.steps[at])
+    }
+
+    pub(super) fn note(&mut self, i: usize, step: [u8; 32]) {
+        match self.points.get(&index_key(i)) {
+            Some(at) => self.steps[at] = step,
+            None => {
+                self.points.insert(index_key(i), self.steps.len());
+                self.steps.push(step);
+            }
+        }
+    }
+}
+
+/// What a walk keeps from one accepted entry to the next: in the cloud what a
+/// manifest is checked against, and for both profiles [`Held`].
 pub(super) struct Grown<'a> {
+    pub(super) held: &'a RefCell<Held>,
     history: Highest,
     frontiers: Vec<&'a [EntryRef]>,
     /// The last accepted manifest.
@@ -68,6 +96,18 @@ struct Seen {
 }
 
 impl<'a> Grown<'a> {
+    pub(super) fn new(held: &'a RefCell<Held>) -> Grown<'a> {
+        Grown {
+            held,
+            history: Highest::default(),
+            frontiers: Vec::new(),
+            last: None,
+            devices: LineIndex::default(),
+            signers: Keys::default(),
+            seen: Vec::new(),
+        }
+    }
+
     /// Adds the accepted manifest `section` at `r`.
     pub(super) fn manifest(&mut self, r: &EntryRef, section: &'a ManifestSection) {
         self.history.note(r.chain, r.position);
