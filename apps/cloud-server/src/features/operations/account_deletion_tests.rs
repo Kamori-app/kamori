@@ -7,8 +7,10 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 use crate::features::{
     auth::repositories::AuthenticationBinding,
+    spaces::dto::DeviceKeyPackage,
     spaces::repositories::{
-        list_recovery_key_packages, list_space_devices, put_recovery_key_package,
+        list_recovery_key_packages, list_space_devices, put_device_key_package,
+        put_recovery_key_package,
     },
     users::repositories::delete_user,
 };
@@ -422,5 +424,48 @@ async fn a_recovery_package_in_flight_does_not_outlive_the_account() {
         .unwrap()
         .unwrap();
     assert_eq!(recovery_packages_of(&pool, leaver).await, []);
+    assert!(!stored);
+}
+
+/// The same for the package of a device that stays because it signed an
+/// operation in somebody else's space.
+#[tokio::test]
+async fn a_device_package_in_flight_does_not_outlive_the_account() {
+    let pool = test_pool().await;
+    let (owner, leaver) = (Uuid::new_v4(), Uuid::new_v4());
+    let (_, shared) = operation_fixture(&pool, owner).await;
+    operation_fixture(&pool, leaver).await;
+    join(&pool, shared.space_id, leaver).await;
+    let author = device(&pool, leaver).await;
+    append(&pool, leaver, &author, &shared).await;
+    let mut deletion = pool.begin().await.unwrap();
+    delete_account_in(&mut deletion, leaver).await;
+
+    let label = format!("deletion-device-package-{leaver}");
+    let put_pool = named_pool(&label).await;
+    let package = DeviceKeyPackage {
+        device_id: author.id,
+        key_epoch: 1,
+        encrypted_key_package: vec![8],
+    };
+    let put = tokio::spawn(async move {
+        put_device_key_package(&put_pool, leaver, shared.space_id, &package).await
+    });
+    waits(&pool, &label).await;
+    deletion.commit().await.unwrap();
+
+    let stored = tokio::time::timeout(Duration::from_secs(30), put)
+        .await
+        .expect("the package request finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(devices_of(&pool, leaver).await, HashSet::from([author.id]));
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM security_space_device_keys WHERE user_id = $1")
+            .bind(leaver)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
     assert!(!stored);
 }
