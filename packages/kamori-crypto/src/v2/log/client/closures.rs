@@ -93,7 +93,14 @@ impl<'a> Closures<'a> {
     /// Whether `r` lies past a closure.
     pub(super) fn cuts(&self, r: &EntryRef) -> bool {
         let of = self.of(&r.chain);
-        of.iter().any(|c| c.closed.position < r.position)
+        let cut = of.iter().any(|c| c.closed.position < r.position);
+        #[cfg(test)]
+        {
+            let mut read = self.sections.iter().flat_map(|m| &m.closed_chains);
+            let scan = read.any(|c| c.chain == r.chain && c.position < r.position);
+            assert_eq!(cut, scan);
+        }
+        cut
     }
 
     /// Every closure, or those that manifests below level `below` carry.
