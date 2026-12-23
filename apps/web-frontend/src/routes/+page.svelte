@@ -84,7 +84,7 @@
             desktopBody: "Sync controls for macOS, Windows and Linux, plus an optional bridge to your calendar or contacts app.",
             desktopAction: "Desktop releases",
             mobileTitle: "Mobile organizer",
-            mobileBody: "The offline-first Android app is available now. The iOS release is coming soon. Optional system projection is per collection and can be disabled again.",
+            mobileBody: "The Android app is being prepared for its first release. The iOS release will follow. Optional system projection is per collection and can be disabled again.",
             mobileAction: "Android releases",
             iosStatus: "iOS · Coming soon",
             releasePrefix: "Latest published release",
@@ -146,7 +146,7 @@
                 ["DAV, когда он полезен", "Desktop-приложение может открыть localhost-only CalDAV/CardDAV endpoint для привычных программ."],
             ],
             approachLabel: "02 / Как это работает",
-            approachTitle: "Kamori отправляет содержимое только зашифрованным.",
+            approachTitle: "Содержимое шифруется до отправки.",
             paths: [
                 ["Официальные приложения", "Правка в вебе и на телефоне, в том числе без сети"],
                 ["Криптография на устройстве", "Локальная подпись и шифрование операций"],
@@ -167,7 +167,7 @@
             desktopBody: "Управление синхронизацией на macOS, Windows и Linux и необязательный мост к вашему приложению календаря или контактов.",
             desktopAction: "Desktop-релизы",
             mobileTitle: "Мобильный органайзер",
-            mobileBody: "Офлайн-приложение для Android уже доступно. Релиз для iOS скоро. Системная проекция включается отдельно для коллекций и всегда может быть отключена.",
+            mobileBody: "Приложение для Android готовится к первому выпуску. Затем выйдет версия для iOS. Системная проекция включается отдельно для коллекций и всегда может быть отключена.",
             mobileAction: "Android-релизы",
             iosStatus: "iOS · Скоро",
             releasePrefix: "Последний опубликованный релиз",
@@ -572,6 +572,7 @@
     details[open] summary::after { content: "−"; }
     summary span { color: var(--coral); font-family: var(--font-sans); font-size: .7rem; }
     details > p, details > a { max-width: 760px; margin-left: 2.7rem; color: var(--ink-soft); font-size: .9rem; line-height: 1.65; }
+    details > p { padding-bottom: 1.25rem; }
     details > a { display: inline-block; margin-bottom: 1rem; }
     footer { display: grid; grid-template-columns: .6fr 1.2fr .6fr; align-items: center; gap: 2rem; padding: 2rem 0 3rem; }
     footer p { margin: 0; color: var(--ink-soft); font-size: .75rem; line-height: 1.5; }
