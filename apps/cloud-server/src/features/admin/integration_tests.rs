@@ -1,11 +1,13 @@
-//! PostgreSQL-backed operator passkey lifecycle invariants.
+//! PostgreSQL-backed operator passkey lifecycle and sign-in log invariants.
 
 use serde_json::Value;
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use time::Duration;
 use uuid::Uuid;
 
 use super::repositories::{
-    RemoveSecurityKeyResult, RenamePasskeyResult, remove_security_key, rename_passkey,
+    RemoveSecurityKeyResult, RenamePasskeyResult, issue_token, list_audit, remove_security_key,
+    rename_passkey,
 };
 
 use crate::platform::test_support::required_test_database_url;
@@ -23,12 +25,8 @@ async fn test_pool() -> PgPool {
     pool
 }
 
-#[tokio::test]
-async fn passkey_names_are_unique_rename_is_audited_and_last_key_is_retained() {
-    let pool = test_pool().await;
+async fn active_operator(pool: &PgPool) -> Uuid {
     let admin_id = Uuid::new_v4();
-    let primary_id = Uuid::new_v4();
-    let backup_id = Uuid::new_v4();
     sqlx::query(
         r#"
         INSERT INTO admin_users (id, username, totp_secret_ciphertext, status)
@@ -36,11 +34,67 @@ async fn passkey_names_are_unique_rename_is_audited_and_last_key_is_retained() {
         "#,
     )
     .bind(admin_id)
-    .bind(format!("passkey-test-{admin_id}"))
+    .bind(format!("operator-test-{admin_id}"))
     .bind(vec![1_u8; 42])
-    .execute(&pool)
+    .execute(pool)
     .await
     .expect("insert admin");
+    admin_id
+}
+
+/// The log is the only record of where an operator signed in from: the session
+/// lasts 15 minutes and its row is deleted 30 days later.
+#[tokio::test]
+async fn operator_sign_ins_are_logged_with_their_address() {
+    let pool = test_pool().await;
+    let admin_id = active_operator(&pool).await;
+    let sign_ins = [
+        ("session", "operator_login", "203.0.113.7", "Browser/1.0"),
+        (
+            "reauth",
+            "operator_reauthenticated",
+            "2001:db8::8",
+            "Browser/2.0",
+        ),
+    ];
+    for (kind, _, ip_address, user_agent) in sign_ins {
+        issue_token(
+            &pool,
+            admin_id,
+            kind,
+            Duration::minutes(5),
+            Some(user_agent),
+            Some(ip_address),
+        )
+        .await
+        .expect("issue token");
+    }
+
+    let logged: Vec<Value> = list_audit(&pool, 10_000)
+        .await
+        .expect("list audit")
+        .iter()
+        .map(|entry| serde_json::to_value(entry).expect("serialize entry"))
+        .filter(|entry| entry["target_id"] == admin_id.to_string())
+        .collect();
+
+    assert_eq!(logged.len(), 2);
+    for (_, event_kind, ip_address, user_agent) in sign_ins {
+        let entry = logged
+            .iter()
+            .find(|entry| entry["event_kind"] == event_kind)
+            .expect("the sign-in is logged");
+        assert_eq!(entry["ip_address"], ip_address);
+        assert_eq!(entry["user_agent"], user_agent);
+    }
+}
+
+#[tokio::test]
+async fn passkey_names_are_unique_rename_is_audited_and_last_key_is_retained() {
+    let pool = test_pool().await;
+    let admin_id = active_operator(&pool).await;
+    let primary_id = Uuid::new_v4();
+    let backup_id = Uuid::new_v4();
     for (key_id, name, credential_id) in [
         (
             primary_id,
