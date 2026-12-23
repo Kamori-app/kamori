@@ -580,3 +580,68 @@ fn a_comparison_that_held_says_nothing_of_another_state_before() {
     let refused = over_two.next(&held, &w, &w, None, &[], added.step);
     assert_eq!(refused.err(), Some(ErrorCode::CheckpointMismatch));
 }
+
+/// The same checkpoint over the same state before, once a closure has cut the
+/// newest entry of a stream: the changed stream has the same length and other
+/// bytes.
+#[test]
+fn a_comparison_that_held_says_nothing_after_a_cut() {
+    let mut w = start(Role::Editor);
+    let genesis = w.list[0];
+    let c = chain(2);
+    let write = |w: &mut World, below: Option<EntryRef>, n: usize| {
+        let mut e = blank(c, w.after(c, below), n);
+        e.manifest_hash = genesis.entry_hash;
+        if let Section::Ordinary(section) = &mut e.section {
+            section.stream_id = stream(3);
+            section.parents = below
+                .map(|r| OpRef {
+                    device_id: c.device_id,
+                    op_id: w.entries[&r.entry_hash].op_id,
+                })
+                .into_iter()
+                .collect();
+        }
+        w.add(e)
+    };
+    let first = write(&mut w, None, 1);
+    let second = write(&mut w, Some(first), 2);
+    let mut m = w.manifests[0].1.clone();
+    m.manifest_seq = 2;
+    m.prev_manifest_hash = genesis.entry_hash;
+    m.closed_chains = vec![Closed {
+        chain: c,
+        position: first.position,
+        entry_hash: first.entry_hash,
+        fork: None,
+    }];
+    let mut closing = blank(chain(0), w.after(chain(0), Some(genesis)), 3);
+    closing.content_kind = entry::KIND_MANIFEST;
+    closing.manifest_hash = genesis.entry_hash;
+    closing.section = Section::Manifest(m.clone());
+    let closing = w.add(closing);
+    w.manifests.push((closing.entry_hash, m));
+
+    w.shown = 1;
+    let section = |frontier: Vec<EntryRef>, before: &[EntryRef]| {
+        let state = whole::next_state(before, &frontier, &w, &w, None);
+        let state = state.unwrap().1;
+        CheckpointSection {
+            checkpoint_seq: 1,
+            prev_checkpoint_hash: [5; 32],
+            frontier,
+            replaces_prefix: REPLACES_PREFIX_NONE,
+            state_len: state.len() as u64,
+            state_sha256: kdf::sha256(&state),
+        }
+    };
+    let before = section(vec![genesis], &[]);
+    let point = section(vec![genesis, second], &[genesis]);
+    let mut covered = Covered::default();
+    covered.take(covered.next(&before, &w, &w, None, &[], None).unwrap());
+    let held = covered.next(&point, &w, &w, None, &[], None).unwrap().step;
+    assert!(held.is_some());
+    w.shown = 2;
+    let refused = covered.next(&point, &w, &w, None, &[], held);
+    assert_eq!(refused.err(), Some(ErrorCode::CheckpointMismatch));
+}
