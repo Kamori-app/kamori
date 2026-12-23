@@ -191,11 +191,16 @@ Key rotation bounds (invites and removals alike):
 
 ## 5. Encrypted operation transport
 
-The canonical envelope v1 contains random `space_id`, `stream_id`, and
-`client_op_id`; `author_device_id`; `key_epoch`; envelope kind; cipher suite;
-nonce; ciphertext; and an Ed25519 signature. AEAD associated data and the
-signature bind every public client field and ciphertext using a
-domain-separated canonical encoding.
+The canonical envelope v1 contains `space_id`, `stream_id`, and `client_op_id`;
+`author_device_id`; `key_epoch`; envelope kind; cipher suite; nonce;
+ciphertext; and an Ed25519 signature. AEAD associated data and the signature
+bind every public client field and ciphertext using a domain-separated
+canonical encoding.
+
+`space_id` and `client_op_id` are random. `stream_id` names one item. Mobile
+makes a random one; web derives it from the random `client_op_id` of the item's
+first operation; the DAV bridge derives it from `space_id` and the DAV resource
+name (UUIDv5), so a server that guesses the name can confirm it (ADR 0003).
 
 The server validates membership, write role, active device, current epoch,
 size, nonce, and signature. PostgreSQL transactionally allocates a monotonic
@@ -587,7 +592,8 @@ and behavior contract.
 
 ## 10. Blobs, quotas, and privacy
 
-Blobs use random per-space IDs. The server verifies ciphertext SHA-256,
+The server can store encrypted blobs; no Kamori client uploads them. Blobs use
+per-space IDs chosen by the client. The server verifies ciphertext SHA-256,
 membership, padded size, and quota before writing to private S3-compatible
 storage. Downloads are authenticated, metered, and streamed through the API;
 there is no global hash-knowledge read path.
@@ -623,6 +629,9 @@ operator resets a counter that drifted from the log with
 Telemetry, crash reporting, and marketing consent are independent and always
 opt-in. The server's built-in metrics use aggregate low-cardinality labels and
 never usernames, space IDs, content, tokens, keys, or ciphertext payloads.
+What the server sees and stores about accounts, sessions, members, and
+operations, and for how long, is described in
+`docs/whitepapers/security-and-privacy.md`.
 
 ## 11. Operations and deployment
 
@@ -641,7 +650,8 @@ state and cannot be required for durable correctness.
 
 The separate admin application requires an operator identity, passkey, TOTP,
 and audited actions. It exposes aggregate health, quotas, registration control,
-accounts, jobs, and security events, never content or content keys.
+account suspension by account id, jobs, and the operators' audit log, never
+content or content keys.
 
 ## 12. Distribution and legal boundary
 
