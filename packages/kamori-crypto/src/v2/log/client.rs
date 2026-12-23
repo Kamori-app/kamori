@@ -3,9 +3,12 @@
 //!
 //! The view is a function of the set of entries it was given: every call that
 //! adds something runs the whole generation again, so the order of arrival
-//! does not change what is applied. Only what stops the whole space (an
-//! unknown control kind, `integrity-withheld`, an integrity error) depends on
-//! the moment: from it on nothing new is applied.
+//! does not change what is applied. In the cloud two things depend on the
+//! moment: what stops the whole space (a control entry this version cannot
+//! read, `integrity-withheld`, an integrity error), from which on nothing new
+//! is applied, and a closure whose anchor is not here, which leaves what was
+//! applied before it acted. [`SpaceView::ingest_batch`] tells what a batch
+//! may change in that.
 
 use uuid::Uuid;
 
