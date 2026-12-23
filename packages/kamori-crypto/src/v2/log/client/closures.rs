@@ -24,6 +24,19 @@ struct Carried<'a> {
     seq: u64,
 }
 
+/// The closures of a manifest that are not `before`, in the manifest before it:
+/// both lists stand in the order of the chains.
+pub(super) fn new_closures<'a>(
+    before: &[Closed],
+    after: &'a [Closed],
+) -> impl Iterator<Item = &'a Closed> {
+    let mut before = before.iter().peekable();
+    after.iter().filter(move |closed| {
+        while before.next_if(|b| b.chain < closed.chain).is_some() {}
+        before.peek() != Some(closed)
+    })
+}
+
 impl<'a> Closures<'a> {
     /// Adds the closures of the manifest `section` with `hash`, unless it is
     /// here.
@@ -36,11 +49,7 @@ impl<'a> Closures<'a> {
         let before = before.map(|i| self.sections[i]);
         let before = before.filter(|b| b.manifest_seq <= section.manifest_seq);
         let before = before.map_or(&[][..], |b| &b.closed_chains);
-        for closed in &section.closed_chains {
-            let same = before.binary_search_by_key(&closed.chain, |b| b.chain);
-            if same.is_ok_and(|k| before[k] == *closed) {
-                continue;
-            }
+        for closed in new_closures(before, &section.closed_chains) {
             let key = chain_key(&closed.chain);
             let at = self.chains.get(&key).unwrap_or_else(|| {
                 self.chains.insert(key, self.by_chain.len());
@@ -87,9 +96,11 @@ impl<'a> Closures<'a> {
         of.iter().any(|c| c.closed.position < r.position)
     }
 
-    /// Every closure.
-    pub(super) fn each(&self) -> impl Iterator<Item = &'a Closed> {
-        self.by_chain.iter().flatten().map(|c| c.closed)
+    /// Every closure, or those that manifests below level `below` carry.
+    pub(super) fn each(&self, below: Option<u64>) -> impl Iterator<Item = &'a Closed> {
+        let all = self.by_chain.iter().flatten();
+        let all = all.filter(move |c| below.is_none_or(|seq| c.seq < seq));
+        all.map(|c| c.closed)
     }
 
     /// What a scan of the manifests finds, each closure once, is what is
