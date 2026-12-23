@@ -14,9 +14,10 @@ Protection from a malicious server is not complete yet; see
 [the current limitation](#current-limitation-who-keys-are-encrypted-for).
 
 This is end-to-end encryption, not anonymity. The service must still know that
-an account exists, which opaque spaces and devices belong to it, when encrypted
-operations arrive, their exact size, and how much storage or traffic is used.
-The size can hint at the kind of an edit; Kamori does not hide it yet. Network providers can also see that a device connects to Kamori. Titles,
+an account exists, which opaque spaces and devices belong to it, when
+encrypted operations arrive, their exact size, and how much storage or traffic
+is used. The size can hint at the kind of an edit; Kamori does not hide it
+yet. Network providers can also see that a device connects to Kamori. Titles,
 descriptions, contact fields, DAV resource types, and plaintext attachment
 names are not intentionally exposed to the service.
 
