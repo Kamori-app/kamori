@@ -469,6 +469,23 @@ mod tests {
         );
     }
 
+    /// The commitment of the last epoch is of the manifest `K` names, not of
+    /// the second body.
+    #[test]
+    fn the_last_commitment_is_of_the_manifest_of_the_point() {
+        let c = closed();
+        let anchor = c.close.entry_ref.entry_hash;
+        let mut second = c.second.entry.clone();
+        let Section::Manifest(section) = &mut second.section else {
+            unreachable!()
+        };
+        section.epoch_key_commitment = [9; 32];
+        let second = second.encode().unwrap();
+        let bodies: [&[u8]; 2] = [&c.genesis.body, &second];
+        let base = check(&c, &anchor, &c.point, &c.close, &c.state, &bodies, None).unwrap();
+        assert_eq!(base.last_commitment(), Some(epoch_commitment(&SPACE, 1)));
+    }
+
     #[test]
     fn a_second_manifest_body_is_taken_with_the_base_without_pins() {
         let c = closed();

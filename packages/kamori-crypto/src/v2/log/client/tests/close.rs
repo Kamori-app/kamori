@@ -20,19 +20,6 @@ struct Ended {
     next: Signed,
 }
 
-/// A control entry under the manifest `at`, in its epoch.
-fn under(at: &Signed, kind: u8, section: Section) -> Draft {
-    let epoch = manifest_section(&at.entry).unwrap().key_epoch;
-    Draft::control(kind, at.entry_ref.entry_hash, section).in_epoch(epoch)
-}
-
-/// The close under the manifest `at`, of the checkpoint `k`.
-fn close_of(at: &Signed, k: &Signed) -> Draft {
-    let mut x = under(at, entry::KIND_GENERATION_CLOSE, Section::GenerationClose);
-    x.checkpoint_ref = Some(k.entry_ref.entry_hash);
-    x
-}
-
 fn ended(rotates: bool, k_under_new: bool, x_under_new: bool) -> Ended {
     let mut w = world();
     let g = w.genesis.clone();

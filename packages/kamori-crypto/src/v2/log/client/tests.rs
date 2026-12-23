@@ -1577,6 +1577,19 @@ fn entries_under_a_manifest_on_a_newer_writers_manifest_wait_for_an_update() {
 
 // The next generation (2b «Открытие следующего поколения»).
 
+/// A control entry under the manifest `at`, in its epoch.
+fn under(at: &Signed, kind: u8, section: Section) -> Draft {
+    let epoch = manifest_section(&at.entry).unwrap().key_epoch;
+    Draft::control(kind, at.entry_ref.entry_hash, section).in_epoch(epoch)
+}
+
+/// The close under the manifest `at`, of the checkpoint `k`.
+fn close_of(at: &Signed, k: &Signed) -> Draft {
+    let mut x = under(at, entry::KIND_GENERATION_CLOSE, Section::GenerationClose);
+    x.checkpoint_ref = Some(k.entry_ref.entry_hash);
+    x
+}
+
 /// Generation 1 closed by `o`: an operation of `m`, the last checkpoint
 /// over it and the close; the state of the checkpoint.
 fn closed_first_generation(w: &mut World) -> (Signed, Signed, Signed, Vec<u8>) {
@@ -1591,9 +1604,8 @@ fn closed_first_generation(w: &mut World) -> (Signed, Signed, Signed, Vec<u8>) {
         1,
         Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section)),
     );
-    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
-    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
-    let close = w.log.append(&w.o, 1, d);
+    let close = close_of(&w.genesis, &point);
+    let close = w.log.append(&w.o, 1, close);
     (op, point, close, state)
 }
 
@@ -1615,23 +1627,36 @@ fn next_genesis_in(
     signer: &Signer,
     op: u128,
 ) -> Signed {
+    let of = epoch_commitment(&SPACE, epoch);
+    next_genesis_with(genesis, close, (epoch, of), signer, op)
+}
+
+/// The same of the epoch and with the commitment `opened`.
+fn next_genesis_with(
+    genesis: &Signed,
+    close: &Signed,
+    opened: (u32, [u8; 32]),
+    signer: &Signer,
+    op: u128,
+) -> Signed {
     let Section::Manifest(mut section) = genesis.entry.section.clone() else {
         unreachable!()
     };
     section.prev_manifest_hash = manifest::manifest_genesis(&SPACE, 2, &close.entry_ref.entry_hash);
-    set_epoch(&SPACE, &mut section, epoch);
+    (section.key_epoch, section.epoch_key_commitment) = opened;
     let mut d = Draft::control(
         entry::KIND_MANIFEST,
         section.prev_manifest_hash,
         Section::Manifest(section),
     )
-    .in_epoch(epoch);
+    .in_epoch(opened.0);
     d.op_id = Some(Uuid::from_u128(op));
     LogBuilder::new(SPACE, 2).append(signer, 1, d)
 }
 
 /// The view of generation 1 names the genesis that opens the next epoch, and
-/// none that keeps the epoch or its commitment, as the own store's does.
+/// none that keeps the epoch, as the own store's does, or only its commitment,
+/// or that skips an epoch.
 #[test]
 fn the_cloud_names_only_a_genesis_of_the_next_epoch() {
     let mut w = world();
@@ -1644,7 +1669,9 @@ fn the_cloud_names_only_a_genesis_of_the_next_epoch() {
     v.reached_server_head();
     let kept = next_genesis_of(&g, &close, &w.o, 0x7811);
     let skipped = next_genesis_in(&g, &close, 3, &w.o, 0x7812);
-    for s in [&kept, &skipped] {
+    let old_key = (2, epoch_commitment(&SPACE, 1));
+    let old_key = next_genesis_with(&g, &close, old_key, &w.o, 0x7814);
+    for s in [&kept, &skipped, &old_key] {
         v.ingest_next_genesis(&s.body, &s.signature, &w.certs)
             .unwrap();
         assert_eq!(v.next_genesis(), None);
@@ -1653,6 +1680,74 @@ fn the_cloud_names_only_a_genesis_of_the_next_epoch() {
     v.ingest_next_genesis(&next.body, &next.signature, &w.certs)
         .unwrap();
     assert_eq!(v.next_genesis(), Some(next.entry_ref.entry_hash));
+}
+
+/// The last epoch of a generation is the one its last manifest opened, not its
+/// first: the next epoch with the commitment of that one is none, for the view
+/// of the generation and for that of the next.
+#[test]
+fn the_genesis_after_a_rotation_has_another_commitment() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let rotation = next_manifest(&w, &g, |m| set_epoch(&SPACE, m, 2));
+    let rotation = w.log.append(&w.o, 1, rotation);
+    let section = Section::Checkpoint(point_over(&w, 1, None, &[]));
+    let point = under(&rotation, entry::KIND_CHECKPOINT, section);
+    let point = w.log.append(&w.o, 1, point);
+    let close = w.log.append(&w.o, 1, close_of(&rotation, &point));
+    let state = crate::v2::log::state::compute_state(&[], None)
+        .encode()
+        .expect("a state");
+    let mut v = view(&w);
+    for s in [&g, &rotation, &point, &close] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    let pins = v.pins().unwrap();
+    // Of the genesis of generation 2 in epoch 3: named by the view of
+    // generation 1, and what the view of generation 2 makes of it.
+    let mut taken = |commitment: [u8; 32], op: u128| {
+        let next = next_genesis_with(&g, &close, (3, commitment), &w.o, op);
+        let hash = next.entry_ref.entry_hash;
+        v.ingest_next_genesis(&next.body, &next.signature, &w.certs)
+            .unwrap();
+        let base = GenerationBase::verify(
+            &close.entry_ref.entry_hash,
+            (&close.body, &close.signature),
+            (&point.body, &point.signature),
+            &state,
+            &[&rotation.body],
+            None,
+            &w.certs,
+        )
+        .unwrap();
+        let pins = Pins::succeeding(&pins, hash).unwrap();
+        let mut of_next = SpaceView::new(
+            Profile::Cloud,
+            SPACE,
+            2,
+            close.entry_ref.entry_hash,
+            Some(base),
+            None,
+            Some(pins),
+        )
+        .unwrap();
+        give(&mut of_next, &w, &next);
+        of_next.reached_server_head();
+        (
+            v.next_genesis() == Some(hash),
+            of_next.outcome(&next.entry_ref),
+        )
+    };
+    let refused = EntryOutcome::Rejected(ErrorCode::ManifestChangeNotPermitted);
+    assert_eq!(
+        taken(epoch_commitment(&SPACE, 2), 0x7831),
+        (false, Some(refused))
+    );
+    assert_eq!(
+        taken(epoch_commitment(&SPACE, 3), 0x7832),
+        (true, Some(EntryOutcome::Applied))
+    );
 }
 
 /// A manifest that opens an epoch names the epoch before in its header; what
