@@ -3549,25 +3549,33 @@ impl SpaceView {
             }
             for &i in &ix.forks {
                 let r = &self.items[i].entry_ref;
-                // A fork is gone when a closure cuts both: only the entry at
-                // the place that is the self-closing manifest of that very
-                // closure survives it. An own store's candidate standing
-                // behind the closure does not hold the fork (2b «Развилка на
-                // месте состава»).
+                // A fork is gone when a closure cuts both. In the cloud each of
+                // them is judged as any other entry: a closure that does not
+                // cut a manifest does not hide it as a side of a fork either.
+                // In the own store only the entry at the place that is the
+                // self-closing manifest of that very closure survives it. A
+                // candidate standing behind the closure does not hold the fork
+                // (2b «Развилка на месте состава»).
                 let holder = ix.places.get(&place_key(&r.chain, r.position));
-                let closed = closing
-                    .iter()
-                    .chain(manifests.iter())
-                    .filter_map(|&m| manifest_section(&self.items[m].entry))
-                    .flat_map(|m| &m.closed_chains)
-                    .any(|c| {
-                        c.chain == r.chain
-                            && c.position < r.position
-                            && !holder.is_some_and(|h| {
-                                out[h] == EntryOutcome::Applied
-                                    && rights::self_closing(&self.items[h].entry, c, &run, &run)
-                            })
-                    });
+                let closed = match self.profile {
+                    Profile::Cloud => [Some(i), holder]
+                        .into_iter()
+                        .flatten()
+                        .all(|k| run.cut(&self.items[k].entry)),
+                    Profile::OwnStore => closing
+                        .iter()
+                        .chain(manifests.iter())
+                        .filter_map(|&m| manifest_section(&self.items[m].entry))
+                        .flat_map(|m| &m.closed_chains)
+                        .any(|c| {
+                            c.chain == r.chain
+                                && c.position < r.position
+                                && !holder.is_some_and(|h| {
+                                    out[h] == EntryOutcome::Applied
+                                        && rights::self_closing(&self.items[h].entry, c, &run, &run)
+                                })
+                        }),
+                };
                 if !closed {
                     forked = true;
                     integrity.get_or_insert(ErrorCode::LogFork);

@@ -1808,6 +1808,33 @@ fn revocation_over_an_edit_its_rival_cuts() -> Vec<Value> {
     s.cases("integrity_error:manifest_stale")
 }
 
+fn fork_closure_over_a_revocation() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let edit = op_draft(genesis.entry_ref.entry_hash, 0x903);
+    let edit = w.log.sign(&w.p, 1, edit);
+    let [revocation, mut rival] = revocation_and_rival(&w, &genesis);
+    let revocation = w.log.sign(&w.p, 1, revocation);
+    w.log.advance(&edit.entry_ref);
+    if let Section::Manifest(next) = &mut rival.section {
+        let c = chain(&w.p, 1);
+        let start = entry::chain_genesis(&id(SPACE), 1, &c);
+        next.closed_chains = vec![fork_closure(c, 0, start, 1, &edit, &revocation)];
+    }
+    let rival = w.log.append(&w.o, 1, rival);
+    let mut s = Scenario::new(
+        "fork_closure_over_a_revocation",
+        "the device a revocation takes out closes the chain of its signer as forked, with the revocation as one of the two entries of the proof: a closure cuts no manifest of its own level, so it does not end such a fork; the server refuses it, and one it served is an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&edit, APPLIED, ACCEPTED);
+    s.evidence(&revocation);
+    s.entry(&rival, "rejected:fork_proof_invalid", "fork_proof_invalid");
+    s.cases("integrity_error:fork_proof_invalid")
+}
+
 fn closure_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(self_closure_owner_downgrades_self());
@@ -1834,6 +1861,7 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(revocation_waits_beside_its_rival(false));
     cases.extend(revocation_waits_beside_its_rival(true));
     cases.extend(revocation_over_an_edit_its_rival_cuts());
+    cases.extend(fork_closure_over_a_revocation());
     cases
 }
 

@@ -675,6 +675,9 @@ fn check_plain_closure(
 /// are of the closed segment at `fork_position`, after the closure's hash,
 /// signed with the segment's key (`check_segment_key`). The lookup holds only
 /// entries whose signature is verified under the certificate they name.
+///
+/// In the cloud neither is a manifest: a closure cuts no manifest of its own
+/// level (2a, rule 3), so it does not end such a fork, a new generation does.
 fn check_fork_closure(
     closed: &Closed,
     proof: &ForkProof,
@@ -696,6 +699,9 @@ fn check_fork_closure(
             .entries
             .by_hash(hash)
             .ok_or(ErrorCode::LogReferenceUnknown)?;
+        if ctx.profile == Profile::Cloud && forked.content_kind == entry::KIND_MANIFEST {
+            return Err(ErrorCode::ForkProofInvalid);
+        }
         if forked.space_id != ctx.space_id
             || forked.log_generation != ctx.log_generation
             || forked.chain != closed.chain

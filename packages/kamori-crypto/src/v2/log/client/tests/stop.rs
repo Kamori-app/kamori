@@ -848,6 +848,27 @@ fn the_proof_takes_two_entries_over_the_same_one() {
     }
 }
 
+/// A closure cuts no manifest of its level, so none ends a fork that holds one
+/// (2a: only a new generation does), whatever else is at the place.
+#[test]
+fn a_fork_with_a_manifest_is_an_invalid_history() {
+    for edits in [1, 2] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let f = forked(&w, |w| &w.p, 0xDE1);
+        let manifest = without(&w, &g, &w.r);
+        let manifest = w.log.append(&w.p, 1, manifest);
+        let mut list = vec![&manifest];
+        list.extend(&f[..edits]);
+        for order in orders(&list) {
+            let whole = [&[&g][..], &order].concat();
+            let v = at_head(&w, &w.o, &whole);
+            assert_eq!(causes(&v), [INVALID]);
+            assert_eq!(told(&v).offers, [REMOVE]);
+        }
+    }
+}
+
 /// Every other error is told beside a fork that can be closed.
 #[test]
 fn an_error_no_closure_ends_is_told_beside_a_fork() {

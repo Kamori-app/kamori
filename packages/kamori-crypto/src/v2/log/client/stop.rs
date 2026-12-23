@@ -378,7 +378,8 @@ impl SpaceView {
     }
 
     /// The closure right before `f`, with two entries that stand on the one it
-    /// names; none while those are not here.
+    /// names; none while those are not here, nor while a manifest is at the
+    /// place, which no closure of its level cuts.
     fn fork_closure(&self, on: &Ground<'_>, f: &Fork) -> Option<Closed> {
         let place = |position| on.ix.places.get(&place_key(&f.chain, position));
         let position = f.position - 1;
@@ -387,14 +388,21 @@ impl SpaceView {
             _ => self.items[place(position)?].entry_ref.entry_hash,
         };
         let others = on.pass.open_forks.iter().copied();
-        let mut hashes: Vec<[u8; 32]> = others
+        let there: Vec<&Item> = others
             .chain(place(f.position))
             .map(|i| &self.items[i])
             .filter(|item| {
                 let r = &item.entry_ref;
                 (r.chain, r.position) == (f.chain, f.position)
-                    && item.entry.prev_entry_hash == entry_hash
             })
+            .collect();
+        let manifest = |item: &&Item| item.entry.content_kind == entry::KIND_MANIFEST;
+        if there.iter().any(manifest) {
+            return None;
+        }
+        let mut hashes: Vec<[u8; 32]> = there
+            .into_iter()
+            .filter(|item| item.entry.prev_entry_hash == entry_hash)
             .map(|item| item.entry_ref.entry_hash)
             .collect();
         hashes.sort_unstable();
