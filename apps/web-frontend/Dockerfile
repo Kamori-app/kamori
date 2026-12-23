@@ -27,7 +27,7 @@ RUN bun run --filter web-frontend build
 # would serve the engine and service workers with none.
 RUN test -s apps/web-frontend/build/worker-csp.json
 
-FROM node:24-alpine AS runtime
+FROM node:26-alpine AS runtime
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 ORIGIN=https://app.kamori.oddbench.org
 WORKDIR /workspace/apps/web-frontend
 COPY --from=runtime-dependencies /workspace/node_modules /workspace/node_modules
