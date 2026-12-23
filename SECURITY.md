@@ -10,6 +10,9 @@ through GitHub:
 <https://github.com/oddbench-org/kamori/security/advisories/new>. Only you and
 the maintainers can read it.
 
+If you cannot use GitHub, write to <security@oddbench.org>. Email is not
+end-to-end encrypted by default, so prefer the form for exploit details.
+
 Reports should include affected versions, impact, reproduction steps, and any
 suggested remediation. Do not include real user data or secrets.
 
