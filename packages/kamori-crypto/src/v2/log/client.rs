@@ -534,9 +534,9 @@ pub struct SpaceView {
     /// The pinned generation close is here, and the whole set applies it
     /// no more (nor waits for it).
     close_lifted: bool,
-    /// The closures that act with an anchor that is not here, by chain,
-    /// position and hash, each with a manifest that carries it: the first, if
-    /// all runs of the rules accept that, since those after it inherit it.
+    /// The closures some run of the rules accepts while their anchor is not
+    /// here, by chain, position and hash, each with the first manifest of that
+    /// run that carries it: those after it inherit it.
     open_closures: Keys,
     /// The runs that came to this, while there is such a closure.
     runs: Vec<CloudRun>,
@@ -2230,7 +2230,9 @@ impl SpaceView {
         let close_lifted = self.pinned_close_lifted(&ix, &full.out).is_some();
         let runs = core::mem::take(&mut full.runs);
         let mut open_closures = Keys::default();
-        for &i in full.manifests.iter().chain(&full.alternating).rev() {
+        // Of every run, not of the last alone: what a closure holds back on
+        // the way depends on what was applied before, and so may the result.
+        for &i in runs.iter().rev().flat_map(|run| run.accepted.iter().rev()) {
             let closures = manifest_section(&self.items[i].entry).map(|m| &m.closed_chains);
             for c in closures.into_iter().flatten() {
                 if c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none() {
