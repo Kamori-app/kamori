@@ -861,9 +861,10 @@ fn tells_its_stop(v: &SpaceView) {
 /// In the cloud an open gate hides no manifest with a good signature (2a
 /// «Запись при остановке»), read from the entries alone: every manifest
 /// under every entry is here, and one the rules did not take is past a closure
-/// of its own line, or a newer writer's that breaks a rule by itself: that
-/// line does not open its segment, it names less than its chain did, or its
-/// op id is taken.
+/// of its own line, or of an accepted manifest of a lower level where a newer
+/// writer's is in that line, or is a newer writer's that breaks a rule by
+/// itself: that line does not open its segment, it names less than its chain
+/// did, or its op id is taken.
 fn hides_no_manifest(v: &SpaceView, what: &str) {
     if v.profile != Profile::Cloud || v.write_gate() != WriteGate::Open {
         return;
@@ -890,18 +891,29 @@ fn hides_no_manifest(v: &SpaceView, what: &str) {
         }
         let (entry, place) = (&item.entry, &item.entry_ref);
         let mut line: Vec<&ManifestSection> = Vec::new();
-        let mut at = entry;
+        let (mut at, mut on_newer) = (entry, false);
         while !v.is_seq_one(at) {
             let Some((e, m)) = under(at) else {
                 panic!("{what}: open, and a manifest under {place:?} is not here");
             };
             line.push(m);
+            on_newer |= newer_manifest(e);
             at = e;
         }
         if !matches!(entry.section, Section::Manifest(_)) {
             continue;
         }
-        let mut closed = line.iter().flat_map(|m| &m.closed_chains);
+        // A refused newer manifest leaves its level to another one.
+        let level = line.first().map_or(0, |m| m.manifest_seq + 1);
+        let taken = v.items.iter().zip(&v.outcomes);
+        let taken = taken.filter(|(_, o)| on_newer && **o == EntryOutcome::Applied);
+        let taken = taken.filter_map(|(x, _)| manifest_section(&x.entry));
+        let below = taken.filter(|m| m.manifest_seq < level);
+        let mut closed = line
+            .iter()
+            .copied()
+            .chain(below)
+            .flat_map(|m| &m.closed_chains);
         let cut = closed.any(|c| {
             c.chain == entry.chain
                 && c.position < entry.position
@@ -968,8 +980,11 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
         // Down its chain by the links.
         let (mut at, mut held) = (entry, false);
         while at.position > 1 && !held {
-            let below = v.by_body.get(&at.prev_entry_hash);
-            let Some(i) = below.filter(|i| v.items[*i].entry_ref.chain == place.chain) else {
+            let below = v.by_body.get(&at.prev_entry_hash).filter(|i| {
+                let x = &v.items[*i];
+                x.entry_ref.chain == place.chain && !matches!(x.status, Status::Invalid(_))
+            });
+            let Some(i) = below else {
                 held = true;
                 break;
             };
