@@ -14,7 +14,7 @@ dependencies:
   flutter_riverpod: ^3.5.0
   workmanager: ^0.10.10
   uuid: ^4.7.0
-  path_provider: ^2.1.6
+  path_provider: ^2.1.7
   # 11.x requires compile SDK 37; Android target SDK remains Flutter-managed.
   flutter_secure_storage: ^11.2.0
   # Pinned exactly: system projection depends on how these plugins pick the
