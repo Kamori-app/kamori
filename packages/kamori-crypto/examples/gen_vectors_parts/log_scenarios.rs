@@ -957,6 +957,33 @@ fn control_unknown_critical_tag_stops_space() -> Vec<Value> {
     s.cases("stopped_until_update")
 }
 
+fn newer_revocation_over_a_refused_checkpoint() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let mh = genesis.entry_ref.entry_hash;
+    let section = w.point_section(heads_of(&w, &genesis_chains(&w)), REPLACES_PREFIX_SET);
+    let point = Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section));
+    let point = w.log.append(&w.p, 1, point);
+    let [revocation, _] = revocation_and_rival(&w, &genesis);
+    let revocation = w.log.append(&w.p, 1, with_tag(revocation, 0x8007));
+    let mut s = Scenario::new(
+        "newer_revocation_over_a_refused_checkpoint",
+        "a newer writer signs a checkpoint this version refuses and a revocation over it: the refusal below does not hide the revocation, it is judged by itself, so the space stops until an update and the device writes nothing",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(
+        &point,
+        "rejected:log_kind_not_accepted",
+        "log_kind_not_accepted",
+    );
+    s.entry(&revocation, WAITING, "encoding_non_canonical");
+    s.reached_server_head();
+    s.write = Some("manifest_pending");
+    s.cases("stopped_until_update")
+}
+
 pub fn log_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(waits_for_unknown_manifest_then_applies());
@@ -1028,6 +1055,7 @@ pub fn log_scenario_cases() -> Vec<Value> {
     cases.extend(ext_noncritical_tag_applies());
     cases.extend(ordinary_needs_newer_version_is_kept());
     cases.extend(control_unknown_critical_tag_stops_space());
+    cases.extend(newer_revocation_over_a_refused_checkpoint());
     cases.extend(closure_scenario_cases());
     cases.extend(point_scenario_cases());
     cases.extend(own_store_scenario_cases());

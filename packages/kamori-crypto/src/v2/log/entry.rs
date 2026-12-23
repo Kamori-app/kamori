@@ -180,6 +180,16 @@ impl LogEntry {
                 Section::Ordinary(s) if s.aead_suite != AEAD_SUITE_XCHACHA20_POLY1305)
     }
 
+    /// Whether this is a control entry this version cannot read: of an unknown
+    /// kind, or a newer writer's (2b M-4). It stops the space until an update.
+    pub(crate) fn is_unknown_control(&self) -> bool {
+        let known = matches!(
+            self.content_kind,
+            KIND_MANIFEST | KIND_CHECKPOINT | KIND_GENERATION_CLOSE | KIND_CHAIN_SEAL
+        );
+        self.content_kind >= 0x80 && (self.needs_newer_version() || !known)
+    }
+
     /// The body of this entry. Refuses, with the code a parser would give, what
     /// no body may hold: zero counters, a repeated or out-of-range reference, a
     /// section that does not match the kind.

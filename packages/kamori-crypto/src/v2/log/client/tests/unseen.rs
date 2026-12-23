@@ -138,3 +138,138 @@ fn a_closure_does_not_hide_what_tells_of_a_manifest_not_here() {
         shut(&w, &order, None);
     }
 }
+
+/// A newer writer's revocation is judged by itself, not by an entry its chain
+/// holds before it that this version refuses: a checkpoint that replaces a
+/// prefix, or an edit of another epoch.
+#[test]
+fn a_refused_entry_does_not_hide_a_newer_writers_revocation_above_it() {
+    for way in 0..3 {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let mh = g.entry_ref.entry_hash;
+        let refused = if way == 0 {
+            let mut edit = opd(mh, 0xD21, vec![]);
+            edit.key_epoch = 7;
+            edit
+        } else {
+            let mut section = first_point(&w);
+            section.replaces_prefix = 1;
+            Draft::control(entry::KIND_CHECKPOINT, mh, Section::Checkpoint(section))
+        };
+        let refused = w.log.append(&w.p, 1, refused);
+        let mut revocation = without(&g, &w.o, g.entry_ref);
+        revocation.ext.set(0x8007, vec![1]);
+        if way == 2 {
+            revocation.checkpoint_ref = Some(refused.entry_ref.entry_hash);
+        }
+        let revocation = w.log.append(&w.p, 1, revocation);
+        for order in orders(&[&g, &refused, &revocation]) {
+            shut(&w, &order, None);
+        }
+    }
+}
+
+/// Cut by a closure of a lower level, or refused itself (nobody opened its
+/// segment), it stops nothing over a refused entry either (2b M-4).
+#[test]
+fn a_newer_writers_manifest_that_is_refused_itself_stops_nothing() {
+    for revoked in [true, false] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let (by, segment) = if revoked { (&w.p, 1) } else { (&w.m, 2) };
+        let mut edit = opd(g.entry_ref.entry_hash, 0xD22, vec![]);
+        edit.key_epoch = 7;
+        let edit = w.log.append(by, segment, edit);
+        let taken_out = w.log.append(&w.o, 1, without(&g, &w.p, start_of(&w.p)));
+        let mut newer = without(&taken_out, &w.r, start_of(&w.r));
+        newer.ext.set(0x8007, vec![1]);
+        let newer = w.log.append(by, segment, newer);
+        for order in orders(&[&g, &edit, &taken_out, &newer]) {
+            let mut v = view(&w);
+            order.iter().for_each(|s| give(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.health(), SpaceHealth::Ok, "revoked {revoked}");
+            assert_eq!(v.write_gate(), WriteGate::Open, "revoked {revoked}");
+        }
+    }
+}
+
+/// Nor does a refused entry hide an unknown control kind above it.
+#[test]
+fn a_refused_entry_does_not_hide_an_unknown_control_kind_above_it() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let mut edit = opd(mh, 0xD23, vec![]);
+    edit.key_epoch = 7;
+    let edit = w.log.append(&w.p, 1, edit);
+    let unknown = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.p, 1, unknown);
+    for order in orders(&[&g, &edit, &unknown]) {
+        shut(&w, &order, None);
+    }
+}
+
+/// The own store has no gate: it stops until an update.
+#[test]
+fn a_refused_entry_does_not_hide_a_newer_writers_manifest_in_the_own_store() {
+    for (way, revoked) in [(0, false), (1, false), (0, true), (1, true)] {
+        let mut w = own::ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let refused = if way == 0 {
+            let mut edit = opd(mh, 0xD21, vec![]);
+            edit.key_epoch = 7;
+            edit
+        } else {
+            let chains = [&w.a, &w.b, &w.c].map(|s| own::ch(s, 1));
+            let mut section = own::pt(&w.log, &chains, 1, None, &[]);
+            section.replaces_prefix = 1;
+            own::cpd(mh, section, None)
+        };
+        let refused = w.log.append(&w.b, 1, refused);
+        let [b, c] = [&w.b, &w.c].map(|s| own::ch(s, 1));
+        let closing = w.log.append(&w.a, 1, own::revoking(&g, b, own::gen0(&b)));
+        let under = if revoked { &closing } else { &g };
+        let mut newer = own::revoking(under, c, own::gen0(&c));
+        newer.ext.set(0x8007, vec![1]);
+        let newer = w.log.append(&w.b, 1, newer);
+        let mut list = vec![&refused, &newer];
+        let mut health = SpaceHealth::StoppedUntilUpdate;
+        if revoked {
+            list.push(&closing);
+            health = SpaceHealth::Ok;
+        }
+        for order in orders(&list) {
+            let mut v = own::ov(None, None);
+            own::gv(&mut v, &w, &g);
+            order.iter().for_each(|s| own::gv(&mut v, &w, s));
+            assert_eq!(v.health(), health, "way {way}, revoked {revoked}");
+        }
+    }
+}
+
+/// A refused manifest before it holds its author's chain (2a «Развилка
+/// составов», rule 1), a newer writer's manifest as any other.
+#[test]
+fn a_refused_manifest_holds_a_newer_writers_one_in_the_own_store() {
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let edit = opd(g.entry_ref.entry_hash, 0xD24, vec![]);
+    let edit = w.log.append(&w.b, 1, edit);
+    let mut again = own::nm(&g, |_| {});
+    again.op_id = Some(Uuid::from_u128(0xD24));
+    let again = w.log.append(&w.b, 1, again);
+    let mut newer = own::nm(&g, |_| {});
+    newer.ext.set(0x8007, vec![1]);
+    let newer = w.log.append(&w.b, 1, newer);
+    for order in orders(&[&edit, &again, &newer]) {
+        let mut v = own::ov(None, None);
+        own::gv(&mut v, &w, &g);
+        order.iter().for_each(|s| own::gv(&mut v, &w, s));
+        let refused = Some(EntryOutcome::Rejected(ErrorCode::LogOpIdConflict));
+        assert_eq!(v.outcome(&again.entry_ref), refused);
+        assert_eq!(v.health(), SpaceHealth::Ok);
+    }
+}

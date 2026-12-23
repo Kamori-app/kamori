@@ -3302,12 +3302,12 @@ impl SpaceView {
                         (Some(Verdict::Waits), _) => Decision::Wait,
                         // A refusal holds for the rest of the chain. But in the
                         // cloud a closure that does not cut a manifest does not
-                        // hide it by cutting an entry under it either.
+                        // hide it by cutting an entry under it either; and a
+                        // control entry this version cannot read is judged by
+                        // itself: what is refused under it may be good by the
+                        // newer rules.
                         (None, Some(code))
-                            if !(self.profile == Profile::Cloud
-                                && code == ErrorCode::LogAfterCut
-                                && run.level(&self.items[i].entry).is_some()
-                                && !run.cut(&self.items[i].entry)) =>
+                            if !self.judged_alone(&run, ix, i, code, order.levels) =>
                         {
                             Decision::Reject(code)
                         }
@@ -4324,6 +4324,31 @@ impl SpaceView {
         None
     }
 
+    /// Whether the entry `i` is judged though its chain was refused with `code`
+    /// below it. In the own store a manifest refused below it holds it as it
+    /// holds any other (rule 1 of the `levels`).
+    fn judged_alone(
+        &self,
+        run: &Run<'_>,
+        ix: &Index,
+        i: usize,
+        code: ErrorCode,
+        levels: Option<&Levels>,
+    ) -> bool {
+        let entry = &self.items[i].entry;
+        if entry.is_unknown_control() {
+            let held = |levels: &Levels| {
+                let before = self.chain_before(ix, entry);
+                before.map_or(true, |b| self.held_by_chain(&b, &levels.verdicts).is_some())
+            };
+            return !levels.is_some_and(held);
+        }
+        self.profile == Profile::Cloud
+            && code == ErrorCode::LogAfterCut
+            && run.level(entry).is_some()
+            && !run.cut(entry)
+    }
+
     /// An entry the server never takes, served anyway: in the cloud an
     /// integrity error; in the own store, with no server, only refused.
     fn served(&self, code: ErrorCode) -> Decision {
@@ -4583,16 +4608,7 @@ impl SpaceView {
             }
             // An unknown control kind, or a newer writer's control entry,
             // stops its chain until an update.
-            if earlier.content_kind >= 0x80
-                && (earlier.needs_newer_version()
-                    || !matches!(
-                        earlier.content_kind,
-                        entry::KIND_MANIFEST
-                            | entry::KIND_CHECKPOINT
-                            | entry::KIND_GENERATION_CLOSE
-                            | entry::KIND_CHAIN_SEAL
-                    ))
-            {
+            if earlier.is_unknown_control() {
                 return Some(Verdict::Waits);
             }
         }
