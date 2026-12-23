@@ -45,7 +45,7 @@ memory-only. TOTP seeds are encrypted at rest with the independent
 `KAMORI_ADMIN_TOTP_KEK`; losing that deployment secret locks operator TOTP
 authentication.
 
-The audit log shows the last 200 events to every operator. A sign-in and a
-reauthentication have the IP address and the user agent, a change made in the
-console has the IP address. Both are erased 90 days after the event; the entry
+The audit log shows the last 200 events to every operator. An enrollment, a
+sign-in and a reauthentication have the IP address and the user agent, a change
+made in the console has the IP address. Both are erased 90 days after the event; the entry
 stays. Failed sign-ins are not logged.

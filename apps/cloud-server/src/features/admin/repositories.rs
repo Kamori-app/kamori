@@ -182,6 +182,8 @@ pub(crate) async fn activate_with_security_key(
     admin_id: Uuid,
     bootstrap_token: &str,
     key: &Passkey,
+    user_agent: Option<&str>,
+    ip_address: Option<&str>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     let bootstrap_id: Option<Uuid> = sqlx::query_scalar(
@@ -223,11 +225,17 @@ pub(crate) async fn activate_with_security_key(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO admin_audit_log (id, actor_admin_user_id, event_kind, target_kind, target_id) VALUES ($1, $2, 'operator_activated', 'admin_user', $3)",
+        r#"
+        INSERT INTO admin_audit_log (
+            id, actor_admin_user_id, event_kind, target_kind, target_id, ip_address, user_agent
+        ) VALUES ($1, $2, 'operator_activated', 'admin_user', $3, $4, $5)
+        "#,
     )
     .bind(Uuid::new_v4())
     .bind(admin_id)
     .bind(admin_id.to_string())
+    .bind(ip_address)
+    .bind(user_agent)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

@@ -157,7 +157,7 @@ fn challenge(options: &[u8]) -> Vec<u8> {
         .unwrap()
 }
 
-/// A whole sign-in and reauthentication through the router, with a passkey and
+/// A whole enrollment, sign-in and reauthentication through the router, with a passkey and
 /// a code. The log gets the address the proxies saw, never one the caller sent.
 #[tokio::test]
 async fn an_operator_sign_in_logs_the_address_the_proxies_saw() {
@@ -239,7 +239,7 @@ async fn an_operator_sign_in_logs_the_address_the_proxies_saw() {
         post(&app, "/admin-api/auth/reauth/finish", &signed_in, &request).await;
 
     let logged: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT event_kind, ip_address, user_agent FROM admin_audit_log WHERE target_id = $1 AND event_kind IN ('operator_login', 'operator_reauthenticated') ORDER BY event_kind",
+        "SELECT event_kind, ip_address, user_agent FROM admin_audit_log WHERE target_id = $1 AND actor_admin_user_id IS NOT NULL ORDER BY event_kind",
     )
     .bind(bootstrap.admin_user_id.to_string())
     .fetch_all(&pool)
@@ -247,7 +247,12 @@ async fn an_operator_sign_in_logs_the_address_the_proxies_saw() {
     .unwrap();
     assert_eq!(
         logged,
-        ["operator_login", "operator_reauthenticated"].map(|event| (
+        [
+            "operator_activated",
+            "operator_login",
+            "operator_reauthenticated"
+        ]
+        .map(|event| (
             event.to_owned(),
             Some("203.0.113.7".to_owned()),
             Some("a".repeat(512)),
