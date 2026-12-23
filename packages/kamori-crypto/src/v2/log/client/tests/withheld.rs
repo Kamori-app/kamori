@@ -668,6 +668,124 @@ fn a_manifest_at_a_forked_place_is_no_manifest_that_waits() {
     }
 }
 
+/// The same whichever of the two the device was given first, when a newer
+/// writer's manifest there would wait alone: for an update, or for a
+/// checkpoint that is not here.
+#[test]
+fn a_newer_manifest_at_a_forked_place_is_no_manifest_that_waits_in_any_order() {
+    for waits in [false, true] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let edit = opd(g.entry_ref.entry_hash, 0xE74, vec![]);
+        let edit = w.log.sign(&w.p, 1, edit);
+        let mut z = without(&w, &g, &w.r);
+        if waits {
+            z.checkpoint_ref = Some([0xE7; 32]);
+        }
+        let z = tagged(&mut w.log, &w.p, z, 0x8007);
+        let alone = read(&w, None, &[&g, &z]);
+        assert_eq!(alone.write_gate(), PENDING);
+        let over = next_manifest(&w, &z, |_| {});
+        let over = w.log.append(&w.o, 1, over);
+        for list in [vec![&g, &edit, &z], vec![&g, &edit, &z, &over]] {
+            for order in orders(&list) {
+                let mut v = read(&w, None, &order);
+                let places: Vec<_> = order.iter().map(|s| s.entry_ref.position).collect();
+                let what = format!("waits {waits}, {places:?}");
+                assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+                assert_eq!(v.write_gate(), STOPPED, "{what}");
+                v.reached_server_head();
+                assert_eq!(v.write_gate(), STOPPED, "{what}");
+            }
+        }
+    }
+}
+
+/// Another entry at the place of a closure is a fork, though the one the
+/// closure names is not here (2a, rule 3): what stands on a manifest there
+/// waits for nothing, however many such places there are.
+#[test]
+fn a_manifest_at_the_place_of_a_closure_is_no_manifest_that_waits() {
+    let stopped = |w: &World, list: &[&Signed], what: &str| {
+        for order in orders(list) {
+            let mut v = read(w, None, &order);
+            assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+            assert_eq!(v.write_gate(), STOPPED, "{what}");
+            v.reached_server_head();
+            assert_eq!(v.write_gate(), STOPPED, "{what}");
+        }
+    };
+    let newer = |w: &mut World, who: fn(&World) -> &Signer| {
+        let mut z = without(w, &w.genesis, &w.o);
+        z.key_epoch = 7;
+        z.ext.set(0x8007, vec![1]);
+        let mut log = w.log.clone();
+        let z = log.append(who(w), 1, z);
+        w.log = log;
+        z
+    };
+    let over = |w: &mut World, z: &Signed| {
+        let over = next_manifest(w, z, |_| {});
+        w.log.append(&w.m, 1, over)
+    };
+    let g = world().genesis;
+    let edit = |op| opd(g.entry_ref.entry_hash, op, vec![]);
+    // The places of two chains, the manifest at the first or at the second.
+    for second in [false, true] {
+        let mut w = world();
+        let at_p = w.log.sign(&w.p, 1, edit(0xE75));
+        let at_r = w.log.sign(&w.r, 1, edit(0xE76));
+        let z = [newer(&mut w, |w| &w.p), newer(&mut w, |w| &w.r)];
+        let out = next_manifest(&w, &g, |m| {
+            closes(m, at_p.entry_ref);
+            closes(m, at_r.entry_ref);
+        });
+        let out = w.log.append(&w.o, 1, out);
+        let over = over(&mut w, &z[usize::from(second)]);
+        if !second {
+            stopped(&w, &[&g, &z[0], &out, &over], "one chain");
+        }
+        let what = format!("two chains, second {second}");
+        stopped(&w, &[&g, &z[0], &z[1], &out, &over], &what);
+    }
+    // Two places of one chain: the entry the closure names came with a bad
+    // signature, and names the one under it.
+    let mut w = world();
+    let mut log = w.log.clone();
+    log.append(&w.p, 1, edit(0xE77));
+    let named = log.append(&w.p, 1, edit(0xE78));
+    let z = newer(&mut w, |w| &w.p);
+    let above = w.log.append(&w.p, 1, edit(0xE79));
+    let out = next_manifest(&w, &g, |m| closes(m, named.entry_ref));
+    let out = w.log.append(&w.o, 1, out);
+    let over = over(&mut w, &z);
+    let mut named = named;
+    named.signature = vec![3; named.signature.len()];
+    let list = [&g, &z, &above, &named, &out, &over];
+    stopped(&w, &list, "two places");
+}
+
+/// A manifest that names one not here has no place, so it is no side of a
+/// fork: it tells of that manifest wherever it stands.
+#[test]
+fn a_manifest_without_a_place_beside_a_fork_still_waits() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let f = forked(&w, |w| &w.p, 0xE7A);
+    let lost = without(&w, &g, &w.r);
+    let lost = w.log.sign(&w.o, 1, lost);
+    let on_it = next_manifest(&w, &lost, |_| {});
+    let on_it = w.log.append(&w.p, 1, on_it);
+    assert_eq!(on_it.entry_ref.position, f[0].entry_ref.position);
+    for order in orders(&[&g, &f[0], &f[1], &on_it]) {
+        let mut v = read(&w, None, &order);
+        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+        assert_eq!(v.write_gate(), PENDING);
+        v.reached_server_head();
+        assert_eq!(v.write_gate(), PENDING);
+    }
+}
+
 /// Once an accepted manifest closes the chain below it, the fork is gone (2a
 /// «Развилка»), and with it the integrity error: what stands on the newer
 /// writer's manifest there waits as on any refused one, in any order and in any

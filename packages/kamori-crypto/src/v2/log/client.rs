@@ -2482,18 +2482,25 @@ impl SpaceView {
         // By manifest: whether it waits for something, once known.
         let mut known: Vec<Option<bool>> = vec![None; out.len()];
         // A fork that a closure ended is no error: each side was judged alone.
+        // Nobody knows which entry of an open one is right, so none of them
+        // waits, whichever was given first.
         let mut forked = Keys::default();
-        for &i in &pass.open_forks {
+        for &i in pass.open_forks.iter().chain(&pass.at_closures) {
             forked.insert(place(i), i);
-            known[i] = Some(false);
+        }
+        let placed = |i: usize| {
+            let hash = &self.items[i].entry_ref.entry_hash;
+            ix.by_hash.get(hash).is_some()
+        };
+        for (i, known) in known.iter_mut().enumerate() {
+            if placed(i) && forked.get(&place(i)).is_some() {
+                *known = Some(false);
+            }
         }
         // Refused as any entry, with no integrity error, as another start or
         // a fork is.
         let only_refused = |i: usize| {
-            let item = &self.items[i];
-            newer_manifest(&item.entry)
-                && ix.by_hash.get(&item.entry_ref.entry_hash).is_some()
-                && forked.get(&place(i)).is_none()
+            newer_manifest(&self.items[i].entry) && placed(i) && forked.get(&place(i)).is_none()
         };
         let mut waits = |start: usize| {
             let mut path = Vec::new();
@@ -3657,10 +3664,11 @@ impl SpaceView {
             }
         }
 
-        if let Some(i) = self.another_under_a_closure(ix, &manifests) {
+        let others = self.others_under_closures(ix, &manifests);
+        if !others.is_empty() {
             forked = true;
             integrity.get_or_insert(ErrorCode::LogFork);
-            at_closures.push(i);
+            at_closures.extend(others);
         }
 
         // The own device's entries cut by a closure go back to its queue (2a
@@ -5204,13 +5212,13 @@ impl SpaceView {
             .find(|c| c.chain == r.chain && c.position < r.position)
     }
 
-    /// An entry that holds the place of a closure or one under it and is not
+    /// The entries that hold the place of a closure or one under it and are not
     /// the one the closure names (2a, rule 3): a fork, be it that the entry
     /// named is not here or waits. A closure names every entry under it
     /// through the links of the chain, as far down as these are here. Past the
     /// lowest closure of a chain, which may stand before its first entry,
     /// everything is dropped, whatever it is.
-    fn another_under_a_closure(&self, ix: &Index, manifests: &[usize]) -> Option<usize> {
+    fn others_under_closures(&self, ix: &Index, manifests: &[usize]) -> Vec<usize> {
         let mut closures: Vec<&Closed> = Vec::new();
         let mut lowest = Keys::default();
         let mut before: &[Closed] = &[];
@@ -5236,7 +5244,8 @@ impl SpaceView {
             before = &section.closed_chains;
         }
         let mut passed = vec![false; self.items.len()];
-        closures.iter().find_map(|c| {
+        let mut others = Vec::new();
+        for c in &closures {
             let lowest = lowest
                 .get(&chain_key(&c.chain))
                 .map_or(0, |k| closures[k].position);
@@ -5246,20 +5255,22 @@ impl SpaceView {
                     && let Some(i) = ix.places.get(&place_key(&c.chain, position))
                     && self.items[i].entry_ref.entry_hash != hash
                 {
-                    return Some(i);
+                    others.push(i);
                 }
                 // The hash vouches for the link, whatever else the entry lacks.
-                let i = self.by_body.get(&hash)?;
+                let Some(i) = self.by_body.get(&hash) else {
+                    break;
+                };
                 let item = &self.items[i];
                 let there = item.entry_ref.chain == c.chain && item.entry_ref.position == position;
                 if !there || core::mem::replace(&mut passed[i], true) {
-                    return None;
+                    break;
                 }
                 hash = item.entry.prev_entry_hash;
                 position -= 1;
             }
-            None
-        })
+        }
+        others
     }
 
     /// The own store's main branch (2a «Развилка составов»): at each level the
