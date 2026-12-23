@@ -2507,7 +2507,7 @@ impl SpaceView {
         // A fork that a closure ended is no error: each side was judged alone.
         // Nobody knows which entry of an open one is right, so none of them
         // waits, whichever was given first; nor does what stands above the
-        // lowest one of its chain, which is cut with it at best.
+        // lowest one of its chain, which is cut with it or refused as stale.
         let mut forked = Keys::default();
         for &i in pass.open_forks.iter().chain(&pass.at_closures) {
             let key = chain_key(&self.items[i].entry_ref.chain);
