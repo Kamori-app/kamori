@@ -415,9 +415,11 @@
       <h2>Audit log</h2>
       <div class="audit">
         {#each audit as entry}
+          {@const source = [entry.ip_address, entry.user_agent].filter(Boolean).join(" · ")}
           <article>
             <strong>{entry.event_kind}</strong>
             <span>{new Date(entry.created_at_unix_ms).toLocaleString()} · {entry.actor_username ?? "bootstrap"}</span>
+            {#if source}<span>{source}</span>{/if}
             {#if entry.target_id}<code>{entry.target_kind}: {entry.target_id}</code>{/if}
             {#if entry.reason}<p>{entry.reason}</p>{/if}
           </article>
