@@ -3531,6 +3531,11 @@ impl SpaceView {
             }
         }
 
+        if self.another_under_a_closure(ix, &manifests) {
+            forked = true;
+            integrity.get_or_insert(ErrorCode::LogFork);
+        }
+
         // The own device's entries cut by a closure (2a «Закрытие»): a fork
         // closure, or any closure in the own store, sends them back to its
         // queue; in the cloud a plain closure below an entry the server took
@@ -4984,6 +4989,65 @@ impl SpaceView {
             .filter_map(|&i| manifest_section(&self.items[i].entry))
             .flat_map(|m| &m.closed_chains)
             .find(|c| c.chain == r.chain && c.position < r.position)
+    }
+
+    /// Whether another entry holds the place of a closure or one under it than
+    /// the closure names (2a, rule 3): a fork, be it that the entry named is
+    /// not here or waits. A closure names every entry under it through the
+    /// links of the chain, as far down as these are here. Past the lowest
+    /// closure of a chain everything is dropped, whatever it is.
+    fn another_under_a_closure(&self, ix: &Index, manifests: &[usize]) -> bool {
+        let mut closures: Vec<&Closed> = Vec::new();
+        let mut lowest = Keys::default();
+        let mut before: &[Closed] = &[];
+        for &i in manifests {
+            let Some(section) = manifest_section(&self.items[i].entry) else {
+                continue;
+            };
+            for c in &section.closed_chains {
+                // Most are those of the manifest before it.
+                let inherited = before.binary_search_by_key(&c.chain, |b| b.chain);
+                if c.position == 0 || inherited.is_ok_and(|k| before[k] == *c) {
+                    continue;
+                }
+                let key = chain_key(&c.chain);
+                match lowest.get(&key) {
+                    Some(k) if closures[k].position <= c.position => {}
+                    _ => {
+                        lowest.insert(key, closures.len());
+                    }
+                }
+                closures.push(c);
+            }
+            before = &section.closed_chains;
+        }
+        let mut passed = vec![false; self.items.len()];
+        closures.iter().any(|c| {
+            let lowest = lowest
+                .get(&chain_key(&c.chain))
+                .map_or(0, |k| closures[k].position);
+            let (mut position, mut hash) = (c.position, c.entry_hash);
+            while position > 0 {
+                if position <= lowest
+                    && let Some(i) = ix.places.get(&place_key(&c.chain, position))
+                    && self.items[i].entry_ref.entry_hash != hash
+                {
+                    return true;
+                }
+                // The hash vouches for the link, whatever else the entry lacks.
+                let Some(i) = self.by_body.get(&hash) else {
+                    return false;
+                };
+                let item = &self.items[i];
+                let there = item.entry_ref.chain == c.chain && item.entry_ref.position == position;
+                if !there || core::mem::replace(&mut passed[i], true) {
+                    return false;
+                }
+                hash = item.entry.prev_entry_hash;
+                position -= 1;
+            }
+            false
+        })
     }
 
     /// The own store's main branch (2a «Развилка составов»): at each level the

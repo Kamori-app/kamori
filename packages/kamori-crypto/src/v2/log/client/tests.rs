@@ -1327,6 +1327,7 @@ mod batch;
 mod batch_random;
 mod lapse;
 mod own;
+mod place;
 mod review;
 mod rival;
 mod seal;

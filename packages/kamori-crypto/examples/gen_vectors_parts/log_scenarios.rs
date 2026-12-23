@@ -1577,6 +1577,52 @@ fn withheld_closure_reference() -> Vec<Value> {
     s.cases("withheld")
 }
 
+/// `m` signs two entries, and another one in the place of the first (`under`)
+/// or of the second; `o` closes the chain on the second.
+fn another_entry_and_a_closure(under: bool) -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let first = genesis.entry_ref.entry_hash;
+    let draft = |op| Draft {
+        op_id: Some(id(op)),
+        ..Draft::ordinary(first, id(STREAM), vec![])
+    };
+    let mut other_first = w.log.clone();
+    let other_first = other_first.append(&w.m, 1, draft(0x911));
+    // Not given to the client.
+    w.log.append(&w.m, 1, draft(0x912));
+    let other_second = w.log.sign(&w.m, 1, draft(0x913));
+    let second = w.log.append(&w.m, 1, draft(0x914));
+    let close = after(&w, &genesis, |next| {
+        next.members[1].devices.clear();
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &second.entry_ref)];
+    });
+    let close = w.log.append(&w.o, 1, close);
+    let mut s = if under {
+        Scenario::new(
+            "another_entry_under_a_closure",
+            "a server serves another first entry of a segment than the one under the entry its closure names: a fork, not only an entry refused for its link",
+            &w,
+        )
+    } else {
+        Scenario::new(
+            "another_entry_at_a_closure_over_a_gap",
+            "a server serves another entry at the place of a closure than the one it names, and not the entry under both: a fork at once, not only once the gap is filled",
+            &w,
+        )
+    };
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    if under {
+        s.entry(&other_first, APPLIED, ACCEPTED);
+        s.entry(&second, "rejected:log_chain_mismatch", "log_chain_mismatch");
+    } else {
+        s.entry(&other_second, WAITING, "log_chain_mismatch");
+    }
+    s.entry(&close, WAITING, "cut_stale");
+    s.cases("integrity_error:log_fork")
+}
+
 /// `o`'s checkpoint, and `p`'s manifest over it that takes `o` out, closing
 /// its chain at an entry the client is never given.
 fn revocation_over_a_checkpoint(w: &mut World) -> [Signed; 3] {
@@ -1744,6 +1790,8 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(retroactive_closure_rolls_back());
     cases.extend(late_placement_reorders_stream());
     cases.extend(withheld_closure_reference());
+    cases.extend(another_entry_and_a_closure(true));
+    cases.extend(another_entry_and_a_closure(false));
     cases.extend(revocation_waits_for_its_checkpoint(false));
     cases.extend(revocation_waits_for_its_checkpoint(true));
     cases.extend(revocation_with_a_withheld_anchor(true));
