@@ -3553,15 +3553,12 @@ impl SpaceView {
                 if out[i] != EntryOutcome::Waiting || !matches!(item.status, Status::Verified) {
                     continue;
                 }
-                // A closure of its own level does not cut a manifest that waits,
-                // in the own store either. A stopped own store lets no new
-                // manifest act: there every closure cuts it.
-                let by_level = self.profile == Profile::Cloud
-                    || (allowed.is_none() && manifest_section(&item.entry).is_some());
-                let cut = if by_level {
-                    run.cut(&item.entry)
-                } else {
-                    self.cut_of(&manifests, closing, &item.entry_ref).is_some()
+                // The own store's manifests are judged by their levels.
+                let cut = match self.profile {
+                    Profile::Cloud => run.cut(&item.entry),
+                    Profile::OwnStore => {
+                        self.cut_of(&manifests, closing, &item.entry_ref).is_some()
+                    }
                 };
                 if cut {
                     out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
