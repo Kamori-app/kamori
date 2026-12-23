@@ -423,10 +423,11 @@ command-line arguments may be retained in shell history.
   authorizes DNS record create, read, update, and delete operations.
 - **Dependencies:** the Pulumi Porkbun provider needs both halves. A mismatch
   causes the infrastructure preview/update to fail before DNS changes occur.
-- **Compromise:** an attacker with both values can redirect Kamori hostnames or
-  break ACME validation within the credential's domain scope. Revoke the pair,
-  issue a replacement, restore the declared records with Pulumi, and review the
-  Porkbun DNS audit/history immediately.
+- **Compromise:** an attacker with both values can change every DNS record of
+  `oddbench.org`, including the names of other projects, and obtain
+  certificates for them. Revoke the pair, issue a replacement, restore the
+  declared records with Pulumi, and review the whole zone and the Porkbun DNS
+  audit/history immediately, not only the records that Pulumi declares.
 - **Rotation:** update `porkbunApiKey` and this value together, run a protected
   preview and update, then revoke the previous pair.
 

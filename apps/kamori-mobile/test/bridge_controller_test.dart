@@ -986,12 +986,16 @@ void main() {
         expect(projection.projectCalls, projectionsAfterMutation);
         if (action == 'logout') {
           expect(runtime.snapshot, isNull);
-          expect(await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
+          expect(
+              await tokens.read(
+                  cloudBaseUrl: 'https://api.kamori.oddbench.org'),
               isNull);
         }
         if (action == 'switch') {
           expect(runtime.snapshot?.username, 'bob');
-          expect(await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
+          expect(
+              await tokens.read(
+                  cloudBaseUrl: 'https://api.kamori.oddbench.org'),
               'bob-refresh');
         }
         if (action == 'disable') {
