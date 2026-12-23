@@ -476,7 +476,7 @@
   .checkbox input { width: auto; }
   .audit { display: grid; gap: 8px; max-height: 520px; overflow: auto; }
   .audit article { display: grid; gap: 4px; padding: 12px; border-radius: 10px; background: #08111f; }
-  .audit span { color: #94a3b8; font-size: .75rem; }
+  .audit span { color: #94a3b8; font-size: .75rem; overflow-wrap: anywhere; }
   .audit p { margin: 4px 0 0; }
   @media (max-width: 700px) {
     main { width: min(100% - 20px, 1120px); padding-top: 24px; }
