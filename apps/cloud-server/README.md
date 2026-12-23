@@ -38,7 +38,7 @@ Current auth storage model:
 - `user_passkeys` stores WebAuthn credentials (`credential_id`, serialized passkey data, and `encrypted_name`).
 - `security_spaces` and `security_space_members` define the crypto and authorization boundary.
 - `security_space_invites` stores hash-only invite records (no plaintext invite code).
-- `refresh_tokens` stores refresh-session records (`token_hash`, `expires_at`, `revoked_at`, `replaced_by_token_id`, client metadata).
+- `refresh_tokens` stores refresh-session records (`token_hash`, `expires_at`, `revoked_at`, `replaced_by_token_id`, client IP address and user agent).
 - `operation_log` stores signed encrypted envelopes and server-assigned per-space cursors.
 - `space_blobs` and `blob_egress_reservations` enforce storage and download budgets.
 
