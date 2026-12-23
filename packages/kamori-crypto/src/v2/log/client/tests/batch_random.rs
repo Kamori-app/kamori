@@ -969,22 +969,11 @@ fn hides_no_manifest(v: &SpaceView, what: &str) {
     }
 }
 
-/// What a view tells before an entry comes, for [`keeps_what_was_applied`].
-fn before_an_entry(v: &SpaceView) -> (Vec<EntryOutcome>, Option<Pins>) {
-    (v.outcomes.clone(), v.last_good.clone())
-}
-
 /// In the cloud an entry that stops the space, or finds it stopped, takes
 /// nothing away that was applied, and nothing is applied then that was not (2a
-/// «Обнаружение сокрытия»). One may act on a sound space first, a closure that
-/// holds back what the stop was cut by, and stop it by that: the space was
-/// sound once more in between.
-fn keeps_what_was_applied(
-    v: &SpaceView,
-    (was, good): &(Vec<EntryOutcome>, Option<Pins>),
-    what: &str,
-) {
-    if v.profile != Profile::Cloud || !v.stopped() || v.last_good != *good {
+/// «Обнаружение сокрытия»). `was`: the outcomes before it.
+fn keeps_what_was_applied(v: &SpaceView, was: &[EntryOutcome], what: &str) {
+    if v.profile != Profile::Cloud || !v.stopped() {
         return;
     }
     let applied = |o: Option<&EntryOutcome>| o == Some(&EntryOutcome::Applied);
@@ -1206,7 +1195,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         let evaluations = v.evaluations;
         seen.given_to_a_stopped += usize::from(v.stopped());
         for s in &call {
-            let before = before_an_entry(&one);
+            let before = one.outcomes.clone();
             one.ingest(&s.body, &s.signature, &w.certs).unwrap();
             keeps_what_was_applied(&one, &before, &format!("log {seed}"));
         }
