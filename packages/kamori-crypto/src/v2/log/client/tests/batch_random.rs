@@ -215,10 +215,11 @@ impl Writers {
         draft
     }
 
-    /// The manifest the next one stands on: the last, seldom an earlier one.
+    /// The manifest the next one stands on: the last, seldom an earlier one,
+    /// a newer writer's too.
     fn under(&self, r: &mut Random) -> Signed {
         let earlier = &self.all[r.below(self.all.len())];
-        if r.one_in(10) && manifest_section(&earlier.entry).is_some() {
+        if r.one_in(10) && matches!(earlier.entry.section, Section::Manifest(_)) {
             return earlier.clone();
         }
         self.manifest.clone()
@@ -246,7 +247,9 @@ impl Writers {
     fn close(&mut self, r: &mut Random, by: usize, who: usize, at: Option<EntryRef>) {
         let chain = self.chain(who);
         let under = self.under(r);
-        let open = manifest_section(&under.entry).unwrap();
+        let Section::Manifest(open) = &under.entry.section else {
+            unreachable!()
+        };
         let mut open = open.members.iter().flat_map(|m| &m.devices);
         if !open.any(|slot| slot.chain() == chain) {
             return;
@@ -433,6 +436,18 @@ impl Writers {
         let s = self.sign(who, draft);
         self.written(s);
         self.stop = Some((who, before));
+    }
+
+    /// A newer writer's manifest in a segment nobody opened, which is refused
+    /// and stops nothing, and an owner's manifest on top of it.
+    fn over_a_refused_newer(&mut self, r: &mut Random) {
+        let mut draft = own::nm(&self.manifest, |_| {});
+        draft.ext.set(0x8007, vec![1]);
+        let by = &self.signers[r.below(self.signers.len())];
+        let newer = self.log.append(by, 1_000, draft);
+        self.written(newer.clone());
+        let over = self.sign(r.below(2), own::nm(&newer, |_| {}));
+        self.written(over);
     }
 
     /// A checkpoint whose chain is closed past what is given, and a chain that
@@ -1003,6 +1018,9 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
             3 => w.gone_for_a_while(r),
             _ => w.write(r),
         }
+    }
+    if r.one_in(10) {
+        w.over_a_refused_newer(r);
     }
     let mut list = w.arrival(r);
     // Some certificates come later than the entries they sign.

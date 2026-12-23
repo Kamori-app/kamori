@@ -2427,9 +2427,11 @@ impl SpaceView {
     ///
     /// A manifest the rules refuse (another start of the generation too) waits
     /// for nothing, nor does one at a forked place or one that stands on such
-    /// a manifest: that is the integrity error alone. One past a closure of
-    /// its signer's chain is dropped, and tells of nothing, unless a manifest
-    /// under it is not here: that one may be a rival of the closure's own.
+    /// a manifest: that is the integrity error alone. A newer writer's manifest
+    /// that is only refused is no such error (2b M-4), and what stands on it
+    /// waits. One past a closure of its signer's chain is dropped, and tells of
+    /// nothing, unless a manifest under it is not here: that one may be a rival
+    /// of the closure's own.
     fn waiting_for_manifests(&self, ix: &Index, out: &[EntryOutcome]) -> Vec<usize> {
         let mut list: Vec<usize> = (0..out.len())
             .filter(|&i| {
@@ -2449,6 +2451,22 @@ impl SpaceView {
                 .filter(|&j| is_manifest(j) && matches!(self.items[j].status, Status::Verified))
                 .map(|j| (j, out[j]))
         };
+        let place = |i: usize| {
+            let r = &self.items[i].entry_ref;
+            place_key(&r.chain, r.position)
+        };
+        let mut forked = Keys::default();
+        for &i in &ix.forks {
+            forked.insert(place(i), i);
+        }
+        // Refused as any entry, with no integrity error, as another start or
+        // a fork is.
+        let only_refused = |i: usize| {
+            let item = &self.items[i];
+            newer_manifest(&item.entry)
+                && ix.by_hash.get(&item.entry_ref.entry_hash).is_some()
+                && forked.get(&place(i)).is_none()
+        };
         // By manifest: whether it waits for something, once known.
         let mut known: Vec<Option<bool>> = vec![None; out.len()];
         for &i in &ix.forks {
@@ -2465,7 +2483,9 @@ impl SpaceView {
                 path.push(at);
                 match named(at) {
                     Some((below, EntryOutcome::Waiting)) => at = below,
-                    Some((_, EntryOutcome::Rejected(code))) if code != ErrorCode::LogAfterCut => {
+                    Some((below, EntryOutcome::Rejected(code)))
+                        if code != ErrorCode::LogAfterCut && !only_refused(below) =>
+                    {
                         break false;
                     }
                     _ => break true,

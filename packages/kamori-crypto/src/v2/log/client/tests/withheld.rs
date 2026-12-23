@@ -506,29 +506,96 @@ fn a_manifest_on_top_of_a_cut_one_stops_every_write() {
     }
 }
 
-/// Another start of the generation is an integrity error, and what stands on
-/// it is no manifest of this space.
+/// Nor is one hidden by a newer writer's under it that breaks a rule by
+/// itself: its op id is taken, it is of another epoch, or in a segment nobody
+/// opened. That one alone stops nothing (2b M-4).
+#[test]
+fn a_manifest_on_top_of_a_refused_newer_one_stops_every_write() {
+    for way in 0..3 {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let edit = opd(g.entry_ref.entry_hash, 0xE71, vec![]);
+        let edit = w.log.append(&w.m, 1, edit);
+        let mut newer = next_manifest(&w, &g, |_| {});
+        newer.ext.set(0x8007, vec![1]);
+        match way {
+            0 => newer.op_id = Some(edit.entry.op_id),
+            1 => newer.key_epoch = 7,
+            _ => {}
+        }
+        let segment = if way == 2 { 2 } else { 1 };
+        let newer = w.log.append(&w.m, segment, newer);
+        let revocation = without(&w, &newer, &w.o);
+        let revocation = w.log.append(&w.p, 1, revocation);
+        for order in orders(&[&g, &edit, &newer]) {
+            let mut v = read(&w, None, &order);
+            v.reached_server_head();
+            assert_eq!(v.health(), SpaceHealth::Ok, "way {way}");
+            assert_eq!(v.write_gate(), OPEN, "way {way}");
+        }
+        for order in orders(&[&g, &edit, &newer, &revocation]) {
+            let mut v = read(&w, None, &order);
+            assert_eq!(v.write_gate(), PENDING, "way {way}");
+            let causes = v.stop().expect("a stop").causes;
+            assert_eq!(causes, [StopCause::AccessChangePending], "way {way}");
+            v.reached_server_head();
+            assert_eq!(v.write_gate(), PENDING, "way {way}");
+        }
+    }
+}
+
+/// A device that is out does not stop the space so either: what it signs in
+/// its closed chain on top of its own refused manifest is cut with it.
+#[test]
+fn a_revoked_device_stops_nothing_on_top_of_its_own_newer_manifest() {
+    for segment in [1, 2] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let out = without(&w, &g, &w.p);
+        let out = w.log.append(&w.o, 1, out);
+        let mut newer = next_manifest(&w, &out, |_| {});
+        newer.ext.set(0x8007, vec![1]);
+        let newer = w.log.append(&w.p, segment, newer);
+        let over = without(&w, &newer, &w.r);
+        let over = w.log.append(&w.p, 1, over);
+        for order in orders(&[&g, &out, &newer, &over]) {
+            let mut v = read(&w, None, &order);
+            assert_eq!(v.write_gate(), OPEN, "segment {segment}");
+            v.reached_server_head();
+            assert_eq!(v.health(), SpaceHealth::Ok, "segment {segment}");
+            assert_eq!(v.write_gate(), OPEN, "segment {segment}");
+        }
+    }
+}
+
+/// Another start of the generation is an integrity error, a newer writer's
+/// too, and what stands on it is no manifest of this space.
 #[test]
 fn manifests_of_another_start_only_stop_the_space() {
-    let w = world();
-    let mut other = world();
-    let mut start = manifest_section(&w.genesis.entry).unwrap().clone();
-    start.key_epoch = 2;
-    let mut draft = Draft::control(
-        entry::KIND_MANIFEST,
-        start.prev_manifest_hash,
-        Section::Manifest(start),
-    );
-    draft.key_epoch = 2;
-    let mut log = LogBuilder::new(SPACE, 1);
-    let start = log.append(&w.o, 1, draft);
-    let next = without(&other, &start, &other.r);
-    let next = other.log.append(&other.p, 1, next);
-    for order in [[&w.genesis, &start, &next], [&next, &start, &w.genesis]] {
-        let v = read(&w, None, &order);
-        let fork = SpaceHealth::IntegrityError(ErrorCode::ManifestFork);
-        assert_eq!(v.health(), fork);
-        assert_eq!(v.write_gate(), STOPPED);
+    for newer in [false, true] {
+        let w = world();
+        let mut other = world();
+        let mut start = manifest_section(&w.genesis.entry).unwrap().clone();
+        start.key_epoch = 2;
+        let mut draft = Draft::control(
+            entry::KIND_MANIFEST,
+            start.prev_manifest_hash,
+            Section::Manifest(start),
+        );
+        draft.key_epoch = 2;
+        if newer {
+            draft.ext.set(0x8007, vec![1]);
+        }
+        let mut log = LogBuilder::new(SPACE, 1);
+        let start = log.append(&w.o, 1, draft);
+        let next = without(&other, &start, &other.r);
+        let next = other.log.append(&other.p, 1, next);
+        for order in [[&w.genesis, &start, &next], [&next, &start, &w.genesis]] {
+            let v = read(&w, None, &order);
+            let fork = SpaceHealth::IntegrityError(ErrorCode::ManifestFork);
+            assert_eq!(v.health(), fork, "newer {newer}");
+            assert_eq!(v.write_gate(), STOPPED, "newer {newer}");
+        }
     }
 }
 
@@ -576,6 +643,19 @@ fn a_manifest_at_a_forked_place_is_no_manifest_that_waits() {
         [&g, &z, &edit, &over],
         [&over, &z, &edit, &g],
     ] {
+        let v = read(&w, None, &order);
+        assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+        assert_eq!(v.write_gate(), STOPPED);
+    }
+    // Nor where it is a newer writer's that the rules refuse.
+    let mut w = world();
+    let edit = w.log.sign(&w.p, 1, opd(mh, 0xE72, vec![]));
+    let mut z = without(&w, &g, &w.r);
+    z.key_epoch = 7;
+    let z = tagged(&mut w.log, &w.p, z, 0x8007);
+    let over = next_manifest(&w, &z, |_| {});
+    let over = w.log.append(&w.o, 1, over);
+    for order in orders(&[&g, &edit, &z, &over]) {
         let v = read(&w, None, &order);
         assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
         assert_eq!(v.write_gate(), STOPPED);
