@@ -577,8 +577,7 @@ pub struct SpaceView {
     /// The certificates of the devices the manifests name and of the entries
     /// verified, as given.
     certificates: Kept,
-    /// How many entries were verified so far, those taken back too.
-    verified: usize,
+    signatures: Signatures,
     reached_head: bool,
     outcomes: Vec<EntryOutcome>,
     /// The entries that act, one without a place in its stream too: what stays
@@ -699,7 +698,7 @@ impl SpaceView {
             evidence: Vec::new(),
             next_geneses: Vec::new(),
             certificates: Kept::default(),
-            verified: 0,
+            signatures: Signatures::default(),
             reached_head: false,
             outcomes: Vec::new(),
             taken: Vec::new(),
@@ -784,7 +783,13 @@ impl SpaceView {
         let mut probes = BATCH_PROBES_MAX;
         #[cfg(test)]
         let mut probes = self.probe_limit;
-        self.take_batch(entries, certificates, &mut probes)
+        // The own store takes all of them once, and searches nothing.
+        if entries.len() > 1 && self.profile == Profile::Cloud {
+            self.signatures.found = Some(Default::default());
+        }
+        let answers = self.take_batch(entries, certificates, &mut probes);
+        self.signatures.found = None;
+        answers
     }
 
     /// [`SpaceView::ingest_batch`] with `probes` evaluations left to spend.
@@ -1073,8 +1078,8 @@ impl SpaceView {
                 if core::mem::take(&mut first) {
                     self.verify(certificates);
                 } else {
-                    let (item, verified) = (&mut self.items[i], &mut self.verified);
-                    check(item, &mut self.certificates, verified, certificates);
+                    let (item, signatures) = (&mut self.items[i], &mut self.signatures);
+                    signatures.check(item, &mut self.certificates, certificates);
                 }
                 if waited && matches!(self.items[i].status, Status::Invalid(_)) {
                     refused_at.push(at);
@@ -1193,8 +1198,8 @@ impl SpaceView {
                 {
                     if known.signatures.len() >= MAX_SIGNATURES {
                         let overflowed = known.overflowed;
-                        let verified = &mut self.verified;
-                        check(known, &mut self.certificates, verified, certificates);
+                        let signatures = &mut self.signatures;
+                        signatures.check(known, &mut self.certificates, certificates);
                         if matches!(known.status, Status::Verified) {
                             return Ok((i, waited));
                         }
@@ -2303,8 +2308,8 @@ impl SpaceView {
             .chain(self.evidence.iter_mut())
             .chain(self.next_geneses.iter_mut())
         {
-            let verified = &mut self.verified;
-            check(item, &mut self.certificates, verified, certificates);
+            let signatures = &mut self.signatures;
+            signatures.check(item, &mut self.certificates, certificates);
         }
     }
 
@@ -5457,53 +5462,91 @@ fn own_op_key(entry: &LogEntry) -> Vec<u8> {
     })
 }
 
-/// Checks the signatures of `item`, if it is not verified yet and its
-/// certificate is given, and keeps the certificate of a verified one, which it
-/// counts in `verified`.
-fn check(
-    item: &mut Item,
-    kept: &mut Kept,
-    verified: &mut usize,
-    certificates: &dyn CertificateLookup,
-) {
-    if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
-        return;
-    }
-    let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash) else {
-        return;
-    };
-    // A certificate is the key of one device: another device's one
-    // cannot sign in this chain, and such an entry takes no place.
-    if certificate.device_id != item.entry.chain.device_id {
-        item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
-        return;
-    }
-    let mut status = Status::Invalid(ErrorCode::SignatureInvalid);
-    for signature in &item.signatures {
-        match entry::verify_entry(&certificate.sig_public_key, &item.body, signature) {
-            Ok(_) => {
-                status = Status::Verified;
-                item.verified_at = *verified;
-                *verified += 1;
-                // An entry of a fork proof may name a certificate
-                // no manifest given names (2b «Замена сертификата в
-                // составе»).
-                kept.keep(&item.entry.device_certificate_hash, certificates);
-                break;
-            }
-            Err(code) => status = Status::Invalid(code),
-        }
-    }
-    // Checked and refused: a later copy is checked on its own. If a
-    // signature was pushed out unchecked, the entry waits for one.
-    if !matches!(status, Status::Verified) {
-        item.signatures.clear();
-        if item.overflowed {
-            item.overflowed = false;
+/// The checks of signatures in one view.
+#[derive(Default)]
+struct Signatures {
+    /// How many entries were verified so far, those taken back too.
+    verified: usize,
+    /// In a batch that may be searched, for this call only: what the checks
+    /// said, by the entry's hash and the signature. The entry names the
+    /// certificate, so nothing else decides.
+    found: Option<(Keys, Vec<Result<(), ErrorCode>>)>,
+    /// How many signatures were checked.
+    #[cfg(test)]
+    checked: usize,
+}
+
+impl Signatures {
+    /// Checks the signatures of `item`, if it is not verified yet and its
+    /// certificate is given, and keeps the certificate of a verified one.
+    fn check(&mut self, item: &mut Item, kept: &mut Kept, certificates: &dyn CertificateLookup) {
+        if !matches!(item.status, Status::Unverified) || item.signatures.is_empty() {
             return;
         }
+        let Some(certificate) = certificates.certificate(&item.entry.device_certificate_hash)
+        else {
+            return;
+        };
+        // A certificate is the key of one device: another device's one
+        // cannot sign in this chain, and such an entry takes no place.
+        if certificate.device_id != item.entry.chain.device_id {
+            item.status = Status::Invalid(ErrorCode::LogAuthorNotPermitted);
+            return;
+        }
+        let mut status = Status::Invalid(ErrorCode::SignatureInvalid);
+        for signature in &item.signatures {
+            match self.verify(item, signature, certificate) {
+                Ok(()) => {
+                    status = Status::Verified;
+                    item.verified_at = self.verified;
+                    self.verified += 1;
+                    // An entry of a fork proof may name a certificate
+                    // no manifest given names (2b «Замена сертификата в
+                    // составе»).
+                    kept.keep(&item.entry.device_certificate_hash, certificates);
+                    break;
+                }
+                Err(code) => status = Status::Invalid(code),
+            }
+        }
+        // Checked and refused: a later copy is checked on its own. If a
+        // signature was pushed out unchecked, the entry waits for one.
+        if !matches!(status, Status::Verified) {
+            item.signatures.clear();
+            if item.overflowed {
+                item.overflowed = false;
+                return;
+            }
+        }
+        item.status = status;
     }
-    item.status = status;
+
+    /// Whether `signature` of `item` is by the key of `certificate`.
+    fn verify(
+        &mut self,
+        item: &Item,
+        signature: &[u8],
+        certificate: &crate::v2::identity::DeviceCertificate,
+    ) -> Result<(), ErrorCode> {
+        let mut key = Vec::new();
+        if let Some((index, answers)) = &self.found {
+            key = [&item.entry_ref.entry_hash, signature].concat();
+            if let Some(i) = index.get(&key) {
+                return answers[i];
+            }
+        }
+        #[cfg(test)]
+        {
+            self.checked += 1;
+        }
+        let answer =
+            entry::verify_entry(&certificate.sig_public_key, &item.body, signature).map(|_| ());
+        if let Some((index, answers)) = &mut self.found {
+            index.insert(key, answers.len());
+            answers.push(answer);
+        }
+        answer
+    }
 }
 
 /// The entries of the log and, for a fork proof only, those given beside a

@@ -417,6 +417,44 @@ fn one_bad_copy_too_many_given_with_the_certificate_is_refused() {
     assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
 }
 
+/// The search for the last sound state takes the same entries again and again:
+/// each signature is checked once in a call, a good one, a bad one and one
+/// that waited for the certificate.
+#[test]
+fn a_call_checks_each_signature_once() {
+    for stop in [0, 9, 19] {
+        let mut w = world();
+        let mh = w.genesis.entry_ref.entry_hash;
+        let early = w.log.append(&w.m, 1, opd(mh, 0xF10, vec![]));
+        let mut all: Vec<Signed> = (0..20u128)
+            .map(|n| w.log.append(&w.o, 1, opd(mh, 0xF20 + n, vec![])))
+            .collect();
+        all[stop] = unknown(&mut w);
+        all.insert(4, unsigned(w.log.append(&w.m, 1, opd(mh, 0xF11, vec![]))));
+        let mut v = view(&w);
+        give(&mut v, &w, &w.genesis);
+        let none = Certs(vec![]);
+        v.ingest(&early.body, &early.signature, &none).unwrap();
+        let before = (v.signatures.checked, v.evaluations);
+        let list: Vec<&Signed> = all.iter().collect();
+        give_batch(&mut v, &w.certs, &parts(&list));
+        assert!(v.stopped());
+        assert!(
+            v.evaluations - before.1 > 2,
+            "stop {stop}: {}",
+            v.evaluations - before.1
+        );
+        // The entries of the call and the one that waited.
+        let checked = v.signatures.checked - before.0;
+        assert_eq!(checked, all.len() + 1, "stop {stop}");
+        assert!(v.signatures.found.is_none());
+        // Nothing is kept for the next call.
+        let before = v.signatures.checked;
+        give_batch(&mut v, &w.certs, &parts(&[&all[4], &all[4]]));
+        assert_eq!(v.signatures.checked, before + 1, "stop {stop}");
+    }
+}
+
 /// `n` entries of `o` over the genesis with the control entries `make` gives
 /// at some places, and the evaluations a view with the genesis takes for them
 /// in one call; the call leaves it as they would one by one.
