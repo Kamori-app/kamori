@@ -38,7 +38,7 @@ Current auth storage model:
 - `user_passkeys` stores WebAuthn credentials (`credential_id`, serialized passkey data, and `encrypted_name`).
 - `security_spaces` and `security_space_members` define the crypto and authorization boundary.
 - `security_space_invites` stores hash-only invite records (no plaintext invite code).
-- `refresh_tokens` stores refresh-session records (`token_hash`, `expires_at`, `revoked_at`, `replaced_by_token_id`, client IP address and user agent).
+- `refresh_tokens` stores refresh-session records (`token_hash`, `expires_at`, `revoked_at`, `replaced_by_token_id`). A live session also has the client IP address and user agent of its last sign-in or renewal, for `GET /auth/sessions`; renewing or ending the session erases them, and the cleanup erases them from expired sessions.
 - `operation_log` stores signed encrypted envelopes and server-assigned per-space cursors.
 - `space_blobs` and `blob_egress_reservations` enforce storage and download budgets.
 
@@ -545,6 +545,8 @@ Current migration chain:
 - `202612070001_statement_level_usage_triggers.sql` charges operation storage
   once per statement (`REFERENCING NEW TABLE` / `OLD TABLE`), so a key rotation
   updates its space and account rows a fixed number of times.
+- `202612240001_erase_ended_session_addresses.sql` erases the client IP address
+  and user agent of sessions that were renewed, revoked, or expired.
 
 Run in dev:
 

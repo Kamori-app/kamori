@@ -35,7 +35,8 @@ export function suspendAccount(username: string): void {
       WHERE username = :'username' AND deleted_at IS NULL
       RETURNING id
     ), revoked AS (
-      UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, now())
+      UPDATE refresh_tokens
+      SET revoked_at = COALESCE(revoked_at, now()), user_agent = NULL, ip_address = NULL
       WHERE user_id IN (SELECT id FROM suspended)
     )
     SELECT count(*) FROM suspended;

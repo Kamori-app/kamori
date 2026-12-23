@@ -24,6 +24,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::migrated_by(&MIGRATOR).await
+    }
+
+    async fn migrated_by(migrator: &sqlx::migrate::Migrator) -> Self {
         let url = required_test_database_url();
         let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
         let admin = PgPoolOptions::new()
@@ -41,7 +45,7 @@ impl Fixture {
             .connect_with(options.options([("search_path", schema.as_str())]))
             .await
             .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
+        migrator.run(&pool).await.unwrap();
         let mut state = crate::platform::test_support::test_state();
         state.pool = pool.clone();
         let user = Uuid::new_v4();
@@ -81,6 +85,23 @@ impl Fixture {
             .execute(&self.pool).await.unwrap();
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         (id, URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    /// Gives a refresh token an address, as a sign-in or a renewal does.
+    async fn stamp(&self, id: Uuid) {
+        sqlx::query("UPDATE refresh_tokens SET user_agent = 'Kamori-Test/1.0', ip_address = '203.0.113.7' WHERE id = $1")
+            .bind(id).execute(&self.pool).await.unwrap();
+    }
+
+    async fn has_address(&self, id: Uuid) -> bool {
+        let (user_agent, ip_address): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT user_agent, ip_address FROM refresh_tokens WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        assert_eq!(user_agent.is_some(), ip_address.is_some());
+        user_agent.is_some()
     }
 
     /// Marks `predecessor` as rotated into `successor`.
@@ -181,6 +202,72 @@ async fn refresh_cleanup_keeps_the_reuse_window() {
     assert_eq!(f.unrevoked_tokens().await, 1);
     assert!(f.reuse(&inside_token).await.is_err());
     assert_eq!(f.unrevoked_tokens().await, 0, "all sessions revoked");
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn an_expired_session_loses_its_address_and_stays_in_the_reuse_window() {
+    let f = Fixture::new().await;
+    let (live, _) = f.token("1 hour").await;
+    let (expired, _) = f.token("-1 second").await;
+    let (rotated, rotated_token) = f.token("-29 days").await;
+    f.link(rotated, live).await;
+    for id in [live, expired, rotated] {
+        f.stamp(id).await;
+    }
+
+    let report = f.cleanup().await;
+
+    assert_eq!(report.expired_session_addresses, 2);
+    assert!(
+        f.has_address(live).await,
+        "a live session is listed with it"
+    );
+    assert!(!f.has_address(expired).await);
+    assert!(!f.has_address(rotated).await);
+    assert_eq!(f.cleanup().await.expired_session_addresses, 0);
+    // The row itself stays: the reused token still revokes every session.
+    assert!(f.reuse(&rotated_token).await.is_err());
+    assert_eq!(f.unrevoked_tokens().await, 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn the_migration_erases_the_addresses_of_sessions_that_already_ended() {
+    let before = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 202612240001)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let f = Fixture::migrated_by(&before).await;
+    let (live, _) = f.token("10 days").await;
+    let (rotated, rotated_token) = f.token("5 days").await;
+    f.link(rotated, live).await;
+    let (expired, _) = f.token("-1 day").await;
+    let (logged_out, _) = f.token("5 days").await;
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(logged_out)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for id in [live, rotated, expired, logged_out] {
+        f.stamp(id).await;
+    }
+
+    MIGRATOR.run(&f.pool).await.unwrap();
+
+    assert!(f.has_address(live).await);
+    for ended in [rotated, expired, logged_out] {
+        assert!(!f.has_address(ended).await);
+        assert!(f.token_present(ended).await);
+    }
+    assert!(f.reuse(&rotated_token).await.is_err());
+    assert!(!f.has_address(live).await, "the reuse ended it");
     f.finish().await;
 }
 
@@ -503,7 +590,7 @@ async fn cleanup_deletes_in_batches() {
     assert_eq!(report.security_events, 2500);
     assert_eq!(
         report.batches,
-        7 + 3,
+        8 + 3,
         "one empty batch per other table, 1000+1000+500 here"
     );
     assert_eq!(

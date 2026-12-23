@@ -30,12 +30,13 @@ the kind of each item (event, task, or contact). The service does see and store:
 - **Your devices:** a random id, public keys, the platform (web, desktop,
   Android, or iOS), and when each was added, last signed in, and removed.
 - **Your sessions:** the IP address and the user agent (what the browser or app
-  says about itself) at every sign-in and every renewal of a session, which
-  happens about every five minutes while an app is syncing. The record also
-  names your device and stays after you sign out. These records show when each
-  device was online and from which address. Each is deleted after 120 days.
-  Security events, such as a reused session token, can hold the same data and
-  are deleted after 90 days.
+  says about itself) of the last sign-in or renewal of each active session.
+  While an app is syncing, its session is renewed about every five minutes;
+  each renewal erases the previous address, and the last one is erased when the
+  session ends or expires. A record without an address stays for every renewal:
+  it names your device and shows when it was online. It is deleted after 120
+  days. Security events, such as a reused session token, can hold an IP address
+  and a user agent and are deleted after 90 days.
 - **Who shares with whom:** the members of each space, their roles, when they
   joined and left, who changed the space's keys and when, and offers to transfer
   ownership. For an invite: who created it, the role, the expiry, and who

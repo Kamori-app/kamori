@@ -133,7 +133,7 @@ pub(crate) async fn revoke_device(
     sqlx::query(
         r#"
         UPDATE refresh_tokens
-        SET revoked_at = COALESCE(revoked_at, $3)
+        SET revoked_at = COALESCE(revoked_at, $3), user_agent = NULL, ip_address = NULL
         WHERE user_id = $1 AND device_id = $2
         "#,
     )

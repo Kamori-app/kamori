@@ -1,4 +1,9 @@
 //! Repository functions for the `refresh_tokens` table and related session reset flows.
+//!
+//! The IP address and user agent of a row are shown in the session list, which
+//! holds live sessions only. A statement that sets `revoked_at` therefore also
+//! erases them, here and wherever else sessions are revoked; the cleanup
+//! (`maintenance.rs`) erases them from expired sessions.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -355,7 +360,9 @@ pub(crate) async fn rotate_refresh_token(
             replaced_by_token_id = $3,
             last_used_at = $2,
             rotation_request_id = $4,
-            rotated_at = $2
+            rotated_at = $2,
+            user_agent = NULL,
+            ip_address = NULL
         WHERE id = $1
         "#,
     )
@@ -436,7 +443,7 @@ async fn revoke_account_sessions(
     client: LogoutClient<'_>,
 ) -> Result<bool, ApiError> {
     let revoked = sqlx::query(
-        "UPDATE refresh_tokens SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL",
+        "UPDATE refresh_tokens SET revoked_at = $2, user_agent = NULL, ip_address = NULL WHERE user_id = $1 AND revoked_at IS NULL",
     )
     .bind(user_id)
     .bind(now)
@@ -528,7 +535,7 @@ async fn end_session(
     let now = OffsetDateTime::now_utc();
     if revoke_live {
         let revoked = sqlx::query(
-            "UPDATE refresh_tokens SET revoked_at = $3 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+            "UPDATE refresh_tokens SET revoked_at = $3, user_agent = NULL, ip_address = NULL WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
         )
         .bind(session_id)
         .bind(user_id)
@@ -604,7 +611,7 @@ async fn end_session(
             WHERE rt.replaced_by_token_id IS NOT NULL AND chain.hops < $4
         )
         UPDATE refresh_tokens
-        SET revoked_at = $3
+        SET revoked_at = $3, user_agent = NULL, ip_address = NULL
         WHERE id IN (SELECT id FROM chain) AND user_id = $2 AND revoked_at IS NULL
         "#,
     )
@@ -716,7 +723,7 @@ pub(crate) async fn update_user_password_file_and_revoke_refresh_sessions(
     }
 
     sqlx::query(
-        "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE user_id = $1",
+        "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $2), user_agent = NULL, ip_address = NULL WHERE user_id = $1",
     )
     .bind(user_id)
     .bind(now)
