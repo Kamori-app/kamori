@@ -487,6 +487,26 @@ fn a_call_taken_back_copies_no_body() {
     );
 }
 
+/// A call taken back leaves nothing of what it took.
+#[test]
+fn a_call_taken_back_forgets_what_it_took() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let next = next_manifest(&w, &g, |_| {});
+    let next = w.log.append(&w.o, 1, next);
+    let waits = opd(next.entry_ref.entry_hash, 0xF18, vec![]);
+    let waits = w.log.append(&w.m, 1, waits);
+    let mut v = view(&w);
+    give(&mut v, &w, &g);
+    give(&mut v, &w, &waits);
+    let (before, was) = (v.before(), (v.taken.clone(), state(&v)));
+    assert_eq!(was.0, [true, false]);
+    give(&mut v, &w, &next);
+    assert_eq!(v.taken, [true; 3]);
+    v.take_back(&before);
+    assert_eq!((v.taken.clone(), state(&v)), was);
+}
+
 /// `n` entries of `o` over the genesis with the control entries `make` gives
 /// at some places, and the evaluations a view with the genesis takes for them
 /// in one call; the call leaves it as they would one by one.
