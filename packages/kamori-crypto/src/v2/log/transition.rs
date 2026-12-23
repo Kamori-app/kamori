@@ -65,7 +65,9 @@ pub struct TransitionContext<'a> {
     pub device_accounts: &'a [(Uuid, [u8; 32])],
     /// The device, account and certificate hash of the slot each of those
     /// devices held in the most recent manifest of the line that listed it
-    /// (2b «Откат сертификата запрещён»).
+    /// (2b «Откат сертификата запрещён»). The rule names the devices in a
+    /// checkpoint's manifest too: nothing compares with those yet, so the
+    /// genesis of the next generation may roll a certificate back.
     pub last_certificates: &'a [(Uuid, [u8; 32], [u8; 32])],
 }
 
@@ -218,7 +220,7 @@ pub fn check_transition(
         _ => return Err(ErrorCode::LogAuthorNotPermitted),
     };
     if signer.role() != Role::Owner {
-        check_member_rights(prev, next, signer, ctx)?;
+        check_member_rights(prev, next, signer)?;
     }
     check_accounts(next, ctx)?;
     check_devices(prev, next)?;
@@ -429,11 +431,12 @@ fn known<'a>(
 
 /// What a member that is not an owner may change: for its own account only,
 /// add a device, close a segment of its own device (2a «Кто меняет состав»).
+/// Whether an added device is the account's is `check_devices_known`'s to
+/// judge: it needs the certificate, and no refusal here waits for one.
 fn check_member_rights(
     prev: &ManifestSection,
     next: &ManifestSection,
     signer: &Member,
-    ctx: &TransitionContext<'_>,
 ) -> Result<(), ErrorCode> {
     let account = signer.account_identity_hash;
     let own = |device_id: &Uuid| signer.devices.iter().any(|d| d.device_id == *device_id);
@@ -469,28 +472,20 @@ fn check_member_rights(
         {
             return Err(ErrorCode::LogAuthorNotPermitted);
         }
-        for slot in &after.devices {
-            let full = prev.closed_chains.len() >= MANIFEST_MEMBER_ADD_CLOSED_LIMIT;
-            match before
+        // 64 places are the owner's. A device reopened in a new segment takes a
+        // place like an added one, after a fork too: a member could fork its
+        // own chain at will. The closure itself is never blocked; past the
+        // limit an owner reopens the device.
+        let kept = |slot: &DeviceSlot| {
+            before
                 .devices
                 .iter()
-                .find(|d| d.device_id == slot.device_id)
-            {
-                Some(old) if old.chain_segment == slot.chain_segment => continue,
-                // A device reopened in a new segment takes a place like an
-                // added one, after a fork too: a member could fork its own
-                // chain at will. The closure itself is never blocked; past the
-                // limit an owner reopens the device.
-                Some(_) if full => return Err(ErrorCode::ManifestChangeNotPermitted),
-                Some(_) => continue,
-                // 64 places are the owner's.
-                None if full => return Err(ErrorCode::ManifestChangeNotPermitted),
-                None => {}
-            }
-            let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
-            if certificate.account_identity_hash != account {
-                return Err(ErrorCode::ManifestChangeNotPermitted);
-            }
+                .any(|d| d.device_id == slot.device_id && d.chain_segment == slot.chain_segment)
+        };
+        if prev.closed_chains.len() >= MANIFEST_MEMBER_ADD_CLOSED_LIMIT
+            && !after.devices.iter().all(kept)
+        {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
         }
     }
     Ok(())

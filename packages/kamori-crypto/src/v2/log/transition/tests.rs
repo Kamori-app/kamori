@@ -1017,6 +1017,27 @@ fn unknown_certificate_waits() {
     assert_eq!(run(&w, &w.m, &p, &n), Err(LogReferenceUnknown));
 }
 
+/// What a member may not do is refused at once: no certificate changes that.
+#[test]
+fn a_member_that_may_not_is_refused_before_an_unknown_certificate() {
+    let w = world();
+    let p = prev(&w);
+    let mut adding = next_of(&p);
+    let mut stranger = slot(&w.m2, 3);
+    stranger.device_certificate_hash = [0xAB; 32];
+    member_of(&mut adding, ACCOUNT_B).devices.push(stranger);
+    // Another member's role, after its own account in the list.
+    let mut n = adding.clone();
+    member_of(&mut n, ACCOUNT_C).sources = vec![direct(Role::Editor)];
+    assert_eq!(run(&w, &w.m, &p, &n), Err(LogAuthorNotPermitted));
+    // Its own open device out of the space without a closure.
+    let mut n = adding.clone();
+    let mine = &mut member_of(&mut n, ACCOUNT_B).devices;
+    mine.retain(|d| d.device_id != w.m.device_id());
+    assert_eq!(run(&w, &w.m, &p, &n), Err(ManifestChangeNotPermitted));
+    assert_eq!(run(&w, &w.m, &p, &adding), Err(LogReferenceUnknown));
+}
+
 // What waits for document 2b.
 
 #[test]
