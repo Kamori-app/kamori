@@ -44,16 +44,10 @@ impl Keys {
         self.0.is_empty()
     }
 
-    /// The first key at or after `key`, and its value.
-    pub(crate) fn at_or_after(&self, key: Vec<u8>) -> Option<(&[u8], usize)> {
-        self.0.range(key..).next().map(|(k, v)| (k.as_slice(), *v))
-    }
-
-    /// What `earlier` has not, or has with another value.
-    pub(crate) fn changed_since(&self, earlier: &Keys) -> Keys {
-        let mut changed = self.clone();
-        changed.0.retain(|k, v| earlier.get(k) != Some(*v));
-        changed
+    /// The values of the keys `earlier` has not.
+    pub(crate) fn new_since(&self, earlier: &Keys) -> Vec<usize> {
+        let new = self.0.iter().filter(|(k, _)| earlier.get(k).is_none());
+        new.map(|(_, v)| *v).collect()
     }
 }
 

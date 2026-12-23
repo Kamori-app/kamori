@@ -1325,6 +1325,7 @@ mod alarm;
 mod anchor;
 mod batch;
 mod batch_random;
+mod lapse;
 mod own;
 mod review;
 mod seal;

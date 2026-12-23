@@ -469,6 +469,7 @@ struct Before {
     sealed: Option<usize>,
     close_lifted: bool,
     open_closures: Keys,
+    runs: Vec<CloudRun>,
 }
 
 /// The client's view of one space in one generation.
@@ -534,9 +535,11 @@ pub struct SpaceView {
     /// no more (nor waits for it).
     close_lifted: bool,
     /// The closures that act with an anchor that is not here, by chain,
-    /// position and hash, each with the first manifest that carries it: those
-    /// after it inherit it.
+    /// position and hash, each with a manifest that carries it: the first, if
+    /// all runs of the rules accept that, since those after it inherit it.
     open_closures: Keys,
+    /// The runs that came to this, while there is such a closure.
+    runs: Vec<CloudRun>,
     /// How many times the generation was evaluated.
     #[cfg(test)]
     evaluations: usize,
@@ -624,6 +627,7 @@ impl SpaceView {
             sealed: None,
             close_lifted: false,
             open_closures: Keys::default(),
+            runs: Vec::new(),
             #[cfg(test)]
             evaluations: 0,
             #[cfg(test)]
@@ -658,13 +662,14 @@ impl SpaceView {
     /// one check and one evaluation. In any other the moment is looked for,
     /// with at most `BATCH_PROBES_MAX` evaluations more.
     ///
-    /// A server that orders the entries for it can make that too few: with
-    /// many stops or closures without anchors in one call, or with gaps
-    /// filled that let closures act which were here before. From there on the
-    /// view is as if the closures had come before the entries of the same
-    /// call:
-    /// - entries at or below them wait that one by one are applied, and a copy
-    ///   sent again may be applied in the place of such an entry;
+    /// A server that orders or repeats the entries for it can make that too
+    /// few: with many stops or closures without anchors in one call, with many
+    /// manifests after one, or with gaps filled that let closures act which
+    /// were here before. From there on the view is as if the closures had come
+    /// before the entries of the same call and acted all the time:
+    /// - entries at or below them wait that one by one are applied, or stay
+    ///   applied that one by one were cut for a while and then wait, and a copy
+    ///   sent again may be applied in the place of one that waits;
     /// - a fork found only past such an entry is not found, so the space may
     ///   be sound, and take what comes, where one by one it is stopped;
     /// - a stopped space may stay at an earlier sound state, with an entry
@@ -699,13 +704,13 @@ impl SpaceView {
         let before = self.before();
         let answers = self.take_all(entries, certificates);
         if !self.stopped() {
-            let Some(closing) = self.held_back(&before) else {
+            let Some(at) = self.held_back(&before) else {
                 return answers;
             };
-            // What came before the closing manifest, it alone, and what came
-            // after it; or two halves, when it was here and something in the
-            // call let it act.
-            let body = &self.items[closing].body;
+            // What came before that entry, it alone, and what came after it;
+            // or two halves, when it was here and something in the call
+            // changed what it does.
+            let body = &self.items[at].body;
             let parts = match entries.iter().position(|(b, _)| b == body) {
                 Some(at) => [&entries[..at], &entries[at..=at], &entries[at + 1..]],
                 None => {
@@ -745,35 +750,47 @@ impl SpaceView {
         answers
     }
 
-    /// The manifest of a closure without its anchor that did not act at
-    /// `before` and has an entry at or below it that is not applied. Had that
-    /// entry come before the closure acted, it would be applied and stay so;
-    /// the call has to be looked at more closely. Whatever else it is now
-    /// counts like waiting: a copy sent again in the next segment may have
-    /// taken its operation, and then it is refused. A closure that acted at
-    /// `before` held back all that came since, one by one too, and one that
-    /// does not act yet holds back nothing.
+    /// The entry around which a call that ends with a closure without its
+    /// anchor has to be looked at more closely, if any. What was applied while
+    /// the closure did not act stays applied, and what was cut then is held
+    /// back after: it matters when the closure began to act, and whether it
+    /// stopped for a while. So the entry is the manifest of a closure that did
+    /// not act at `before`. If one did, it is also an entry the runs of the
+    /// rules read in another way than at `before` ([`SpaceView::read_anew`]).
     ///
     /// Of several, the first that came in this call. To look once too often
-    /// costs evaluations only, and a closure is looked at in the call it
-    /// begins to act in, not in every one until its anchor comes.
+    /// costs evaluations only. An entry is looked at in the call that changes
+    /// what it does, not in every one until the anchor comes.
     fn held_back(&self, before: &Before) -> Option<usize> {
-        let new = self.open_closures.changed_since(&before.open_closures);
-        if new.is_empty() {
-            return None;
+        let mut found = self.open_closures.new_since(&before.open_closures);
+        self.read_anew(before, &mut found);
+        found.into_iter().min_by_key(|&at| (at < before.items, at))
+    }
+
+    /// Adds to `found` where the runs of the last evaluation part from those
+    /// at `before`, if both are kept: the entries a run refuses that it did
+    /// not, the first of each chain, and the manifests it accepts that it did
+    /// not.
+    ///
+    /// With none of them no entry of the call changed the others for a while.
+    /// If one did, take the first run that was other in between, and in it the
+    /// first entry that was applied then and is refused now. What keeps it out
+    /// now did so at `before` too, since it was refused there as well. So in
+    /// between something applied ahead of it had put that out, and is refused
+    /// now itself: then it was not the first.
+    fn read_anew(&self, before: &Before, found: &mut Vec<usize>) {
+        for (run, was) in self.runs.iter().zip(&before.runs) {
+            let refused = (0..run.refused.len()).filter(|&i| run.refused[i]);
+            found.extend(refused.filter(|&i| {
+                let below = &self.items[i].entry.prev_entry_hash;
+                was.refused.get(i) != Some(&true)
+                    && !self.by_body.get(below).is_some_and(|b| run.refused[b])
+            }));
+            // Two lines from one genesis: where they part they stay apart.
+            let both = run.accepted.iter().zip(&was.accepted);
+            let same = both.take_while(|(a, b)| a == b).count();
+            found.extend(&run.accepted[same..]);
         }
-        self.items
-            .iter()
-            .zip(&self.outcomes)
-            .filter(|(item, o)| {
-                **o != EntryOutcome::Applied && matches!(item.status, Status::Verified)
-            })
-            .filter_map(|(item, _)| {
-                let r = &item.entry_ref;
-                let (key, closing) = new.at_or_after(place_key(&r.chain, r.position))?;
-                key.starts_with(&chain_key(&r.chain)).then_some(closing)
-            })
-            .min_by_key(|&closing| (closing < before.items, closing))
     }
 
     /// Whether some closure may have been here without its anchor during the
@@ -992,6 +1009,7 @@ impl SpaceView {
             sealed: self.sealed,
             close_lifted: self.close_lifted,
             open_closures: self.open_closures.clone(),
+            runs: self.runs.clone(),
         }
     }
 
@@ -1024,6 +1042,7 @@ impl SpaceView {
         self.sealed = before.sealed;
         self.close_lifted = before.close_lifted;
         self.open_closures = before.open_closures.clone();
+        self.runs = before.runs.clone();
     }
 
     /// Puts an entry among the items, neither checked nor evaluated; which
@@ -2183,7 +2202,7 @@ impl SpaceView {
             return;
         };
         let ix = self.index(&trusted);
-        let full = self.settle(&ix, None);
+        let mut full = self.settle(&ix, None);
         let health = self.health_of(&ix, &full);
         let admitted: Vec<bool> = full
             .out
@@ -2195,6 +2214,7 @@ impl SpaceView {
         let level_candidates = full.candidates.clone();
         let sealed = full.sealed;
         let close_lifted = self.pinned_close_lifted(&ix, &full.out).is_some();
+        let runs = core::mem::take(&mut full.runs);
         let mut open_closures = Keys::default();
         for &i in full.manifests.iter().chain(&full.alternating).rev() {
             let closures = manifest_section(&self.items[i].entry).map(|m| &m.closed_chains);
@@ -2252,6 +2272,11 @@ impl SpaceView {
         self.pins_full = pins_full;
         self.sealed = sealed;
         self.close_lifted = close_lifted;
+        self.runs = if open_closures.is_empty() {
+            Vec::new()
+        } else {
+            runs
+        };
         self.open_closures = open_closures;
         self.orders = pass.orders;
         // After every field above: the pins read them. In the own store,
@@ -2920,21 +2945,24 @@ impl SpaceView {
         // Each run is given the manifests the one before it accepted. They
         // are one line from the genesis, so there are not many different
         // sets, and the runs come to one that was accepted before.
-        let mut accepted: Vec<Vec<usize>> = Vec::new();
+        let mut runs: Vec<CloudRun> = Vec::new();
         let mut before: Option<Pass> = None;
         let (mut pass, same) = loop {
-            let given = accepted.last().map_or(&[][..], |set| set);
-            let pass = self.walk(ix, given, allowed, &order);
-            let same = accepted.iter().position(|set| *set == pass.manifests);
-            accepted.push(pass.manifests.clone());
+            let given = runs.last().map_or(&[][..], |run| &run.accepted);
+            let mut pass = self.walk(ix, given, allowed, &order);
+            let accepted = pass.manifests.clone();
+            let same = runs.iter().position(|run| run.accepted == accepted);
+            let refused = core::mem::take(&mut pass.refused);
+            runs.push(CloudRun { accepted, refused });
             if let Some(same) = same {
                 break (pass, same);
             }
             before = Some(pass);
         };
         // The runs after that one, up to the last, go round.
-        let last = accepted.len() - 1;
+        let last = runs.len() - 1;
         if same + 1 == last {
+            pass.runs = runs;
             return pass;
         }
         // They are read as one: which of them comes last tells nothing. The
@@ -2942,9 +2970,10 @@ impl SpaceView {
         if let Some(other) = &before {
             pass.agree(other, ix);
         }
-        for given in &accepted[same..last - 2] {
-            pass.agree(&self.walk(ix, given, allowed, &order), ix);
+        for run in &runs[same..last - 2] {
+            pass.agree(&self.walk(ix, &run.accepted, allowed, &order), ix);
         }
+        pass.runs = runs;
         // A closure whose anchor has not come makes what it holds back flip
         // with the manifests that close. Without one, closures undo each
         // other: no sound state.
@@ -3162,6 +3191,15 @@ impl SpaceView {
                 }
             }
         }
+
+        let refused_in_place = self
+            .items
+            .iter()
+            .zip(&out)
+            .map(|(item, o)| {
+                matches!(o, EntryOutcome::Rejected(_)) && matches!(item.status, Status::Verified)
+            })
+            .collect();
 
         // Nothing past the frontier of the generation's last checkpoint
         // counts in this generation (2a «generation-close»).
@@ -3491,6 +3529,8 @@ impl SpaceView {
 
         Pass {
             out,
+            refused: refused_in_place,
+            runs: Vec::new(),
             behind_sibling,
             integrity,
             forked,
@@ -5102,9 +5142,23 @@ impl Seals {
     }
 }
 
+/// One run of the cloud's rules: the manifests it accepted, whose closures the
+/// next one knows from the start, and the entries it refused in their place.
+#[derive(Clone)]
+struct CloudRun {
+    accepted: Vec<usize>,
+    refused: Vec<bool>,
+}
+
 /// What one run of the rules gave.
 struct Pass {
     out: Vec<EntryOutcome>,
+    /// The entries this one run refused in their place. In `out` they cannot
+    /// be told from those that never had their turn and are cut behind a
+    /// closure.
+    refused: Vec<bool>,
+    /// The cloud's runs up to this one.
+    runs: Vec<CloudRun>,
     /// The checkpoints that wait only for a sibling that goes first.
     behind_sibling: Keys,
     /// The first integrity error found.
