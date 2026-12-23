@@ -2469,8 +2469,8 @@ impl SpaceView {
     /// `pass` is what the rules say, not what a stop lets through.
     ///
     /// A manifest the rules refuse (another start of the generation too) waits
-    /// for nothing, nor does one at a place still forked or one that stands on
-    /// such a manifest: that is the integrity error alone. A newer writer's
+    /// for nothing, nor does one at a place still forked, above it in the chain,
+    /// or on such a manifest: that is the integrity error alone. A newer writer's
     /// manifest that is only refused is no such error (2b M-4), and what stands
     /// on it waits. One past a closure of its signer's chain is dropped, and
     /// tells of nothing, unless a manifest under it is not here: that one may
@@ -2495,33 +2495,37 @@ impl SpaceView {
                 .filter(|&j| is_manifest(j) && matches!(self.items[j].status, Status::Verified))
                 .map(|j| (j, out[j]))
         };
-        let place = |i: usize| {
-            let r = &self.items[i].entry_ref;
-            place_key(&r.chain, r.position)
-        };
+        let position = |i: usize| self.items[i].entry_ref.position;
         // By manifest: whether it waits for something, once known.
         let mut known: Vec<Option<bool>> = vec![None; out.len()];
         // A fork that a closure ended is no error: each side was judged alone.
         // Nobody knows which entry of an open one is right, so none of them
-        // waits, whichever was given first.
+        // waits, whichever was given first; nor does what stands above the
+        // lowest one of its chain, which is cut with it at best.
         let mut forked = Keys::default();
         for &i in pass.open_forks.iter().chain(&pass.at_closures) {
-            forked.insert(place(i), i);
+            let key = chain_key(&self.items[i].entry_ref.chain);
+            if forked.get(&key).is_none_or(|j| position(i) < position(j)) {
+                forked.insert(key, i);
+            }
         }
         let placed = |i: usize| {
             let hash = &self.items[i].entry_ref.entry_hash;
             ix.by_hash.get(hash).is_some()
         };
+        let past_a_fork = |i: usize| {
+            let lowest = forked.get(&chain_key(&self.items[i].entry_ref.chain));
+            lowest.is_some_and(|j| position(j) <= position(i))
+        };
         for (i, known) in known.iter_mut().enumerate() {
-            if placed(i) && forked.get(&place(i)).is_some() {
+            if placed(i) && past_a_fork(i) {
                 *known = Some(false);
             }
         }
         // Refused as any entry, with no integrity error, as another start or
         // a fork is.
-        let only_refused = |i: usize| {
-            newer_manifest(&self.items[i].entry) && placed(i) && forked.get(&place(i)).is_none()
-        };
+        let only_refused =
+            |i: usize| newer_manifest(&self.items[i].entry) && placed(i) && !past_a_fork(i);
         let mut waits = |start: usize| {
             let mut path = Vec::new();
             let mut at = start;

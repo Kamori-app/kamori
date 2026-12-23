@@ -701,6 +701,41 @@ fn a_newer_manifest_at_a_forked_place_is_no_manifest_that_waits_in_any_order() {
     }
 }
 
+/// Nor does one above a forked place in its chain: the closure that ends the
+/// fork cuts it too. One that names a manifest not here still tells of that.
+#[test]
+fn a_manifest_above_a_forked_place_waits_for_nothing() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let edit = |op| opd(g.entry_ref.entry_hash, op, vec![]);
+    let first = w.log.append(&w.p, 1, edit(0xE7B));
+    let beside = w.log.sign(&w.p, 1, edit(0xE7C));
+    let z = without(&w, &g, &w.r);
+    let z = tagged(&mut w.log, &w.p, z, 0x8007);
+    let between = w.log.append(&w.p, 1, edit(0xE7D));
+    let above = next_manifest(&w, &g, |_| {});
+    let above = w.log.append(&w.p, 1, above);
+    let lost = without(&w, &g, &w.m);
+    let lost = w.log.sign(&w.o, 1, lost);
+    let on_it = next_manifest(&w, &lost, |_| {});
+    let on_it = w.log.append(&w.p, 1, on_it);
+    for (list, gate) in [
+        (vec![&g, &first, &beside, &z, &between, &above], STOPPED),
+        // Its chain has a gap.
+        (vec![&g, &first, &beside, &z, &above], STOPPED),
+        (vec![&g, &beside, &z, &between, &on_it], PENDING),
+    ] {
+        for order in orders(&list) {
+            let mut v = read(&w, None, &order);
+            assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+            let places: Vec<_> = order.iter().map(|s| s.entry_ref.position).collect();
+            assert_eq!(v.write_gate(), gate, "{places:?}");
+            v.reached_server_head();
+            assert_eq!(v.write_gate(), gate, "{places:?}");
+        }
+    }
+}
+
 /// Another entry at the place of a closure is a fork, though the one the
 /// closure names is not here (2a, rule 3): what stands on a manifest there
 /// waits for nothing, however many such places there are.
