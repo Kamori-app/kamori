@@ -122,7 +122,8 @@ Operator routes use a separate identity/session namespace under `/admin-api`:
 - bootstrap enrollment, security-key + TOTP login, reauthentication, and logout;
 - aggregate dashboard and job heartbeats;
 - versioned runtime quota/registration settings;
-- account suspension and append-only operator audit;
+- account suspension and the operator audit: the server only adds entries, and
+  after 90 days erases the IP address and user agent of each;
 - enrollment of additional directly attested roaming security keys.
 
 The operator API has no content, key-recovery, or impersonation route.
@@ -553,6 +554,15 @@ Current migration chain:
   `202612240004_session_device_index.sql` index the devices of deleted accounts:
   only those whose operations stay in other people's spaces are kept, until the
   last of these operations is gone.
+- `202612240005_operator_log_user_agent.sql` adds the user agent to the
+  operators' log, which now has the address of each sign-in and
+  reauthentication.
+- `202612240006_operator_session_addresses.sql` erases the IP address and
+  user agent of operator sessions; the server no longer writes them. The next
+  release drops both columns of `admin_sessions`: until it is updated, the
+  previous server still names them when an operator signs in.
+- `202612240007_operator_log_address_index.sql` indexes the log entries that
+  still have an address, for the cleanup that erases it.
 
 Run in dev:
 
