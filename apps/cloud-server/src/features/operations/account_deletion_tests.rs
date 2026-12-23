@@ -1,11 +1,15 @@
-//! Which devices outlive a deleted account: only those whose operations stay
-//! in other people's spaces, because their public keys verify them.
+//! What outlives a deleted account in other people's spaces: the devices whose
+//! operations stay there, because their public keys verify them, and none of
+//! its key packages.
 
 use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::features::{
-    auth::repositories::AuthenticationBinding, spaces::repositories::list_space_devices,
+    auth::repositories::AuthenticationBinding,
+    spaces::repositories::{
+        list_recovery_key_packages, list_space_devices, put_recovery_key_package,
+    },
     users::repositories::delete_user,
 };
 
@@ -40,9 +44,32 @@ async fn device(pool: &PgPool, user: Uuid) -> Device {
     device
 }
 
+/// A second space in `workspace`, without members.
+async fn add_space(pool: &PgPool, workspace: Uuid, owner: Uuid) -> Uuid {
+    let space = Uuid::new_v4();
+    sqlx::query("INSERT INTO security_spaces (id, workspace_id, owner_user_id, created_by, encrypted_metadata) VALUES ($1, $2, $3, $3, $4)")
+        .bind(space)
+        .bind(workspace)
+        .bind(owner)
+        .bind(vec![7_u8])
+        .execute(pool)
+        .await
+        .unwrap();
+    space
+}
+
 async fn join(pool: &PgPool, space: Uuid, user: Uuid) {
     sqlx::query("INSERT INTO security_space_members (id, space_id, user_id, role, key_epoch) VALUES ($1, $2, $3, 'editor', 1)")
         .bind(Uuid::new_v4())
+        .bind(space)
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn leave(pool: &PgPool, space: Uuid, user: Uuid) {
+    sqlx::query("UPDATE security_space_members SET status = 'revoked', revoked_at = now() WHERE space_id = $1 AND user_id = $2")
         .bind(space)
         .bind(user)
         .execute(pool)
@@ -67,8 +94,13 @@ async fn append(pool: &PgPool, user: Uuid, author: &Device, template: &Operation
 
 async fn delete_account(pool: &PgPool, user: Uuid) {
     let mut tx = pool.begin().await.unwrap();
+    delete_account_in(&mut tx, user).await;
+    tx.commit().await.unwrap();
+}
+
+async fn delete_account_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, user: Uuid) {
     let deleted = delete_user(
-        &mut tx,
+        tx,
         AuthenticationBinding {
             user_id: user,
             generation: 0,
@@ -78,7 +110,6 @@ async fn delete_account(pool: &PgPool, user: Uuid) {
     .await
     .unwrap();
     assert!(deleted);
-    tx.commit().await.unwrap();
 }
 
 async fn devices_of(pool: &PgPool, user: Uuid) -> HashSet<Uuid> {
@@ -124,17 +155,9 @@ async fn a_deleted_account_leaves_only_the_devices_that_signed_what_stays() {
     let (_, own) = operation_fixture(&pool, leaver).await;
     // A second space of the owner's, which the account has already left.
     let left = OperationEnvelopeV1 {
-        space_id: Uuid::new_v4(),
+        space_id: add_space(&pool, owner_workspace, owner).await,
         ..shared.clone()
     };
-    sqlx::query("INSERT INTO security_spaces (id, workspace_id, owner_user_id, created_by, encrypted_metadata) VALUES ($1, $2, $3, $3, $4)")
-        .bind(left.space_id)
-        .bind(owner_workspace)
-        .bind(owner)
-        .bind(vec![7_u8])
-        .execute(&pool)
-        .await
-        .unwrap();
     join(&pool, left.space_id, owner).await;
     join(&pool, left.space_id, leaver).await;
     join(&pool, shared.space_id, leaver).await;
@@ -153,12 +176,7 @@ async fn a_deleted_account_leaves_only_the_devices_that_signed_what_stays() {
         .unwrap();
     let wrote_before_leaving = device(&pool, leaver).await;
     append(&pool, leaver, &wrote_before_leaving, &left).await;
-    sqlx::query("UPDATE security_space_members SET status = 'revoked', revoked_at = now() WHERE space_id = $1 AND user_id = $2")
-        .bind(left.space_id)
-        .bind(leaver)
-        .execute(&pool)
-        .await
-        .unwrap();
+    leave(&pool, left.space_id, leaver).await;
     let wrote_only_at_home = device(&pool, leaver).await;
     append(&pool, leaver, &wrote_only_at_home, &own).await;
     let only_read = device(&pool, leaver).await;
@@ -292,4 +310,117 @@ async fn an_operation_in_flight_during_the_deletion_keeps_its_author() {
         verified_authors(&pool, owner, shared.space_id).await,
         HashSet::from([author_id])
     );
+}
+
+/// The recovery packages of `user`: space, epoch, package.
+async fn recovery_packages_of(pool: &PgPool, user: Uuid) -> Vec<(Uuid, i32, Vec<u8>)> {
+    sqlx::query_as("SELECT space_id, key_epoch, encrypted_key_package FROM security_space_recovery_keys WHERE user_id = $1 ORDER BY space_id, key_epoch")
+        .bind(user)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// A recovery package is encrypted to its own account, so nobody else needs
+/// it: not the members of a space the account shared or left, and not the new
+/// owner of a space it handed over.
+#[tokio::test]
+async fn a_deleted_account_leaves_no_recovery_package() {
+    let pool = test_pool().await;
+    let (owner, leaver) = (Uuid::new_v4(), Uuid::new_v4());
+    let (workspace, shared) = operation_fixture(&pool, owner).await;
+    let (_, own) = operation_fixture(&pool, leaver).await;
+    let left = add_space(&pool, workspace, owner).await;
+    let handed_over = add_space(&pool, workspace, leaver).await;
+    join(&pool, left, owner).await;
+    join(&pool, handed_over, owner).await;
+    for space in [shared.space_id, left, handed_over] {
+        join(&pool, space, leaver).await;
+    }
+    for (user, space) in [
+        (leaver, own.space_id),
+        (leaver, shared.space_id),
+        (leaver, left),
+        (leaver, handed_over),
+        (owner, shared.space_id),
+        (owner, left),
+        (owner, handed_over),
+    ] {
+        for epoch in [1, 2] {
+            sqlx::query("INSERT INTO security_space_recovery_keys (space_id, user_id, key_epoch, encrypted_key_package) VALUES ($1, $2, $3, $4)")
+                .bind(space)
+                .bind(user)
+                .bind(epoch)
+                .bind(rand::random::<[u8; 64]>().as_slice())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    leave(&pool, left, leaver).await;
+    let kind = OwnershipResourceKind::SecuritySpace;
+    let CreateOfferResult::Created(offer) = create_offer(&pool, leaver, kind, handed_over, owner)
+        .await
+        .unwrap()
+    else {
+        panic!("the owner may offer the space");
+    };
+    let accepted = accept_offer(
+        &pool,
+        owner,
+        offer.transfer_id,
+        i64::MAX,
+        i64::MAX,
+        u64::MAX,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(accepted, AcceptOfferResult::Accepted));
+    assert_eq!(recovery_packages_of(&pool, leaver).await.len(), 8);
+    let owners = recovery_packages_of(&pool, owner).await;
+
+    delete_account(&pool, leaver).await;
+
+    assert_eq!(recovery_packages_of(&pool, leaver).await, []);
+    assert_eq!(recovery_packages_of(&pool, owner).await, owners);
+    // What the new owner's own recovery receives: every space it has.
+    let received: HashSet<Uuid> = list_recovery_key_packages(&pool, owner)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|package| package.space_id)
+        .collect();
+    assert_eq!(
+        received,
+        HashSet::from([shared.space_id, left, handed_over])
+    );
+}
+
+/// A package on its way while the account is deleted is refused, not stored
+/// after the deletion.
+#[tokio::test]
+async fn a_recovery_package_in_flight_does_not_outlive_the_account() {
+    let pool = test_pool().await;
+    let (owner, leaver) = (Uuid::new_v4(), Uuid::new_v4());
+    let (_, shared) = operation_fixture(&pool, owner).await;
+    operation_fixture(&pool, leaver).await;
+    join(&pool, shared.space_id, leaver).await;
+    let mut deletion = pool.begin().await.unwrap();
+    delete_account_in(&mut deletion, leaver).await;
+
+    let label = format!("deletion-package-{leaver}");
+    let put_pool = named_pool(&label).await;
+    let put = tokio::spawn(async move {
+        put_recovery_key_package(&put_pool, leaver, shared.space_id, 1, &[8; 64]).await
+    });
+    waits(&pool, &label).await;
+    deletion.commit().await.unwrap();
+
+    let stored = tokio::time::timeout(Duration::from_secs(30), put)
+        .await
+        .expect("the package request finishes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovery_packages_of(&pool, leaver).await, []);
+    assert!(!stored);
 }

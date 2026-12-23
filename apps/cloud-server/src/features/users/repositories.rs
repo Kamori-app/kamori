@@ -268,7 +268,14 @@ pub(crate) async fn delete_user(
         .await
         .map_err(internal_error)?;
 
+    // Both kinds of key packages are encrypted to this account alone: its
+    // devices and its recovery key. Every other member has packages of its own.
     sqlx::query("DELETE FROM security_space_device_keys WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal_error)?;
+    sqlx::query("DELETE FROM security_space_recovery_keys WHERE user_id = $1")
         .bind(user_id)
         .execute(&mut **tx)
         .await

@@ -63,14 +63,15 @@ the trash. Deleting an item does not remove its earlier encrypted versions.
 
 Deleting your account removes the username, the sign-in data, the sessions, and
 your own spaces at once. What stays is tied to a random account id: the dates
-the account was created and deleted, and offers to transfer ownership. In other
-people's spaces, your encrypted operations and the records of your membership
-and key changes stay too. The devices that made those operations stay with them
-(their ids, public keys, platforms, and dates), because the other members need
-the keys to verify the operations; a device is deleted once the last of its
-operations is gone. Your other devices are deleted at once. If an operator
-suspended the account, the operators' log keeps the reason. Encrypted database
-backups keep deleted records longer.
+the account was created and deleted, and offers to transfer ownership. Monthly
+download totals stay for up to 13 months, and records of single downloads for up
+to 35 days. In other people's spaces, your encrypted operations and the records
+of your membership and key changes stay too. The devices that made those
+operations stay with them (their ids, public keys, platforms, and dates),
+because the other members need the keys to verify the operations; a device is
+deleted once the last of its operations is gone. Your other devices are deleted
+at once. If an operator suspended the account, the operators' log keeps the
+reason. Encrypted database backups keep deleted records longer.
 
 Network providers can also see that a device connects to Kamori. The hosted
 service is designed for servers rented from Hetzner in the EU, so Hetzner could

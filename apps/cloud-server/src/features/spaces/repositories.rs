@@ -195,6 +195,10 @@ pub(crate) async fn create_space(
     }))
 }
 
+/// Stores the caller's recovery package of the current epoch. Returns false
+/// if the caller is not an active member or the epoch is another one. The
+/// locks, space first as everywhere, make the request wait for an account
+/// deletion or a rotation and then see the membership and epoch it left.
 pub(crate) async fn put_recovery_key_package(
     pool: &PgPool,
     user_id: Uuid,
@@ -214,6 +218,7 @@ pub(crate) async fn put_recovery_key_package(
          AND member.user_id = $2
          AND member.status = 'active'
         WHERE s.id = $1 AND s.status = 'active' AND s.current_key_epoch = $3
+        FOR SHARE OF s, member
         ON CONFLICT (space_id, user_id, key_epoch) DO UPDATE SET
             encrypted_key_package = EXCLUDED.encrypted_key_package,
             created_at = now()
