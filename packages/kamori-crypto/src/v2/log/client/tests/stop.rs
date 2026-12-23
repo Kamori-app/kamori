@@ -358,6 +358,25 @@ fn the_rules_accept_what_is_offered() {
     assert_eq!(v.stop(), None);
 }
 
+/// The next manifest is in the epoch the last one opened, not in the one its
+/// header names.
+#[test]
+fn an_epoch_change_takes_nothing_from_the_offers() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let f = forked(&w, |w| &w.m, 0xE62);
+    let rotation = next_manifest(&w, &g, |m| set_epoch(&SPACE, m, 2));
+    let rotation = w.log.append(&w.p, 1, rotation);
+    let v = at_head(&w, &w.o, &[&g, &f[0], &f[1], &rotation]);
+    let [reopen, out] = close_fork(&f[0]);
+    assert_eq!(told(&v).offers, [REMOVE, reopen, out]);
+    let mended = mending(&w, &rotation, 1, &f);
+    let mended = w.log.append(&w.o, 1, mended);
+    let mut v = at_head(&w, &w.o, &[&g, &f[0], &f[1], &rotation]);
+    give(&mut v, &w, &mended);
+    assert_eq!(v.stop(), None);
+}
+
 /// The last open device of the owners cannot be taken out, and with nobody
 /// else in the space nobody can.
 #[test]

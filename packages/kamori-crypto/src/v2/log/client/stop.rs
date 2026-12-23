@@ -375,6 +375,9 @@ impl SpaceView {
             prev_entry_hash,
             device_certificate_hash: slot.device_certificate_hash,
             op_id: Uuid::nil(),
+            // Of the epoch the last manifest opened, if it did: its own header
+            // is in the one before.
+            key_epoch: manifest_section(&tip.entry)?.key_epoch,
             manifest_hash: tip.entry_ref.entry_hash,
             seen_heads: Vec::new(),
             ..tip.entry.clone()
