@@ -479,7 +479,8 @@ pub fn server_accepts_kind(content_kind: u8) -> Result<(), ErrorCode> {
 }
 
 /// The plaintext of an ordinary operation (kind `0x01`, Э1):
-/// `u16(len) ‖ schema_id ‖ u16(schema_version) ‖ u32(len) ‖ payload ‖ ext`.
+/// `u16(len) ‖ schema_id ‖ u16(schema_version) ‖ u32(len) ‖ payload ‖ ext`,
+/// then zeros or nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationPlaintext {
     pub schema_id: String,
@@ -504,8 +505,9 @@ impl OperationPlaintext {
         Ok(w.finish())
     }
 
-    /// Strict parse. The schema's module is checked against the space's by
-    /// [`is_schema_id`]; this only checks the form.
+    /// Strict parse; the zeros a writer added against the exact length of an
+    /// edit are not kept. The schema's module is checked against the space's
+    /// by [`is_schema_id`]; this only checks the form.
     pub fn parse(bytes: &[u8]) -> Result<OperationPlaintext, ErrorCode> {
         let mut r = Reader::new(bytes);
         let schema_id = r.bytes16(SCHEMA_ID_MAX)?;
@@ -518,7 +520,9 @@ impl OperationPlaintext {
             payload: r.bytes32(u32::MAX as usize)?.to_vec(),
             ext: r.ext(&[])?,
         };
-        r.finish()?;
+        if r.fixed(r.remaining())?.iter().any(|&byte| byte != 0) {
+            return Err(ErrorCode::EncodingTrailingBytes);
+        }
         Ok(plaintext)
     }
 }
@@ -1131,6 +1135,37 @@ mod tests {
             OperationPlaintext::parse(&bytes),
             Err(ErrorCode::EncodingNonCanonical)
         );
+    }
+
+    /// The writer may fill the plaintext up to a round length: zeros to the
+    /// end say nothing, any other byte there is refused.
+    #[test]
+    fn a_plaintext_ends_with_zeros_only() {
+        let plaintext = OperationPlaintext {
+            schema_id: "pim/event".into(),
+            schema_version: 2,
+            payload: vec![1, 2, 0],
+            ext: Tlv::default(),
+        };
+        let bytes = plaintext.encode().unwrap();
+        for zeros in [0, 1, 3, 1_024] {
+            let mut padded = bytes.clone();
+            padded.resize(bytes.len() + zeros, 0);
+            assert_eq!(OperationPlaintext::parse(&padded), Ok(plaintext.clone()));
+            for at in bytes.len()..padded.len() {
+                let mut other = padded.clone();
+                other[at] = 1;
+                assert_eq!(
+                    OperationPlaintext::parse(&other),
+                    Err(ErrorCode::EncodingTrailingBytes),
+                    "{at} of {zeros}"
+                );
+            }
+        }
+        // The zeros do not stand in for a field that is cut.
+        for cut in 0..bytes.len() {
+            assert!(OperationPlaintext::parse(&bytes[..cut]).is_err(), "{cut}");
+        }
     }
 
     #[test]

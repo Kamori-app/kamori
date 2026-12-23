@@ -1077,6 +1077,26 @@ fn plaintext_cases() -> Vec<Value> {
             json!({ "error": "encoding_non_canonical" }),
         )
     };
+    // The same plaintext with `tail` after its last field.
+    let padded = |n: u32, description: &str, tail: &[u8], expect: Value| {
+        let plaintext = [bytes("pim/event"), tail.to_vec()].concat();
+        case(
+            format!("log-entry-{}", 400 + n),
+            "deterministic",
+            description,
+            json!({ "fn": "parse_plaintext", "plaintext": hex_of(&plaintext), "module_id": "pim" }),
+            expect,
+        )
+    };
+    let read = json!({ "ok": {
+        "schema_id": "pim/event",
+        "schema_version": 3,
+        "payload": "010203",
+        "in_module": true,
+    }});
+    let zeros = vec![0; 1_024 - bytes("pim/event").len()];
+    let mut other = zeros.clone();
+    *other.last_mut().expect("a tail") = 1;
     vec![
         ok(1, "a schema of the space's module", "pim/event", true),
         ok(
@@ -1088,5 +1108,13 @@ fn plaintext_cases() -> Vec<Value> {
         bad(3, "a record with a capital", "pim/Event"),
         bad(4, "a record that starts with a digit", "pim/1x"),
         bad(5, "no record", "pim/"),
+        padded(6, "nothing after the last field", &[], read.clone()),
+        padded(7, "zeros up to 1 KiB: read as without them", &zeros, read),
+        padded(
+            8,
+            "zeros up to 1 KiB, the last byte is another",
+            &other,
+            json!({ "error": "encoding_trailing_bytes" }),
+        ),
     ]
 }
