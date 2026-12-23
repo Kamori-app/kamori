@@ -1329,6 +1329,7 @@ mod alarm;
 mod anchor;
 mod batch;
 mod batch_random;
+mod close;
 mod kept;
 mod lapse;
 mod own;

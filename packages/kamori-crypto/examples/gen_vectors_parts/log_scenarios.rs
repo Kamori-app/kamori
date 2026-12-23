@@ -2608,6 +2608,74 @@ fn next_generation_epoch_out_of_range() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// The other owner opens epoch 2; then `o` closes the generation, with the
+/// last checkpoint, the close or both under the manifest before that.
+fn generation_close_under_an_older_manifest() -> Vec<Value> {
+    let ways = [
+        (
+            "generation_close_under_an_older_manifest",
+            "the last checkpoint covers a manifest that opened epoch 2, and it and the close are both under the manifest before; the genesis of the next generation opens the same epoch 2 again: the server refuses all three as stale, and served anyway the close is an integrity error, so the view takes no genesis",
+            false,
+            false,
+        ),
+        (
+            "generation_close_checkpoint_under_an_older_manifest",
+            "the last checkpoint covers a manifest that opened epoch 2 and is under the one before, the close is under the new one: the server refuses all three as stale, and served anyway the close is an integrity error",
+            false,
+            true,
+        ),
+        (
+            "generation_close_alone_under_an_older_manifest",
+            "the last checkpoint is under the last manifest, the close right after it under the one before: the server refuses all three as stale, and served anyway the close is an integrity error, not only an entry whose references go back",
+            true,
+            false,
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (n, (name, description, k_new, x_new)) in ways.into_iter().enumerate() {
+        let mut w = World::new();
+        let genesis = w.genesis();
+        let g = genesis.entry_ref.entry_hash;
+        let m1 = w
+            .log
+            .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+        let rotation = after(&w, &genesis, |next| {
+            next.key_epoch = 2;
+            next.epoch_key_commitment = World::commitment(2);
+        });
+        let rotation = w.log.append(&w.p, 1, rotation);
+        let under = |new: bool| match new {
+            true => (rotation.entry_ref.entry_hash, 2),
+            false => (g, 1),
+        };
+        let frontier = heads_of(&w, &genesis_chains(&w));
+        let (named, epoch) = under(k_new);
+        let point = point_draft(1, None, named, frontier, &[&genesis, &m1, &rotation]);
+        let point = w.log.append(&w.o, 1, point.in_epoch(epoch));
+        let (named, epoch) = under(x_new);
+        let mut d = Draft::control(
+            entry::KIND_GENERATION_CLOSE,
+            named,
+            Section::GenerationClose,
+        );
+        d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+        let close = w.log.append(&w.o, 1, d.in_epoch(epoch));
+        let next = next_genesis_of(&w, &close, &w.o, epoch + 1, 0x9D0 + n as u128);
+        let mut s = Scenario::new(name, description, &w);
+        // The space stops: what came before the close stays applied.
+        s.order_sensitive = true;
+        s.entry(&genesis, APPLIED, ACCEPTED);
+        s.entry(&m1, APPLIED, ACCEPTED);
+        s.entry(&rotation, APPLIED, ACCEPTED);
+        s.entry_in(&point, APPLIED, "manifest_stale", 1);
+        s.entry_in(&close, "rejected:manifest_stale", "manifest_stale", 1);
+        s.next_genesis(&next, "manifest_stale", 1);
+        s.states.insert("1".into(), state_hash(&point));
+        cases.extend(s.cases("integrity_error:manifest_stale"));
+    }
+    cases
+}
+
 fn generation_close_by_ordinary_entries_refused() -> Vec<Value> {
     let (mut w, genesis, m1, _, _, _) = closed_generation();
     let g = genesis.entry_ref.entry_hash;
@@ -3141,6 +3209,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(generation_closed_refuses_entries());
     cases.extend(next_generation_genesis_not_by_close_author());
     cases.extend(next_generation_epoch_out_of_range());
+    cases.extend(generation_close_under_an_older_manifest());
     cases.extend(generation_close_by_ordinary_entries_refused());
     cases.extend(generation_close_replayed());
     cases.extend(p08_cases());

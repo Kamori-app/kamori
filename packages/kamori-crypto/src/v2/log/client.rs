@@ -4306,7 +4306,13 @@ impl SpaceView {
             // stops (`newer_under`).
             None => return Decision::Wait,
         };
-        if seq < last_seq && !off_main(run.main, run.manifest_index, &entry.manifest_hash) {
+        // A close in the cloud has a stricter rule of its own, below.
+        let closes =
+            self.profile == Profile::Cloud && matches!(entry.section, Section::GenerationClose);
+        if seq < last_seq
+            && !closes
+            && !off_main(run.main, run.manifest_index, &entry.manifest_hash)
+        {
             return Decision::Reject(ErrorCode::LogReferenceRegressed);
         }
         // The checkpoint it names, accepted and not below the chain's last.
@@ -4378,7 +4384,9 @@ impl SpaceView {
                         CloseRule::Only(k) => k == i,
                         CloseRule::Unsealed => false,
                     };
-                    if fits && chosen {
+                    if fits && closes && self.closes_under_an_older(run, entry) {
+                        Decision::Integrity(ErrorCode::ManifestStale)
+                    } else if fits && chosen {
                         Decision::Apply {
                             seq,
                             kind: Applied::Close,
@@ -4408,6 +4416,26 @@ impl SpaceView {
             Err(ErrorCode::LogFork) => Decision::Integrity(ErrorCode::LogFork),
             Err(code) => Decision::Reject(code),
         }
+    }
+
+    /// Whether the cloud's close `entry`, right after the last checkpoint, or
+    /// that checkpoint is under another manifest than the last one of the
+    /// generation (2b «Закрытие»): the server takes both in one step, under
+    /// the current manifest. The last one is the checkpoint's own, unless its
+    /// set holds a later one: a manifest past the set is an error by itself. So
+    /// the answer does not depend on what the run has accepted so far.
+    fn closes_under_an_older(&self, run: &Run<'_>, entry: &LogEntry) -> bool {
+        let Some(&point) = run.points.last() else {
+            return false;
+        };
+        let named = &self.items[point].entry.manifest_hash;
+        let seq = run.manifest(named).map(|m| m.manifest_seq);
+        let covered = run.covered.hashes();
+        entry.manifest_hash != *named
+            || self.items.iter().any(|item| {
+                manifest_section(&item.entry).is_some_and(|m| Some(m.manifest_seq) > seq)
+                    && covered.get(&item.entry_ref.entry_hash).is_some()
+            })
     }
 
     /// An own store's seal whose rules hold (2b «Печать цепочки»): it names
