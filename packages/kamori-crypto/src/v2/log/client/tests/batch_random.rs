@@ -1032,15 +1032,21 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
             let mut devices = m.members.iter().flat_map(|m| &m.devices);
             devices.any(|d| d.chain() == place.chain)
         });
-        // Down its chain by the links.
+        // Down its chain by the links. One not here or not verified breaks the
+        // chain only where another entry holds its place; else what stands on
+        // it waits.
         let (mut at, mut held) = (entry, false);
         while at.position > 1 && !held {
             let below = v.by_body.get(&at.prev_entry_hash).filter(|i| {
                 let x = &v.items[*i];
-                x.entry_ref.chain == place.chain && !matches!(x.status, Status::Invalid(_))
+                x.entry_ref.chain == place.chain && matches!(x.status, Status::Verified)
             });
             let Some(i) = below else {
-                held = true;
+                held = v.items.iter().any(|x| {
+                    let r = &x.entry_ref;
+                    (r.chain, r.position) == (place.chain, at.position - 1)
+                        && matches!(x.status, Status::Verified)
+                });
                 break;
             };
             at = &v.items[i].entry;
@@ -1066,6 +1072,39 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
         let reason = closed || !opened || held || own_fault;
         assert!(reason, "{what}: goes on over {place:?}, {outcome:?}");
     }
+}
+
+/// A newer writer's manifest over an entry whose certificate is not here,
+/// while another entry holds that place: its chain is broken there, and the
+/// own store goes on over it.
+#[test]
+fn an_entry_not_verified_beside_another_is_a_reason_to_go_on() {
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let renewed = Signer::new(
+        5,
+        w.b.certificate.account_identity_hash,
+        w.b.device_id(),
+        &["pim"],
+    );
+    let mut log = w.log.clone();
+    let beside = log.append(&renewed, 1, opd(mh, 0x7D1, vec![]));
+    let mut newer = own::nm(&g, |_| {});
+    newer.ext.set(0x8007, vec![1]);
+    let newer = log.append(&w.b, 1, newer);
+    let first = w.log.append(&w.b, 1, opd(mh, 0x7D2, vec![]));
+    let mut v = own::ov(None, None);
+    for s in [&g, &first, &beside, &newer] {
+        own::gv(&mut v, &w, s);
+        goes_on_for_a_reason(&v, "one by one");
+    }
+    assert_eq!(v.outcome(&beside.entry_ref), Some(EntryOutcome::Waiting));
+    let outcome = v.outcome(&newer.entry_ref);
+    assert!(
+        matches!(outcome, Some(EntryOutcome::Rejected(_))),
+        "{outcome:?}"
+    );
 }
 
 /// What the runs came through.
