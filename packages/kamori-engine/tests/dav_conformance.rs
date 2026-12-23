@@ -394,7 +394,7 @@ async fn applies_calendar_preconditions_reports_and_sync_tombstones() {
     let invalid_token = sync_report_response(
         &bridge,
         &collection_path,
-        Some("http://kamori.app/ns/sync/caldav/not-this-collection/1"),
+        Some("http://kamori.oddbench.org/ns/sync/caldav/not-this-collection/1"),
     )
     .await;
     assert_eq!(invalid_token.status(), StatusCode::CONFLICT);

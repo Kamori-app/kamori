@@ -7,10 +7,10 @@ import (
 
 func TestPublicDNSDomainsMatchEdgeRoutes(t *testing.T) {
 	want := []string{
-		"kamori.app",
-		"app.kamori.app",
-		"api.kamori.app",
-		"admin.kamori.app",
+		"kamori.oddbench.org",
+		"app.kamori.oddbench.org",
+		"api.kamori.oddbench.org",
+		"admin.kamori.oddbench.org",
 	}
 	if got := publicDNSDomains(); !slices.Equal(got, want) {
 		t.Fatalf("public DNS domains = %v, want %v", got, want)
@@ -39,5 +39,18 @@ func TestAcmeDelegationSubdomainsCoverEveryCertificateName(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ACME delegation subdomains = %v, want %v", got, want)
+	}
+}
+
+func TestPorkbunNamesAreRelativeToTheRegisteredDomain(t *testing.T) {
+	names := append([]string{}, publicDNSSubdomains...)
+	for _, subdomain := range publicDNSSubdomains {
+		names = append(names, acmeDelegationSubdomain(subdomain))
+	}
+	for _, name := range names {
+		got := porkbunSubdomain(name) + "." + registeredDomain
+		if want := publicDNSFQDN(name); got != want {
+			t.Fatalf("Porkbun record for %q = %q, want %q", name, got, want)
+		}
 	}
 }

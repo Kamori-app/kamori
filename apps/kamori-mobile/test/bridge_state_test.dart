@@ -8,7 +8,7 @@ void main() {
 
     expect(state.isBusy, isFalse);
     expect(state.isAuthenticated, isFalse);
-    expect(state.cloudBaseUrl, 'https://api.kamori.app');
+    expect(state.cloudBaseUrl, 'https://api.kamori.oddbench.org');
     expect(state.sqlitePath, kDefaultMobileSqlitePath);
     expect(state.collections, isEmpty);
   });

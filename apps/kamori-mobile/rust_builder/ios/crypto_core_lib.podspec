@@ -9,9 +9,9 @@ Pod::Spec.new do |s|
   s.description      = <<-DESC
 Rust cryptography and offline sync runtime embedded in the Kamori mobile app.
                        DESC
-  s.homepage         = 'https://kamori.app'
+  s.homepage         = 'https://github.com/oddbench-org/kamori'
   s.license          = { :type => 'Apache-2.0', :file => '../../../../LICENSES/Apache-2.0.txt' }
-  s.author           = { 'Kamori contributors' => 'security@kamori.app' }
+  s.author           = 'Kamori contributors'
 
   # This will ensure the source files in Classes/ are included in the native
   # builds of apps using this FFI plugin. Podspec does not support relative

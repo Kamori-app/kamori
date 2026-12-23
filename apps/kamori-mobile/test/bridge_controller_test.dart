@@ -986,12 +986,12 @@ void main() {
         expect(projection.projectCalls, projectionsAfterMutation);
         if (action == 'logout') {
           expect(runtime.snapshot, isNull);
-          expect(await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          expect(await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
               isNull);
         }
         if (action == 'switch') {
           expect(runtime.snapshot?.username, 'bob');
-          expect(await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          expect(await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
               'bob-refresh');
         }
         if (action == 'disable') {
@@ -1417,7 +1417,7 @@ void main() {
       await controller.updateCloudBaseUrl('http://example.com');
 
       final state = container.read(bridgeControllerProvider);
-      expect(state.cloudBaseUrl, 'https://api.kamori.app');
+      expect(state.cloudBaseUrl, 'https://api.kamori.oddbench.org');
       expect(state.error, contains('HTTPS'));
     });
 
@@ -1432,7 +1432,7 @@ void main() {
       await controller.updateCloudBaseUrl('https://other.example');
 
       final state = container.read(bridgeControllerProvider);
-      expect(state.cloudBaseUrl, 'https://api.kamori.app');
+      expect(state.cloudBaseUrl, 'https://api.kamori.oddbench.org');
       expect(state.error, contains('Sign out'));
     });
 
@@ -1523,7 +1523,7 @@ void main() {
         await controller()
             .loginWithPassword(username: 'alice', password: 'secret');
         final current =
-            await tokens.read(cloudBaseUrl: 'https://api.kamori.app');
+            await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org');
         bridge.failRevocation = true;
 
         await controller().logout();
@@ -1605,7 +1605,7 @@ void main() {
       expect(vault.vault, isNotNull);
       expect(bridge.revokeCalls, 1);
       expect(
-        await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+        await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
         isNull,
       );
     });
@@ -1630,7 +1630,7 @@ void main() {
         hpkePublicKey: List<int>.filled(32, 14),
       );
       await vault.write(MobileDeviceVault(
-        cloudBaseUrl: 'https://api.kamori.app',
+        cloudBaseUrl: 'https://api.kamori.oddbench.org',
         username: 'alice',
         accountMasterKey: List<int>.filled(32, 11),
         device: aliceDevice,
@@ -1647,7 +1647,7 @@ void main() {
 
       expect(
         (await vault.read(
-          cloudBaseUrl: 'https://api.kamori.app',
+          cloudBaseUrl: 'https://api.kamori.oddbench.org',
           username: 'alice',
         ))
             ?.device
@@ -1656,7 +1656,7 @@ void main() {
       );
       expect(
         await vault.read(
-          cloudBaseUrl: 'https://api.kamori.app',
+          cloudBaseUrl: 'https://api.kamori.oddbench.org',
           username: 'bob',
         ),
         isNotNull,
@@ -1689,13 +1689,13 @@ void main() {
           };
         tokens = _FakeRefreshTokenStorage();
         await tokens.write(
-          cloudBaseUrl: 'https://api.kamori.app',
+          cloudBaseUrl: 'https://api.kamori.oddbench.org',
           refreshToken: 'persisted-refresh',
           rotationRequestId: 'persisted-request',
         );
         runtime = _FakeSyncRuntimeStorage()
           ..snapshot = const MobileSyncRuntimeSnapshot(
-            cloudBaseUrl: 'https://api.kamori.app',
+            cloudBaseUrl: 'https://api.kamori.oddbench.org',
             username: 'alice',
             sqlitePath: '.kamori/restored-cache.sqlite3',
             accessToken: 'persisted-access',
@@ -1710,7 +1710,7 @@ void main() {
           cacheKeyStorage: cacheKeys,
           deviceVaultStorage: _FakeDeviceVaultStorage()
             ..vault = MobileDeviceVault(
-              cloudBaseUrl: 'https://api.kamori.app',
+              cloudBaseUrl: 'https://api.kamori.oddbench.org',
               username: 'alice',
               accountMasterKey: List<int>.filled(32, 1),
               device: await bridge.generateDeviceSecrets(),
@@ -1729,7 +1729,7 @@ void main() {
         expect(bridge.cacheResets, isEmpty);
         expect(bridge.revokeCalls, 1);
         expect(
-          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
           isNull,
         );
       });
@@ -1753,7 +1753,7 @@ void main() {
         expect(bridge.cacheResets, isEmpty);
         expect(bridge.revokeCalls, 0);
         expect(
-          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
           'persisted-refresh',
         );
         expect(runtime.snapshot, isNotNull);
@@ -1887,7 +1887,7 @@ void main() {
         expect(bridge.passwordLoginCalls, 0);
         expect(bridge.revokeCalls, 0);
         expect(
-          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
           'persisted-refresh',
         );
         expect(runtime.snapshot?.accessToken, 'persisted-access');
@@ -1907,7 +1907,7 @@ void main() {
         expect(state().cacheUnreadable, isTrue);
         expect(bridge.passwordLoginCalls, 0);
         expect(
-          await tokens.read(cloudBaseUrl: 'https://api.kamori.app'),
+          await tokens.read(cloudBaseUrl: 'https://api.kamori.oddbench.org'),
           'persisted-refresh',
         );
       });
@@ -1927,7 +1927,7 @@ void main() {
       final bridge = _FakeRustBridgeApi();
       final runtime = _FakeSyncRuntimeStorage()
         ..snapshot = const MobileSyncRuntimeSnapshot(
-          cloudBaseUrl: 'https://api.kamori.app',
+          cloudBaseUrl: 'https://api.kamori.oddbench.org',
           username: 'alice',
           sqlitePath: '.kamori/mobile-cache.sqlite3',
           accessToken: 'persisted-access',
@@ -1936,7 +1936,7 @@ void main() {
         );
       final vault = _FakeDeviceVaultStorage()
         ..vault = MobileDeviceVault(
-          cloudBaseUrl: 'https://api.kamori.app',
+          cloudBaseUrl: 'https://api.kamori.oddbench.org',
           username: 'alice',
           accountMasterKey: List<int>.filled(32, 1),
           device: DeviceSecrets(
@@ -1990,7 +1990,7 @@ void main() {
         ];
         final runtime = _FakeSyncRuntimeStorage()
           ..snapshot = MobileSyncRuntimeSnapshot(
-            cloudBaseUrl: 'https://api.kamori.app',
+            cloudBaseUrl: 'https://api.kamori.oddbench.org',
             username: 'alice',
             sqlitePath: '.kamori/mobile-cache.sqlite3',
             accessToken: 'persisted-access',
@@ -1999,7 +1999,7 @@ void main() {
           );
         final vault = _FakeDeviceVaultStorage()
           ..vault = MobileDeviceVault(
-            cloudBaseUrl: 'https://api.kamori.app',
+            cloudBaseUrl: 'https://api.kamori.oddbench.org',
             username: 'alice',
             accountMasterKey: List<int>.filled(32, 1),
             device: DeviceSecrets(
@@ -2391,13 +2391,13 @@ void main() {
           bridge: bridge,
           refreshTokenStorage: _FakeRefreshTokenStorage()
             ..write(
-              cloudBaseUrl: 'https://api.kamori.app',
+              cloudBaseUrl: 'https://api.kamori.oddbench.org',
               refreshToken: 'persisted-refresh',
               rotationRequestId: 'persisted-request',
             ),
           syncRuntimeStorage: _FakeSyncRuntimeStorage()
             ..snapshot = MobileSyncRuntimeSnapshot(
-              cloudBaseUrl: 'https://api.kamori.app',
+              cloudBaseUrl: 'https://api.kamori.oddbench.org',
               username: 'alice',
               sqlitePath: '.kamori/restored-cache.sqlite3',
               accessToken: 'persisted-access',
@@ -2409,7 +2409,7 @@ void main() {
             ),
           deviceVaultStorage: _FakeDeviceVaultStorage()
             ..vault = MobileDeviceVault(
-              cloudBaseUrl: 'https://api.kamori.app',
+              cloudBaseUrl: 'https://api.kamori.oddbench.org',
               username: 'alice',
               accountMasterKey: List<int>.filled(32, 1),
               device: await bridge.generateDeviceSecrets(),
@@ -3816,7 +3816,7 @@ void main() {
 }
 
 void backgroundTests() {
-  const base = 'https://api.kamori.app';
+  const base = 'https://api.kamori.oddbench.org';
   MobileSyncRuntimeSnapshot snapshot(
           {String username = 'alice', bool enabled = true}) =>
       MobileSyncRuntimeSnapshot(

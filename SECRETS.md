@@ -279,7 +279,7 @@ Hetzner Console; do not expose `22` as a workaround.
 
 TLS certificate IDs are not configuration. Pulumi creates a protected Hetzner
 DNS zone used only for ACME validation, delegates the four challenge names for
-the apex/app/API/admin certificate from Porkbun, requests a Hetzner managed
+the `kamori.oddbench.org`/app/API/admin certificate from Porkbun, requests a Hetzner managed
 certificate, and passes the resulting provider ID directly to the load-balancer
 HTTPS service. Hetzner renews the certificate while every delegation remains
 valid. Do not upload a certificate or copy an ID into the stack.
@@ -325,7 +325,7 @@ only to the ops backup worker.
 Hetzner Object Storage topology is not operator configuration. Pulumi fixes the
 reviewed DR location to `fsn1`, derives the endpoint
 `fsn1.your-objectstorage.com`, derives the bucket name from the Pulumi stack
-(`kamori-app-production-dr` for `production`), and creates the private bucket
+(`kamori-production-dr` for `production`), and creates the private bucket
 through the S3 API. Changing its location or naming policy is a reviewed data
 migration in `infra`, not a secret-setting step.
 
@@ -379,10 +379,10 @@ Create the credential in Porkbun before running either configuration command:
    `kamori-production-pulumi`, and select **Create API Key**.
 2. Copy both displayed values into the encrypted recovery record before leaving
    the page. Porkbun shows the secret key only once.
-3. Open **Domain Management → kamori.app → Details** and enable **API Access**
+3. Open **Domain Management → oddbench.org → Details** and enable **API Access**
    for this domain. Do not enable it on unrelated domains.
 4. If the current Porkbun API-key screen offers per-key domain restrictions or
-   spending controls, restrict the key to `kamori.app` and set a zero-spend
+   spending controls, restrict the key to `oddbench.org` and set a zero-spend
    policy. DNS reconciliation does not need purchasing permission.
 
 The official Porkbun walkthrough is linked from its
@@ -391,13 +391,13 @@ The official Porkbun walkthrough is linked from its
 - **Classification:** high-value provider credential identifier stored as a
   secret. It is one half of the Porkbun API credential pair.
 - **Value:** the API key from a dedicated Porkbun automation credential whose
-  domain access is restricted to `kamori.app`. Enable API access for the domain
+  domain access is restricted to `oddbench.org`. Enable API access for the domain
   before creating the key. Do not use a personal catch-all key.
 - **Purpose:** identifies Pulumi when it creates and updates the public A/AAAA
   records and the twelve NS records that delegate four ACME challenge names to
   Hetzner.
 - **Dependencies:** it is useless without `porkbunSecretApiKey`. Porkbun stays
-  authoritative for `kamori.app`; this key does not move the registration or
+  authoritative for `oddbench.org`; this key does not move the registration or
   replace the domain nameservers.
 - **Boundary:** do not IP-restrict this key to a developer workstation because
   the protected GitHub runner also needs it through encrypted Pulumi config.
@@ -1128,7 +1128,7 @@ developer accounts, package identities, and offline recovery process exist.
 
 - **GitHub location:** `release` Environment secret.
 - **Value:** the App Store distribution `.mobileprovision` for application ID
-  `app.kamori.mobile`, encoded as one-line Base64.
+  `org.oddbench.kamori.mobile`, encoded as one-line Base64.
 - **Purpose:** binds the signed build to the bundle ID, team, entitlements, and
   allowed distribution method.
 - **Dependencies:** must match the iOS certificate and the application's actual

@@ -209,7 +209,7 @@ pub async fn apply_window_preferences(
 /// Opens only the application's corresponding-source license page.
 #[tauri::command]
 pub fn open_license() -> Result<(), String> {
-    open::that_detached("https://github.com/Kamori-app/kamori/blob/main/LICENSE.md")
+    open::that_detached("https://github.com/oddbench-org/kamori/blob/main/LICENSE.md")
         .map_err(super::common::to_ui_error)
 }
 
@@ -220,16 +220,16 @@ mod tests {
     #[test]
     fn cloud_base_url_requires_https_except_loopback() {
         assert_eq!(
-            normalize_cloud_base_url(" https://api.kamori.app/// ").unwrap(),
-            "https://api.kamori.app"
+            normalize_cloud_base_url(" https://api.kamori.oddbench.org/// ").unwrap(),
+            "https://api.kamori.oddbench.org"
         );
         assert_eq!(
             normalize_cloud_base_url("http://127.0.0.1:3000/").unwrap(),
             "http://127.0.0.1:3000"
         );
-        assert!(normalize_cloud_base_url("http://api.kamori.app").is_err());
-        assert!(normalize_cloud_base_url("https://user@api.kamori.app").is_err());
-        assert!(normalize_cloud_base_url("https://api.kamori.app/api").is_err());
+        assert!(normalize_cloud_base_url("http://api.kamori.oddbench.org").is_err());
+        assert!(normalize_cloud_base_url("https://user@api.kamori.oddbench.org").is_err());
+        assert!(normalize_cloud_base_url("https://api.kamori.oddbench.org/api").is_err());
     }
 
     #[test]

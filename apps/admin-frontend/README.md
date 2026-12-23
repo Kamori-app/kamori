@@ -1,6 +1,6 @@
 # Kamori Operator Console
 
-This is a separately built operator application for `admin.kamori.app`. It does
+This is a separately built operator application for `admin.kamori.oddbench.org`. It does
 not reuse consumer identities or sessions and cannot read encrypted content,
 content keys, or impersonate users.
 

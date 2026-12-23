@@ -71,7 +71,7 @@ The codegen binary and Dart package must use the same FRB version.
 
 ## Release artifacts
 
-Android uses `app.kamori.mobile` and compile SDK 37. Release signing is read
+Android uses `org.oddbench.kamori.mobile` and compile SDK 37. Release signing is read
 only from the `KAMORI_ANDROID_*` environment variables; a missing keystore
 never falls back to the debug identity. The tag workflow emits a Play AAB, a
 universal APK, and an Accrescent APKS archive.

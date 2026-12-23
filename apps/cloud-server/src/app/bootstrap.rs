@@ -213,7 +213,7 @@ pub fn healthcheck() -> anyhow::Result<()> {
     stream.set_read_timeout(Some(StdDuration::from_secs(3)))?;
     stream.set_write_timeout(Some(StdDuration::from_secs(3)))?;
     stream.write_all(
-        b"GET /health/ready HTTP/1.1\r\nHost: api.kamori.app\r\nConnection: close\r\n\r\n",
+        b"GET /health/ready HTTP/1.1\r\nHost: api.kamori.oddbench.org\r\nConnection: close\r\n\r\n",
     )?;
     let mut response = [0_u8; 64];
     let read = stream.read(&mut response)?;

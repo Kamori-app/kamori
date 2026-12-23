@@ -258,8 +258,8 @@ mod tests {
     async fn preflight(origin: &str) -> axum::response::Response {
         let mut config = crate::platform::test_support::test_config();
         config.cors_allow_origins = vec![
-            "https://kamori.app".to_string(),
-            "https://app.kamori.app".to_string(),
+            "https://kamori.oddbench.org".to_string(),
+            "https://app.kamori.oddbench.org".to_string(),
         ];
         config.cors_allow_methods = vec!["POST".to_string(), "OPTIONS".to_string()];
         config.cors_allow_headers = vec!["content-type".to_string(), "accept".to_string()];
@@ -283,7 +283,10 @@ mod tests {
 
     #[tokio::test]
     async fn signup_preflight_allows_canonical_web_origins() {
-        for origin in ["https://kamori.app", "https://app.kamori.app"] {
+        for origin in [
+            "https://kamori.oddbench.org",
+            "https://app.kamori.oddbench.org",
+        ] {
             let response = preflight(origin).await;
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             assert_eq!(
@@ -317,15 +320,15 @@ mod tests {
     #[test]
     fn cors_origins_reject_paths_credentials_and_remote_http() {
         for origin in [
-            "https://kamori.app/path",
-            "https://user@kamori.app",
-            "http://kamori.app",
-            "https://kamori.app/",
+            "https://kamori.oddbench.org/path",
+            "https://user@kamori.oddbench.org",
+            "http://kamori.oddbench.org",
+            "https://kamori.oddbench.org/",
         ] {
             assert!(validate_origin(origin).is_err(), "accepted {origin}");
         }
         for origin in [
-            "https://kamori.app",
+            "https://kamori.oddbench.org",
             "http://localhost:4173",
             "http://127.0.0.1:4173",
             "tauri://localhost",
@@ -337,21 +340,22 @@ mod tests {
     #[test]
     fn cors_origins_reject_mixed_wildcard() {
         let mut config = crate::platform::test_support::test_config();
-        config.cors_allow_origins = vec!["*".to_string(), "https://kamori.app".to_string()];
+        config.cors_allow_origins =
+            vec!["*".to_string(), "https://kamori.oddbench.org".to_string()];
         assert!(build_cors_layer(&config, &config.cors_allow_origins).is_err());
     }
 
     #[test]
     fn cookie_origins_reject_non_browser_schemes() {
         assert!(validate_cookie_origin("tauri://localhost").is_err());
-        assert!(validate_cookie_origin("https://app.kamori.app").is_ok());
+        assert!(validate_cookie_origin("https://app.kamori.oddbench.org").is_ok());
         assert!(validate_cookie_origin("http://localhost:4173").is_ok());
     }
 
     async fn scoped_preflight(path: &str, origin: &str) -> axum::response::Response {
         let mut config = crate::platform::test_support::test_config();
-        config.cors_allow_origins = vec!["https://app.kamori.app".to_string()];
-        config.admin_cors_allow_origins = vec!["https://admin.kamori.app".to_string()];
+        config.cors_allow_origins = vec!["https://app.kamori.oddbench.org".to_string()];
+        config.admin_cors_allow_origins = vec!["https://admin.kamori.oddbench.org".to_string()];
         config.cors_allow_methods = vec!["POST".to_string(), "OPTIONS".to_string()];
 
         Router::new()
@@ -376,12 +380,13 @@ mod tests {
 
     #[tokio::test]
     async fn consumer_and_admin_origins_are_not_interchangeable() {
-        let consumer = scoped_preflight("/consumer", "https://app.kamori.app").await;
+        let consumer = scoped_preflight("/consumer", "https://app.kamori.oddbench.org").await;
         assert_eq!(
             consumer.headers().get("access-control-allow-origin"),
-            Some(&HeaderValue::from_static("https://app.kamori.app"))
+            Some(&HeaderValue::from_static("https://app.kamori.oddbench.org"))
         );
-        let admin_on_consumer = scoped_preflight("/consumer", "https://admin.kamori.app").await;
+        let admin_on_consumer =
+            scoped_preflight("/consumer", "https://admin.kamori.oddbench.org").await;
         assert!(
             admin_on_consumer
                 .headers()
@@ -389,12 +394,14 @@ mod tests {
                 .is_none()
         );
 
-        let admin = scoped_preflight("/admin", "https://admin.kamori.app").await;
+        let admin = scoped_preflight("/admin", "https://admin.kamori.oddbench.org").await;
         assert_eq!(
             admin.headers().get("access-control-allow-origin"),
-            Some(&HeaderValue::from_static("https://admin.kamori.app"))
+            Some(&HeaderValue::from_static(
+                "https://admin.kamori.oddbench.org"
+            ))
         );
-        let consumer_on_admin = scoped_preflight("/admin", "https://app.kamori.app").await;
+        let consumer_on_admin = scoped_preflight("/admin", "https://app.kamori.oddbench.org").await;
         assert!(
             consumer_on_admin
                 .headers()

@@ -8,7 +8,7 @@ import 'package:kamori_mobile/src/services/sync_runtime_storage.dart';
 void main() {
   test('mobile sync snapshot round-trips collection keys', () {
     final snapshot = MobileSyncRuntimeSnapshot(
-      cloudBaseUrl: 'https://api.kamori.app',
+      cloudBaseUrl: 'https://api.kamori.oddbench.org',
       username: 'alice',
       sqlitePath: '.kamori/mobile-cache.sqlite3',
       accessToken: 'access-token',
@@ -43,7 +43,7 @@ void main() {
   test('mobile sync snapshot rejects invalid key length', () {
     final payload = <String, Object?>{
       'version': 1,
-      'cloudBaseUrl': 'https://api.kamori.app',
+      'cloudBaseUrl': 'https://api.kamori.oddbench.org',
       'sqlitePath': '.kamori/mobile-cache.sqlite3',
       'accessToken': 'access-token',
       'collections': <Object?>[

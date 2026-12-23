@@ -35,7 +35,7 @@ attachments, and enterprise policy are not MVP features.
   flow handles.
 - Passkeys are implemented on the trusted web origin. Desktop passkey sign-in
   uses an expiring external-browser device-authorization flow; the Tauri
-  WebView never performs a WebAuthn ceremony for `kamori.app`. Native mobile
+  WebView never performs a WebAuthn ceremony for `kamori.oddbench.org`. Native mobile
   passkey plumbing is explicitly deferred; mobile exposes password plus
   optional TOTP sign-in.
 - TOTP is optional. Its one-time backup codes are distinct from the data
