@@ -268,7 +268,14 @@ pub(crate) async fn delete_user(
         .await
         .map_err(internal_error)?;
 
+    // Both kinds of key packages are encrypted to this account alone: its
+    // devices and its recovery key. Every other member has packages of its own.
     sqlx::query("DELETE FROM security_space_device_keys WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(internal_error)?;
+    sqlx::query("DELETE FROM security_space_recovery_keys WHERE user_id = $1")
         .bind(user_id)
         .execute(&mut **tx)
         .await
@@ -372,6 +379,27 @@ pub(crate) async fn delete_user(
     .bind(user_id)
     .execute(&mut **tx)
     .await.map_err(internal_error)?;
+    // Other members verify an operation with its author's public key, so the
+    // devices whose operations stay in other people's spaces must stay too.
+    // Operations are the only signed records, and nothing else that outlives
+    // the account names a device. The space locks above keep new operations
+    // out, and the log's foreign key (ON DELETE RESTRICT) would refuse to
+    // delete an author. `DELETED_ACCOUNT_DEVICES` in the maintenance deletes
+    // the devices kept here once their operations are gone.
+    sqlx::query(
+        r#"
+        DELETE FROM devices device
+        WHERE device.user_id = $1
+          AND NOT EXISTS (
+              SELECT 1 FROM operation_log operation
+              WHERE operation.author_device_id = device.id
+          )
+        "#,
+    )
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(internal_error)?;
     let deleted = sqlx::query(
         r#"
         UPDATE users

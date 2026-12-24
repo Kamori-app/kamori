@@ -123,7 +123,10 @@ metadata, and epoch atomically. Exact retries return the committed epoch;
 stale or different requests conflict. Removed parties keep anything they
 previously decrypted; Kamori does not claim retroactive erasure. Ownership
 transfer requires explicit offer and acceptance. Spaces enter a 30-day trash
-before purge, and account deletion cannot orphan shared assets.
+before purge, and account deletion cannot orphan shared assets. It deletes the
+account's device and recovery key packages, which only this account could open,
+and its devices, except those whose operations stay in other people's spaces:
+members verify these operations with the device's public key.
 
 A rotation for an invite is refused with 429 `quota_exceeded` when its
 snapshots would take the space or the owner's account past the soft log limit

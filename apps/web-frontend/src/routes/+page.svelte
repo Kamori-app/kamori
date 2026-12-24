@@ -87,8 +87,6 @@
             mobileBody: "The Android app is being prepared for its first release. The iOS release will follow. Optional system projection is per collection and can be disabled again.",
             mobileAction: "Android releases",
             iosStatus: "iOS · Coming soon",
-            releasePrefix: "Latest published release",
-            releaseNotes: "release notes",
             desktopPaper: "Desktop DAV white paper",
             mobilePaper: "Mobile integration white paper",
             buildSource: "Build instructions",
@@ -170,8 +168,6 @@
             mobileBody: "Приложение для Android готовится к первому выпуску. Затем выйдет версия для iOS. Системная проекция включается отдельно для коллекций и всегда может быть отключена.",
             mobileAction: "Android-релизы",
             iosStatus: "iOS · Скоро",
-            releasePrefix: "Последний опубликованный релиз",
-            releaseNotes: "заметки к релизу",
             desktopPaper: "White paper о desktop DAV-мосте",
             mobilePaper: "White paper о мобильной интеграции",
             buildSource: "Инструкция по сборке",
@@ -206,9 +202,6 @@
     $: privacyPaper = currentLocale === "ru" ? links.privacyRu : links.privacy;
 
     let osHint: "desktop" | "android" | "ios" | "other" = "other";
-    let latestRelease = "";
-    let latestReleaseDate = "";
-    let latestReleaseUrl = links.releases;
     let mobileMenuOpen = false;
 
     const selectLocale = (next: AppLocale) => {
@@ -238,16 +231,6 @@
             : /(mac os|win|linux)/.test(ua)
               ? "desktop"
               : "other";
-
-        void fetch("https://api.github.com/repos/oddbench-org/kamori/releases/latest")
-            .then((response) => (response.ok ? response.json() : null))
-            .then((data: { tag_name?: string; html_url?: string; published_at?: string } | null) => {
-                if (!data) return;
-                latestRelease = data.tag_name?.trim() ?? "";
-                latestReleaseUrl = data.html_url?.trim() || links.releases;
-                latestReleaseDate = data.published_at?.slice(0, 10) ?? "";
-            })
-            .catch(() => undefined);
 
         const closeOnEscape = (event: KeyboardEvent) => {
             if (event.key === "Escape") mobileMenuOpen = false;
@@ -419,12 +402,6 @@
                 <a href={links.releases} target="_blank" rel="noreferrer">{c.mobileAction} →</a>
             </article>
         </div>
-        {#if latestRelease}
-            <p class="release-line">
-                {c.releasePrefix}: <b>{latestRelease}</b>{latestReleaseDate ? ` · ${latestReleaseDate}` : ""}
-                <a href={latestReleaseUrl} target="_blank" rel="noreferrer">{c.releaseNotes} ↗</a>
-            </p>
-        {/if}
         <div class="document-row">
             <a href={desktopPaper} target="_blank" rel="noreferrer">{c.desktopPaper} ↗</a>
             <a href={mobilePaper} target="_blank" rel="noreferrer">{c.mobilePaper} ↗</a>
@@ -520,7 +497,7 @@
     .section-index { color: var(--coral); padding-top: .55rem; }
     .section-copy h2 { max-width: 900px; margin-bottom: 1.5rem; font-family: var(--font-serif); font-size: clamp(2.7rem, 5vw, 5.1rem); font-weight: 400; letter-spacing: -.045em; line-height: 1.02; }
     .section-lede { max-width: 780px; color: var(--ink-soft); font-size: 1.08rem; line-height: 1.65; }
-    .principles, .app-ledger, .security-docs, .faq-list, .data-path, .bridge-note, .document-link, .document-row, .release-line, .sharing-callout { grid-column: 2; }
+    .principles, .app-ledger, .security-docs, .faq-list, .data-path, .bridge-note, .document-link, .document-row, .sharing-callout { grid-column: 2; }
     .principles { display: grid; grid-template-columns: repeat(3, 1fr); margin-top: 4rem; border-top: 1px solid var(--ink); }
     .principles article { padding: 1.4rem 1.4rem 0 0; border-right: 1px solid var(--rule); }
     .principles article + article { padding-left: 1.4rem; }
@@ -553,8 +530,6 @@
     .release-status { width: fit-content; margin-top: .65rem; padding: .3rem .5rem; border: 1px solid var(--ink); background: var(--sun); font-size: .68rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
     .app-ledger h3 { margin-top: 1.4rem; }
     .app-ledger a { width: fit-content; margin-top: auto; padding-top: 1.5rem; color: var(--ink); font-size: .85rem; font-weight: 650; }
-    .release-line { margin: 1.5rem 0 0; font-size: .8rem; }
-    .release-line a { margin-left: .8rem; color: var(--ink); }
     .document-row { display: flex; flex-wrap: wrap; gap: 1rem 2rem; margin-top: 1.2rem; }
     .document-row a { color: var(--ink-soft); font-size: .78rem; }
     .security-docs { display: grid; grid-template-columns: repeat(2, 1fr); margin-top: 4rem; border-top: 1px solid var(--ink); }
