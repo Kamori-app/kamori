@@ -48,7 +48,12 @@ claim compatibility with an untested client.
 ## What stays encrypted
 
 Kamori downloads encrypted operations and decrypts them on this computer. The
-cloud service never receives DAV passwords or plaintext DAV resources.
+cloud service never receives DAV passwords or plaintext DAV resources. It does
+receive an id for each item. The id of an item first saved through the bridge is
+computed from the space id and the file name your DAV client chose, usually the
+item's UID, so someone who has the server's records and guesses that name can
+confirm that the item is or was there. See
+[what the service sees](security-and-privacy.md#what-the-service-sees).
 
 The local materialized cache is protected with SQLCipher and a key kept in the
 operating system's secure credential store. A DAV client may create its own

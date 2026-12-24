@@ -1,5 +1,7 @@
 //! Shared test helpers for platform-dependent feature tests.
 
+pub mod software_authenticator;
+
 use std::sync::Arc;
 use std::time::Duration;
 

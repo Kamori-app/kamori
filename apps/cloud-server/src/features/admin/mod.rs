@@ -8,3 +8,5 @@ pub mod services;
 
 #[cfg(test)]
 mod integration_tests;
+#[cfg(test)]
+mod sign_in_tests;

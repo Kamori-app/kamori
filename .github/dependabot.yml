@@ -12,7 +12,7 @@ updates:
       # SvelteKit and svelte-check still need the TypeScript 6 compiler API.
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
-      # The types follow the Node major the containers and CI run (node:24).
+      # The types follow the Node major the containers and CI run (node:26).
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
 

@@ -6,8 +6,8 @@
 import { announceSignIn, engineClient, type EngineClient, type TabChannel } from "../../../apps/web-frontend/src/lib/engine/client";
 import { engineChannelName, type TabMessage } from "../../../apps/web-frontend/src/lib/engine/protocol";
 
-type Bytes = { $bytes: number[] };
-const revive = (value: Bytes) => new Uint8Array(value.$bytes);
+type Bytes = { $bytes: string };
+const revive = (value: Bytes) => Uint8Array.from(atob(value.$bytes), char => char.charCodeAt(0));
 
 type Account = {
   scope: string;

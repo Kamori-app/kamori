@@ -18,7 +18,9 @@ import { ENGINE_ACCOUNTS_CHANNEL, ENGINE_PROTOCOL_VERSION, engineChannelName } f
 // manager that grants each lock in the order it was asked, and fake engine
 // workers that share one engine database, as the tabs share OPFS.
 
-const later = () => new Promise((resolve) => setTimeout(resolve, 0));
+// 1 ms, not 0: Bun runs a zero timer at once when nothing else is due, and `until`
+// would spend its turns before the client's own timers fire.
+const later = () => new Promise((resolve) => setTimeout(resolve, 1));
 
 async function until(predicate, what = "the condition") {
   for (let turn = 0; turn < 500; turn++) {

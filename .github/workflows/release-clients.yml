@@ -84,7 +84,7 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Restore Bun package cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -149,7 +149,7 @@ jobs:
           } | ConvertTo-Json -Depth 4
           Set-Content -Path apps/kamori-desktop/src-tauri/tauri.release.conf.json -Value $releaseConfig
       - name: Build and attach native bundles
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ github.token }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -184,7 +184,7 @@ jobs:
           tar --zstd -cf kamori-flatpak-repository.tar.zst flatpak-repo
       - name: Attach Flatpak artifacts
         if: matrix.platform == 'linux'
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
@@ -257,7 +257,7 @@ jobs:
             --key-pass="pass:$KAMORI_ANDROID_KEY_PASSWORD" \
             --overwrite
       - name: Attach Android artifacts
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}
@@ -341,7 +341,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
           test -n "$(find build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
       - name: Attach signed iOS IPA
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           draft: true
           tag_name: ${{ env.RELEASE_TAG }}

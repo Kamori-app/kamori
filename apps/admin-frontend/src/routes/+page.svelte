@@ -107,7 +107,13 @@
       notice = "Operator session established. It expires after 15 minutes.";
     } catch (error) {
       sessionToken = "";
-      notice = `Sign-in failed: ${errorMessage(error)}`;
+      // The server does not say that a username is unknown: it asks for a passkey
+      // that no authenticator has, and the browser then offers none.
+      const hint =
+        error instanceof DOMException && error.name === "NotAllowedError"
+          ? " If no passkey was offered, check the operator username."
+          : "";
+      notice = `Sign-in failed: ${errorMessage(error)}${hint}`;
     } finally {
       busy = "";
     }
@@ -131,7 +137,16 @@
     );
   };
 
-  const reauthenticate = async (): Promise<string> => {
+  // The server takes a code once, so whatever can be checked without it is
+  // checked first: a typo must not cost the wait for the next code.
+  const reauthenticate = async (typed: string, confirmation: string): Promise<string> => {
+    if (typed !== confirmation) {
+      throw new Error(`Typed confirmation does not match. Type: ${confirmation}`);
+    }
+    const reasonBytes = new TextEncoder().encode(mutationReason.trim()).length;
+    if (reasonBytes < 10 || reasonBytes > 500) {
+      throw new Error("Give a reason of 10 to 500 characters.");
+    }
     if (!mutationTotp.trim()) throw new Error("Current operator TOTP is required.");
     const start = await adminApi.reauthStart(baseUrl, sessionToken);
     const finish = await adminApi.reauthFinish(baseUrl, sessionToken, {
@@ -159,13 +174,11 @@
   const updateSetting = async (setting: RuntimeSetting) => {
     busy = `setting-${setting.key}`;
     try {
-      if (settingConfirmation !== `SET ${setting.key}`) {
-        throw new Error("Typed setting confirmation does not match.");
-      }
-      const reauthToken = await reauthenticate();
+      const value = parsedSetting(setting);
+      const reauthToken = await reauthenticate(settingConfirmation, `SET ${setting.key}`);
       await adminApi.updateSetting(baseUrl, sessionToken, {
         key: setting.key,
-        value: parsedSetting(setting),
+        value,
         expected_version: setting.version,
         reauth_token: reauthToken,
         reason: mutationReason,
@@ -185,7 +198,10 @@
   const changeSuspension = async () => {
     busy = "suspension";
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(
+        suspensionConfirmation,
+        `${suspensionEnabled ? "SUSPEND" : "UNSUSPEND"} ${suspensionUserId.trim()}`,
+      );
       await adminApi.suspend(baseUrl, sessionToken, {
         user_id: suspensionUserId.trim(),
         suspended: suspensionEnabled,
@@ -207,7 +223,7 @@
   const addSecurityKey = async () => {
     busy = "add-security-key";
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(securityKeyConfirmation, "ADD PASSKEY");
       const start = await adminApi.addSecurityKeyStart(baseUrl, sessionToken);
       const credential = (await navigator.credentials.create({
         publicKey: parseCreationOptions(start.public_key_credential_creation_options),
@@ -235,7 +251,10 @@
   const removeSecurityKey = async (keyId: string) => {
     busy = `remove-security-key-${keyId}`;
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(
+        removeSecurityKeyConfirmation,
+        `REMOVE PASSKEY ${keyId}`,
+      );
       await adminApi.removeSecurityKey(baseUrl, sessionToken, {
         key_id: keyId,
         reauth_token: reauthToken,
@@ -256,7 +275,10 @@
   const renamePasskey = async (keyId: string) => {
     busy = `rename-passkey-${keyId}`;
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(
+        renamePasskeyConfirmation,
+        `RENAME PASSKEY ${keyId}`,
+      );
       const result = await adminApi.renamePasskey(baseUrl, sessionToken, {
         key_id: keyId,
         name: passkeyNames[keyId]?.trim() ?? "",
@@ -385,7 +407,7 @@
 
     <section>
       <h2>Runtime controls</h2>
-      <p class="muted">Every write needs a fresh passkey assertion, TOTP, reason, exact typed confirmation, and optimistic version match.</p>
+      <p class="muted">Every write needs a fresh passkey assertion, a TOTP not used before, reason, exact typed confirmation, and optimistic version match.</p>
       <div class="danger-grid">
         <label>Fresh TOTP for next action<input bind:value={mutationTotp} inputmode="numeric" autocomplete="one-time-code" /></label>
         <label>Reason (10–500 characters)<textarea bind:value={mutationReason}></textarea></label>
@@ -415,9 +437,11 @@
       <h2>Audit log</h2>
       <div class="audit">
         {#each audit as entry}
+          {@const source = [entry.ip_address, entry.user_agent].filter(Boolean).join(" · ")}
           <article>
             <strong>{entry.event_kind}</strong>
             <span>{new Date(entry.created_at_unix_ms).toLocaleString()} · {entry.actor_username ?? "bootstrap"}</span>
+            {#if source}<span>{source}</span>{/if}
             {#if entry.target_id}<code>{entry.target_kind}: {entry.target_id}</code>{/if}
             {#if entry.reason}<p>{entry.reason}</p>{/if}
           </article>
@@ -474,7 +498,7 @@
   .checkbox input { width: auto; }
   .audit { display: grid; gap: 8px; max-height: 520px; overflow: auto; }
   .audit article { display: grid; gap: 4px; padding: 12px; border-radius: 10px; background: #08111f; }
-  .audit span { color: #94a3b8; font-size: .75rem; }
+  .audit span { color: #94a3b8; font-size: .75rem; overflow-wrap: anywhere; }
   .audit p { margin: 4px 0 0; }
   @media (max-width: 700px) {
     main { width: min(100% - 20px, 1120px); padding-top: 24px; }

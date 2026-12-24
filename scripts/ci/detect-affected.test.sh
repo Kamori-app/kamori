@@ -115,6 +115,9 @@ for ui_input in \
   tests/acceptance/fixtures/desktopUi.js \
   tests/acceptance/fixtures/adminUi.js \
   tests/acceptance/fixtures/inviteUi.js \
+  tests/acceptance/specs/two-factor-ui.spec.ts \
+  tests/acceptance/fixtures/twoFactorUi.js \
+  tests/acceptance/fixtures/twoFactorOpaqueUi.js \
   tests/acceptance/specs/pim-recurrence.spec.ts \
   tests/acceptance/fixtures/calendarCorpus.js \
   tests/acceptance/fixtures/taskEditor.bundle.mjs \

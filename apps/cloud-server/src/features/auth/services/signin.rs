@@ -18,9 +18,7 @@ use crate::{
         SigninStartResponse, SigninTotpRequest,
     },
     features::auth::{
-        repositories::{
-            UserRow, consume_totp_backup_code, create_refresh_token, find_user_by_username,
-        },
+        repositories::{UserRow, create_refresh_token, find_user_by_username},
         transport::{
             RefreshTransport, client_metadata_from_headers, generate_csrf_token,
             refresh_transport_from_headers, set_csrf_cookie, set_refresh_cookie,
@@ -28,13 +26,12 @@ use crate::{
     },
     features::common::{ApiError, MsgPack, bad_request, internal_error, unauthenticated},
     platform::state::AppState,
-    platform::{
-        secret_box::decrypt_user_totp,
-        security::auth::{TotpConfig, verify_totp},
-    },
 };
 
-use super::support::{hash_account_recovery_code, normalize_recovery_code, normalize_username};
+use super::{
+    second_factor::{self, CodePlace},
+    support::normalize_username,
+};
 
 const TOTP_CONTINUATION_TTL: Duration = Duration::from_secs(5 * 60);
 const TOTP_CONTINUATION_MAX_ATTEMPTS: u8 = 5;
@@ -125,7 +122,7 @@ pub(crate) async fn signin_finish(
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            verify_user_totp(state, &user, code).await?;
+            second_factor::verify(state, &user, CodePlace::SignIn, code).await?;
         } else {
             let continuation_token = create_totp_continuation(state, &user).await?;
             return Ok(MsgPack(SigninFinishResponse {
@@ -171,7 +168,7 @@ pub(crate) async fn signin_totp(
             user.id == continuation.user_id && user.auth_generation == continuation.auth_generation
         })
         .ok_or_else(|| unauthenticated("account is unavailable"))?;
-    verify_user_totp(state, &user, code).await?;
+    second_factor::verify(state, &user, CodePlace::SignIn, code).await?;
     let consumed = state
         .state_store
         .take(&totp_continuation_key(token))
@@ -248,42 +245,6 @@ async fn complete_login(
         )?;
     }
     Ok(response)
-}
-
-async fn verify_user_totp(state: &AppState, user: &UserRow, code: &str) -> Result<(), ApiError> {
-    let ciphertext = user
-        .totp_secret_ciphertext
-        .as_deref()
-        .ok_or_else(|| unauthenticated("two-factor authentication is not enabled"))?;
-    let secret = decrypt_user_totp(
-        &state.config.auth_totp_kek,
-        &user.id.to_string(),
-        ciphertext,
-    )
-    .map_err(internal_error)?;
-    let totp_ok = verify_totp(
-        &secret,
-        code,
-        OffsetDateTime::now_utc(),
-        TotpConfig::default(),
-    )
-    .unwrap_or(false);
-    let backup_ok = if totp_ok {
-        false
-    } else if let Ok(canonical) = normalize_recovery_code(code) {
-        consume_totp_backup_code(
-            &state.pool,
-            user.id,
-            &hash_account_recovery_code(&canonical),
-        )
-        .await?
-    } else {
-        false
-    };
-    if !totp_ok && !backup_ok {
-        return Err(unauthenticated("invalid two-factor code"));
-    }
-    Ok(())
 }
 
 async fn create_totp_continuation(state: &AppState, user: &UserRow) -> Result<String, ApiError> {
@@ -380,7 +341,7 @@ mod tests {
         };
         let code = generate_totp_for_test(secret, OffsetDateTime::now_utc());
 
-        verify_user_totp(&state, &user, &code)
+        second_factor::verify(&state, &user, CodePlace::SignIn, &code)
             .await
             .expect("verify TOTP");
         state.pool.close().await;

@@ -59,6 +59,17 @@ pub fn verify_totp(
     now: OffsetDateTime,
     cfg: TotpConfig,
 ) -> Result<bool, TotpError> {
+    Ok(matching_totp_step(secret_b32, code, now, cfg)?.is_some())
+}
+
+/// The time step whose code this is, when the code is valid now. A caller that
+/// takes each code once remembers the step.
+pub fn matching_totp_step(
+    secret_b32: &str,
+    code: &str,
+    now: OffsetDateTime,
+    cfg: TotpConfig,
+) -> Result<Option<i64>, TotpError> {
     let secret = base32_decode(secret_b32).ok_or(TotpError::InvalidBase32)?;
     if code.len() as u32 != cfg.digits || !code.chars().all(|c| c.is_ascii_digit()) {
         return Err(TotpError::InvalidCode);
@@ -72,11 +83,11 @@ pub fn verify_totp(
         }
         let generated = hotp(&secret, counter as u64, cfg.digits);
         if generated == code {
-            return Ok(true);
+            return Ok(Some(counter));
         }
     }
 
-    Ok(false)
+    Ok(None)
 }
 
 /// Computes an HOTP value for a given counter.

@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "license": "SEE LICENSE IN LICENSE.md",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "workspaces": [
     "apps/*",
     "packages/*",
@@ -37,6 +37,6 @@
     "wasm:check": "bun scripts/web-crypto-wasm.mjs check"
   },
   "devDependencies": {
-    "turbo": "^2.11.15"
+    "turbo": "^2.11.17"
   }
 }

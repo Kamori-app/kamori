@@ -1,10 +1,16 @@
 import { expect, test } from "@playwright/test";
 
-test("@smoke landing language and section navigation stay aligned", async ({ page }) => {
+test("@smoke landing language and section navigation stay aligned", async ({ page, baseURL }) => {
+  const foreignRequests: string[] = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).origin !== new URL(baseURL!).origin) {
+      foreignRequests.push(request.url());
+    }
+  });
   const response = await page.goto("/");
   const contentSecurityPolicy = response?.headers()["content-security-policy"] ?? "";
   expect(contentSecurityPolicy).toContain("nonce-");
-  expect(contentSecurityPolicy).toContain("https://api.github.com");
+  expect(contentSecurityPolicy).not.toContain("api.github.com");
 
   const navigation = page.getByRole("navigation", { name: "Primary navigation" });
   expect(await navigation.getByRole("link").allTextContents()).toEqual([
@@ -42,4 +48,12 @@ test("@smoke landing language and section navigation stay aligned", async ({ pag
   await page.getByRole("link", { name: "EN", exact: true }).click();
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
   await expect(page.locator("h1")).toContainText("Your calendar");
+
+  // The releases are a link: the page itself asks no other site for anything.
+  await expect(page.getByRole("link", { name: "Desktop releases" })).toHaveAttribute(
+    "href",
+    "https://github.com/oddbench-org/kamori/releases",
+  );
+  await page.waitForLoadState("networkidle");
+  expect(foreignRequests).toEqual([]);
 });

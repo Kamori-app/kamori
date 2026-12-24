@@ -93,7 +93,7 @@ hex = "0.4"
 # functions (clock, sleep, entropy) come from JavaScript through wasm-bindgen.
 sqlite-wasm-rs = { version = "=0.6.3", default-features = false, features = ["wasm-bindgen"], optional = true }
 # The OPFS storage of the browser cache (`opfs-sahpool`).
-sqlite-wasm-vfs = { version = "=0.3.0", features = ["sahpool"], optional = true }
+sqlite-wasm-vfs = { version = "=0.3.1", features = ["sahpool"], optional = true }
 js-sys = { version = "0.3", optional = true }
 web-sys = { version = "0.3", features = [
   "DomException",
