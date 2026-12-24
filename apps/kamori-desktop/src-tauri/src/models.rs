@@ -175,9 +175,8 @@ pub struct LogoutResult {
 pub struct UiError {
     pub code: String,
     pub message: String,
-    /// The `Retry-After` of the refused answer, in seconds. Not for the window: a
-    /// command that waits and asks again passes it on in its own answer.
-    #[serde(skip)]
+    /// The `Retry-After` of the refused answer, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
 }
 

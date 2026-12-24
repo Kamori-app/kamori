@@ -23,7 +23,7 @@ const build = (script: string, kind: string) => {
 // The web app's sync engine runs in a worker whose requests `page.route` does not
 // see: for `invite`, the host serves that worker and the engine module, and the
 // API requests that reach the host go to `api`, which answers with MessagePack.
-export async function uiHost(kind: "desktop" | "admin" | "invite") {
+export async function uiHost(kind: "desktop" | "admin" | "invite" | "twoFactor") {
   const fixture = build("uiGates.bundle.mjs", kind);
   const engineWorker = kind === "invite" ? build("webEngine.bundle.mjs", "app-worker") : undefined;
   const wasm = new URL("../../../apps/web-frontend/src/lib/wasm/", import.meta.url);

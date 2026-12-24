@@ -17,6 +17,10 @@ pub struct ErrorResponse {
     pub message: String,
     /// Correlation id for server-side diagnostics.
     pub request_id: String,
+    /// When it makes sense to ask again. Not in the body: `with_retry_after`
+    /// sends it as `Retry-After`.
+    #[serde(skip)]
+    pub retry_after_seconds: Option<u64>,
 }
 
 /// Common API error shape used by handlers.
@@ -28,6 +32,7 @@ impl ErrorResponse {
             code: code.to_owned(),
             message: message.to_owned(),
             request_id: uuid::Uuid::new_v4().to_string(),
+            retry_after_seconds: None,
         }
     }
 }
@@ -195,15 +200,14 @@ pub(crate) fn read_refusal_error(refusal: SpaceRefusal) -> ApiError {
 }
 
 /// Seconds a client waits before it repeats a request answered `server_busy`.
-const SERVER_BUSY_RETRY_AFTER_SECONDS: &str = "5";
+const SERVER_BUSY_RETRY_AFTER_SECONDS: u64 = 5;
 
 /// Builds a 503 response for work the server cannot finish right now; the
 /// client repeats the same request later.
 pub(crate) fn server_busy(message: &str) -> ApiError {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        MsgPack(ErrorResponse::new("server_busy", message)),
-    )
+    let mut response = ErrorResponse::new("server_busy", message);
+    response.retry_after_seconds = Some(SERVER_BUSY_RETRY_AFTER_SECONDS);
+    (StatusCode::SERVICE_UNAVAILABLE, MsgPack(response))
 }
 
 /// Maps a failed database call: a lock wait (SQLSTATE `55P03`) or a statement
@@ -224,15 +228,15 @@ pub(crate) fn database_error(error: anyhow::Error) -> ApiError {
     }
 }
 
-/// Turns an error into its response; `server_busy` carries `Retry-After`.
+/// Turns an error into its response, with the `Retry-After` of one that has it:
+/// `server_busy` and the refusal of too many two-factor codes.
 pub(crate) fn with_retry_after(error: ApiError) -> Response {
-    let busy = error.0 == StatusCode::SERVICE_UNAVAILABLE && error.1.0.code == "server_busy";
+    let retry_after = error.1.0.retry_after_seconds;
     let mut response = error.into_response();
-    if busy {
-        response.headers_mut().insert(
-            RETRY_AFTER,
-            HeaderValue::from_static(SERVER_BUSY_RETRY_AFTER_SECONDS),
-        );
+    if let Some(seconds) = retry_after {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(seconds));
     }
     response
 }

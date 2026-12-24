@@ -4,7 +4,6 @@ use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
@@ -14,15 +13,11 @@ use crate::{
                 ReauthAction, ReauthFinishRequest, ReauthFinishResponse, ReauthStartRequest,
                 ReauthStartResponse,
             },
-            repositories::{consume_totp_backup_code, get_user_by_username},
+            repositories::get_user_by_username,
         },
         common::{ApiError, authorize_principal, bad_request, internal_error, unauthenticated},
     },
-    platform::{
-        secret_box::decrypt_user_totp,
-        security::auth::{TotpConfig, verify_totp},
-        state::AppState,
-    },
+    platform::state::AppState,
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -31,7 +26,7 @@ struct ReauthGrant {
     binding: crate::features::auth::repositories::AuthenticationBinding,
 }
 
-use super::support::{hash_account_recovery_code, normalize_recovery_code};
+use super::second_factor::{self, CodePlace};
 
 pub(crate) async fn start(
     state: &AppState,
@@ -132,41 +127,14 @@ pub(crate) async fn finish(
         return Err(unauthenticated("reauthentication action mismatch"));
     }
 
-    if let Some(ciphertext) = user.totp_secret_ciphertext.as_deref() {
-        let secret = decrypt_user_totp(
-            &state.config.auth_totp_kek,
-            &user.id.to_string(),
-            ciphertext,
-        )
-        .map_err(internal_error)?;
+    if user.totp_secret_ciphertext.is_some() {
         let code = payload
             .totp_code
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| unauthenticated("two-factor code is required"))?;
-        let totp_valid = verify_totp(
-            &secret,
-            code,
-            OffsetDateTime::now_utc(),
-            TotpConfig::default(),
-        )
-        .unwrap_or(false);
-        let backup_valid = if totp_valid {
-            false
-        } else if let Ok(canonical) = normalize_recovery_code(code) {
-            consume_totp_backup_code(
-                &state.pool,
-                user.id,
-                &hash_account_recovery_code(&canonical),
-            )
-            .await?
-        } else {
-            false
-        };
-        if !totp_valid && !backup_valid {
-            return Err(unauthenticated("invalid two-factor code"));
-        }
+        second_factor::verify(state, &user, CodePlace::OpenSession, code).await?;
     }
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;

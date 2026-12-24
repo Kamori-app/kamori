@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use time::{Duration, OffsetDateTime};
+use time::Duration;
 use uuid::Uuid;
 use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential};
 
@@ -33,7 +33,8 @@ use crate::{
         metrics::OperatorSignInStep,
         secret_box::decrypt_admin_totp,
         security::{
-            auth::{TotpConfig, matching_totp_step, parse_bearer},
+            auth::parse_bearer,
+            code_check::{self, CodeAttempts, CodeCheck},
             passkey::decoy_passkeys,
         },
         state::AppState,
@@ -46,8 +47,6 @@ const ADMIN_REAUTH_MINUTES: i64 = 5;
 /// minutes leave a stolen passkey one chance in 700 a day.
 const CODE_ATTEMPTS: u64 = 5;
 const CODE_ATTEMPTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-/// Longer than the 90 seconds during which the server takes a code.
-const USED_CODE_MEMORY: std::time::Duration = std::time::Duration::from_secs(120);
 /// The console shows the last 200 entries of the log. Whoever has a passkey must
 /// not be able to push the others out with refused codes.
 const REFUSED_CODES_LOGGED_PER_DAY: u64 = 10;
@@ -72,21 +71,9 @@ fn sign_in_refused(state: &AppState, step: OperatorSignInStep) -> ApiError {
     )
 }
 
-enum CodeCheck {
-    Accepted,
-    Wrong,
-    /// Right, but an earlier sign-in took it.
-    Used,
-    /// Too many refused codes came with this passkey or enrollment token; the
-    /// code was not looked at.
-    Blocked,
-}
-
 /// Checks a code for the holder of `credential`, a passkey id or an enrollment
-/// token that was already verified; with `once`, no later check takes the same
-/// code. The attempt is counted before the check, so parallel requests get no
-/// more of them, and whatever address they come from. Only an accepted code
-/// starts the count over.
+/// token that was already verified, whose attempts are counted; with `once`, no
+/// later check takes the same code of this operator.
 async fn check_code(
     state: &AppState,
     identity: &AdminIdentity,
@@ -94,45 +81,30 @@ async fn check_code(
     code: &str,
     once: bool,
 ) -> Result<CodeCheck, ApiError> {
-    let store = &state.state_store;
-    let attempts = format!(
-        "admin:code-attempts:{}",
-        hex::encode(Sha256::digest(credential))
-    );
-    let count = store
-        .increment(&attempts, CODE_ATTEMPTS_WINDOW)
-        .await
-        .map_err(internal_error)?;
-    if count > CODE_ATTEMPTS {
-        return Ok(CodeCheck::Blocked);
-    }
+    let attempts = CodeAttempts {
+        key: format!(
+            "admin:code-attempts:{}",
+            hex::encode(Sha256::digest(credential))
+        ),
+        limit: CODE_ATTEMPTS,
+        window: CODE_ATTEMPTS_WINDOW,
+    };
     let secret = decrypt_admin_totp(
         &state.config.admin_totp_kek,
         &identity.username,
         &identity.totp_secret_ciphertext,
     )
     .map_err(internal_error)?;
-    let step = matching_totp_step(
+    let used_codes = once.then(|| format!("admin:code-used:{}", identity.id));
+    code_check::check_code(
+        state.state_store.as_ref(),
+        &attempts,
         &secret,
-        code.trim(),
-        OffsetDateTime::now_utc(),
-        TotpConfig::default(),
-    );
-    let Ok(Some(step)) = step else {
-        return Ok(CodeCheck::Wrong);
-    };
-    if once {
-        let used = format!("admin:code-used:{}:{step}", identity.id);
-        let first_use = store
-            .put_if_absent(&used, &[1], USED_CODE_MEMORY)
-            .await
-            .map_err(internal_error)?;
-        if !first_use {
-            return Ok(CodeCheck::Used);
-        }
-    }
-    store.delete(&attempts).await.map_err(internal_error)?;
-    Ok(CodeCheck::Accepted)
+        code,
+        used_codes.as_deref(),
+    )
+    .await
+    .map_err(internal_error)
 }
 
 fn code_blocked() -> ApiError {
@@ -159,7 +131,7 @@ async fn verify_enrollment_code(
         CodeCheck::Wrong | CodeCheck::Used => {
             Err(unauthenticated("invalid operator second factor"))
         }
-        CodeCheck::Blocked => Err(code_blocked()),
+        CodeCheck::Blocked { .. } => Err(code_blocked()),
     }
 }
 
@@ -392,7 +364,7 @@ async fn finish_passkey_and_totp(
             CodeCheck::Used => unauthenticated(
                 "the passkey was accepted, but this code was already used; wait for the next one",
             ),
-            CodeCheck::Blocked => code_blocked(),
+            CodeCheck::Blocked { .. } => code_blocked(),
         };
     state
         .operator_sign_in_metrics
@@ -1026,10 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn operator_codes_are_remembered_and_blocked_as_long_as_promised() {
-        let totp = TotpConfig::default();
-        let accepted_for = (2 * totp.allowed_skew_steps + 1) * totp.step_seconds;
-        assert!(USED_CODE_MEMORY.as_secs() > u64::try_from(accepted_for).unwrap());
+    fn operator_codes_are_blocked_as_long_as_promised() {
         let promise = format!("wait {} minutes", CODE_ATTEMPTS_WINDOW.as_secs() / 60);
         assert!(code_blocked().1.0.message.contains(&promise));
     }

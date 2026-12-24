@@ -694,15 +694,11 @@ export const cloudApi = {
       TotpSetupFinishResponse
     >(baseUrl, "/auth/totp/setup/finish", payload, accessToken),
 
-  totpDisable: (
-    baseUrl: string,
-    payload: { reauth_token: string; code?: string },
-    accessToken: string,
-  ) =>
-    postMsgpack<{ reauth_token: string; code?: string }, TotpDisableResponse>(
+  totpDisable: (baseUrl: string, reauthToken: string, accessToken: string) =>
+    postMsgpack<{ reauth_token: string }, TotpDisableResponse>(
       baseUrl,
       "/auth/totp/disable",
-      payload,
+      { reauth_token: reauthToken },
       accessToken,
     ),
 

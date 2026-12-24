@@ -38,8 +38,12 @@ attachments, and enterprise policy are not MVP features.
   WebView never performs a WebAuthn ceremony for `kamori.oddbench.org`. Native mobile
   passkey plumbing is explicitly deferred; mobile exposes password plus
   optional TOTP sign-in.
-- TOTP is optional. Its one-time backup codes are distinct from the data
-  recovery kit and are atomically consumed.
+- TOTP is optional. A code is accepted once, and ten wrong codes within an hour
+  block the codes of the account until that hour ends: those of a sign-in and
+  those of an open session apart, so that someone who knows only the password
+  cannot keep the owner from changing it. Its one-time backup codes are distinct
+  from the data recovery kit, are atomically consumed, and also work while the
+  codes are blocked.
 - Sensitive account changes consume a short-lived, single-scope OPAQUE
   reauthentication proof. When a password sign-in needs TOTP, the second
   factor completes the same one-time server-held continuation instead of

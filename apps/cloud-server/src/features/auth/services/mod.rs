@@ -5,6 +5,7 @@ pub(crate) mod device_enrollment;
 mod passkeys;
 mod password;
 mod reauth;
+mod second_factor;
 mod sessions;
 mod signin;
 mod signup;

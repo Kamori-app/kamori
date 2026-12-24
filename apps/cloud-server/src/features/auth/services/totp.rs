@@ -22,7 +22,7 @@ use crate::{
     },
     platform::state::AppState,
     platform::{
-        secret_box::{decrypt_user_totp, encrypt_user_totp},
+        secret_box::encrypt_user_totp,
         security::auth::{TotpConfig, verify_totp},
     },
 };
@@ -37,8 +37,7 @@ struct TotpSetupState {
 
 use super::support::{
     build_totp_otpauth_uri, generate_account_recovery_code_batch, generate_totp_manual_entry_key,
-    map_totp_disable_error, map_totp_setup_error, normalize_totp_manual_entry_key,
-    totp_issuer_from_config,
+    map_totp_setup_error, normalize_totp_manual_entry_key, totp_issuer_from_config,
 };
 
 pub(crate) async fn totp_status(
@@ -192,6 +191,9 @@ pub(crate) async fn totp_setup_finish(
     })
 }
 
+/// Turns TOTP off. The proof stands for the password and a second factor, given in this
+/// session at most five minutes ago: a code of the authenticator, or a backup code of
+/// someone who has lost it. A proof made while TOTP was off ends when it is turned on.
 pub(crate) async fn totp_disable(
     state: &AppState,
     headers: &HeaderMap,
@@ -207,33 +209,11 @@ pub(crate) async fn totp_disable(
     )
     .await?;
     let user_id = principal.user_id;
-    let existing_secret = get_user_totp_ciphertext_by_id(&state.pool, user_id).await?;
-
-    let Some(ciphertext) = existing_secret else {
+    if get_user_totp_ciphertext_by_id(&state.pool, user_id)
+        .await?
+        .is_none()
+    {
         return Ok(TotpDisableResponse { enabled: false });
-    };
-    let secret = decrypt_user_totp(
-        &state.config.auth_totp_kek,
-        &user_id.to_string(),
-        &ciphertext,
-    )
-    .map_err(crate::features::common::internal_error)?;
-
-    let code = payload
-        .code
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| bad_request("code is required"))?;
-    let verified = verify_totp(
-        &secret,
-        code,
-        OffsetDateTime::now_utc(),
-        TotpConfig::default(),
-    )
-    .map_err(map_totp_disable_error)?;
-    if !verified {
-        return Err(unauthenticated("invalid totp code"));
     }
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;

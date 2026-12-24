@@ -1,7 +1,9 @@
 <script lang="ts">
-    import { cloudApi } from "#lib/api/cloud.ts";
+    import { cloudApi, type OpaqueSigninFinishResponse } from "#lib/api/cloud.ts";
     import { dismissLogoutNotice } from "#lib/auth/logoutNotice.ts";
+    import { isUnauthorizedError } from "#lib/auth/session-flow.js";
     import { tokenStore } from "#lib/auth/tokenStore.ts";
+    import { explainTwoFactorRefusal } from "#lib/auth/twoFactorRefusal.ts";
     import { appState } from "#lib/stores/app.ts";
     import Button from "#lib/components/ui/Button.svelte";
     import Input from "#lib/components/ui/Input.svelte";
@@ -118,8 +120,67 @@
         notify(notice, { source: copy.title });
     };
 
+    /** Keeps the token of a sign-in that waits for a two-factor code, or drops it. */
+    const setContinuation = (totpContinuationToken: string | null) => {
+        appState.update((state) => ({ ...state, totpContinuationToken }));
+    };
+
     /**
-     * Runs OPAQUE signin against cloud start/finish endpoints.
+     * Proves the password. With two-factor sign-in on, the answer is a continuation
+     * that takes the code, so this step never carries one.
+     */
+    const passwordStep = async (username: string) => {
+        const start = await opaqueSigninStart(loginPassword);
+        const startResponse = await cloudApi.signinStart(
+            $appState.cloudBaseUrl,
+            {
+                username,
+                opaque_start_request: start.opaque_start_request,
+            },
+        );
+        const finish = await opaqueSigninFinish(
+            start.flow_id,
+            loginPassword,
+            startResponse.opaque_server_message,
+        );
+        const response = await cloudApi.signinFinish(
+            $appState.cloudBaseUrl,
+            {
+                username,
+                opaque_flow_id: startResponse.opaque_flow_id,
+                opaque_finish_request: finish.opaque_finish_request,
+            },
+        );
+        pendingOpaqueExportKey?.fill(0);
+        pendingOpaqueExportKey = new Uint8Array(finish.export_key);
+        if (response.totp_continuation_token) {
+            tokenStore.clear();
+            appState.update((state) => ({
+                ...state,
+                currentUsername: username,
+                accessToken: null,
+                totpContinuationToken: response.totp_continuation_token ?? null,
+            }));
+        }
+        return response;
+    };
+
+    /** Sends the code to the password step it follows. The server takes a code once. */
+    const codeStep = async (continuationToken: string, code: string) => {
+        const response = await cloudApi.signinTotp(
+            $appState.cloudBaseUrl,
+            {
+                continuation_token: continuationToken,
+                totp_code: code,
+            },
+        );
+        setContinuation(null);
+        loginTotpCode = "";
+        return response;
+    };
+
+    /**
+     * Signs in with the password, and with a two-factor code when the account has one.
      */
     const signinWithOpaque = async () => {
         const username = loginUsername.trim();
@@ -128,84 +189,47 @@
             setNotice(copy.credentialsRequired);
             return;
         }
+        const code = loginTotpCode.trim();
+        if (continuationToken && !(code && pendingOpaqueExportKey)) {
+            setNotice(copy.totpRequired);
+            return;
+        }
 
         setLoading("signin-opaque");
         try {
+            let response: OpaqueSigninFinishResponse;
             if (continuationToken) {
-                const code = loginTotpCode.trim();
-                if (!code || !pendingOpaqueExportKey) {
-                    setNotice(copy.totpRequired);
-                    return;
+                try {
+                    response = await codeStep(continuationToken, code);
+                } catch (error) {
+                    if (!isUnauthorizedError(error)) throw error;
+                    // The password step is over: it lasts five minutes and five codes.
+                    // The code itself was not looked at, so it goes to a new one.
+                    setContinuation(null);
+                    response = await passwordStep(username);
+                    if (response.totp_continuation_token) {
+                        response = await codeStep(response.totp_continuation_token, code);
+                    }
                 }
-                const response = await cloudApi.signinTotp(
-                    $appState.cloudBaseUrl,
-                    {
-                        continuation_token: continuationToken,
-                        totp_code: code,
-                    },
-                );
+            } else {
+                response = await passwordStep(username);
+            }
+
+            if (response.access_token && pendingOpaqueExportKey) {
                 await completePasswordSignin(
                     username,
                     response,
                     pendingOpaqueExportKey,
                 );
-                return;
+            } else {
+                setNotice(response.totp_continuation_token
+                    ? copy.totpRequired
+                    : copy.passwordFailed);
             }
-
-            const start = await opaqueSigninStart(loginPassword);
-            const startResponse = await cloudApi.signinStart(
-                $appState.cloudBaseUrl,
-                {
-                    username,
-                    opaque_start_request: start.opaque_start_request,
-                },
-            );
-
-            const finish = await opaqueSigninFinish(
-                start.flow_id,
-                loginPassword,
-                startResponse.opaque_server_message,
-            );
-
-            const totp = loginTotpCode.trim() || undefined;
-            const finishResponse = await cloudApi.signinFinish(
-                $appState.cloudBaseUrl,
-                {
-                    username,
-                    opaque_flow_id: startResponse.opaque_flow_id,
-                    opaque_finish_request: finish.opaque_finish_request,
-                    totp_code: totp,
-                },
-            );
-
-            if (finishResponse.access_token) {
-                await completePasswordSignin(
-                    username,
-                    finishResponse,
-                    finish.export_key,
-                );
-                return;
-            }
-
-            if (finishResponse.totp_continuation_token) {
-                pendingOpaqueExportKey?.fill(0);
-                pendingOpaqueExportKey = new Uint8Array(finish.export_key);
-                tokenStore.clear();
-                appState.update((state) => ({
-                    ...state,
-                    currentUsername: username,
-                    accessToken: null,
-                    totpContinuationToken:
-                        finishResponse.totp_continuation_token ?? null,
-                }));
-                setNotice(copy.totpRequired);
-                return;
-            }
-
-            setNotice(copy.passwordFailed);
         } catch (error) {
+            const shown = explainTwoFactorRefusal(error, $locale);
             const message =
-                error instanceof Error ? error.message : String(error);
+                shown instanceof Error ? shown.message : String(shown);
             setNotice(`${copy.signInFailed}: ${message}`);
         } finally {
             clearLoading();
