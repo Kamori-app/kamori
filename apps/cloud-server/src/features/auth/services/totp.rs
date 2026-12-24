@@ -22,7 +22,7 @@ use crate::{
     },
     platform::state::AppState,
     platform::{
-        secret_box::{decrypt_user_totp, encrypt_user_totp},
+        secret_box::encrypt_user_totp,
         security::auth::{TotpConfig, verify_totp},
     },
 };
@@ -35,10 +35,10 @@ struct TotpSetupState {
     manual_entry_key: String,
 }
 
+use super::second_factor;
 use super::support::{
     build_totp_otpauth_uri, generate_account_recovery_code_batch, generate_totp_manual_entry_key,
-    map_totp_disable_error, map_totp_setup_error, normalize_totp_manual_entry_key,
-    totp_issuer_from_config,
+    map_totp_setup_error, normalize_totp_manual_entry_key, totp_issuer_from_config,
 };
 
 pub(crate) async fn totp_status(
@@ -212,29 +212,17 @@ pub(crate) async fn totp_disable(
     let Some(ciphertext) = existing_secret else {
         return Ok(TotpDisableResponse { enabled: false });
     };
-    let secret = decrypt_user_totp(
-        &state.config.auth_totp_kek,
-        &user_id.to_string(),
-        &ciphertext,
-    )
-    .map_err(crate::features::common::internal_error)?;
-
     let code = payload
         .code
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| bad_request("code is required"))?;
-    let verified = verify_totp(
-        &secret,
-        code,
-        OffsetDateTime::now_utc(),
-        TotpConfig::default(),
-    )
-    .map_err(map_totp_disable_error)?;
-    if !verified {
-        return Err(unauthenticated("invalid totp code"));
+    // Not a backup code: only the authenticator turns itself off.
+    if !second_factor::is_totp_code(code) {
+        return Err(bad_request("invalid totp code format"));
     }
+    second_factor::verify_totp_code(state, user_id, binding.generation, &ciphertext, code).await?;
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     binding.lock(&mut tx).await?;
