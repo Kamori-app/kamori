@@ -13,6 +13,8 @@ struct Giving {
     issuer: Uuid,
     closed: bool,
     current: Option<ManifestSection>,
+    /// Who of `current` a manifest that waits takes out.
+    leaving: Vec<PackageFor>,
     epochs: Vec<VerifiedEpoch>,
 }
 
@@ -22,13 +24,23 @@ impl Giving {
         self.epochs.iter().find(|e| e.manifest_hash() == hash)
     }
 
-    fn check(&self, ask: impl FnOnce(&Ground) -> Result<(), ErrorCode>) -> Result<(), ErrorCode> {
-        ask(&Ground {
+    /// What the server would say, by `ask`, then who is leaving.
+    fn check(
+        &self,
+        packages: &[Given],
+        ask: impl Fn(&Ground, &[Given]) -> Result<(), ErrorCode>,
+    ) -> Result<(), ErrorCode> {
+        let ground = Ground {
             issuer: &self.issuer,
             closed: self.closed,
             current: self.current.as_ref(),
             opened: &|hash| self.epoch(hash).is_some(),
-        })
+        };
+        ask(&ground, packages)?;
+        match packages.iter().any(|(_, to, _)| self.leaving.contains(to)) {
+            true => Err(ErrorCode::ManifestStale),
+            false => Ok(()),
+        }
     }
 }
 
@@ -39,11 +51,15 @@ impl SpaceView {
     ///
     /// - without pins, or before the server's head, where a removal may be
     ///   still to come: `log_reference_unknown`;
-    /// - while a manifest waits: `manifest_stale`;
+    /// - in the cloud while a manifest waits: `manifest_stale`;
     /// - in a stopped space, or with an alarm: `log_author_not_permitted` (2a
     ///   «Запись при остановке», «Мимо журнала»). Full pins hold nothing back:
     ///   the way out of them is the next generation, and before the close
     ///   everybody is to have the keys of this one.
+    ///
+    /// In the own store a file may take weeks, and a manifest that waits for one
+    /// holds back only the keys of those it takes out: `manifest_stale` too,
+    /// after the codes of the server.
     ///
     /// Then `epoch_key_commitment_mismatch` for another key, and of the keys
     /// found `log_reference_unknown` and `identity_mismatch`, as in
@@ -87,7 +103,7 @@ impl SpaceView {
         // The packages have no bytes yet.
         let asked = to.iter().map(|to| (*epoch_manifest, *to, &[][..]));
         let asked: Vec<Given> = asked.collect();
-        giving.check(|ground| ground.check_names(&asked))?;
+        giving.check(&asked, |ground, asked| ground.check_names(asked))?;
         let epoch = giving.epoch(epoch_manifest);
         let epoch = epoch.ok_or(ErrorCode::LogReferenceUnknown)?;
         let current = giving.current.as_ref();
@@ -101,7 +117,8 @@ impl SpaceView {
     /// bounds and the form of each package too. Somebody may have been taken
     /// out since they were sealed.
     pub fn check_grant(&self, packages: &[([u8; 32], PackageFor, &[u8])]) -> Result<(), ErrorCode> {
-        self.giving()?.check(|ground| ground.check(packages))
+        self.giving()?
+            .check(packages, |ground, given| ground.check(given))
     }
 
     fn giving(&self) -> Result<Giving, ErrorCode> {
@@ -116,12 +133,39 @@ impl SpaceView {
         if !self.reached_head {
             return Err(ErrorCode::LogReferenceUnknown);
         }
+        let current = self.members_now();
         Ok(Giving {
             issuer,
             closed: self.closes_generation(&self.outcomes),
-            current: self.members_now(),
+            leaving: current.as_ref().map_or_else(Vec::new, |m| self.leaving(m)),
+            current,
             epochs: self.epochs(),
         })
+    }
+
+    /// Who of `current` a manifest that waits does not name: its author's device
+    /// signed it, and whether it will act shows only when what it stands on is
+    /// here. One of a lower number than the segment of a device is older than
+    /// that device, and says nothing of it.
+    fn leaving(&self, current: &ManifestSection) -> Vec<PackageFor> {
+        let items = self.items.iter().zip(&self.outcomes);
+        let waiting = items.filter(|(item, outcome)| {
+            **outcome == EntryOutcome::Waiting && matches!(item.status, Status::Verified)
+        });
+        let waiting = waiting.filter_map(|(item, _)| manifest_section(&item.entry));
+        let mut leaving = Vec::new();
+        for next in waiting {
+            let since = |to: &PackageFor| {
+                let mut slots = current.members.iter().flat_map(|m| &m.devices);
+                let slot = slots.find(|d| PackageFor::Device(d.device_certificate_hash) == *to);
+                slot.map_or(1, |slot| slot.chain_segment)
+            };
+            let known = current
+                .recipients()
+                .filter(|to| since(to) <= next.manifest_seq);
+            leaving.extend(known.filter(|to| next.recipients().all(|r| r != *to)));
+        }
+        leaving
     }
 
     /// The current manifest without the devices taken out beside it. In the own

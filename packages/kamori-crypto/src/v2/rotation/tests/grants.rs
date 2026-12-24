@@ -186,6 +186,44 @@ fn no_key_is_sealed_before_the_whole_log_is_read() {
     assert_eq!(first_to(&v, &w, &to), Ok(1));
 }
 
+/// The cloud holds back every key while it knows of a manifest that waits, or
+/// has one it cannot check, whoever that takes out.
+#[test]
+fn a_removal_not_accepted_yet_holds_every_key_back() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let before = w.log.append(&w.c1, 1, after(&g, |_| {}));
+    let gone = after(&before, |next| take_out(&w, next, &w.a2));
+    let gone = w.log.append(&w.c1, 1, gone);
+    let everyone = [&w.a1, &w.a2, &w.b1].map(of_device);
+    let refused = |v: &SpaceView, code: ErrorCode| {
+        for to in everyone {
+            assert_eq!(first_to(v, &w, &[to]), Err(code));
+        }
+    };
+    let mut v = at_head(&w, &w.a1, &[&g]);
+    assert_eq!(first_to(&v, &w, &everyone), Ok(3));
+    // At once, and at the next head.
+    give(&mut v, &w, &gone);
+    refused(&v, ManifestStale);
+    v.reached_server_head();
+    refused(&v, ManifestStale);
+    give(&mut v, &w, &before);
+    assert_eq!(first_to(&v, &w, &everyone[1..2]).err(), NOT_NAMED);
+    assert_eq!(first_to(&v, &w, &everyone[2..]), Ok(1));
+    // Without the certificate of its author.
+    let mut poor = Directory {
+        devices: w.known.devices.clone(),
+        accounts: vec![],
+    };
+    poor.devices.retain(|c| c.hash() != w.c1.certificate_hash);
+    let mut v = at_head(&w, &w.a1, &[&g]);
+    for s in [&before, &gone] {
+        v.ingest(&s.body, &s.signature, &poor).unwrap();
+    }
+    refused(&v, LogAuthorNotPermitted);
+}
+
 /// Two spaces of the same people: nothing of one passes in the other.
 #[test]
 fn a_view_seals_nothing_of_another_space() {

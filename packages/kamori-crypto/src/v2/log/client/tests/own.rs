@@ -8,7 +8,7 @@ pub(super) struct Ow {
     pub certs: Certs,
     pub g: Signed,
 }
-const ACC: [u8; 32] = [0xA1; 32];
+pub(super) const ACC: [u8; 32] = [0xA1; 32];
 pub(super) fn ow() -> Ow {
     let a = Signer::new(1, ACC, Uuid::from_u128(0x10), &["pim"]);
     let b = Signer::new(2, ACC, Uuid::from_u128(0x20), &["pim"]);
