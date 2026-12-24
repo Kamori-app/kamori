@@ -4,7 +4,7 @@
 //! `rotation::tests::grants` tells.
 
 use super::draft::stops;
-use super::own::{ACC, Ow, ch, cpd, grind, gv, inherited_world, nm, ov, ow, pt};
+use super::own::{ACC, Ow, ch, cpd, grind, gv, inherited_world, nm, ov, ow, pt, revoking};
 use super::stop::{at_head, of, remade, second_device, slot_of, unknown_kind};
 use super::withheld::{case, orders};
 use super::*;
@@ -72,19 +72,67 @@ fn a_device_that_may_not_write_gives_no_packages() {
     assert_eq!(one(&v.unwrap(), g, device(&k.w.o)), unknown);
 }
 
-/// The way out of full pins is the next generation, and before the close
-/// everybody is to have the keys of this one.
+/// Heads that do not fit stand still, and the manifests with them: a removal
+/// read since is in no pins. Once its file is gone, a device that starts again
+/// finds nothing wrong, and would give the key to the device taken out.
 #[test]
-fn full_pins_hold_no_package_back() {
-    let mut w = world();
-    let g = w.genesis.clone();
-    let mh = g.entry_ref.entry_hash;
-    let op = w.log.append(&w.m, 1, opd(mh, 0xC01, vec![]));
-    let mut v = of(&w, &w.o, None, &[&g, &op]);
-    v.limit_heads(1);
-    v.reached_server_head();
+fn pins_that_stand_still_give_no_packages() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let edit = |op| opd(g.entry_ref.entry_hash, op, vec![]);
+    let edits = [(&w.a, 0xC01), (&w.b, 0xC02), (&w.c, 0xC03)];
+    let edits = edits.map(|(by, op)| w.log.append(by, 1, edit(op)));
+    let removal = revoking(&g, ch(&w.c, 1), edits[2].entry_ref);
+    let removal = w.log.append(&w.a, 1, removal);
+    let read = |pins: Option<Pins>, list: &[&Signed]| {
+        let mut v = ov(Some(w.b.device_id()), pins);
+        v.limit_heads(2);
+        list.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!((v.health(), v.alarm()), (SpaceHealth::Ok, None));
+        v
+    };
+    let known = [&g, &edits[0], &edits[1]];
+    let v = read(None, &known);
+    assert_eq!(v.write_gate(), WriteGate::Open);
+    assert_eq!(both(&v, &w, &w.c), GIVEN);
+    let pins = v.pins();
+    let all = [&g, &edits[0], &edits[1], &edits[2], &removal];
+    for list in [&all[..], &all[..4]] {
+        let v = read(pins.clone(), list);
+        assert_eq!(v.write_gate(), WriteGate::PinsFull);
+        assert_eq!(v.pins(), pins);
+        for to in [&w.a, &w.c] {
+            assert_eq!(both(&v, &w, to), [NOT_HIS; 2], "{}", list.len());
+        }
+    }
+}
+
+/// A full list of candidates holds nobody back: the heads go on, and hold a
+/// removal that has no place in the list.
+#[test]
+fn a_full_list_of_candidates_holds_no_package_back() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let removal = revoking(&g, ch(&w.c, 1), w.log.head(&ch(&w.c, 1)));
+    let removal = w.log.append(&w.a, 1, removal);
+    let read = |pins: Option<Pins>, list: &[&Signed]| {
+        let mut v = ov(Some(w.b.device_id()), pins);
+        v.limit_candidates(1);
+        list.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        v
+    };
+    let v = read(None, &[&g, &removal]);
     assert_eq!(v.write_gate(), WriteGate::PinsFull);
-    assert_eq!(one(&v, &g, device(&w.m)), Ok(()));
+    assert_eq!(v.pins().unwrap().manifests.len(), 1);
+    assert_eq!(both(&v, &w, &w.a), GIVEN);
+    let gone = [Err(ErrorCode::KeyPackageRecipientMismatch); 2];
+    assert_eq!(both(&v, &w, &w.c), gone);
+    let v = read(v.pins(), &[&g]);
+    let lost = SpaceHealth::IntegrityError(ErrorCode::LogReferenceRegressed);
+    assert_eq!(v.health(), lost);
+    assert_eq!(both(&v, &w, &w.c), [NOT_HIS; 2]);
 }
 
 /// There the gate stays open in a stopped space, and the health tells.

@@ -53,9 +53,10 @@ impl SpaceView {
     ///   still to come: `log_reference_unknown`;
     /// - in the cloud while a manifest waits: `manifest_stale`;
     /// - in a stopped space, or with an alarm: `log_author_not_permitted` (2a
-    ///   «Запись при остановке», «Мимо журнала»). Full pins hold nothing back:
-    ///   the way out of them is the next generation, and before the close
-    ///   everybody is to have the keys of this one.
+    ///   «Запись при остановке», «Мимо журнала»). With pins that stand still
+    ///   (`pins_frozen`) too: a removal read since is not in them, and once it
+    ///   is lost nothing tells after a restart. A full list of candidates alone
+    ///   holds nothing back: the heads go on and hold the removal.
     ///
     /// Only after a whole read, not in the middle of the next one: the view
     /// knows of the first head, not that another read has begun, and a removal
@@ -129,7 +130,8 @@ impl SpaceView {
         let open = match self.write_gate() {
             WriteGate::GenesisUntrusted => return Err(ErrorCode::LogReferenceUnknown),
             WriteGate::ManifestPending => return Err(ErrorCode::ManifestStale),
-            WriteGate::Open | WriteGate::PinsFull => sound(self.health),
+            WriteGate::Open => sound(self.health),
+            WriteGate::PinsFull => sound(self.health) && !self.pins_frozen(),
             _ => false,
         };
         let issuer = self.own_device.filter(|_| open);
