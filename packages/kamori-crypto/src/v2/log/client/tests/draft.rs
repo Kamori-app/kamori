@@ -2,7 +2,7 @@
 //! close, checked before it is signed (2a «Запись при остановке»).
 
 use super::batch::{give_batch, parts};
-use super::stop::{at_head, of, remade, second_device, slot_of, unknown_kind};
+use super::stop::{at_head, causes, of, remade, second_device, slot_of, unknown_kind};
 use super::withheld::{case, forked, mending, orders, withheld, without};
 use super::*;
 
@@ -264,6 +264,81 @@ fn a_draft_past_the_end_of_its_chain_is_refused() {
     let removal = without(&w, &out, &w.r);
     let unknown = Err(ErrorCode::LogReferenceUnknown);
     assert_eq!(check(&v, &w, &w.o, removal), unknown);
+}
+
+/// The server lost the last entries of the device's own chain. A manifest signed
+/// for their place, or past another entry in it, stops every device that pinned
+/// them, for good: the lost ones go back first.
+#[test]
+fn a_device_signs_no_manifest_while_its_own_pinned_entry_is_not_here() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let edit = |log: &mut LogBuilder, op| log.append(&w.o, 1, opd(gh, op, vec![]));
+    let one = edit(&mut w.log, 0xA41);
+    let (mut whole, mut beside) = (w.log.clone(), w.log.clone());
+    let lost = [0xA42, 0xA43].map(|op| edit(&mut whole, op));
+    let other = [edit(&mut beside, 0xA44)];
+    let removal = |log: &LogBuilder| log.clone().sign(&w.o, 1, without(&w, &g, &w.r));
+    for (lost, there, log, cause) in [
+        (&lost[..1], &[][..], &w.log, "server_behind"),
+        (&lost[..], &[], &w.log, "server_behind"),
+        (&lost[..1], &other[..], &beside, "history_invalid"),
+        // The last one is here, the one under it is not.
+        (&lost[..], &lost[1..], &w.log, "change_missing"),
+    ] {
+        let list: Vec<&Signed> = [&g, &one].into_iter().chain(lost).collect();
+        let pins = at_head(&w, &w.o, &list).pins();
+        let list: Vec<&Signed> = [&g, &one].into_iter().chain(there).collect();
+        let mut v = of(&w, &w.o, pins.clone(), &list);
+        let removal = removal(log);
+        for _ in 0..2 {
+            let refused = v.check_draft_manifest(&removal.entry, &w.certs);
+            assert_eq!(refused, Err(ErrorCode::LogReferenceUnknown));
+            v.reached_server_head();
+        }
+        assert_eq!(causes(&v), [cause]);
+        assert_eq!(v.stop().unwrap().offers, []);
+        // What it would do to another device.
+        let mut v = of(&w, &w.m, pins, &list);
+        give(&mut v, &w, &removal);
+        v.reached_server_head();
+        assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+    }
+    // They are back.
+    let list = [&g, &one, &lost[0], &lost[1]];
+    let pins = at_head(&w, &w.o, &list).pins();
+    let v = of(&w, &w.o, pins, &list);
+    let checked = v.check_draft_manifest(&removal(&whole).entry, &w.certs);
+    assert_eq!(checked, Ok(()));
+}
+
+/// Nor does an entry hold it back that a closure cuts: it goes on in its next
+/// segment, and signs there where something else stops the space.
+#[test]
+fn a_device_whose_own_pinned_entry_is_cut_signs_in_its_next_segment() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let lost = opd(g.entry_ref.entry_hash, 0xA45, vec![]);
+    let lost = w.log.clone().append(&w.o, 1, lost);
+    let pins = at_head(&w, &w.o, &[&g, &lost]).pins();
+    let closing = next_manifest(&w, &g, |m| closes(m, g.entry_ref));
+    let closing = w.log.append(&w.p, 1, closing);
+    let mut tells = opd(closing.entry_ref.entry_hash, 0xA46, vec![]);
+    tells.seen_heads = vec![EntryRef {
+        position: 2,
+        entry_hash: [0x66; 32],
+        ..closing.entry_ref
+    }];
+    let tells = w.log.append(&w.m, 1, tells);
+    let mut v = of(&w, &w.o, pins, &[&g, &closing, &tells]);
+    v.reached_server_head();
+    assert_eq!(causes(&v), ["change_missing"]);
+    let removes = StopAction::RemoveAccess { own_only: false };
+    assert_eq!(v.stop().unwrap().offers, [removes]);
+    let removal = w.log.sign(&w.o, 2, without(&w, &closing, &w.r));
+    let checked = v.check_draft_manifest(&removal.entry, &w.certs);
+    assert_eq!(checked, Ok(()));
 }
 
 // A manifest waits: nothing is signed.

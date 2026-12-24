@@ -47,6 +47,9 @@ impl SpaceView {
         {
             return Err(ErrorCode::LogFork);
         }
+        if self.misses_the_head_of(&chain) {
+            return Err(ErrorCode::LogReferenceUnknown);
+        }
         let place = self.next_place(&on, &chain, taken);
         let place = place.map_err(|i| match pass.out[i] {
             EntryOutcome::Rejected(code) => code,

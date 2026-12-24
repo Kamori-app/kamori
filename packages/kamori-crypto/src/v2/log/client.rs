@@ -1971,12 +1971,14 @@ impl SpaceView {
     /// without a trusted genesis. A new certificate no manifest given names
     /// yet comes in `certificates`.
     ///
-    /// In the cloud also `manifest_stale` while a manifest waits, and
-    /// `log_fork` while the signer's own chain is forked and another device
-    /// can close that. A stopped space takes no manifest that adds rights
-    /// (`manifest_change_not_permitted`), the own store none but through an
-    /// open gate and in a sound state. The other stops of the own store are
-    /// the caller's to read, from `write_gate` and `health`.
+    /// In the cloud also `manifest_stale` while a manifest waits,
+    /// `log_reference_unknown` while the last entry of the signer in the pins,
+    /// or one under it, is not here, and `log_fork` while the signer's own
+    /// chain is forked and another device can close that. A stopped space takes
+    /// no manifest that adds rights (`manifest_change_not_permitted`), the own
+    /// store none but through an open gate and in a sound state. The other
+    /// stops of the own store are the caller's to read, from `write_gate` and
+    /// `health`.
     ///
     /// Under [`WriteGate::SpaceStopped`] the same draft is not to be made again
     /// until something new is read, not after `manifest_stale` either: that may

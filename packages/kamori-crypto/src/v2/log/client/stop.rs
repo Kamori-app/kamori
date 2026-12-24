@@ -372,6 +372,16 @@ impl SpaceView {
         Ok((position, hash))
     }
 
+    /// The pins hold a head of `chain`, the signer's, that is not here with all
+    /// that is under it: the server lost it, hides it or has not given it yet. A
+    /// manifest signed now would take its place, or stand past another entry in
+    /// it. That is a fork for every device that pinned the head, and no closure
+    /// goes below a manifest. The lost entry goes back first, in the same bytes.
+    pub(super) fn misses_the_head_of(&self, chain: &ChainId) -> bool {
+        let mut heads = self.pins.iter().flat_map(|p| &p.chain_heads);
+        heads.any(|h| h.chain == *chain && !self.chain_whole(h))
+    }
+
     /// The manifest the device of `slot` would sign next; none past an entry of
     /// its chain that does not let it `go_on`, or in a closed generation.
     fn draft<'a>(
@@ -516,7 +526,8 @@ impl SpaceView {
 
     /// What the rules accept of this device now. While its own chain is forked
     /// and another device can close that, nothing: a manifest it signs stands
-    /// past the fork, and puts that below the history for good.
+    /// past the fork, and puts that below the history for good. Nothing either
+    /// while the last entry of that chain in the pins is not here.
     fn offers(&self, on: &Ground<'_>, forks: &[Fork]) -> Vec<StopAction> {
         let mut offers = Vec::new();
         let tip = on.pass.manifests.last();
@@ -528,7 +539,8 @@ impl SpaceView {
             return offers;
         };
         let conflicts: Vec<Closed> = forks.iter().filter_map(|f| f.closure).collect();
-        if conflicts.iter().any(|c| c.chain == slot.chain()) {
+        let chain = slot.chain();
+        if conflicts.iter().any(|c| c.chain == chain) || self.misses_the_head_of(&chain) {
             return offers;
         }
         let Some(draft) = self.draft(on, slot, taken) else {
