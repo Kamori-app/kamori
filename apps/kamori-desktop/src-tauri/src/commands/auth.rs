@@ -3565,7 +3565,8 @@ mod tests {
         let path = Issuing::Totp.path();
         server.fail(path, "423 Locked", kamori_error("two_factor_code_blocked"));
         let url = format!("{}{path}", server.base);
-        let answer = reqwest::Client::new().post(&url).body("").send().await;
+        let state = server.state();
+        let answer = state.http().post(&url).body("").send().await;
         let refused = answer.unwrap().error_for_status().unwrap_err();
         assert_eq!(
             refused.to_string(),
