@@ -208,15 +208,17 @@ async fn ten_wrong_codes_block_the_codes_of_the_account_for_an_hour() {
     let app = setup_test_app().await;
     let (person, other) = (Person::new(&app).await, Person::new(&app).await);
     let wrong = person.wrong_code();
-    // One count for every place that takes a code.
-    for _ in 0..3 {
+    let proof = person.reauth(&app, &person.backup_codes[0]).await;
+    // One count for both ways to sign in, another for whatever an open session asks.
+    for _ in 0..5 {
         person.sign_in(&app, &wrong).await.refused(WRONG);
         let continuation = person.password_step(&app).await;
         let answer = person.code_step(&app, &continuation, &wrong).await;
         answer.refused(WRONG);
+    }
+    for _ in 0..10 {
         person.reauth(&app, &wrong).await.refused(WRONG);
     }
-    person.sign_in(&app, &wrong).await.refused(WRONG);
 
     let right = person.code(0);
     let continuation = person.password_step(&app).await;
@@ -224,6 +226,7 @@ async fn ten_wrong_codes_block_the_codes_of_the_account_for_an_hour() {
         person.sign_in(&app, &right).await,
         person.code_step(&app, &continuation, &right).await,
         person.reauth(&app, &right).await,
+        person.disable_totp(&app, &proof, &right).await,
     ] {
         answer.refused(BLOCKED);
         let wait = answer.retry_after.expect("Retry-After");
@@ -233,6 +236,18 @@ async fn ten_wrong_codes_block_the_codes_of_the_account_for_an_hour() {
         assert!(message.contains("backup code"), "{message}");
     }
     other.sign_in(&app, &other.code(0)).await.ok();
+    app.shutdown().await;
+}
+
+/// Someone who knows only the password cannot keep the owner from changing it.
+#[tokio::test]
+async fn an_open_session_takes_codes_while_those_of_the_sign_in_are_blocked() {
+    let app = setup_test_app().await;
+    let person = Person::new(&app).await;
+    person.block(&app).await;
+    person.reauth(&app, &person.code(0)).await.ok();
+    // Nor does the owner's code give the other one new attempts.
+    person.sign_in(&app, &person.code(1)).await.refused(BLOCKED);
     app.shutdown().await;
 }
 
@@ -277,8 +292,12 @@ async fn a_backup_code_passes_while_the_codes_are_blocked() {
     person.sign_in(&app, first).await.refused(WRONG);
     let continuation = person.password_step(&app).await;
     person.code_step(&app, &continuation, second).await.ok();
-    let reauthenticated = person.reauth(&app, third).await;
     // A backup code opens the settings, and still nobody gets to guess codes there.
+    for _ in 0..10 {
+        let wrong = person.wrong_code();
+        person.reauth(&app, &wrong).await.refused(WRONG);
+    }
+    let reauthenticated = person.reauth(&app, third).await;
     let answer = person
         .disable_totp(&app, &reauthenticated, &person.code(0))
         .await;

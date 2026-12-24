@@ -24,9 +24,28 @@ use crate::{
 use super::support::{hash_account_recovery_code, normalize_recovery_code};
 
 /// A code is one of a million and three are valid at a time. Ten attempts an hour leave
-/// someone who has the password one chance in 1 400 a day.
+/// someone who has the password one chance in 1 400 a day, and one in 700 with an open
+/// session too.
 const CODE_ATTEMPTS: u64 = 10;
 const CODE_ATTEMPTS_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// Where a code is asked for. Each place has its own attempts: whoever has only the
+/// password uses up those of the sign-in, and the owner still changes the password in an
+/// open session with an ordinary code.
+#[derive(Clone, Copy)]
+pub(super) enum CodePlace {
+    SignIn,
+    OpenSession,
+}
+
+impl CodePlace {
+    fn key(self) -> &'static str {
+        match self {
+            Self::SignIn => "sign-in",
+            Self::OpenSession => "session",
+        }
+    }
+}
 
 // Each refusal has a status of its own, not only a code: the phone's core passes the
 // status on and drops the body. None is a 401, on which the web app refreshes its
@@ -75,14 +94,19 @@ pub(super) fn is_totp_code(code: &str) -> bool {
 /// codes are blocked: the owner must get in when someone else uses the attempts up. Its
 /// 80 random bits need no longer limit than those per minute on the password steps and on
 /// the code step.
-pub(super) async fn verify(state: &AppState, user: &UserRow, code: &str) -> Result<(), ApiError> {
+pub(super) async fn verify(
+    state: &AppState,
+    user: &UserRow,
+    place: CodePlace,
+    code: &str,
+) -> Result<(), ApiError> {
     let ciphertext = user
         .totp_secret_ciphertext
         .as_deref()
         .ok_or_else(|| unauthenticated("two-factor authentication is not enabled"))?;
     if is_totp_code(code) {
-        let (id, generation) = (user.id, user.auth_generation);
-        return verify_totp_code(state, id, generation, ciphertext, code, true).await;
+        let account = (user.id, user.auth_generation);
+        return verify_totp_code(state, account, place, ciphertext, code, true).await;
     }
     let accepted = match normalize_recovery_code(code) {
         Ok(canonical) => {
@@ -100,14 +124,17 @@ pub(super) async fn verify(state: &AppState, user: &UserRow, code: &str) -> Resu
 /// of this account.
 pub(super) async fn verify_totp_code(
     state: &AppState,
-    user_id: Uuid,
-    auth_generation: i64,
+    (user_id, auth_generation): (Uuid, i64),
+    place: CodePlace,
     totp_secret_ciphertext: &[u8],
     code: &str,
     once: bool,
 ) -> Result<(), ApiError> {
     let attempts = CodeAttempts {
-        key: format!("auth:code-attempts:{user_id}:{auth_generation}"),
+        key: format!(
+            "auth:code-attempts:{}:{user_id}:{auth_generation}",
+            place.key()
+        ),
         limit: CODE_ATTEMPTS,
         window: CODE_ATTEMPTS_WINDOW,
     };

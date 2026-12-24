@@ -28,7 +28,10 @@ use crate::{
     platform::state::AppState,
 };
 
-use super::{second_factor, support::normalize_username};
+use super::{
+    second_factor::{self, CodePlace},
+    support::normalize_username,
+};
 
 const TOTP_CONTINUATION_TTL: Duration = Duration::from_secs(5 * 60);
 const TOTP_CONTINUATION_MAX_ATTEMPTS: u8 = 5;
@@ -119,7 +122,7 @@ pub(crate) async fn signin_finish(
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            second_factor::verify(state, &user, code).await?;
+            second_factor::verify(state, &user, CodePlace::SignIn, code).await?;
         } else {
             let continuation_token = create_totp_continuation(state, &user).await?;
             return Ok(MsgPack(SigninFinishResponse {
@@ -165,7 +168,7 @@ pub(crate) async fn signin_totp(
             user.id == continuation.user_id && user.auth_generation == continuation.auth_generation
         })
         .ok_or_else(|| unauthenticated("account is unavailable"))?;
-    second_factor::verify(state, &user, code).await?;
+    second_factor::verify(state, &user, CodePlace::SignIn, code).await?;
     let consumed = state
         .state_store
         .take(&totp_continuation_key(token))
@@ -338,7 +341,7 @@ mod tests {
         };
         let code = generate_totp_for_test(secret, OffsetDateTime::now_utc());
 
-        second_factor::verify(&state, &user, &code)
+        second_factor::verify(&state, &user, CodePlace::SignIn, &code)
             .await
             .expect("verify TOTP");
         state.pool.close().await;

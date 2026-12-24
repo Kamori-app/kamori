@@ -223,10 +223,12 @@ Two-factor code contract (`signin/finish`, `signin/totp`, `reauth/finish`,
 `totp/disable`; always after the password was verified):
 - A TOTP code works once: a sign-in or a reauthentication uses it up. Used codes
   are remembered in Valkey for two minutes, longer than a code is valid.
-- An account has ten attempts an hour, counted in Valkey over all four
-  endpoints from the first of them. An accepted code starts the count over, and
-  so does whatever raises `users.auth_generation`: a new password, an account
-  recovery, a new TOTP secret.
+- An account has ten attempts an hour for the two sign-in endpoints and ten for
+  the two that need an open session, counted in Valkey from the first of them.
+  Someone who knows only the password blocks only the sign-in: in an open session
+  the owner still changes the password with an ordinary code. An accepted code
+  starts its own count over, and both start over with whatever raises
+  `users.auth_generation`: a new password, an account recovery, a new TOTP secret.
 - A backup code also works while the codes are blocked. It is limited by the
   per-minute limits of these endpoints only.
 - Each refusal has its own code and its own status, for clients that see only

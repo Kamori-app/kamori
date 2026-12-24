@@ -35,7 +35,7 @@ struct TotpSetupState {
     manual_entry_key: String,
 }
 
-use super::second_factor;
+use super::second_factor::{self, CodePlace};
 use super::support::{
     build_totp_otpauth_uri, generate_account_recovery_code_batch, generate_totp_manual_entry_key,
     map_totp_setup_error, normalize_totp_manual_entry_key, totp_issuer_from_config,
@@ -224,8 +224,8 @@ pub(crate) async fn totp_disable(
     }
     // The web app sends the code of the reauthentication again, so it may be a used one:
     // the proof of that reauthentication, taken above, works once.
-    let generation = binding.generation;
-    second_factor::verify_totp_code(state, user_id, generation, &ciphertext, code, false).await?;
+    let (account, place) = ((user_id, binding.generation), CodePlace::OpenSession);
+    second_factor::verify_totp_code(state, account, place, &ciphertext, code, false).await?;
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     binding.lock(&mut tx).await?;

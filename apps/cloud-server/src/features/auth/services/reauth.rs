@@ -26,7 +26,7 @@ struct ReauthGrant {
     binding: crate::features::auth::repositories::AuthenticationBinding,
 }
 
-use super::second_factor;
+use super::second_factor::{self, CodePlace};
 
 pub(crate) async fn start(
     state: &AppState,
@@ -134,7 +134,7 @@ pub(crate) async fn finish(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| unauthenticated("two-factor code is required"))?;
-        second_factor::verify(state, &user, code).await?;
+        second_factor::verify(state, &user, CodePlace::OpenSession, code).await?;
     }
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
