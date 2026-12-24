@@ -804,7 +804,7 @@ pub(crate) async fn suspend_account(
     if result.rows_affected() == 1 {
         if suspended {
             sqlx::query(
-                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, now()) WHERE user_id = $1",
+                "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, now()), user_agent = NULL, ip_address = NULL WHERE user_id = $1",
             )
             .bind(user_id)
             .execute(&mut *tx)

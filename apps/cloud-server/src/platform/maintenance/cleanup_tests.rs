@@ -5,10 +5,13 @@
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row as _, postgres::PgPoolOptions};
 use uuid::Uuid;
 
-use super::{CLEANUP_LOCK, CleanupReport, cleanup_expired_rows};
+use super::{
+    CLEANUP_LOCK, CleanupReport, DELETED_ACCOUNT_DEVICES, ENDED_SESSION_ADDRESSES,
+    cleanup_expired_rows,
+};
 use crate::features::auth::repositories::{RefreshRotation, rotate_refresh_token};
 use crate::platform::{state::AppState, test_support::required_test_database_url};
 
@@ -24,6 +27,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::migrated_by(&MIGRATOR).await
+    }
+
+    async fn migrated_by(migrator: &sqlx::migrate::Migrator) -> Self {
         let url = required_test_database_url();
         let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
         let admin = PgPoolOptions::new()
@@ -41,7 +48,7 @@ impl Fixture {
             .connect_with(options.options([("search_path", schema.as_str())]))
             .await
             .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
+        migrator.run(&pool).await.unwrap();
         let mut state = crate::platform::test_support::test_state();
         state.pool = pool.clone();
         let user = Uuid::new_v4();
@@ -81,6 +88,23 @@ impl Fixture {
             .execute(&self.pool).await.unwrap();
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         (id, URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    /// Gives a refresh token an address, as a sign-in or a renewal does.
+    async fn stamp(&self, id: Uuid) {
+        sqlx::query("UPDATE refresh_tokens SET user_agent = 'Kamori-Test/1.0', ip_address = '203.0.113.7' WHERE id = $1")
+            .bind(id).execute(&self.pool).await.unwrap();
+    }
+
+    async fn has_address(&self, id: Uuid) -> bool {
+        let (user_agent, ip_address): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT user_agent, ip_address FROM refresh_tokens WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        assert_eq!(user_agent.is_some(), ip_address.is_some());
+        user_agent.is_some()
     }
 
     /// Marks `predecessor` as rotated into `successor`.
@@ -181,6 +205,73 @@ async fn refresh_cleanup_keeps_the_reuse_window() {
     assert_eq!(f.unrevoked_tokens().await, 1);
     assert!(f.reuse(&inside_token).await.is_err());
     assert_eq!(f.unrevoked_tokens().await, 0, "all sessions revoked");
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn an_expired_session_loses_its_address_and_stays_in_the_reuse_window() {
+    let f = Fixture::new().await;
+    let (live, _) = f.token("1 hour").await;
+    let (expired, _) = f.token("-1 second").await;
+    let (rotated, rotated_token) = f.token("-29 days").await;
+    f.link(rotated, live).await;
+    for id in [live, expired, rotated] {
+        f.stamp(id).await;
+    }
+
+    let report = f.cleanup().await;
+
+    assert_eq!(report.ended_session_addresses, 2);
+    assert!(
+        f.has_address(live).await,
+        "a live session is listed with it"
+    );
+    assert!(!f.has_address(expired).await);
+    assert!(!f.has_address(rotated).await);
+    assert_eq!(f.cleanup().await.ended_session_addresses, 0);
+    // The row itself stays: the reused token still revokes every session.
+    assert!(f.reuse(&rotated_token).await.is_err());
+    assert_eq!(f.unrevoked_tokens().await, 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn the_first_cleanup_erases_the_addresses_of_sessions_that_already_ended() {
+    let before = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 202612240001)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let f = Fixture::migrated_by(&before).await;
+    let (live, _) = f.token("10 days").await;
+    let (rotated, rotated_token) = f.token("5 days").await;
+    f.link(rotated, live).await;
+    let (expired, _) = f.token("-1 day").await;
+    let (logged_out, _) = f.token("5 days").await;
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1")
+        .bind(logged_out)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for id in [live, rotated, expired, logged_out] {
+        f.stamp(id).await;
+    }
+
+    MIGRATOR.run(&f.pool).await.unwrap();
+    assert_eq!(f.cleanup().await.ended_session_addresses, 3);
+
+    assert!(f.has_address(live).await);
+    for ended in [rotated, expired, logged_out] {
+        assert!(!f.has_address(ended).await);
+        assert!(f.token_present(ended).await);
+    }
+    assert!(f.reuse(&rotated_token).await.is_err());
+    assert!(!f.has_address(live).await, "the reuse ended it");
     f.finish().await;
 }
 
@@ -320,6 +411,48 @@ async fn replaced_by_token_id_is_indexed() {
                 && d.contains("WHERE (replaced_by_token_id IS NOT NULL)")),
         "{definitions:?}"
     );
+    f.finish().await;
+}
+
+/// Without these indexes the cleanup reads all sessions and devices every
+/// minute, and each deleted device reads all sessions.
+#[tokio::test]
+async fn the_cleanup_of_sessions_and_devices_reads_its_indexes() {
+    let f = Fixture::new().await;
+    // What `ON DELETE SET NULL` runs on refresh_tokens for a deleted device.
+    let unlink_sessions = "UPDATE refresh_tokens SET device_id = NULL WHERE device_id = $1";
+    for (statement, indexes) in [
+        (
+            ENDED_SESSION_ADDRESSES,
+            &["idx_refresh_tokens_address_ended"][..],
+        ),
+        (
+            DELETED_ACCOUNT_DEVICES,
+            &["idx_users_deleted", "idx_devices_user_revoked"],
+        ),
+        (unlink_sessions, &["idx_refresh_tokens_device"]),
+    ] {
+        let mut tx = f.pool.begin().await.unwrap();
+        // The tables are empty here: a sequential scan would be the cheapest.
+        sqlx::raw_sql("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN) {statement}"
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<String, _>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+        for index in indexes {
+            assert!(plan.contains(index), "{index} is not used:\n{plan}");
+        }
+        tx.rollback().await.unwrap();
+    }
     f.finish().await;
 }
 
@@ -478,6 +611,68 @@ async fn each_growing_table_is_cleaned_after_its_window() {
     f.finish().await;
 }
 
+/// The keys of a deleted account go once nothing they sign is left: here the
+/// space that held its operations is purged after the account is gone.
+#[tokio::test]
+async fn devices_of_a_deleted_account_go_with_the_last_of_their_operations() {
+    let f = Fixture::new().await;
+    let deleted = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, username, deleted_at) VALUES ($1, $2, now())")
+        .bind(deleted)
+        .bind(format!("deleted-{deleted}"))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut devices = Vec::new();
+    for (user, status) in [
+        (deleted, "revoked"),
+        (deleted, "revoked"),
+        (f.user, "active"),
+        (f.user, "revoked"),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO devices (id, user_id, signing_public_key, hpke_public_key, encrypted_name, platform, status) VALUES ($1, $2, $3, $3, ''::bytea, 'web', $4)")
+            .bind(id).bind(user).bind(vec![1_u8; 32]).bind(status)
+            .execute(&f.pool).await.unwrap();
+        devices.push(id);
+    }
+    let [author, silent, active, removed] = devices[..] else {
+        unreachable!()
+    };
+    let (space, workspace) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO workspaces (id, owner_user_id, kind, encrypted_metadata) VALUES ($1, $2, 'personal', $3)")
+        .bind(workspace).bind(f.user).bind(vec![1_u8]).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO security_spaces (id, workspace_id, owner_user_id, encrypted_metadata) VALUES ($1, $2, $3, $4)")
+        .bind(space).bind(workspace).bind(f.user).bind(vec![1_u8]).execute(&f.pool).await.unwrap();
+    sqlx::query("INSERT INTO operation_log (space_id, space_seq, stream_id, client_op_id, author_device_id, key_epoch, envelope_kind, cipher_suite, nonce, ciphertext, signature) VALUES ($1, 1, $1, $1, $2, 1, 'operation', 'xchacha20_poly1305', $3, $3, $4)")
+        .bind(space).bind(author).bind(vec![1_u8]).bind(vec![0_u8; 64]).execute(&f.pool).await.unwrap();
+
+    let report = f.cleanup().await;
+    assert_eq!(report.deleted_account_devices, 1);
+    assert!(f.present("devices", "id", author).await, "signs what stays");
+    assert!(!f.present("devices", "id", silent).await);
+
+    // The space goes to the trash and is purged there.
+    sqlx::query("UPDATE security_spaces SET status = 'deleted', deleted_at = now() - interval '29 days' WHERE id = $1")
+        .bind(space).execute(&f.pool).await.unwrap();
+    super::prepare_deletions(&f.state).await.unwrap();
+    assert_eq!(f.cleanup().await.deleted_account_devices, 0);
+    assert!(f.present("devices", "id", author).await, "can be restored");
+    sqlx::query("UPDATE security_spaces SET deleted_at = now() - interval '31 days' WHERE id = $1")
+        .bind(space)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    super::prepare_deletions(&f.state).await.unwrap();
+    assert_eq!(f.cleanup().await.deleted_account_devices, 1);
+    assert!(!f.present("devices", "id", author).await);
+
+    // An account that still exists keeps its devices.
+    assert!(f.present("devices", "id", active).await);
+    assert!(f.present("devices", "id", removed).await);
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn an_expired_chain_is_cleaned_in_one_pass() {
     let f = Fixture::new().await;
@@ -503,7 +698,7 @@ async fn cleanup_deletes_in_batches() {
     assert_eq!(report.security_events, 2500);
     assert_eq!(
         report.batches,
-        7 + 3,
+        9 + 3,
         "one empty batch per other table, 1000+1000+500 here"
     );
     assert_eq!(
@@ -633,4 +828,51 @@ async fn a_coordinator_whose_unlock_failed_is_closed_not_pooled() {
         .unwrap();
     pool.close().await;
     observer.close().await;
+}
+
+/// Between `migrate` and the restart the previous server still runs, and it
+/// ends sessions without erasing their address.
+#[tokio::test]
+async fn an_ended_session_that_kept_its_address_loses_it_at_the_next_cleanup() {
+    let f = Fixture::new().await;
+    let (live, _) = f.token("90 days").await;
+    let (rotated, _) = f.token("89 days").await;
+    f.link(rotated, live).await;
+    for id in [live, rotated] {
+        f.stamp(id).await;
+    }
+
+    f.cleanup().await;
+
+    assert!(
+        f.has_address(live).await,
+        "a live session is listed with it"
+    );
+    assert!(
+        !f.has_address(rotated).await,
+        "the ended session keeps none"
+    );
+    f.finish().await;
+}
+
+/// Every reference to `devices` decides what an account deletion may delete:
+/// a new one needs a look at `delete_user` and `DELETED_ACCOUNT_DEVICES`.
+#[tokio::test]
+async fn every_reference_to_a_device_is_known_to_the_account_deletion() {
+    let f = Fixture::new().await;
+    let references: Vec<(String, String)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, confdeltype::text FROM pg_constraint WHERE contype = 'f' AND confrelid = 'devices'::regclass ORDER BY 1",
+    )
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    // r: RESTRICT, n: SET NULL, c: CASCADE.
+    let expected = [
+        ("operation_log", "r"),
+        ("refresh_tokens", "n"),
+        ("security_space_device_keys", "c"),
+    ]
+    .map(|(table, action)| (table.to_owned(), action.to_owned()));
+    assert_eq!(references, expected);
+    f.finish().await;
 }

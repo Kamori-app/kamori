@@ -30,12 +30,13 @@ the kind of each item (event, task, or contact). The service does see and store:
 - **Your devices:** a random id, public keys, the platform (web, desktop,
   Android, or iOS), and when each was added, last signed in, and removed.
 - **Your sessions:** the IP address and the user agent (what the browser or app
-  says about itself) at every sign-in and every renewal of a session, which
-  happens about every five minutes while an app is syncing. The record also
-  names your device and stays after you sign out. These records show when each
-  device was online and from which address. Each is deleted after 120 days.
-  Security events, such as a reused session token, can hold the same data and
-  are deleted after 90 days.
+  says about itself) of the last sign-in or renewal of each active session.
+  While an app is syncing, its session is renewed about every five minutes;
+  each renewal erases the previous address, and the last one is erased when the
+  session ends or expires. A record without an address stays for every renewal:
+  it names your device and shows when it was online. It is deleted after 120
+  days. Security events, such as a reused session token, can hold an IP address
+  and a user agent and are deleted after 90 days.
 - **Who shares with whom:** the members of each space, their roles, when they
   joined and left, who changed the space's keys and when, and offers to transfer
   ownership. For an invite: who created it, the role, the expiry, and who
@@ -62,10 +63,14 @@ the trash. Deleting an item does not remove its earlier encrypted versions.
 
 Deleting your account removes the username, the sign-in data, the sessions, and
 your own spaces at once. What stays is tied to a random account id: the dates
-the account was created and deleted, the ids, public keys, platforms, and dates
-of your devices, and offers to transfer ownership. In other people's spaces,
-your encrypted operations and the records of your membership and key changes
-stay too. If an operator suspended the account, the operators' log keeps the
+the account was created and deleted, and offers to transfer ownership. Monthly
+download totals stay for up to 13 months, and records of single downloads for up
+to 35 days. In other people's spaces, your encrypted operations and the records
+of your membership and key changes stay too. The devices that made those
+operations stay with them (their ids, public keys, platforms, and dates),
+because the other members need the keys to verify the operations; a device is
+deleted once the last of its operations is gone. Your other devices are deleted
+at once. If an operator suspended the account, the operators' log keeps the
 reason. Encrypted database backups keep deleted records longer.
 
 Network providers can also see that a device connects to Kamori. The hosted

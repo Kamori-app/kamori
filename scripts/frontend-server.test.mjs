@@ -117,6 +117,7 @@ test('engine worker scripts carry the worker CSP', async () => {
     // The pages keep their own policy, with SvelteKit's nonce.
     const page = await send(server.port, '/app/sign-in');
     assert.match(page.headers['content-security-policy'], /script-src 'self' 'wasm-unsafe-eval' 'nonce-/);
+    assert.doesNotMatch(page.headers['content-security-policy'], /api\.github\.com/);
   } finally { await server.stop(); }
 });
 
