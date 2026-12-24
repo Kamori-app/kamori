@@ -47,7 +47,7 @@ console suggests checking the username. Five wrong codes block the passkey for
 
 Every mutation requires another passkey assertion, current TOTP, a reason,
 and exact typed confirmation. A code works once, so a change right after the
-sign-in needs the next one. Operator session and reauthentication tokens are
+sign-in or another change needs the next one. Operator session and reauthentication tokens are
 memory-only. TOTP seeds are encrypted at rest with the independent
 `KAMORI_ADMIN_TOTP_KEK`; losing that deployment secret locks operator TOTP
 authentication.
