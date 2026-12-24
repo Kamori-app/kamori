@@ -764,3 +764,31 @@ fn an_entry_behind_one_of_a_losing_branch_goes_back_to_the_queue() {
         assert_eq!(to_c(&w, &all, s), [returned; 2]);
     }
 }
+
+/// A file of `c` has not come, so its checkpoint waits. A larger one of `b` lost
+/// to `a`'s, and `b` wrote a manifest behind it. The close `a` signs under that
+/// manifest cuts the checkpoint of `c`: `b`'s does not wait for it any more.
+#[test]
+fn a_checkpoint_the_close_cuts_holds_no_sibling_back() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+    let point = cpd(hash_of(&g), pt(&w.log, &chains, 1, None, &[]), None);
+    let mut of_c = w.log.clone();
+    of_c.append(&w.c, 1, opd(hash_of(&g), 0x7001, vec![]));
+    let waits = of_c.append(&w.c, 1, point.clone());
+    let wins = w.log.append(&w.a, 1, point.clone());
+    let lost = grind(&mut w.log, &w.b, 1, &point, |p| {
+        hash_of(p) > hash_of(&waits).max(hash_of(&wins))
+    });
+    let on = over(&wins, nm(&g, |m| closes(m, lost.entry_ref)));
+    let on = w.log.append(&w.b, 1, on);
+    let chains = [chains[0], chains[1], ch(&w.b, 2), chains[2]];
+    let point = pt(&w.log, &chains, 2, Some(hash_of(&wins)), &[]);
+    let point = at_head(point, lost.entry_ref);
+    let point = cpd(hash_of(&on), point, Some(hash_of(&wins)));
+    let k = w.log.append(&w.a, 1, point);
+    let x = w.log.append(&w.a, 1, closed(hash_of(&on), &k));
+    let all = [&g, &waits, &wins, &lost, &on, &k, &x];
+    all_apply(&w, &all, &[&waits, &lost]);
+}

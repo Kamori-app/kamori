@@ -3290,14 +3290,8 @@ impl SpaceView {
             };
             let pass = self.walk(ix, &levels.candidates, allowed, &order);
             let before = stuck.len();
-            for (i, item) in self.items.iter().enumerate() {
-                let hash = &item.entry_ref.entry_hash;
-                if pass.out[i] == EntryOutcome::Waiting
-                    && point_section(&item.entry).is_some()
-                    && pass.behind_sibling.get(hash).is_none()
-                {
-                    stuck.insert(hash.to_vec(), i);
-                }
+            for &i in &pass.waiting_points {
+                stuck.insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
             }
             if stuck.len() == before {
                 return pass;
@@ -3664,6 +3658,19 @@ impl SpaceView {
             .zip(&out)
             .map(|(item, o)| {
                 matches!(o, EntryOutcome::Rejected(_)) && matches!(item.status, Status::Verified)
+            })
+            .collect();
+
+        // Which checkpoints wait for more than a sibling, before the close cuts
+        // any: one it cuts was waited for as well. What is past a closure holds
+        // nothing back anyway.
+        let waiting_points = (0..self.items.len())
+            .filter(|&i| {
+                let item = &self.items[i];
+                out[i] == EntryOutcome::Waiting
+                    && point_section(&item.entry).is_some()
+                    && behind_sibling.get(&item.entry_ref.entry_hash).is_none()
+                    && !closures.cuts(&item.entry_ref)
             })
             .collect();
 
@@ -4039,7 +4046,7 @@ impl SpaceView {
             taken,
             refused: refused_in_place,
             runs: Vec::new(),
-            behind_sibling,
+            waiting_points,
             integrity,
             forked,
             open_forks,
@@ -6096,8 +6103,9 @@ struct Pass {
     refused: Vec<bool>,
     /// The cloud's runs up to this one.
     runs: Vec<CloudRun>,
-    /// The checkpoints that wait only for a sibling that goes first.
-    behind_sibling: Keys,
+    /// The checkpoints that waited for more than a sibling when the walk ended,
+    /// before the generation close cut any.
+    waiting_points: Vec<usize>,
     /// The first integrity error found.
     integrity: Option<ErrorCode>,
     /// A fork was found, first or not, or on an entry applied before the
