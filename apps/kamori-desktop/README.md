@@ -83,7 +83,7 @@ Server-side token TTL policy is configured in `cloud-server`:
 ## Local Development
 
 Prerequisites:
-- Bun `1.4.5`
+- Bun `1.5.0`
 - Rust toolchain
 - Tauri prerequisites for your OS
 

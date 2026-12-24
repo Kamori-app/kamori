@@ -59,7 +59,7 @@ From repo root:
 - `bun run verify`: full strict workspace verification (`bun run lint && bun run test`).
 - `bun run lint`: run workspace lint pipeline.
 - `bun run test`: run workspace test pipeline.
-- Tooling baseline: `bun@1.4.5` (root `packageManager` pin).
+- Tooling baseline: `bun@1.5.0` (root `packageManager` pin). The WASM builder image (`scripts/wasm-builder/Containerfile`) pins its own Bun, which only runs the build script and does not reach the modules' bytes: raise it together with the next change that rebuilds the image.
 
 Rust-focused commands:
 - `cargo fmt --all -- --check`: formatting check (CI-enforced).
