@@ -125,13 +125,14 @@ pub enum WriteGate {
     /// The own device's open segment is closed by a candidate of the set:
     /// its unsent entries stay unsent (2b «Запоздавший отзыв», rule 2).
     OwnSegmentClosed,
-    /// A candidate of the set has no place in the pins (the limit of
-    /// candidates, `PINS_MANIFEST_MAX`), or the pins no longer fit their
-    /// bytes (`pins_frozen`): the device writes nothing but the final
+    /// The own store: a candidate of the set has no place in the pins (the
+    /// limit of candidates, `PINS_MANIFEST_MAX`), or the pins no longer fit
+    /// their bytes (`pins_frozen`): the device writes nothing but the final
     /// checkpoint, the generation close, the seal and the genesis of
     /// `g + 1`. The way out is the next generation. The limit bounds the
     /// pins, never a verdict: a candidate without a place is applied like
-    /// any other (2b «Закрепления», решение владельца 2026-12-21).
+    /// any other (2b «Закрепления», решение владельца 2026-12-21). The cloud's
+    /// pins hold no more than one manifest names, so they always fit.
     PinsFull,
 }
 
@@ -2272,7 +2273,7 @@ impl SpaceView {
         };
         // The cloud: the genesis and the last accepted manifest. The own
         // store: every candidate of every level.
-        let manifests = match self.profile {
+        let manifests: Vec<(u64, [u8; 32])> = match self.profile {
             Profile::Cloud => {
                 let last = self
                     .manifests
@@ -2320,6 +2321,24 @@ impl SpaceView {
                 sorted.values().into_iter().map(|k| list[k]).collect()
             }
         };
+        let mut chain_heads: Vec<EntryRef> =
+            order.values().into_iter().map(|i| chain_heads[i]).collect();
+        // The cloud: of the chains that the last of these manifests names, open
+        // or closed, no more than `FRONTIER_MAX`. Pins that no longer moved
+        // would lose the next removal. Another chain was closed, then let go,
+        // and the pinned manifest holds its entries up to the closure. Hash by
+        // hash it stands on the one with that closure, and the rules let a
+        // closure go only once they accept a checkpoint that covers the chain
+        // up to it (2a, invariant 3): any such checkpoint waits for each of
+        // those entries, and the manifest waits for the checkpoint.
+        let last = manifests
+            .last()
+            .and_then(|(_, hash)| self.by_body.get(hash));
+        let last = last.filter(|_| self.profile == Profile::Cloud);
+        if let Some(m) = last.and_then(|i| manifest_section(&self.items[i].entry)) {
+            let named = m.chains();
+            chain_heads.retain(|h| named.get(&chain_key(&h.chain)).is_some());
+        }
         Pins {
             space_id: base.space_id,
             log_generation: base.log_generation,
@@ -2328,7 +2347,7 @@ impl SpaceView {
             trusted_genesis: base.trusted_genesis,
             manifests,
             acknowledged: base.acknowledged.clone(),
-            chain_heads: order.values().into_iter().map(|i| chain_heads[i]).collect(),
+            chain_heads,
             checkpoint: if reopened {
                 // The checkpoint of the close taken away goes with it.
                 earlier

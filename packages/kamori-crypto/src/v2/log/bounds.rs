@@ -12,7 +12,8 @@ pub const MANIFEST_CLOSED_CHAIN_MAX: usize = 512;
 /// A member may not add a closure once the manifest holds this many; the rest
 /// stays free for self-closures and the owner.
 pub const MANIFEST_MEMBER_ADD_CLOSED_LIMIT: usize = 448;
-/// The most `entry_ref`s in the `frontier` of one checkpoint.
+/// The most `entry_ref`s in the `frontier` of one checkpoint, and heads in the
+/// cloud's pins: one for each chain a manifest names, open or closed.
 pub const FRONTIER_MAX: usize = 2_560;
 /// The largest checkpoint state; a write that would make the next state larger
 /// is refused (`space_state_full`).
@@ -70,7 +71,7 @@ pub const CASCADE_SPACE_MAX: usize = 50;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rotation_bounds::ROTATION_MANIFEST_MAX_BYTES;
+    use crate::rotation_bounds::{ROTATION_MANIFEST_MAX_BYTES, ROTATION_PACKAGE_MAX_COUNT};
     use crate::v2::sig::BODY_MAX_LEN;
 
     /// The header of a log entry with a checkpoint reference and no
@@ -108,6 +109,11 @@ mod tests {
         assert_eq!(PINS_MANIFEST_WARN, PINS_MANIFEST_MAX * 4 / 5);
         assert_eq!(PINS_ACKNOWLEDGED_MAX, 256);
         assert_eq!(PINS_FIXED_BYTES, 104);
+        // The heads of the cloud: a device is a recipient of the key.
+        assert_eq!(
+            FRONTIER_MAX,
+            ROTATION_PACKAGE_MAX_COUNT + MANIFEST_CLOSED_CHAIN_MAX
+        );
     }
 
     #[test]

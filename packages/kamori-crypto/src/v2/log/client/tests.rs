@@ -1356,6 +1356,8 @@ mod copies;
 mod deceived;
 mod draft;
 mod epochs;
+#[cfg(feature = "log-server")]
+mod gone;
 mod grants;
 #[cfg(feature = "log-server")]
 mod honest;

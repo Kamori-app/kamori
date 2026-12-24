@@ -566,6 +566,17 @@ impl Scenario {
                         None => heads.push(*pinned),
                     }
                 }
+                // The cloud: of the chains that the last manifest names.
+                let last = list.last().filter(|_| profile == Profile::Cloud);
+                let mut entries = self.entries.iter();
+                let last = last.and_then(|(_, h)| entries.find(|s| s.entry_ref.entry_hash == *h));
+                if let Some(m) = last.map(section_of) {
+                    let is_open = |c: &ChainId| {
+                        let slot = m.device(&c.device_id).map(|(_, slot)| slot.chain());
+                        slot == Some(*c)
+                    };
+                    heads.retain(|h| is_open(&h.chain) || m.closure(&h.chain).is_some());
+                }
                 heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
                 let mut acknowledged = start.acknowledged.clone();
                 acknowledged.extend(&self.acknowledged);

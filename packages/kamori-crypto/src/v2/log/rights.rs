@@ -405,15 +405,7 @@ fn check_frontier(
 ) -> Result<(), ErrorCode> {
     // The frontier's chains are distinct (a keyed list), so the same count
     // and every chain expected make the same set.
-    let mut expected = Keys::default();
-    for member in &manifest.members {
-        for slot in &member.devices {
-            expected.insert(chain_key(&slot.chain()), 0);
-        }
-    }
-    for closed in &manifest.closed_chains {
-        expected.insert(chain_key(&closed.chain), 0);
-    }
+    let expected = manifest.chains();
     let mut heads = Keys::default();
     for (i, head) in section.frontier.iter().enumerate() {
         heads.insert(chain_key(&head.chain), i);
