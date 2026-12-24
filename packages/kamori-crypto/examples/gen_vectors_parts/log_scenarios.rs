@@ -555,17 +555,15 @@ impl Scenario {
                     Profile::OwnStore if !self.close_final => Finality::Preliminary,
                     _ => Finality::Final,
                 };
-                // The own store keeps the heads it read before.
-                if profile == Profile::OwnStore {
-                    for pinned in &start.chain_heads {
-                        match heads.iter_mut().find(|h| h.chain == pinned.chain) {
-                            Some(h) if h.position >= pinned.position => {}
-                            Some(h) => *h = *pinned,
-                            None => heads.push(*pinned),
-                        }
+                // The heads read before stay.
+                for pinned in &start.chain_heads {
+                    match heads.iter_mut().find(|h| h.chain == pinned.chain) {
+                        Some(h) if h.position >= pinned.position => {}
+                        Some(h) => *h = *pinned,
+                        None => heads.push(*pinned),
                     }
-                    heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
                 }
+                heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
                 let mut acknowledged = start.acknowledged.clone();
                 acknowledged.extend(&self.acknowledged);
                 acknowledged.sort();
@@ -3485,6 +3483,45 @@ fn pin_different_content() -> Vec<Value> {
     s.cases("integrity_error:log_fork")
 }
 
+/// The earlier session pinned an entry of `m` that the server no longer gives,
+/// and a manifest takes `m` out below it: the manifest of an owner, and one of
+/// `m`'s own at the place of the entry.
+fn a_closure_below_a_pinned_head() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, op_draft(g, 0x858));
+    let gone = w.log.sign(&w.m, 1, op_draft(g, 0x859));
+    let closing = after(&w, &genesis, |next| {
+        next.members[1].devices.clear();
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &m1.entry_ref)];
+    });
+    let removal = w.log.sign(&w.o, 1, closing.clone());
+    let leaving = w.log.sign(&w.m, 1, closing);
+    let mut removed = Scenario::new(
+        "a_closure_lets_go_of_a_pinned_head",
+        "the earlier session pinned an entry that the server no longer gives, and an owner closed its chain below it: such an entry does nothing, so it is not missed; the pins move on and keep it",
+        &w,
+    );
+    let mut left = Scenario::new(
+        "a_chain_that_closed_itself_lets_go_of_no_pinned_head",
+        "the same closure by the device itself, in a manifest at the place of the pinned entry: the device signed both for that place, and no closure ends a fork at the place of a manifest: an integrity error",
+        &w,
+    );
+    left.order_sensitive = true;
+    for s in [&mut removed, &mut left] {
+        let pins = pins_value(&[genesis.entry_ref, gone.entry_ref], &genesis);
+        s.input.insert("pins".into(), pins);
+        s.entry(&genesis, APPLIED, ACCEPTED);
+        s.entry(&m1, APPLIED, ACCEPTED);
+    }
+    removed.entry(&removal, APPLIED, ACCEPTED);
+    left.entry(&leaving, WAITING, ACCEPTED);
+    let mut cases = removed.cases("ok");
+    cases.extend(left.cases("integrity_error:log_fork"));
+    cases
+}
+
 fn pins_move_only_at_the_server_head() -> Vec<Value> {
     let mut w = World::new();
     let genesis = w.genesis();
@@ -3660,6 +3697,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(carry_scenario_cases());
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
+    cases.extend(a_closure_below_a_pinned_head());
     cases.extend(pins_move_only_at_the_server_head());
     cases.extend(a_removal_behind_an_unknown_kind());
     cases.extend(unknown_certificate_waits_then_withheld());

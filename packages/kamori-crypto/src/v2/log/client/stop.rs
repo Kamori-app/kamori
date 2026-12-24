@@ -165,7 +165,7 @@ impl SpaceView {
         let in_every_run = pass.broken.iter().all(broken);
         let invalid = ix.integrity.is_some()
             || faults.contains(&ErrorCode::LogFork)
-            || self.pinned_close_lifted(ix, &pass.out).is_some()
+            || self.pinned_close_lifted(ix, pass).is_some()
             || forks.iter().any(|f| f.closure.is_none())
             || !pass.at_closures.is_empty()
             || in_every_run;
@@ -182,8 +182,9 @@ impl SpaceView {
             causes.push(StopCause::ServerBehind);
         }
         if causes.contains(&StopCause::ServerBehind) || !faults.is_empty() {
+            let let_go = self.heads_let_go(&pass.manifests);
             let heads = self.pins.iter().flat_map(|p| &p.chain_heads);
-            missing.extend(heads.filter(|h| !self.is_here(&h.entry_hash, Some(h))));
+            missing.extend(heads.filter(|h| !self.is_here(&h.entry_hash, Some(h)) && !let_go(h)));
         }
         missing.sort_by_key(|r| (r.chain, r.position, r.entry_hash));
         missing.dedup();

@@ -5,9 +5,9 @@
 
 use super::alarm::reply;
 use super::batch::{give_batch, parts, state};
-use super::own::{gv, ov, ow};
+use super::own::{gv, nm, ov, ow};
 use super::stop::causes;
-use super::withheld::{orders, without};
+use super::withheld::{forked, mending, orders, without};
 use super::*;
 use crate::v2::log::base::GenerationBase;
 
@@ -581,6 +581,228 @@ fn what_the_server_gave_as_its_last_entry_is_pinned() {
     }
 }
 
+/// The way out of that limit, and of an entry the server lost: a closure of the
+/// line below the pinned entry. It is not missed then, whether the closure came
+/// in the same session or in the next one, and the pins move on.
+#[test]
+fn a_pinned_entry_that_a_closure_cuts_is_not_missed() {
+    for removed in [true, false] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let one = w.log.append(&w.m, 1, edit(&g, 0x961));
+        // Two on top of it, which the server has no more.
+        let mut away = w.log.clone();
+        let gone = [0x962, 0x963].map(|op| away.append(&w.m, 1, edit(&g, op)));
+        let closing = match removed {
+            true => without(&w, &g, &w.m),
+            false => next_manifest(&w, &g, |m| closes(m, one.entry_ref)),
+        };
+        let closing = w.log.append(&w.o, 1, closing);
+        let last = w.log.append(&w.o, 1, edit(&closing, 0x964));
+        let at_it = next_manifest(&w, &g, |m| closes(m, gone[1].entry_ref));
+        let at_it = away.append(&w.p, 1, at_it);
+        let session = |pins: Option<Pins>, list: &[&Signed]| {
+            let mut v = sv(&w, Profile::Cloud, None, pins);
+            list.iter().for_each(|s| give(&mut v, &w, s));
+            v.reached_server_head();
+            v
+        };
+        let mut v = session(None, &[&g, &one, &gone[0], &gone[1]]);
+        let before = v.pins();
+        give(&mut v, &w, &closing);
+        let same_session = end(&mut v);
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        let regressed = SpaceHealth::IntegrityError(ErrorCode::LogReferenceRegressed);
+        // One that names the pinned entry does not cut it.
+        let v = session(before.clone(), &[&g, &one, &at_it]);
+        assert_eq!(v.health(), regressed);
+        for pins in [before, same_session] {
+            let heads = &pins.as_ref().unwrap().chain_heads;
+            assert!(heads.contains(&gone[1].entry_ref));
+            // While the closure is not here, the server is behind.
+            let v = session(pins.clone(), &[&g, &one]);
+            assert_eq!(v.health(), regressed);
+            assert!(v.stop().unwrap().missing.contains(&gone[1].entry_ref));
+            let mut v = session(pins, &[&g, &one, &closing]);
+            for _ in 0..2 {
+                let at_head = (v.health(), v.write_gate());
+                assert_eq!(at_head, (SpaceHealth::Ok, WriteGate::Open));
+                v = session(v.pins(), &[&g, &one, &closing, &last]);
+                let heads = v.pins().unwrap().chain_heads;
+                assert!(heads.contains(&last.entry_ref));
+            }
+            // A server that is behind later on is asked for the rest alone.
+            let v = session(v.pins(), &[&g, &one, &closing]);
+            assert_eq!(v.health(), regressed);
+            assert_eq!(v.stop().unwrap().missing, [last.entry_ref]);
+        }
+    }
+}
+
+/// So is an edit of a removed device, refused after its removal and shown
+/// before an entry of a newer version that holds the removal back.
+#[test]
+fn an_entry_before_a_stop_that_a_held_back_removal_cuts_is_not_missed() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let one = w.log.append(&w.m, 1, edit(&g, 0x965));
+    let late = w.log.clone().append(&w.m, 1, edit(&g, 0x966));
+    let unknown = Draft::control(0x83, hash(&g), Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.p, 1, unknown);
+    let removal = without(&w, &g, &w.m);
+    let removal = w.log.append(&w.o, 1, removal);
+    let mut v = view(&w);
+    for s in [&g, &one, &late, &unknown, &removal] {
+        give(&mut v, &w, s);
+    }
+    let pins = end(&mut v);
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+    let known = [&g, &one, &removal];
+    let all = [&g, &one, &unknown, &removal];
+    for (list, health) in [
+        (&all[..], SpaceHealth::StoppedUntilUpdate),
+        (&known[..], SpaceHealth::Ok),
+    ] {
+        let mut v = sv(&w, Profile::Cloud, None, pins.clone());
+        list.iter().for_each(|s| give(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.health(), health);
+    }
+}
+
+/// A fork closed below the side the device pinned: the server gives that side
+/// only as the proof (2a «Развилка»: past the closure there is no fork).
+#[test]
+fn the_pinned_side_of_a_closed_fork_is_not_missed() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let sides = forked(&w, |w| &w.m, 0x967);
+    let mending = mending(&w, &g, 1, &sides);
+    let mending = w.log.append(&w.o, 1, mending);
+    let mut v = view(&w);
+    [&g, &sides[1]].iter().for_each(|s| give(&mut v, &w, s));
+    let pins = end(&mut v);
+    let mut v = sv(&w, Profile::Cloud, None, pins);
+    let proof = &sides[1];
+    v.ingest_evidence(&proof.body, &proof.signature, &w.certs)
+        .unwrap();
+    give(&mut v, &w, &g);
+    give(&mut v, &w, &sides[0]);
+    assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+    give(&mut v, &w, &mending);
+    v.reached_server_head();
+    let at_head = (v.health(), v.write_gate());
+    assert_eq!(at_head, (SpaceHealth::Ok, WriteGate::Open));
+}
+
+/// But an entry of a chain that closed itself is missed: the manifest that did
+/// it holds, and its device signed the pinned entry for that place too, or for
+/// one on top of it. No closure ends such a fork, and hiding one side of it
+/// does not either.
+#[test]
+fn a_pinned_entry_of_a_chain_that_closed_itself_is_missed() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let [left, removed] = [&w.m, &w.o].map(|by| {
+        let leaving = next_manifest(&w, &g, |m| {
+            closes(m, start_of(&w.m));
+            m.members[1].devices.clear();
+        });
+        w.log.clone().append(by, 1, leaving)
+    });
+    let edits = [0x969, 0x96A].map(|op| w.log.append(&w.m, 1, edit(&g, op)));
+    let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);
+    let regressed = SpaceHealth::IntegrityError(ErrorCode::LogReferenceRegressed);
+    // The manifest at the place of the pinned head, and one place under it.
+    for (known, hidden) in [(1, fork), (2, regressed)] {
+        let mut v = view(&w);
+        give(&mut v, &w, &g);
+        edits[..known].iter().for_each(|s| give(&mut v, &w, s));
+        let pins = end(&mut v);
+        let ok = SpaceHealth::Ok;
+        for (closing, hidden, shown) in [(&removed, ok, ok), (&left, hidden, fork)] {
+            let mut v = sv(&w, Profile::Cloud, None, pins.clone());
+            [&g, closing].iter().for_each(|s| give(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.health(), hidden);
+            edits[..known].iter().for_each(|s| give(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.health(), shown);
+            assert_eq!(v.pins() == pins, shown == fork);
+        }
+    }
+}
+
+/// Nor does a closure let go of a pinned manifest or checkpoint: the pins hold
+/// the last of each by itself.
+#[test]
+fn a_closure_hides_no_pinned_manifest_or_checkpoint() {
+    let w = world();
+    let g = w.genesis.clone();
+    let removal = without(&w, &g, &w.p);
+    let removal = w.log.clone().append(&w.o, 1, removal);
+    let manifest = next_manifest(&w, &g, |_| {});
+    let section = Section::Checkpoint(point_over(&w, 1, None, &[]));
+    let point = under(&g, entry::KIND_CHECKPOINT, section);
+    for hidden in [manifest, point].map(|d| w.log.clone().append(&w.p, 1, d)) {
+        let mut v = view(&w);
+        [&g, &hidden].iter().for_each(|s| give(&mut v, &w, s));
+        let pins = end(&mut v);
+        assert!(
+            pins.as_ref()
+                .unwrap()
+                .chain_heads
+                .contains(&hidden.entry_ref)
+        );
+        let mut v = sv(&w, Profile::Cloud, None, pins.clone());
+        [&g, &removal].iter().for_each(|s| give(&mut v, &w, s));
+        v.reached_server_head();
+        assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+        assert_eq!(v.pins(), pins);
+    }
+}
+
+/// A pinned close of the generation is final: a closure below it does not let
+/// the server hide it, whether the device has it or not.
+#[test]
+fn a_pinned_close_that_a_closure_cuts_is_missed() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let (op, point, close, _) = closed_first_generation(&mut w);
+    let mut v = view(&w);
+    for s in [&g, &op, &point, &close] {
+        give(&mut v, &w, s);
+    }
+    let pins = end(&mut v);
+    assert!(pins.as_ref().unwrap().generation_close.is_some());
+    let mut removal = next_manifest(&w, &g, |m| {
+        m.members.remove(0);
+        m.closed_chains = vec![Closed {
+            chain: point.entry_ref.chain,
+            position: point.entry_ref.position,
+            entry_hash: hash(&point),
+            fork: None,
+        }];
+    });
+    removal.checkpoint_ref = Some(hash(&point));
+    let removal = w.log.append(&w.p, 1, removal);
+    let hidden = [&g, &op, &point, &removal];
+    let mut new = view(&w);
+    hidden.iter().for_each(|s| give(&mut new, &w, s));
+    new.reached_server_head();
+    assert_eq!(new.health(), SpaceHealth::Ok);
+    for shown in [false, true] {
+        let mut v = sv(&w, Profile::Cloud, None, pins.clone());
+        hidden.iter().for_each(|s| give(&mut v, &w, s));
+        if shown {
+            give(&mut v, &w, &close);
+        }
+        v.reached_server_head();
+        assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+        assert_eq!(v.pins(), pins);
+    }
+}
+
 /// More chains than the pins can hold come in one session: the pins stay as
 /// they were last given out, not as the session found them.
 #[test]
@@ -642,6 +864,27 @@ fn a_read_with_a_gap_under_a_pinned_head_moves_no_pins_of_the_own_store() {
     let pins = end(&mut v).unwrap();
     assert!(pins.chain_heads.contains(&two.entry_ref));
     assert!(pins.chain_heads.contains(&other.entry_ref));
+}
+
+/// Nor one without a pinned entry, though a closure cuts it: the files are the
+/// devices' own there, and the device that has the entry writes it back.
+#[test]
+fn a_cut_entry_that_is_gone_moves_no_pins_of_the_own_store() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let [one, two] = [0x954, 0x955].map(|op| w.log.append(&w.c, 1, edit(&g, op)));
+    let closing = w.log.append(&w.b, 1, nm(&g, |m| closes(m, one.entry_ref)));
+    let mut v = ov(None, None);
+    [&g, &one, &two].iter().for_each(|s| gv(&mut v, &w, s));
+    let pins = end(&mut v);
+    let mut v = ov(None, pins.clone());
+    [&g, &one, &closing].iter().for_each(|s| gv(&mut v, &w, s));
+    assert_eq!(end(&mut v), pins);
+    assert_eq!(v.missing_pinned(), [two.entry_ref]);
+    gv(&mut v, &w, &two);
+    let pins = end(&mut v).unwrap();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(pins.chain_heads.contains(&closing.entry_ref));
 }
 
 /// The pinned line is of a newer version, so the space stops at it, and nothing

@@ -11,7 +11,7 @@
 //! may change in that. In the cloud, too, nothing but the trusted genesis is
 //! applied before the last manifest of the earlier session's pins is accepted.
 
-use std::cell::RefCell;
+use std::cell::{LazyCell, RefCell};
 
 use uuid::Uuid;
 
@@ -1576,7 +1576,7 @@ impl SpaceView {
     /// back or not: else the server could hide a revocation that was read, and
     /// the next session would go on without it.
     fn whole_read(&self) -> Option<Pins> {
-        if !self.pins_back() {
+        if !self.pins_back(&self.manifests) {
             return None;
         }
         match (self.health, self.profile) {
@@ -1800,7 +1800,7 @@ impl SpaceView {
     /// is the next generation, as at the limit of candidates.
     pub fn pins_frozen(&self) -> bool {
         self.pins.is_some()
-            && self.pins_back()
+            && self.pins_back(&self.manifests)
             && self.alarm.is_none()
             && !matches!(
                 self.health,
@@ -2131,10 +2131,37 @@ impl SpaceView {
 
     /// Every head the earlier session pinned is read and verified, with its
     /// chain under it (or there were no pins): the read is no longer a part of the files.
-    fn pins_back(&self) -> bool {
-        self.pins
-            .as_ref()
-            .is_none_or(|p| p.chain_heads.iter().all(|h| self.chain_whole(h)))
+    /// One that a closure of the accepted `manifests` cuts is not waited for.
+    fn pins_back(&self, manifests: &[usize]) -> bool {
+        let let_go = self.heads_let_go(manifests);
+        self.pins.as_ref().is_none_or(|p| {
+            let mut heads = p.chain_heads.iter();
+            heads.all(|h| self.chain_whole(h) || let_go(h))
+        })
+    }
+
+    /// Whether the server need not give a pinned head any more: in the cloud a
+    /// closure of the accepted `manifests` cuts it, so it does nothing, here or
+    /// not. The server may have lost it, or refused it before it showed it, and
+    /// that closure is how the space goes on. Two stay:
+    /// - the close of the generation: taking that away is an error of its own
+    ///   ([`SpaceView::health_of`]), told only while it is here;
+    /// - one of a chain that closed itself: the manifest that did it stands past
+    ///   the closure and holds, so the two are a fork, and no closure ends a
+    ///   fork at a manifest's place (2a «Состав участников»).
+    fn heads_let_go<'s>(&'s self, manifests: &'s [usize]) -> impl Fn(&EntryRef) -> bool + 's {
+        let closures = LazyCell::new(|| self.closures_of(manifests));
+        let close = self.pins.as_ref().and_then(|p| p.generation_close);
+        move |h| {
+            let past_its_own = |&i: &usize| {
+                let manifest = &self.items[i].entry_ref;
+                manifest.chain == h.chain && closures.cuts(manifest)
+            };
+            self.profile == Profile::Cloud
+                && close.is_none_or(|(hash, _)| hash != h.entry_hash)
+                && closures.cuts(h)
+                && !manifests.iter().any(past_its_own)
+        }
     }
 
     /// The head `h` and every entry under it, down to position 1, are here
@@ -2471,7 +2498,7 @@ impl SpaceView {
         let admitted_manifests = full.manifests.clone();
         let level_candidates = full.candidates.clone();
         let sealed = full.sealed;
-        let close_lifted = self.pinned_close_lifted(&ix, &full.out).is_some();
+        let close_lifted = self.pinned_close_lifted(&ix, &full).is_some();
         let runs = core::mem::take(&mut full.runs);
         let mut open_closures = Keys::default();
         // Of every run, not of the last alone: what a closure holds back on
@@ -2577,7 +2604,7 @@ impl SpaceView {
         // nothing is applied then that a closure could be held to.
         if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing)
             && !unread
-            && (self.profile == Profile::Cloud || self.pins_back())
+            && (self.profile == Profile::Cloud || self.pins_back(&[]))
         {
             self.last_good = self.current_pins(false);
         }
@@ -4277,42 +4304,39 @@ impl SpaceView {
         None
     }
 
-    /// The pinned generation close, when it is here and the run `out`
+    /// The pinned generation close, when it is here and the run `pass`
     /// neither applies it nor waits for it. Judged once every pinned head is
     /// back: while the files are read again, what is missing may still take
     /// away what cuts the close. It may wait for what is under it.
-    fn pinned_close_lifted(
-        &self,
-        ix: &Index,
-        out: &[EntryOutcome],
-    ) -> Option<([u8; 32], Finality)> {
+    fn pinned_close_lifted(&self, ix: &Index, pass: &Pass) -> Option<([u8; 32], Finality)> {
         let close = self.pins.as_ref()?.generation_close?;
-        (self.pins_back()
-            && ix
-                .by_hash
-                .get(&close.0)
-                .is_some_and(|i| !matches!(out[i], EntryOutcome::Applied | EntryOutcome::Waiting)))
-        .then_some(close)
+        let held = |i: usize| matches!(pass.out[i], EntryOutcome::Applied | EntryOutcome::Waiting);
+        (self.pins_back(&pass.manifests) && ix.by_hash.get(&close.0).is_some_and(|i| !held(i)))
+            .then_some(close)
     }
 
     /// Where the entries do not bear out the pins of an earlier session:
     /// `log_fork` for another entry at a pinned place, and once the head is
-    /// read `log_reference_regressed` for nothing there.
+    /// read `log_reference_regressed` for nothing there. A head that a closure
+    /// cuts binds nobody any more ([`SpaceView::heads_let_go`]).
     fn pin_faults(&self, ix: &Index, pass: &Pass) -> Vec<ErrorCode> {
         let mut list = Vec::new();
         let Some(pins) = &self.pins else {
             return list;
         };
+        let let_go = self.heads_let_go(&pass.manifests);
         for pinned in &pins.chain_heads {
             // Either entry of a fork at the place may be the pinned one;
             // the fork itself is the walk's to judge.
             let either = ix.forks.iter().any(|&j| self.items[j].entry_ref == *pinned);
-            match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
-                Some(i) if self.items[i].entry_ref.entry_hash != pinned.entry_hash && !either => {
-                    list.push(ErrorCode::LogFork);
-                }
-                None if self.reached_head => list.push(ErrorCode::LogReferenceRegressed),
-                _ => {}
+            let other = |i: usize| self.items[i].entry_ref.entry_hash != pinned.entry_hash;
+            let fault = match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
+                Some(i) if !either && other(i) => ErrorCode::LogFork,
+                None if self.reached_head => ErrorCode::LogReferenceRegressed,
+                _ => continue,
+            };
+            if !let_go(pinned) {
+                list.push(fault);
             }
         }
         // The pinned manifest and checkpoint: the same entry at their seq,
@@ -4376,7 +4400,7 @@ impl SpaceView {
         // violation: an error, not a silent change. A preliminary one taken
         // away reopens the generation at the end of the read (2b «Печать
         // цепочки»); in the cloud every close is final.
-        if let Some((_, Finality::Final)) = self.pinned_close_lifted(ix, &pass.out) {
+        if let Some((_, Finality::Final)) = self.pinned_close_lifted(ix, pass) {
             integrity.get_or_insert(ErrorCode::CheckpointMismatch);
         }
         let waiting = pass
