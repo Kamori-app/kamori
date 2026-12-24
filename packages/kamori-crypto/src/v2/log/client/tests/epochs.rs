@@ -5,6 +5,7 @@ use super::batch::{give_batch, parts};
 use super::stop::{at_head, of, remade, second_device, slot_of};
 use super::withheld::{forked, mending, orders, withheld, without};
 use super::*;
+use crate::v2::epoch;
 use crate::v2::log::testkit;
 
 type Told = (u32, [u8; 32]);
@@ -163,6 +164,333 @@ fn a_forked_manifest_gives_no_epoch() {
     }
 }
 
+/// The pins hold a manifest above a rotation. The server gives instead of both
+/// another rotation at the place of the first: it does not lead to the pinned
+/// one, and neither its epoch nor what is written in it is of this space.
+#[test]
+fn a_line_beside_the_pinned_manifest_gives_no_epoch() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mut first = without(&w, &g, &w.m);
+    if let Section::Manifest(next) = &mut first.section {
+        set_epoch(&SPACE, next, 2);
+    }
+    let first = w.log.append(&w.o, 1, first);
+    let last = next_manifest(&w, &first, |_| {});
+    let last = w.log.append(&w.o, 1, last);
+    let rival = next_manifest(&w, &g, |m| {
+        m.key_epoch = 2;
+        m.epoch_key_commitment = [0x66; 32];
+    });
+    let rival = w.log.append(&w.p, 1, rival);
+    let pins = at_head(&w, &w.r, &[&g, &first, &last]).pins();
+    let mut v = of(&w, &w.r, pins.clone(), &[&g, &rival]);
+    for head in [false, true] {
+        if head {
+            v.reached_server_head();
+        }
+        assert_eq!(epochs(&v), [opened(1, &g)], "{head}");
+        assert_eq!(epoch_of(&v, &rival), None, "{head}");
+    }
+    // The pinned line comes after all: it is not applied any more.
+    [&first, &last].iter().for_each(|s| give(&mut v, &w, s));
+    assert_eq!(epochs(&v), [opened(1, &g)]);
+    // The honest order gives each epoch once the pinned manifest is here.
+    let mut v = of(&w, &w.r, pins, &[&g, &first]);
+    assert_eq!(epochs(&v), [opened(1, &g)]);
+    give(&mut v, &w, &last);
+    assert_eq!(epochs(&v), [opened(1, &g), opened(2, &first)]);
+    assert_eq!(epoch_of(&v, &last), Some(opened(2, &first)));
+}
+
+/// In the cloud a view gives an epoch only of a manifest in one line with the
+/// last one its pins hold; read from the entries alone. In the own store only
+/// of the trusted genesis, and that one for every manifest applied with all
+/// those under it: one of them may still wait for its chain.
+pub(super) fn its_epochs_are_in_the_pinned_line(v: &SpaceView, what: &str) {
+    let given = epochs(v);
+    let Some(pins) = v.pins() else {
+        assert_eq!(given, [], "{what}");
+        return;
+    };
+    let down = |from: [u8; 32]| {
+        let named = |hash: &[u8; 32]| {
+            let i = v.by_body.get(hash)?;
+            manifest_section(&v.items[i].entry).map(|m| m.prev_manifest_hash)
+        };
+        core::iter::successors(Some(from), named).collect::<Vec<_>>()
+    };
+    let last = pins.manifests.iter().max_by_key(|(seq, _)| *seq);
+    let last = last.map_or(pins.trusted_genesis, |(_, hash)| *hash);
+    for (n, hash) in given {
+        let in_line = v.profile == Profile::Cloud
+            && (down(last).contains(&hash) || down(hash).contains(&last));
+        let known = in_line || hash == pins.trusted_genesis;
+        assert!(known, "{what}: epoch {n} of a line beside the pinned one");
+    }
+    if v.profile == Profile::OwnStore {
+        for (item, outcome) in v.items.iter().zip(&v.outcomes) {
+            if manifest_section(&item.entry).is_some() && *outcome == EntryOutcome::Applied {
+                let line = down(item.entry_ref.entry_hash);
+                let mut here = line.iter().filter_map(|hash| v.by_body.get(hash));
+                let whole = line.contains(&pins.trusted_genesis)
+                    && here.all(|i| v.outcomes[i] == EntryOutcome::Applied);
+                let of = v.epoch_of(&item.entry_ref.entry_hash);
+                let of = of.map(|epoch| *epoch.manifest_hash());
+                assert_eq!(of, whole.then_some(pins.trusted_genesis), "{what}");
+            }
+        }
+    }
+}
+
+/// The pinned line, `first` with a rotation and `last`, and beside it a line
+/// of another owner: a rotation under the old key, a removal without one at
+/// the level of `last`, and a rotation past that.
+struct Beside {
+    w: World,
+    first: Signed,
+    last: Signed,
+    rivals: [Signed; 3],
+    /// Another rotation on `first`, at the level of `last`.
+    level: Signed,
+}
+
+/// `later`: the pinned line is of the owner whose chain comes later, so the
+/// rules alone take the other one.
+fn beside(later: bool) -> Beside {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let (by, other) = if later { (&w.p, &w.o) } else { (&w.o, &w.p) };
+    let first = w.log.append(by, 1, rotating(&w, &g, 2));
+    let last = w.log.append(by, 1, next_manifest(&w, &first, |_| {}));
+    let level = w.log.sign(other, 1, rotating(&w, &first, 3));
+    let one = next_manifest(&w, &g, |m| {
+        m.key_epoch = 2;
+        m.epoch_key_commitment = epoch::key_commitment(&testkit::epoch_key(1), &SPACE, 2);
+    });
+    let one = w.log.append(other, 1, one);
+    let two = w.log.append(other, 1, without(&w, &one, &w.r));
+    let three = w.log.append(other, 1, rotating(&w, &two, 3));
+    Beside {
+        w,
+        first,
+        last,
+        rivals: [one, two, three],
+        level,
+    }
+}
+
+/// `first`, then `list` in every order.
+fn after<'s>(first: &'s Signed, list: &[&'s Signed]) -> Vec<Vec<&'s Signed>> {
+    let mut all = orders(list);
+    all.iter_mut().for_each(|order| order.insert(0, first));
+    all
+}
+
+impl Beside {
+    /// The pins of a device that has read the pinned line.
+    fn pins(&self) -> Pins {
+        let v = at_head(
+            &self.w,
+            &self.w.m,
+            &[&self.w.genesis, &self.first, &self.last],
+        );
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        v.pins().unwrap()
+    }
+
+    /// What holds of a device with the pinned line, whatever it is given.
+    fn stays_in_line(&self, v: &SpaceView, what: &str) {
+        its_epochs_are_in_the_pinned_line(v, what);
+        let known = [opened(1, &self.w.genesis), opened(2, &self.first)];
+        for epoch in v.epochs() {
+            assert!(known.contains(&told(&epoch)), "{what}: {epoch:?}");
+            assert!(!epoch.reuses_key(&testkit::epoch_key(epoch.key_epoch() - 1)));
+        }
+        for s in self.rivals.iter().chain([&self.level]) {
+            assert_eq!(epoch_of(v, s), None, "{what}");
+        }
+        if v.outcome(&self.last.entry_ref) == Some(EntryOutcome::Applied) {
+            assert_eq!(epochs(v), known, "{what}");
+            assert_eq!(epoch_of(v, &self.last), Some(known[1]), "{what}");
+        }
+        assert!(!v.rotation_due(), "{what}");
+    }
+
+    /// Each of `orders` to a device with the pinned line, one by one and in a
+    /// batch, before the server's head and at it. The next session reads the
+    /// honest line in full.
+    fn in_every_order(&self, orders: &[Vec<&Signed>]) {
+        let (w, pins) = (&self.w, self.pins());
+        let mut ends: Vec<Pins> = Vec::new();
+        for (n, order) in orders.iter().enumerate() {
+            for head in [false, true] {
+                let mut one = of(w, &w.o, Some(pins.clone()), &[]);
+                let mut batch = of(w, &w.o, Some(pins.clone()), &[]);
+                if head {
+                    one.reached_server_head();
+                    batch.reached_server_head();
+                }
+                for (at, s) in order.iter().enumerate() {
+                    give(&mut one, w, s);
+                    self.stays_in_line(&one, &format!("order {n}, {at}, head {head}"));
+                }
+                give_batch(&mut batch, &w.certs, &parts(order));
+                self.stays_in_line(&batch, &format!("order {n}, a batch, head {head}"));
+                assert_eq!(epochs(&one), epochs(&batch), "order {n}, head {head}");
+                let end = one.pins().unwrap();
+                if !ends.contains(&end) {
+                    ends.push(end);
+                }
+            }
+        }
+        let g = &w.genesis;
+        for end in ends {
+            let mut v = of(w, &w.o, Some(end), &[g, &self.first]);
+            assert_eq!(epochs(&v), [opened(1, g)]);
+            give(&mut v, w, &self.last);
+            assert_eq!(epochs(&v), [opened(1, g), opened(2, &self.first)]);
+        }
+    }
+}
+
+#[test]
+fn a_line_below_the_pinned_manifest_gives_no_epoch_in_any_order() {
+    for later in [false, true] {
+        let b = beside(later);
+        let [one, two, _] = &b.rivals;
+        b.in_every_order(&after(&b.w.genesis, &[&b.first, &b.last, one, two]));
+        // A device without the pinned line takes the other one for the space.
+        let v = at_head(&b.w, &b.w.p, &[&b.w.genesis, one, two]);
+        assert_eq!(epochs(&v), [opened(1, &b.w.genesis), opened(2, one)]);
+        assert!(v.epochs()[1].reuses_key(&testkit::epoch_key(1)));
+        assert!(v.rotation_due());
+    }
+}
+
+#[test]
+fn a_line_past_the_pinned_manifest_gives_no_epoch_in_any_order() {
+    for later in [false, true] {
+        let b = beside(later);
+        let [one, two, three] = &b.rivals;
+        b.in_every_order(&after(&b.w.genesis, &[one, two, three, &b.last]));
+    }
+}
+
+#[test]
+fn a_rival_of_the_pinned_manifest_gives_no_epoch_in_any_order() {
+    for later in [false, true] {
+        let b = beside(later);
+        b.in_every_order(&orders(&[&b.w.genesis, &b.first, &b.last, &b.level]));
+    }
+}
+
+/// Without a pinned manifest the first line read is the one, and it stays: in
+/// this session and, by its pins, in the next.
+#[test]
+fn the_first_line_read_gives_its_epochs_and_the_other_none() {
+    for later in [false, true] {
+        let b = beside(later);
+        let (w, [rival, above, _]) = (&b.w, &b.rivals);
+        for order in after(&w.genesis, &[&b.first, &b.last, rival, above]) {
+            let mut v = view(w);
+            let mut opener = None;
+            for s in &order {
+                give(&mut v, w, s);
+                its_epochs_are_in_the_pinned_line(&v, "without a pinned manifest");
+                let given = epochs(&v);
+                assert!(given.len() <= 2);
+                assert!(opener.is_none() || opener == given.get(1).copied());
+                opener = given.get(1).copied();
+            }
+            let by = opener.expect("the epoch of one of the lines");
+            let line = if by == opened(2, rival) {
+                [&w.genesis, rival, above]
+            } else {
+                [&w.genesis, &b.first, &b.last]
+            };
+            let next = of(w, &w.o, v.pins(), &line);
+            assert_eq!(epochs(&next), [opened(1, &w.genesis), by]);
+        }
+    }
+}
+
+#[test]
+fn a_line_beside_the_pinned_one_gives_no_epoch_in_generation_2() {
+    let mut w = world();
+    let (start, mut log, g, anchor) = cloud_generation_2(&mut w, &[0x7A1]);
+    let first = log.append(&w.p, 1, rotating(&w, &g, 3));
+    let last = log.append(&w.p, 1, next_manifest(&w, &first, |_| {}));
+    let rival = next_manifest(&w, &g, |m| {
+        m.key_epoch = 3;
+        m.epoch_key_commitment = [0x66; 32];
+    });
+    let rival = log.append(&w.o, 1, rival);
+    let from = |pins: Option<Pins>, list: &[&Signed]| {
+        let base = start.base.clone();
+        let v = SpaceView::new(Profile::Cloud, SPACE, 2, anchor, base, None, pins);
+        let mut v = v.unwrap();
+        list.iter().for_each(|s| give(&mut v, &w, s));
+        v
+    };
+    let known = [opened(2, &g), opened(3, &first)];
+    let seen = from(start.pins(), &[&g, &first, &last]);
+    assert_eq!(epochs(&seen), known);
+    for order in orders(&[&g, &first, &last, &rival]) {
+        for n in 1..=order.len() {
+            let v = from(seen.pins(), &order[..n]);
+            its_epochs_are_in_the_pinned_line(&v, "generation 2");
+            assert!(epochs(&v).iter().all(|e| known.contains(e)));
+            assert_eq!(epoch_of(&v, &rival), None);
+        }
+    }
+    assert_eq!(epochs(&from(seen.pins(), &[&g, &rival])), known[..1]);
+    assert_eq!(epochs(&from(seen.pins(), &[&g, &first, &last])), known);
+}
+
+/// The own store rotates no key yet, so nothing but its trusted genesis opens
+/// an epoch: not a candidate that rotates, not one of another epoch by its
+/// header, not another genesis, also where a pinned candidate is lost.
+#[test]
+fn the_own_store_gives_the_epoch_of_its_genesis_alone() {
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let one = w.log.sign(&w.a, 1, own::nm(&g, |_| {}));
+    let two = w.log.append(&w.b, 1, own::nm(&g, |_| {}));
+    let rotates = own::nm(&g, |m| set_epoch(&SPACE, m, 2));
+    let rotates = w.log.sign(&w.c, 1, rotates);
+    let ahead = own::nm(&two, |_| {}).in_epoch(2);
+    let ahead = w.log.sign(&w.b, 1, ahead);
+    let mut other = manifest_section(&g.entry).unwrap().clone();
+    set_epoch(&SPACE, &mut other, 5);
+    let before = other.prev_manifest_hash;
+    let other = Draft::control(entry::KIND_MANIFEST, before, Section::Manifest(other));
+    let other = LogBuilder::new(SPACE, 1).sign(&w.c, 1, other.in_epoch(5));
+    let mut v = own::ov(None, None);
+    [&g, &one, &two].iter().for_each(|s| own::gv(&mut v, &w, s));
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    let pins = v.pins();
+    let mut lost = false;
+    for order in after(&g, &[&two, &rotates, &ahead, &other]) {
+        for pins in [None, pins.clone()] {
+            let mut v = own::ov(None, pins);
+            for s in &order {
+                own::gv(&mut v, &w, s);
+                its_epochs_are_in_the_pinned_line(&v, "the own store");
+            }
+            v.reached_server_head();
+            lost |= matches!(v.health(), SpaceHealth::IntegrityError(_));
+            assert_eq!(epochs(&v), [opened(1, &g)]);
+            for s in [&rotates, &ahead, &other] {
+                assert_ne!(v.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
+                assert_eq!(epoch_of(&v, s), None);
+            }
+        }
+    }
+    assert!(lost);
+}
+
 // The key is due to change.
 
 /// `o` takes `r` out without a rotation.
@@ -202,6 +530,30 @@ fn a_removal_leaves_the_key_due_to_change() {
     let more = without(&w, &done, &w.m);
     let more = w.log.append(&w.p, 1, more);
     assert!(at_head(&w, &w.o, &[&g, &out, &later, &done, &more]).rotation_due());
+}
+
+/// A certificate names any device id: another owner's one with the id of this
+/// device, which is in no manifest yet, makes this one no owner's.
+#[test]
+fn the_id_of_this_device_under_another_account_is_not_its_own() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let id = Uuid::from_u128(0x60);
+    let own = Signer::new(9, [0xE5; 32], id, &["pim"]);
+    let namesake = Signer::new(10, [0xD4; 32], id, &["pim"]);
+    w.certs.0.push(namesake.certificate.clone());
+    let mut out = without(&w, &g, &w.r);
+    if let Section::Manifest(m) = &mut out.section {
+        let mut slot = slot_of(&namesake);
+        slot.chain_segment = 2;
+        m.members.last_mut().unwrap().devices.push(slot);
+    }
+    let out = w.log.append(&w.p, 1, out);
+    let v = at_head(&w, &own, &[&g, &out]);
+    assert_eq!(v.outcome(&out.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(at_head(&w, &w.p, &[&g, &out]).rotation_due());
+    assert!(!v.rotation_due());
 }
 
 #[test]

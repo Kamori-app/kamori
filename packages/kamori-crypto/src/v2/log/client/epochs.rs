@@ -60,37 +60,71 @@ impl VerifiedEpoch {
 
 impl SpaceView {
     /// The epochs of this generation, by number: of the manifests applied, not
-    /// of those a stop holds back.
+    /// of those a stop holds back, and in the cloud not of a line beside the
+    /// pinned manifest. After a restart only that of the genesis is given until
+    /// the pinned manifest is read.
     pub fn epochs(&self) -> Vec<VerifiedEpoch> {
+        let pinned = self.pinned_line();
         let mut list: Vec<VerifiedEpoch> = (0..self.items.len())
-            .filter_map(|i| self.opened_by(i))
+            .filter_map(|i| self.opened_by(i, pinned.as_ref()))
             .collect();
         list.sort_by_key(|e| (e.key_epoch, e.manifest_hash));
         list
     }
 
     /// The epoch of the entries that name the manifest `manifest_hash`; none
-    /// while that one or the one that opened the epoch is not applied.
+    /// while [`SpaceView::epochs`] has it not, or while a manifest from that one
+    /// down to the one that opened the epoch is not applied.
     pub fn epoch_of(&self, manifest_hash: &[u8; 32]) -> Option<VerifiedEpoch> {
+        let pinned = self.pinned_line();
         let mut at = *manifest_hash;
         loop {
             let i = self.by_body.get(&at)?;
-            let section = self.applied_manifest(i)?;
-            if let Some(epoch) = self.opened_by(i) {
+            let section = self.accepted_manifest(i, pinned.as_ref())?;
+            if let Some(epoch) = self.opened_by(i, pinned.as_ref()) {
                 return Some(epoch);
             }
             at = section.prev_manifest_hash;
         }
     }
 
-    fn applied_manifest(&self, i: usize) -> Option<&ManifestSection> {
+    /// While the last pinned manifest is not among those the rules accept: the
+    /// trusted genesis and the line from that manifest down, by hash. A line
+    /// beside it may be applied then, and is not of this space (2a «Запись при
+    /// остановке», (в)). None in the own store too: there only the trusted
+    /// genesis opens an epoch.
+    fn pinned_line(&self) -> Option<Keys> {
+        let cloud = self.profile == Profile::Cloud;
+        let mut at = self.lost_manifest().filter(|_| cloud)?;
+        let mut line = Keys::default();
+        while let Some(i) = self.by_body.get(&at) {
+            line.insert(at.to_vec(), i);
+            match manifest_section(&self.items[i].entry) {
+                Some(section) => at = section.prev_manifest_hash,
+                None => break,
+            }
+        }
+        let genesis = self.pins.as_ref()?.trusted_genesis;
+        line.insert(genesis.to_vec(), 0);
+        Some(line)
+    }
+
+    /// The manifest `i`, if it is applied and in the line of the space:
+    /// `pinned`, or with no manifest lost what the rules accept. Any applied one
+    /// in the own store, whose alarm keeps a pinned one against the rules.
+    fn accepted_manifest(&self, i: usize, pinned: Option<&Keys>) -> Option<&ManifestSection> {
+        let item = &self.items[i];
+        let in_line = match pinned {
+            Some(line) => line.get(&item.entry_ref.entry_hash).is_some(),
+            None => self.admitted[i] || self.profile == Profile::OwnStore,
+        };
         let applied = self.outcomes[i] == EntryOutcome::Applied;
-        manifest_section(&self.items[i].entry).filter(|_| applied)
+        manifest_section(&item.entry).filter(|_| applied && in_line)
     }
 
     /// The epoch that the item `i` opened.
-    fn opened_by(&self, i: usize) -> Option<VerifiedEpoch> {
-        let section = self.applied_manifest(i)?;
+    fn opened_by(&self, i: usize, pinned: Option<&Keys>) -> Option<VerifiedEpoch> {
+        let section = self.accepted_manifest(i, pinned)?;
         let item = &self.items[i];
         item.entry.opens_epoch().map(|_| VerifiedEpoch {
             space_id: self.space_id,

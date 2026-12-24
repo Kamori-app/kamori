@@ -1150,6 +1150,9 @@ fn a_lower_manifest_that_cuts_a_remembered_candidate_is_a_compromise() {
         again.health(),
         SpaceHealth::IntegrityError(ErrorCode::ManifestFork)
     );
+    // What the pins hold stays applied against the rules, in its epoch.
+    assert!(applied(&again, &m3));
+    epochs::its_epochs_are_in_the_pinned_line(&again, "a pinned candidate cut");
 }
 
 pub(super) fn gen0(chain: &ChainId) -> EntryRef {

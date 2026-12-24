@@ -2,6 +2,7 @@
 //! must be the same after every call.
 
 use super::batch::{give_batch, parts, state};
+use super::epochs::its_epochs_are_in_the_pinned_line;
 use super::*;
 use crate::v2::log::base::GenerationBase;
 
@@ -1271,6 +1272,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         tells_its_stop(&one);
         hides_no_manifest(&one, &what);
         goes_on_for_a_reason(&one, &what);
+        its_epochs_are_in_the_pinned_line(&one, &what);
         // At rest: what is there already changes nothing more.
         let before = (state(&one), rest(&one));
         one.evaluate();
