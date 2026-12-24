@@ -1557,7 +1557,7 @@ impl SpaceView {
             (self.alarm, extra) = self.recount();
         }
         self.evaluate();
-        if let Some(next) = self.whole_read() {
+        if let Some((next, _)) = self.whole_read() {
             if self.profile == Profile::Cloud {
                 self.kept = Some(next);
             } else {
@@ -1568,21 +1568,25 @@ impl SpaceView {
         self.note_reopened(before);
     }
 
-    /// The pins that a read which ends here leaves; `None` when it moves none:
-    /// with an integrity error, with something withheld, and without the
-    /// history the earlier session pinned, which is a read of a part.
+    /// The pins that a read which ends here leaves, and whether those of the set
+    /// fit; `None` when it moves none: with an integrity error, with something
+    /// withheld, and without the history the earlier session pinned, which is a
+    /// read of a part.
     ///
     /// A cloud space stopped until an update pins what the rules admit, held
     /// back or not: else the server could hide a revocation that was read, and
     /// the next session would go on without it.
-    fn whole_read(&self) -> Option<Pins> {
+    fn whole_read(&self) -> Option<(Pins, bool)> {
         if !self.pins_back(&self.manifests) {
             return None;
         }
         match (self.health, self.profile) {
             (SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld, _) => None,
             // What the stop holds back waits for the update's next whole read.
-            (SpaceHealth::StoppedUntilUpdate, Profile::OwnStore) => self.pins.clone(),
+            (SpaceHealth::StoppedUntilUpdate, Profile::OwnStore) => {
+                let (_, fits) = self.fitted_pins(true)?;
+                Some((self.pins.clone()?, fits))
+            }
             // The stop is in the pinned line, and what came may stand beside it.
             (SpaceHealth::StoppedUntilUpdate, Profile::Cloud)
                 if self.lost_of(self.pins.iter(), &self.admitted).is_some() =>
@@ -1590,7 +1594,7 @@ impl SpaceView {
                 None
             }
             // The cloud stopped: not below what it had applied either.
-            _ => self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate),
+            _ => self.fitted_pins(self.health == SpaceHealth::StoppedUntilUpdate),
         }
     }
 
@@ -1799,16 +1803,7 @@ impl SpaceView {
     /// `pins()` keeps the earlier ones: they no longer move, and the way out
     /// is the next generation, as at the limit of candidates.
     pub fn pins_frozen(&self) -> bool {
-        self.pins.is_some()
-            && self.pins_back(&self.manifests)
-            && self.alarm.is_none()
-            && !matches!(
-                self.health,
-                SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
-            )
-            && self
-                .fitted_pins(self.health == SpaceHealth::StoppedUntilUpdate)
-                .is_some_and(|(_, fits)| !fits)
+        self.whole_read().is_some_and(|(_, fits)| !fits)
     }
 
     /// A lower limit of heads, for the tests.

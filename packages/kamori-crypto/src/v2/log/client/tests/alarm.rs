@@ -944,6 +944,16 @@ fn pins_that_do_not_fit_close_the_write_gate() {
     read(&mut v, &w, &[&b1]);
     assert!(v.pins_frozen());
     assert_eq!(v.write_gate(), WriteGate::PinsFull);
+    // A stop until an update does not open it.
+    let unknown = Draft::control(
+        0x83,
+        g.entry_ref.entry_hash,
+        Section::UnknownControl(vec![]),
+    );
+    let unknown = w.log.append(&w.c, 1, unknown);
+    read(&mut v, &w, &[&unknown]);
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
 }
 
 /// Two gates at once: the alarm before the own segment's closure before the
