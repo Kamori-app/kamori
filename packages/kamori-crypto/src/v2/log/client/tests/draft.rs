@@ -655,6 +655,27 @@ fn a_close_is_signed_only_through_an_open_gate() {
     assert_eq!(v.check_draft_close(&closing(&w, &second, &w.o)), Ok(()));
 }
 
+/// The server lost an entry that the pins hold, and only the end of the read
+/// tells it.
+#[test]
+fn a_close_is_signed_only_after_a_read_to_the_servers_head() {
+    let w = world();
+    let g = w.genesis.clone();
+    let lost = opd(g.entry_ref.entry_hash, 0xA47, vec![]);
+    let lost = w.log.clone().append(&w.m, 1, lost);
+    let pins = at_head(&w, &w.o, &[&g, &lost]).pins();
+    let close = closing(&w, &g, &w.o);
+    let stopped = Err(ErrorCode::LogKindNotAccepted);
+    for (pins, at_head) in [(None, Ok(())), (pins, stopped)] {
+        let mut v = of(&w, &w.o, pins, &[&g]);
+        assert_eq!(v.write_gate(), WriteGate::Open);
+        let early = Err(ErrorCode::LogReferenceUnknown);
+        assert_eq!(v.check_draft_close(&close), early);
+        v.reached_server_head();
+        assert_eq!(v.check_draft_close(&close), at_head);
+    }
+}
+
 #[test]
 fn a_closed_generation_takes_no_draft() {
     let mut w = world();

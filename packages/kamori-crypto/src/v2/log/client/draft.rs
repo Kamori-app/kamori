@@ -86,7 +86,8 @@ impl SpaceView {
     /// the current manifest, by an owner, and only while the space is sound
     /// and its gate open or [`WriteGate::PinsFull`]. How a stopped device
     /// closes one is not decided yet (2a «Запись при остановке»), so there it is
-    /// `log_kind_not_accepted`; while a manifest waits, `manifest_stale`. The
+    /// `log_kind_not_accepted`; while a manifest waits, `manifest_stale`; and
+    /// before the first head of the session, `log_reference_unknown`. The
     /// checkpoint it stands on is not signed yet either, so only that one is
     /// named is checked here: which one, and the place in the chain right
     /// after it, are the server's to compare.
@@ -99,6 +100,11 @@ impl SpaceView {
         };
         if !open || !matches!(entry.section, Section::GenerationClose) {
             return Err(ErrorCode::LogKindNotAccepted);
+        }
+        // Until then nothing tells that the server has lost what the pins hold,
+        // and in a closed generation that is an error for good.
+        if !self.reached_head {
+            return Err(ErrorCode::LogReferenceUnknown);
         }
         if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
             return Err(ErrorCode::LogChainMismatch);
