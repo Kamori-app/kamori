@@ -190,6 +190,21 @@ struct Item {
     verified_at: usize,
 }
 
+impl Item {
+    /// The entry of `body` as it was given, not checked yet.
+    fn given(body: &[u8], signature: &[u8], entry: LogEntry, hash: [u8; 32]) -> Item {
+        Item {
+            body: body.to_vec(),
+            signatures: vec![signature.to_vec()],
+            overflowed: false,
+            entry_ref: entry.entry_ref(hash),
+            entry,
+            status: Status::Unverified,
+            verified_at: 0,
+        }
+    }
+}
+
 /// The view of the entries during one run: verified entries by hash and by
 /// place, and the manifests accepted so far.
 struct Run<'a> {
@@ -1246,55 +1261,18 @@ impl SpaceView {
     ) -> Result<(usize, bool), ErrorCode> {
         let entry = LogEntry::parse(body)?;
         let hash = entry::entry_hash(body);
-        let entry_ref = entry.entry_ref(hash);
-        let item = Item {
-            body: body.to_vec(),
-            signatures: vec![signature.to_vec()],
-            overflowed: false,
-            entry_ref,
-            entry,
-            status: Status::Unverified,
-            verified_at: 0,
-        };
         match self.by_body.get(&hash) {
             // The same entry again, or a better signature for it.
             Some(i) => {
                 let known = &mut self.items[i];
                 let waited = matches!(known.status, Status::Unverified);
-                // Only a signature of a possible length, and a few of them:
-                // the oldest goes first.
-                let possible = matches!(
-                    signature.len(),
-                    crate::v2::sig::SIGNATURE_ED25519_LEN | crate::v2::sig::SIGNATURE_HYBRID_LEN
-                );
-                if possible
-                    && !matches!(known.status, Status::Verified)
-                    && !known.signatures.iter().any(|s| s == signature)
-                {
-                    if known.signatures.len() >= MAX_SIGNATURES {
-                        let overflowed = known.overflowed;
-                        let signatures = &mut self.signatures;
-                        signatures.check(known, &mut self.certificates, certificates);
-                        if matches!(known.status, Status::Verified) {
-                            return Ok((i, waited));
-                        }
-                        // Refused ones are gone, and what was pushed out
-                        // before them is still missing. Without the
-                        // certificate they are all here.
-                        known.overflowed = overflowed;
-                        if known.signatures.len() >= MAX_SIGNATURES {
-                            known.signatures.remove(0);
-                            known.overflowed = true;
-                        }
-                    }
-                    known.signatures.push(signature.to_vec());
-                    known.status = Status::Unverified;
-                }
+                let (signatures, kept) = (&mut self.signatures, &mut self.certificates);
+                signatures.add(known, signature, kept, certificates);
                 Ok((i, waited))
             }
             None => {
                 self.by_body.insert(hash.to_vec(), self.items.len());
-                self.items.push(item);
+                self.items.push(Item::given(body, signature, entry, hash));
                 Ok((self.items.len() - 1, false))
             }
         }
@@ -1310,18 +1288,16 @@ impl SpaceView {
     ) -> Result<(), ErrorCode> {
         let entry = LogEntry::parse(body)?;
         let hash = entry::entry_hash(body);
-        if self.evidence.iter().any(|e| e.entry_ref.entry_hash == hash) {
+        let known = self
+            .evidence
+            .iter()
+            .find(|e| e.entry_ref.entry_hash == hash);
+        if known.is_some_and(|e| matches!(e.status, Status::Verified)) {
             return Ok(());
         }
-        self.evidence.push(Item {
-            body: body.to_vec(),
-            signatures: vec![signature.to_vec()],
-            overflowed: false,
-            entry_ref: entry.entry_ref(hash),
-            entry,
-            status: Status::Unverified,
-            verified_at: 0,
-        });
+        let item = Item::given(body, signature, entry, hash);
+        let (signatures, kept) = (&mut self.signatures, &mut self.certificates);
+        signatures.put(&mut self.evidence, item, kept, certificates);
         self.verify(certificates);
         self.evaluate();
         Ok(())
@@ -1344,28 +1320,9 @@ impl SpaceView {
             return Err(ErrorCode::LogChainMismatch);
         }
         let hash = entry::entry_hash(body);
-        match self
-            .next_geneses
-            .iter_mut()
-            .find(|g| g.entry_ref.entry_hash == hash)
-        {
-            // Another signature for one not verified yet.
-            Some(known) => {
-                if !matches!(known.status, Status::Verified) {
-                    known.signatures = vec![signature.to_vec()];
-                    known.status = Status::Unverified;
-                }
-            }
-            None => self.next_geneses.push(Item {
-                body: body.to_vec(),
-                signatures: vec![signature.to_vec()],
-                overflowed: false,
-                entry_ref: entry.entry_ref(hash),
-                entry,
-                status: Status::Unverified,
-                verified_at: 0,
-            }),
-        }
+        let item = Item::given(body, signature, entry, hash);
+        let (signatures, kept) = (&mut self.signatures, &mut self.certificates);
+        signatures.put(&mut self.next_geneses, item, kept, certificates);
         self.verify(certificates);
         self.evaluate();
         Ok(())
@@ -5977,6 +5934,58 @@ struct Signatures {
 }
 
 impl Signatures {
+    /// `item` given again with `signature`: one more to check it by, if it is
+    /// not verified yet. Only one of a possible length counts, and a few of
+    /// them: the oldest goes first, once those held were checked.
+    fn add(
+        &mut self,
+        item: &mut Item,
+        signature: &[u8],
+        kept: &mut Kept,
+        certificates: &dyn CertificateLookup,
+    ) {
+        let possible = matches!(
+            signature.len(),
+            crate::v2::sig::SIGNATURE_ED25519_LEN | crate::v2::sig::SIGNATURE_HYBRID_LEN
+        );
+        if !possible
+            || matches!(item.status, Status::Verified)
+            || item.signatures.iter().any(|s| s == signature)
+        {
+            return;
+        }
+        if item.signatures.len() >= MAX_SIGNATURES {
+            let overflowed = item.overflowed;
+            self.check(item, kept, certificates);
+            if matches!(item.status, Status::Verified) {
+                return;
+            }
+            // Refused ones are gone, and what was pushed out before them is
+            // still missing. Without the certificate they are all here.
+            item.overflowed = overflowed;
+            if item.signatures.len() >= MAX_SIGNATURES {
+                item.signatures.remove(0);
+                item.overflowed = true;
+            }
+        }
+        item.signatures.push(signature.to_vec());
+        item.status = Status::Unverified;
+    }
+
+    /// Puts `item` in `list`, or its signature with the entry that is there.
+    fn put(
+        &mut self,
+        list: &mut Vec<Item>,
+        item: Item,
+        kept: &mut Kept,
+        certificates: &dyn CertificateLookup,
+    ) {
+        match list.iter_mut().find(|k| k.entry_ref == item.entry_ref) {
+            Some(known) => self.add(known, &item.signatures[0], kept, certificates),
+            None => list.push(item),
+        }
+    }
+
     /// Checks the signatures of `item`, if it is not verified yet and its
     /// certificate is given, and keeps the certificate of a verified one.
     fn check(&mut self, item: &mut Item, kept: &mut Kept, certificates: &dyn CertificateLookup) {

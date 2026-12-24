@@ -1352,6 +1352,7 @@ mod anchor;
 mod batch;
 mod batch_random;
 mod close;
+mod copies;
 mod deceived;
 mod draft;
 mod epochs;
