@@ -615,7 +615,9 @@ fn a_second_manifest_of_the_revokers_level_stops_the_space() {
         ([&z, &x, &g], STOPPED),
         ([&g, &z, &x], PENDING),
     ] {
-        let v = read(&w, None, &order);
+        let mut v = read(&w, None, &order[..2]);
+        v.reached_server_head();
+        give(&mut v, &w, order[2]);
         let stale = SpaceHealth::IntegrityError(ErrorCode::ManifestStale);
         assert_eq!(v.health(), stale);
         assert_eq!(v.write_gate(), gate);

@@ -1,0 +1,438 @@
+//! Random logs of an honest server, read by devices that start again from
+//! their pins at any moment, also from a server that shows them something else
+//! for a while: entries it once refused, or a second log that parts from the
+//! honest one at some place. Whatever comes, and in whatever order:
+//! - an honest server stops no device but at an entry of a newer version, and
+//!   lets nothing wait that a new device has applied, and to start again costs
+//!   the pins nothing;
+//! - nothing that the pinned line of manifests forbids is applied, and before
+//!   the pinned manifest is read the device does not write and has no key of
+//!   another line;
+//! - the pins never go back, and move only at a head that finds nothing wrong;
+//! - after a lie the device found, or was not shown to the end, the honest log
+//!   is sound again.
+
+use super::batch::{give_batch, parts};
+use super::batch_random::Random;
+use super::honest::Honest;
+use super::*;
+
+/// How many logs, and the first of them; others with `KAMORI_RESTARTS_LOGS`
+/// and `KAMORI_RESTARTS_FROM`.
+const LOGS: u64 = 60;
+
+fn hash(s: &Signed) -> [u8; 32] {
+    s.entry_ref.entry_hash
+}
+
+/// The honest log of `seed`, in generation 1 or 2; with `parts_at`, another
+/// one that is the same up to that step.
+fn log_of(seed: u64, parts_at: Option<usize>) -> (Honest, usize) {
+    let r = &mut Random::new(seed);
+    let mut h = Honest::new(format!("log {seed}"));
+    if r.one_in(3) {
+        for _ in 0..2 + r.below(4) {
+            h.step(r);
+        }
+        // The server may refuse every close.
+        if let Some(end) = h.close(r) {
+            h = h.next_generation(end);
+        }
+    }
+    let steps = 5 + r.below(12);
+    let newer = r.one_in(4).then(|| r.below(steps));
+    for at in 0..steps {
+        if parts_at == Some(at) {
+            h.ops = Some(0x1_0000);
+            let r = &mut Random::new(seed + (1 << 40));
+            for _ in 0..1 + r.below(6) {
+                h.step(r);
+            }
+            break;
+        }
+        if newer == Some(at) {
+            h.write_newer(r);
+        }
+        h.step(r);
+    }
+    (h, steps)
+}
+
+/// A device that has read `to` entries of the honest log.
+fn at_end(a: &Honest, to: usize) -> (SpaceHealth, WriteGate) {
+    match a.newer {
+        Some(at) if at < to => (SpaceHealth::StoppedUntilUpdate, WriteGate::SpaceStopped),
+        _ => (SpaceHealth::Ok, WriteGate::Open),
+    }
+}
+
+/// What comes up, and what must not.
+#[derive(Debug, Default)]
+struct Seen {
+    second: usize,
+    newer: usize,
+    calls: usize,
+    /// Deceived sessions, those that ended with an error, and those in which
+    /// the server gave the lie as its last entry and nothing told it: that
+    /// one is pinned.
+    deceived: usize,
+    found: usize,
+    not_found: usize,
+    /// Calls after which something that the pinned line forbids is applied.
+    shown: usize,
+    /// Calls after which, the pinned manifest not read, the device may write or
+    /// has the epoch of a manifest beside its line.
+    open: usize,
+    /// Pins that moved without a head, or at one with something wrong.
+    early: usize,
+    /// Pins that went back.
+    lost: usize,
+    /// Pins of a lie that was found, or not shown to the end, from which the
+    /// honest log is an error.
+    traces: usize,
+    /// The first of these five.
+    first: Option<String>,
+}
+
+impl Seen {
+    fn wrong(&mut self, of: fn(&mut Seen) -> &mut usize, what: String) {
+        *of(self) += 1;
+        self.first.get_or_insert(what);
+    }
+}
+
+/// What a device may apply that holds a manifest in its pins, read from the
+/// entries alone.
+struct Line {
+    pinned: [u8; 32],
+    /// From the pinned manifest down to the genesis.
+    line: Vec<[u8; 32]>,
+    closures: Vec<Closed>,
+    /// Every manifest and the one it stands on.
+    manifests: Vec<([u8; 32], [u8; 32])>,
+}
+
+impl Line {
+    fn new(pins: &Pins, all: &[Signed]) -> Line {
+        let sections = |s: &Signed| manifest_section(&s.entry).map(|m| (hash(s), m.clone()));
+        let sections: Vec<([u8; 32], ManifestSection)> = all.iter().filter_map(sections).collect();
+        let last = pins.manifests.iter().max_by_key(|(seq, _)| *seq);
+        let pinned = last.unwrap().1;
+        let (mut line, mut closures) = (Vec::new(), Vec::new());
+        let mut at = pinned;
+        while let Some((_, m)) = sections.iter().find(|(h, _)| *h == at) {
+            line.push(at);
+            closures.extend(m.closed_chains.iter().cloned());
+            at = m.prev_manifest_hash;
+        }
+        let manifests = sections.iter().map(|(h, m)| (*h, m.prev_manifest_hash));
+        Line {
+            pinned,
+            line,
+            closures,
+            manifests: manifests.collect(),
+        }
+    }
+
+    fn forbids(&self, s: &Signed) -> bool {
+        if self.line.contains(&hash(s)) {
+            return false;
+        }
+        // A manifest, or one under an entry, that stands beside the line.
+        let mut at = s.entry.manifest_hash;
+        let mut beside = matches!(s.entry.section, Section::Manifest(_));
+        while !self.line.contains(&at) {
+            beside = true;
+            match self.manifests.iter().find(|(h, _)| *h == at) {
+                Some((_, prev)) => at = *prev,
+                None => return true,
+            }
+        }
+        let e = &s.entry_ref;
+        let cut = |c: &Closed| c.chain == e.chain && c.position < e.position;
+        beside && at != self.pinned || self.closures.iter().any(cut)
+    }
+}
+
+/// The certificates of both logs.
+fn certificates(a: &Honest, b: &Honest) -> Certs {
+    Certs(
+        [&a.w, &b.w]
+            .iter()
+            .flat_map(|w| w.certs.0.clone())
+            .collect(),
+    )
+}
+
+/// Gives `list` to `v` in calls of up to `longest` entries; `after` each.
+fn in_calls(
+    r: &mut Random,
+    v: &mut SpaceView,
+    certs: &Certs,
+    list: &[Signed],
+    longest: usize,
+    mut after: impl FnMut(&mut Random, &mut SpaceView, usize),
+) {
+    let mut at = 0;
+    while at < list.len() {
+        let to = (at + 1 + r.below(longest)).min(list.len());
+        let call: Vec<&Signed> = list[at..to].iter().collect();
+        give_batch(v, certs, &parts(&call));
+        after(r, v, to);
+        at = to;
+    }
+}
+
+/// No pin of `before` is gone from `now`.
+fn keeps(before: &Pins, now: &Pins) -> bool {
+    let last = |p: &Pins| p.manifests.iter().map(|(seq, _)| *seq).max();
+    let head = |h: &EntryRef| {
+        let mut heads = now.chain_heads.iter();
+        heads.any(|n| n.chain == h.chain && n.position >= h.position)
+    };
+    before.chain_heads.iter().all(head)
+        && last(before) <= last(now)
+        && before.checkpoint.map(|(seq, _)| seq) <= now.checkpoint.map(|(seq, _)| seq)
+        && before
+            .generation_close
+            .is_none_or(|c| now.generation_close == Some(c))
+}
+
+/// The honest log to a device with `pins`: sound to its head, up to an entry of
+/// a newer version; and as after an update to which that one says nothing new,
+/// sound and open.
+fn goes_on(r: &mut Random, a: &Honest, pins: &Pins) -> bool {
+    let mut fine = true;
+    let mut known = a.all.clone();
+    if let Some(newer) = a.newer {
+        let mut v = a.view(Some(pins.clone()));
+        in_calls(r, &mut v, &a.w.certs, &a.all, 6, |_, v, to| {
+            fine &= v.health() == at_end(a, to).0;
+        });
+        v.reached_server_head();
+        fine &= (v.health(), v.write_gate()) == at_end(a, a.all.len());
+        known.remove(newer);
+    }
+    let mut v = a.view(Some(pins.clone()));
+    in_calls(r, &mut v, &a.w.certs, &known, 6, |_, v, _| {
+        fine &= v.health() == SpaceHealth::Ok;
+    });
+    v.reached_server_head();
+    let applied = |s: &Signed| {
+        let outcome = v.outcome(&s.entry_ref);
+        matches!(
+            outcome,
+            Some(EntryOutcome::Applied | EntryOutcome::BlockedCausalHistory)
+        )
+    };
+    fine && v.health() == SpaceHealth::Ok
+        && v.write_gate() == WriteGate::Open
+        && known.iter().all(applied)
+}
+
+/// An honest server: a device that starts again after every head, and once in
+/// the middle of each read, beside one that never does.
+fn honest(r: &mut Random, a: &Honest, what: &str) {
+    let mut steady = a.view(None);
+    let mut pins = a.trusting.clone();
+    let mut at = 0;
+    while at < a.all.len() {
+        let to = (at + 1 + r.below(5)).min(a.all.len());
+        let mut v = a.view(Some(pins.clone()));
+        let cut = r.below(to + 1);
+        in_calls(r, &mut v, &a.w.certs, &a.all[..cut], 6, |_, v, to| {
+            assert_eq!(v.health(), at_end(a, to).0, "{what}");
+        });
+        assert_eq!(v.pins().as_ref(), Some(&pins), "{what}: cut off");
+        let line = pins.manifests.last().unwrap().1;
+        let line = a.all.iter().position(|s| hash(s) == line).unwrap();
+        let mut v = a.view(v.pins());
+        let mut new = a.view(None);
+        let mut given = 0;
+        in_calls(r, &mut v, &a.w.certs, &a.all[..to], 4, |_, v, to| {
+            assert_eq!(v.health(), at_end(a, to).0, "{what}");
+            let call: Vec<&Signed> = a.all[given..to].iter().collect();
+            give_batch(&mut new, &a.w.certs, &parts(&call));
+            given = to;
+            // The pinned manifest is read: nothing waits that a new device
+            // has applied.
+            if line < to {
+                assert_eq!(v.outcomes, new.outcomes, "{what}");
+                assert_eq!(v.write_gate(), at_end(a, to).1, "{what}");
+            }
+        });
+        v.reached_server_head();
+        assert_eq!((v.health(), v.write_gate()), at_end(a, to), "{what}");
+        let call: Vec<&Signed> = a.all[at..to].iter().collect();
+        give_batch(&mut steady, &a.w.certs, &parts(&call));
+        steady.reached_server_head();
+        assert_eq!(v.outcomes, steady.outcomes, "{what}");
+        assert_eq!(v.pins(), steady.pins(), "{what}");
+        let now = v.pins().unwrap();
+        assert!(keeps(&pins, &now), "{what}");
+        assert!(goes_on(r, a, &now), "{what}");
+        (pins, at) = (now, to);
+    }
+}
+
+/// The server lost its last entries: to `known` it had given more. The device
+/// says so at its head, forgets nothing and goes on once they are back.
+fn behind(r: &mut Random, a: &Honest, known: usize, pins: &Pins, what: &str) {
+    let left = 1 + r.below(known);
+    let mut v = a.view(Some(pins.clone()));
+    in_calls(r, &mut v, &a.w.certs, &a.all[..left], 4, |_, v, to| {
+        assert_eq!(v.health(), at_end(a, to).0, "{what}");
+    });
+    v.reached_server_head();
+    // An entry of a newer version is in no pins, and what it holds back is.
+    let whole = (left..known).all(|at| a.newer == Some(at));
+    assert_eq!(v.health() == at_end(a, left).0, whole, "{what}");
+    in_calls(r, &mut v, &a.w.certs, &a.all[left..], 4, |_, _, _| {});
+    assert_eq!(v.pins().as_ref(), Some(pins), "{what}");
+    v.reached_server_head();
+    let end = at_end(a, a.all.len());
+    assert_eq!((v.health(), v.write_gate()), end, "{what}");
+    assert!(keeps(pins, &v.pins().unwrap()), "{what}");
+}
+
+/// What the server shows a device that has read `known` entries.
+fn shown(r: &mut Random, a: &Honest, b: &Honest, known: usize) -> Vec<Signed> {
+    let is_new = |s: &&Signed| !a.all.iter().any(|x| hash(x) == hash(s));
+    let second: Vec<Signed> = b.all.iter().filter(is_new).cloned().collect();
+    let refused = a.refused.iter().chain(&b.refused).cloned();
+    let refused: Vec<Signed> = refused.filter(|_| r.one_in(2)).collect();
+    let honest = known + r.below(a.all.len() + 1 - known);
+    let mut list = a.all[..honest].to_vec();
+    match r.below(4) {
+        // The lies somewhere, each log in its order.
+        0 => {
+            for lies in [&second, &refused] {
+                let mut at = 0;
+                for s in lies {
+                    at += r.below(list.len() + 1 - at);
+                    list.insert(at, s.clone());
+                    at += 1;
+                }
+            }
+        }
+        // The lies first.
+        1 => {
+            list.splice(1..1, second.iter().chain(&refused).cloned());
+        }
+        // The second log whole, and then the honest one.
+        2 => {
+            let rest = list.split_off(1);
+            list = b.all.clone();
+            let is_new = |s: &Signed| !b.all.iter().any(|x| hash(x) == hash(s));
+            list.extend(rest.into_iter().filter(is_new));
+        }
+        _ => {
+            list.extend(second.iter().chain(&refused).cloned());
+            for i in (1..list.len()).rev() {
+                list.swap(i, r.below(i + 1));
+            }
+        }
+    }
+    // Some of it is kept back.
+    for _ in 0..[0, 0, 1, 3][r.below(4)].min(list.len()) {
+        list.remove(r.below(list.len()));
+    }
+    list
+}
+
+fn deceived(r: &mut Random, a: &Honest, b: &Honest, seen: &mut Seen, what: &str) {
+    let known = 1 + r.below(a.all.len());
+    let mut v = a.view(None);
+    in_calls(r, &mut v, &a.w.certs, &a.all[..known], 6, |_, _, _| {});
+    v.reached_server_head();
+    let pins = v.pins().unwrap();
+    behind(r, a, known, &pins, what);
+    if !goes_on(r, a, &pins) {
+        panic!("{what}: with no lie");
+    }
+
+    let certs = certificates(a, b);
+    let every = [&a.all, &b.all, &a.refused, &b.refused];
+    let every: Vec<Signed> = every.into_iter().flatten().cloned().collect();
+    let line = Line::new(&pins, &every);
+    let list = shown(r, a, b, known);
+    let (longest, heads) = ([1, 1, 5][r.below(3)], [0, 3, 8][r.below(3)]);
+    let mut v = a.view(Some(pins.clone()));
+    let (mut kept, mut not_found) = (pins.clone(), false);
+    in_calls(r, &mut v, &certs, &list, longest, |r, v, to| {
+        seen.calls += 1;
+        let mut whole = false;
+        if to == list.len() && r.one_in(2) || heads > 0 && r.one_in(heads) {
+            v.reached_server_head();
+            whole = matches!(
+                v.health(),
+                SpaceHealth::Ok | SpaceHealth::StoppedUntilUpdate
+            );
+        }
+        let applied = |s: &&Signed| v.outcome(&s.entry_ref) == Some(EntryOutcome::Applied);
+        if let Some(s) = list.iter().filter(applied).find(|s| line.forbids(s)) {
+            let what = format!("{what}, {to} of {}: {:?}", list.len(), s.entry_ref);
+            seen.wrong(|s| &mut s.shown, what);
+        }
+        let read = list.iter().filter(applied).any(|s| hash(s) == line.pinned);
+        let beside = |e: &VerifiedEpoch| !line.line.contains(e.manifest_hash());
+        if !read && (v.write_gate() == WriteGate::Open || v.epochs().iter().any(beside)) {
+            seen.wrong(|s| &mut s.open, format!("{what}, {to} of {}", list.len()));
+        }
+        let now = v.pins().unwrap();
+        if now == kept {
+            return;
+        }
+        let what = format!("{what}, {to} of {}: {:?}", list.len(), v.health());
+        if !keeps(&kept, &now) {
+            seen.wrong(|s| &mut s.lost, what.clone());
+        }
+        if !whole {
+            seen.wrong(|s| &mut s.early, what.clone());
+        }
+        // An entry of a lie that nothing told at a head is pinned, and stays.
+        let foreign = |h: &EntryRef| !a.all.iter().any(|s| s.entry_ref == *h);
+        not_found |= whole && now.chain_heads.iter().any(foreign);
+        if !not_found && !goes_on(r, a, &now) {
+            seen.wrong(|s| &mut s.traces, what);
+        }
+        kept = now;
+    });
+    seen.deceived += 1;
+    let found = matches!(
+        v.health(),
+        SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
+    );
+    seen.found += usize::from(found);
+    seen.not_found += usize::from(not_found);
+}
+
+#[test]
+fn a_device_that_starts_again_is_neither_stopped_nor_deceived() {
+    let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let logs = number("KAMORI_RESTARTS_LOGS").unwrap_or(LOGS);
+    let from = number("KAMORI_RESTARTS_FROM").unwrap_or(0);
+    let mut seen = Seen::default();
+    for seed in from..from + logs {
+        let r = &mut Random::new(seed ^ 0x5EED);
+        let what = format!("log {seed}");
+        let (a, steps) = log_of(seed, None);
+        seen.second += usize::from(a.view(None).log_generation == 2);
+        seen.newer += usize::from(a.newer.is_some());
+        honest(r, &a, &what);
+        for _ in 0..4 {
+            let (b, _) = log_of(seed, Some(r.below(steps)));
+            deceived(r, &a, &b, &mut seen, &what);
+        }
+    }
+    if logs != LOGS {
+        println!("{seen:?}");
+    }
+    let wrong = [seen.shown, seen.open, seen.early, seen.lost, seen.traces];
+    assert_eq!(wrong, [0; 5], "{seen:?}");
+    if logs >= LOGS {
+        let some = [seen.second, seen.newer, seen.not_found];
+        assert!(!some.contains(&0), "{seen:?}");
+        assert!(seen.found * 3 > seen.deceived, "{seen:?}");
+    }
+}

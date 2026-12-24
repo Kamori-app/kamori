@@ -246,7 +246,7 @@
               "104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a": "applied",
               "7e010258b819ab3cca09652c93ffae03860f9cab505d54cec2bace3dea0d7212": "rejected:manifest_change_not_permitted"
             },
-            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000000000016b616d6f72690000000000000000001000000000000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000000000",
+            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a0000000000000000000000000000",
             "rebase": null,
             "restore": [],
             "rotation_due": false,
@@ -392,7 +392,8 @@
             "applied",
             null,
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -508,6 +509,9 @@
               "body": "016b616d6f726900000000000000000002000000016b616d6f72690000000000000000002000000000000000030000000000000001d6453bcb4596a0e8d6c3a139e40a0a5c41d0133c9c05cb66136b068b99566f9e5da4328d8b5c820b120acb375873848492db03b686006dbc6b97bbdf355d0e216b616d6f726900000000000000000710000000012d28840e908cd51f162642cd9a24f0dd0cc459b4e9c476488b55bac1568cccd500000000006b616d6f726900000000000000000050000000000124242424242424242424242424242424242424242424242400000000000000405ca89fb077bfaa7d57ec8db3d5845c6b13a0aaed85b62eb7a3a2fe29280c51b800000000",
               "signature": "0001b2a8d197ac610d5327ef5f9cab5239a5d2d1628aefd53fd17be16df70e81dab3f3c91a58676020edc6301a947e955fb6bad79b8969ed7b64743d5b1065a82802"
             }
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -523,7 +527,8 @@
             "accepted",
             "not_sent",
             "accepted",
-            "accepted"
+            "accepted",
+            "not_sent"
           ]
         }
       },
@@ -604,6 +609,9 @@
               "body": "016b616d6f726900000000000000000002000000016b616d6f72690000000000000000002000000000000000030000000000000001d6453bcb4596a0e8d6c3a139e40a0a5c41d0133c9c05cb66136b068b99566f9e5da4328d8b5c820b120acb375873848492db03b686006dbc6b97bbdf355d0e216b616d6f726900000000000000000710000000012d28840e908cd51f162642cd9a24f0dd0cc459b4e9c476488b55bac1568cccd500000000006b616d6f726900000000000000000050000000000124242424242424242424242424242424242424242424242400000000000000405ca89fb077bfaa7d57ec8db3d5845c6b13a0aaed85b62eb7a3a2fe29280c51b800000000",
               "signature": "0001b2a8d197ac610d5327ef5f9cab5239a5d2d1628aefd53fd17be16df70e81dab3f3c91a58676020edc6301a947e955fb6bad79b8969ed7b64743d5b1065a82802"
             }
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -641,7 +649,7 @@
               "370a592cf6459b9247abda6700e826a95062cd39ea9e5d966524a8d1619c0b6a": "applied",
               "98edfe0adf82642020406ee2cc0089efcd4e845a3f5c29ade5796a721a531d01": "applied"
             },
-            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000020000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a0000000000000002370a592cf6459b9247abda6700e826a95062cd39ea9e5d966524a8d1619c0b6a00000000000000026b616d6f72690000000000000000001000000000000000010000000000000002370a592cf6459b9247abda6700e826a95062cd39ea9e5d966524a8d1619c0b6a6b616d6f7269000000000000000000200000000000000001000000000000000198edfe0adf82642020406ee2cc0089efcd4e845a3f5c29ade5796a721a531d01000000000000",
+            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a0000000000000000000000000000",
             "rebase": null,
             "restore": [],
             "rotation_due": false,
@@ -833,7 +841,7 @@
               "33b64fe042d6957894c8a0bf259ed6b1301574d85c51c9039a2284dfee45803d": "rejected:manifest_change_not_permitted",
               "f787b882e23080dc21c585e2e75b9a1ba2f5c6b06978ec0c3c635035d67cad33": "applied"
             },
-            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000020000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a0000000000000002f787b882e23080dc21c585e2e75b9a1ba2f5c6b06978ec0c3c635035d67cad3300000000000000026b616d6f72690000000000000000001000000000000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a6b616d6f72690000000000000000002000000000000000010000000000000001f787b882e23080dc21c585e2e75b9a1ba2f5c6b06978ec0c3c635035d67cad33000000000000",
+            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a0000000000000000000000000000",
             "rebase": null,
             "restore": [],
             "rotation_due": false,
@@ -991,7 +999,8 @@
             "applied",
             "applied",
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -1143,6 +1152,9 @@
               "body": "016b616d6f726900000000000000000002000000016b616d6f72690000000000000000001100000000000000010000000000000001c7a99208056fc711b36310600b48a468cba04137f484e2ac87f56842ccaa6911e7cdbf8fde75c045eec080f7e3592897d493154b55cb123c151da451b2d494b96b616d6f72690000000000000000073200000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000006b616d6f726900000000000000000050000000000124242424242424242424242424242424242424242424242400000000000000405ca89fb077bfaa7d57ec8db3d5845c6b13a0aaed85b62eb7a3a2fe29280c51b800000000",
               "signature": "0001da649a3fb94e86a159c5615b8c07cac53ce84accb0fc37891e6fa46ddcabf34a22d11c9da81a321400ca10948bca9c4997875a5ef07bcfc934785fcefea3ed0e"
             }
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -1157,7 +1169,8 @@
             "accepted",
             "accepted",
             "accepted",
-            "manifest_stale"
+            "manifest_stale",
+            "not_sent"
           ],
           "packages": [
             {
@@ -1420,6 +1433,9 @@
               "body": "016b616d6f726900000000000000000002000000016b616d6f72690000000000000000001100000000000000010000000000000001c7a99208056fc711b36310600b48a468cba04137f484e2ac87f56842ccaa6911e7cdbf8fde75c045eec080f7e3592897d493154b55cb123c151da451b2d494b96b616d6f72690000000000000000073200000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000006b616d6f726900000000000000000050000000000124242424242424242424242424242424242424242424242400000000000000405ca89fb077bfaa7d57ec8db3d5845c6b13a0aaed85b62eb7a3a2fe29280c51b800000000",
               "signature": "0001da649a3fb94e86a159c5615b8c07cac53ce84accb0fc37891e6fa46ddcabf34a22d11c9da81a321400ca10948bca9c4997875a5ef07bcfc934785fcefea3ed0e"
             }
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -1435,7 +1451,8 @@
             "applied",
             "applied",
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -1643,6 +1660,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -1658,7 +1678,8 @@
             "key_package_recipient_mismatch",
             "key_package_recipient_mismatch",
             "accepted",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -1963,6 +1984,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -1977,7 +2001,8 @@
             "applied",
             "applied",
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -2191,6 +2216,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -2205,7 +2233,8 @@
             "key_package_recipient_mismatch",
             "key_package_recipient_mismatch",
             "key_package_recipient_mismatch",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -2501,6 +2530,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -2514,7 +2546,8 @@
             "applied",
             "applied",
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -2720,6 +2753,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -2733,7 +2769,8 @@
             "accepted",
             "key_package_recipient_mismatch",
             "key_package_recipient_mismatch",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -3037,6 +3074,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -3054,7 +3094,8 @@
             "applied",
             "applied",
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -3318,6 +3359,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -3335,7 +3379,8 @@
             "key_package_recipient_mismatch",
             "not_sent",
             "accepted",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -3695,6 +3740,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -3734,7 +3782,7 @@
               "72870cdacc17f913c4697d56a2afdf7118b30e3231d90548b448a80a4f070899": "rejected:manifest_stale",
               "c1648d2965108cf2990fa885462ba0fd6fd32009a5df2ce601eedff8aa681a61": "waiting"
             },
-            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000020000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000000000025e9780d2f32795fa471bcecca9a7bd5be5b3fbadccca610ca060f367d6fcee5800000000000000026b616d6f72690000000000000000001000000000000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a6b616d6f726900000000000000000011000000000000000100000000000000015e9780d2f32795fa471bcecca9a7bd5be5b3fbadccca610ca060f367d6fcee58000000000000",
+            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a0000000000000000000000000000",
             "rebase": null,
             "restore": [],
             "rotation_due": false,
@@ -4184,7 +4232,8 @@
             "applied",
             "applied",
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -4436,6 +4485,9 @@
               "signature": "00026dcbc883634669a146c39ec7c2eefe67cf0e513d2538f8c423a7370c92d3117db111c0ffe0ad8dec059e39af54e16b06608d6272af33edd6e62e802937de4a0ebc9f18dd92295778af6a117dd5bc5ec6ad890fca29429a56d65457b6197765145bd1f2ac4939ff28e825d02f9bff4c7ad57de58d4ff39d295247fa203c1f502485d90986470b947dc16168eead7336bf18d85e2e6c48191f7a92568c87a3c78f83b2e942936b3d1355e59e0f74cb3b1cd94bef988508407e94aac3980a30dd3a74682b5751a5d500360ec3b729e3148df82bfeeda793ae6c4f198955bc610552853e32416ba2c254d9e1f40cf61c846b409366ecb1d072f52af5e003a74407845530a3b961fa376cb00d34f86467f667f79aac0624616da4043a7f5b2aa1b4f890fe01d9ef2b94d19680a939da570852a2bdd605dcd4316639b042a729ffa4c4dc5777c0e881162bb85a8d7fd46720c67e1192acc4a3ace292e3ef02537ba7b3e6779df0d01eb25fdfb801ef1fecf381ec38eee183326f08021dc22e65de73afc9f98b55a51b931e80bf24adbe943de41aa0522c34e6dcb47f191b0818282574fdcffddeda323aaa1d6b312704db91483086c98ee83552eb4a074a67a4a8a3df51be2409bd0ba99cd52253680f641f57124a33462f0c62404dd2f59ce5da7cd2430a417d06bb452e0460ee54a8a08b0fa9c9157626bd63056761102bad1382feb7b505b882d7a9fe7ba4775c5488c1b30fd506487c818798a1d6f24069d2477e371b9b18046bcff6718a663f83e6e25d04a87365eddb9c69c5b53af086d54f39dd2c03941c8b3e0d96c05ca5e93ba1f040f5ac50598953c3c7224b5c2f64a09ca066465d3403cd7be13a02a481e9d3451f9522191096b54d11b2173442e6cc844a44dabdf248fd6642607a2cc3c3f4c1f7b37c8268b988f7a913a69b3891e4c5f876a0bcc4fac54cb5ee968672c2ddab725064c3d8c7558abfb71025f90fc2703ee603d7d37d2e482b828f4bac00eb02477934340c52003053c879a3c8ab47ea76d192e89e70bad74ded089bf0cb0561aa129e6579e4d1109edd2cfd328a960ac5b6656e5f3d9d704840e3b28d19306d9d3697bc4c6d119048ad1253f0512c519e26f9c384a4ffd1c4247b1316753a18f20790a988b6c0abfb516c5f6aec1b85536c42bf52d2814ff121729dffa6c8abbe63c818dad18f6eacf55fde44173e34e577117b0495653c18699c312491ff356c75ee1608f1c80b6f1f2278509417c53ac98332f441c2e8bd7663065739343ca1c9e9edca85a713f6ee789114c00c3080f4e2cd7d1ed5e3620f991b2bf40e2fb012342e2f3aee59cf1647a65b22b920dd565a254b070b5666bd95b4709dc601328a7ae82d7079bb5e487458b2ba9edc8efccb9b4614fd91e0b338d4f5b34f0e3eb3617362cb403f936795cd3af50f6ab2be53fa4955e94827071afc709654f93c687accca498372e253122e9e3e50dd588d62f140e220f1aeca25775520bfa9b62b5fce38a385dd1c871a300a2e53271bf184d2cbbc165bb0eff9b95929b4151989fe21aa7cac0fbdb0707e97f836bcd202a4120264534cb9d01d6162755114225d438d864b5ec58eb8cf785a29a853ee580995deafcee0cd707660528285d44c51991165da8eb4835147d434c38bf5bdeb8c523b3090980785ccb588ea9d33a2db005acb4cb17b0f652432a3ce5be39b2261364c4673f5eae81e0fd27075b599d40afedf14489d4d4380044ab1f4267d26f95125d8daa7e555f07ddd0c6f599d2547a41193afae83a42d2f9a93d961ffcc1dc3314233e54b6f4428a6c302cba4bcbf8251df93bdee5df3ed9e9af178e6374a6ba775f512efc5b7bbc1d5cb0fcadf6c6e1498a297bc69d9d5a424bcc2490fc87890fd38ad7a204ec4e2ef886373d277bfa8d7f8e249b507086ef4ee937073c519fadf318f4bb0ba9abe1a4bc3b46b007d75eee0b8b0424a4886a533b3d76ddba9d6b974335547c0a56cf6f31dc0fb4bad588bcb4f0085ad445e4aeedf5f93b11ec3a0007d6875fe6f1405954a8714f6da89f9acdaf250c794462da3eb9eb995d77c413fd5ac38eea5b576af788c35d91aada359abf242e41ae683c372dea393eae9afa6f5fc7e9657229062ac1b244597c611a0066df48c5d8acbbfea5b635609bb03853155d0874b6049c32c6639ae593c25953be832bb89791044998308b499b027776aeaa5cc7c63726f80f37b79fc6a91f8de3d57dd8faf072ad0351e76814574b36d7751f0cbbcdd9deb462f35ec6c5f09d349c186c1c835d72cc66b70d3fce0b0ac8329a124c7197a48251f569ffddb1992cd780289aaeec57cf64865e47d9b9747d1b03691fc5b85838d7a209949e7966680a90bd11d390a4f52d66f776da50365f15a105554f8b71b9b9205c58bc5075d63abb16bf14bd335162384227e9482f201028cea99400b77cadd03585af2c70ce0cb34935e45d24909727aa5273e2707ea59b9537ec58dd9948ff144968b4aa562eef0f82fa9cad66f119c8ebba9568f792aaa52e6200c2ca19cab95dc854c56180fd242c01dd764c807878e04724565a54c97e55c8c1f2d9dde86f99e6c475aec37f041a74c0aa43a95c7bb1931934ae1b191c3c65a1a31759604d0fd35dc8e3438e0e28466f9199d309c79be7fc23b8ec11bcdfd40eeea9e7d50c3f43d0bd6f935850a78115820701069d2b8f1f8d9bfeb0e99d257465927353ca10505dd3de9afed97af01de50c9903190e8fc642775d6b68fb5e8cd2489d284e64d863eabf8a95856c001f78620abdf41a352024cf5f16f1f0dc0dc390db56c81394a4c520c6bb8e1bab306e2ea32f09c6d856f7d19d25f473fb37b52f49e4332fe3065de0a60e7ce48e1a43e05b8ea3b69621acd350adcf41c794bec6ea5dc4010f916b84f4124cd7d5c9463d37e0e03b1d8d410fe404c0f39842f5bf57c8cf82190e04cf974ec2f2962ad2cc74d70124cd75a61215480f240157df92198cd243e16bd7de313d936893ba5ccc9648a8ebfee1bfae4084a01c3b73f30867a1cbacffe168fff9d84136a4ab91f2f4ec0ea9b80913513418861ef111babc1fb16e18b3b2c10e1cdaeeea0aa8f01633939f5d21ae1f1f96b3569b84cca499b6a174878be61a3215f3194095afdf7e4c1ab53f78347358fede4503ed1783fac0839af5687e50b602be9e87b37220a3cd5ea044c6610dd0827bcd4af543fb47d9f75194a22a8aae8a5fe18ddd17f7fe1a1ded6550c22939464515f5feff1c9ba3787f99af79ebb1ff552c00f134bc99ffc7e8e9daa20dc8ab7a63f98c54b03d0b9b0be3c791d205099357cd9eddd12378077d9f40596825e81767b3d87cce24ec1daf72796d3a37b27ead529e3e8defcbc10200b6067d24b73f128582c8d683e0f0f39ec828598f38704a246b1662a495e58a71b93737746799492f40aff5c47f5aec2e2e39cc41634ed502193d54a0503169eceb8f4b7f0ad2c18fb91af22a93d4e53f4f9f58ceafb5c82fc122f1d42dbb7ea071d848a71dff319e6dbef68aaa2c14bd9ec241f7c2da5b2e43657c74ac99f956f6715ec2251dbfc8ba5dfb63bb0e93720b6902f61433585d4ae792e0d81dba29f40100895ea6b96281e4d002b1dd3e2ab3c3bb610dd781044440237b5d4794ffcd2d4e0b22ceca5dc649be2412931162dd635f0e8f1ebb6ed93a161e8c2ae7055384047d14355b64e4a4d21fca7ad09e2880d779fc707a4d031d97a442f1bddc5671ea30efb08b5b8e257ab8ef3d700028187be3257ad67d2375ecf159385b760f3c79c1b044e78c1a6b7744d841226fdb777dfdcbc5fc2240a1fab44789307085286214d775951340039dec12f89096dab3529df3c3b5607c941ca5fc75d1455f1f6b539b45bf8a089228a720712b18fdc7c70c13a3a8fd900c616af3b646b75c0181dfd762730ea3359b0bec5f83a63715ddca05fde65a5aca3e861a5a6a2c5c17977eeaf96a450b4236bf7fcf7824b30c07a9cbd48a93656a3f70c00bf1253411a47f646db0a077b81dd989e1037223488d32c05531c246f081b53f4dacfecc82deae2c4d1028438c0e17531e1f4c2817bc2b71333abd5e578ba68ed4488d05a3771cb75d0642c375444d144f59689c82000022006a39672b3eaac6afe99d69d8a59ace32a0ee96feb08044f5ac5feb390371be6c397060c0f7158e1cef8d2ce932c216ef3ec33d083149f267d31a5876298c19239380601c6e7595eb10dbb988a6995f599048fe94a93c3042fc059631977b487d2f527a566f0b2c4be7c2a8af64be5c4455af1318d71af60da99dd3e3f84ac4a6988d3fc4c8ab3d61b8add11d3574d5ab7b7f2f4cfe01c0adcbba404f756c117cb5483cf32c46b1a7ae8d273c051aff915de27daf2ae57cbce1c2f5d37f71b6ab07b1ae05b7cf440e3c8faf0568b5cd5db418fb9bc35f3a39dad8dea62dea910e4a506e739664944e5c6e2bbf253cef84920f320578e9dd3278b9cde6a918c756267a1c60ded075ed2d05929f794c0a22fbd5bd99526cc21dee8592313f86727d62eb6b89078190484f2c79b2976eba28bc72e06981c6685aa5cbe4aac059f9b516b171929932b14b39de5d56c666904e82e8519827c467af794ad9752305d43ae6c42d1262ad4ca3d15ab2ed5a4cbef287a5c828a4c848a95a6a8cb1316358afc232d2ea7cc7ab1dbdde3081231575f697784a2c5f904171b1c353e5588bff500000000000000000000000000060b1015202a"
             },
             "packages": []
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -4452,7 +4504,8 @@
             "accepted",
             "accepted",
             "accepted",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -4801,6 +4854,9 @@
               "signature": "00026dcbc883634669a146c39ec7c2eefe67cf0e513d2538f8c423a7370c92d3117db111c0ffe0ad8dec059e39af54e16b06608d6272af33edd6e62e802937de4a0ebc9f18dd92295778af6a117dd5bc5ec6ad890fca29429a56d65457b6197765145bd1f2ac4939ff28e825d02f9bff4c7ad57de58d4ff39d295247fa203c1f502485d90986470b947dc16168eead7336bf18d85e2e6c48191f7a92568c87a3c78f83b2e942936b3d1355e59e0f74cb3b1cd94bef988508407e94aac3980a30dd3a74682b5751a5d500360ec3b729e3148df82bfeeda793ae6c4f198955bc610552853e32416ba2c254d9e1f40cf61c846b409366ecb1d072f52af5e003a74407845530a3b961fa376cb00d34f86467f667f79aac0624616da4043a7f5b2aa1b4f890fe01d9ef2b94d19680a939da570852a2bdd605dcd4316639b042a729ffa4c4dc5777c0e881162bb85a8d7fd46720c67e1192acc4a3ace292e3ef02537ba7b3e6779df0d01eb25fdfb801ef1fecf381ec38eee183326f08021dc22e65de73afc9f98b55a51b931e80bf24adbe943de41aa0522c34e6dcb47f191b0818282574fdcffddeda323aaa1d6b312704db91483086c98ee83552eb4a074a67a4a8a3df51be2409bd0ba99cd52253680f641f57124a33462f0c62404dd2f59ce5da7cd2430a417d06bb452e0460ee54a8a08b0fa9c9157626bd63056761102bad1382feb7b505b882d7a9fe7ba4775c5488c1b30fd506487c818798a1d6f24069d2477e371b9b18046bcff6718a663f83e6e25d04a87365eddb9c69c5b53af086d54f39dd2c03941c8b3e0d96c05ca5e93ba1f040f5ac50598953c3c7224b5c2f64a09ca066465d3403cd7be13a02a481e9d3451f9522191096b54d11b2173442e6cc844a44dabdf248fd6642607a2cc3c3f4c1f7b37c8268b988f7a913a69b3891e4c5f876a0bcc4fac54cb5ee968672c2ddab725064c3d8c7558abfb71025f90fc2703ee603d7d37d2e482b828f4bac00eb02477934340c52003053c879a3c8ab47ea76d192e89e70bad74ded089bf0cb0561aa129e6579e4d1109edd2cfd328a960ac5b6656e5f3d9d704840e3b28d19306d9d3697bc4c6d119048ad1253f0512c519e26f9c384a4ffd1c4247b1316753a18f20790a988b6c0abfb516c5f6aec1b85536c42bf52d2814ff121729dffa6c8abbe63c818dad18f6eacf55fde44173e34e577117b0495653c18699c312491ff356c75ee1608f1c80b6f1f2278509417c53ac98332f441c2e8bd7663065739343ca1c9e9edca85a713f6ee789114c00c3080f4e2cd7d1ed5e3620f991b2bf40e2fb012342e2f3aee59cf1647a65b22b920dd565a254b070b5666bd95b4709dc601328a7ae82d7079bb5e487458b2ba9edc8efccb9b4614fd91e0b338d4f5b34f0e3eb3617362cb403f936795cd3af50f6ab2be53fa4955e94827071afc709654f93c687accca498372e253122e9e3e50dd588d62f140e220f1aeca25775520bfa9b62b5fce38a385dd1c871a300a2e53271bf184d2cbbc165bb0eff9b95929b4151989fe21aa7cac0fbdb0707e97f836bcd202a4120264534cb9d01d6162755114225d438d864b5ec58eb8cf785a29a853ee580995deafcee0cd707660528285d44c51991165da8eb4835147d434c38bf5bdeb8c523b3090980785ccb588ea9d33a2db005acb4cb17b0f652432a3ce5be39b2261364c4673f5eae81e0fd27075b599d40afedf14489d4d4380044ab1f4267d26f95125d8daa7e555f07ddd0c6f599d2547a41193afae83a42d2f9a93d961ffcc1dc3314233e54b6f4428a6c302cba4bcbf8251df93bdee5df3ed9e9af178e6374a6ba775f512efc5b7bbc1d5cb0fcadf6c6e1498a297bc69d9d5a424bcc2490fc87890fd38ad7a204ec4e2ef886373d277bfa8d7f8e249b507086ef4ee937073c519fadf318f4bb0ba9abe1a4bc3b46b007d75eee0b8b0424a4886a533b3d76ddba9d6b974335547c0a56cf6f31dc0fb4bad588bcb4f0085ad445e4aeedf5f93b11ec3a0007d6875fe6f1405954a8714f6da89f9acdaf250c794462da3eb9eb995d77c413fd5ac38eea5b576af788c35d91aada359abf242e41ae683c372dea393eae9afa6f5fc7e9657229062ac1b244597c611a0066df48c5d8acbbfea5b635609bb03853155d0874b6049c32c6639ae593c25953be832bb89791044998308b499b027776aeaa5cc7c63726f80f37b79fc6a91f8de3d57dd8faf072ad0351e76814574b36d7751f0cbbcdd9deb462f35ec6c5f09d349c186c1c835d72cc66b70d3fce0b0ac8329a124c7197a48251f569ffddb1992cd780289aaeec57cf64865e47d9b9747d1b03691fc5b85838d7a209949e7966680a90bd11d390a4f52d66f776da50365f15a105554f8b71b9b9205c58bc5075d63abb16bf14bd335162384227e9482f201028cea99400b77cadd03585af2c70ce0cb34935e45d24909727aa5273e2707ea59b9537ec58dd9948ff144968b4aa562eef0f82fa9cad66f119c8ebba9568f792aaa52e6200c2ca19cab95dc854c56180fd242c01dd764c807878e04724565a54c97e55c8c1f2d9dde86f99e6c475aec37f041a74c0aa43a95c7bb1931934ae1b191c3c65a1a31759604d0fd35dc8e3438e0e28466f9199d309c79be7fc23b8ec11bcdfd40eeea9e7d50c3f43d0bd6f935850a78115820701069d2b8f1f8d9bfeb0e99d257465927353ca10505dd3de9afed97af01de50c9903190e8fc642775d6b68fb5e8cd2489d284e64d863eabf8a95856c001f78620abdf41a352024cf5f16f1f0dc0dc390db56c81394a4c520c6bb8e1bab306e2ea32f09c6d856f7d19d25f473fb37b52f49e4332fe3065de0a60e7ce48e1a43e05b8ea3b69621acd350adcf41c794bec6ea5dc4010f916b84f4124cd7d5c9463d37e0e03b1d8d410fe404c0f39842f5bf57c8cf82190e04cf974ec2f2962ad2cc74d70124cd75a61215480f240157df92198cd243e16bd7de313d936893ba5ccc9648a8ebfee1bfae4084a01c3b73f30867a1cbacffe168fff9d84136a4ab91f2f4ec0ea9b80913513418861ef111babc1fb16e18b3b2c10e1cdaeeea0aa8f01633939f5d21ae1f1f96b3569b84cca499b6a174878be61a3215f3194095afdf7e4c1ab53f78347358fede4503ed1783fac0839af5687e50b602be9e87b37220a3cd5ea044c6610dd0827bcd4af543fb47d9f75194a22a8aae8a5fe18ddd17f7fe1a1ded6550c22939464515f5feff1c9ba3787f99af79ebb1ff552c00f134bc99ffc7e8e9daa20dc8ab7a63f98c54b03d0b9b0be3c791d205099357cd9eddd12378077d9f40596825e81767b3d87cce24ec1daf72796d3a37b27ead529e3e8defcbc10200b6067d24b73f128582c8d683e0f0f39ec828598f38704a246b1662a495e58a71b93737746799492f40aff5c47f5aec2e2e39cc41634ed502193d54a0503169eceb8f4b7f0ad2c18fb91af22a93d4e53f4f9f58ceafb5c82fc122f1d42dbb7ea071d848a71dff319e6dbef68aaa2c14bd9ec241f7c2da5b2e43657c74ac99f956f6715ec2251dbfc8ba5dfb63bb0e93720b6902f61433585d4ae792e0d81dba29f40100895ea6b96281e4d002b1dd3e2ab3c3bb610dd781044440237b5d4794ffcd2d4e0b22ceca5dc649be2412931162dd635f0e8f1ebb6ed93a161e8c2ae7055384047d14355b64e4a4d21fca7ad09e2880d779fc707a4d031d97a442f1bddc5671ea30efb08b5b8e257ab8ef3d700028187be3257ad67d2375ecf159385b760f3c79c1b044e78c1a6b7744d841226fdb777dfdcbc5fc2240a1fab44789307085286214d775951340039dec12f89096dab3529df3c3b5607c941ca5fc75d1455f1f6b539b45bf8a089228a720712b18fdc7c70c13a3a8fd900c616af3b646b75c0181dfd762730ea3359b0bec5f83a63715ddca05fde65a5aca3e861a5a6a2c5c17977eeaf96a450b4236bf7fcf7824b30c07a9cbd48a93656a3f70c00bf1253411a47f646db0a077b81dd989e1037223488d32c05531c246f081b53f4dacfecc82deae2c4d1028438c0e17531e1f4c2817bc2b71333abd5e578ba68ed4488d05a3771cb75d0642c375444d144f59689c82000022006a39672b3eaac6afe99d69d8a59ace32a0ee96feb08044f5ac5feb390371be6c397060c0f7158e1cef8d2ce932c216ef3ec33d083149f267d31a5876298c19239380601c6e7595eb10dbb988a6995f599048fe94a93c3042fc059631977b487d2f527a566f0b2c4be7c2a8af64be5c4455af1318d71af60da99dd3e3f84ac4a6988d3fc4c8ab3d61b8add11d3574d5ab7b7f2f4cfe01c0adcbba404f756c117cb5483cf32c46b1a7ae8d273c051aff915de27daf2ae57cbce1c2f5d37f71b6ab07b1ae05b7cf440e3c8faf0568b5cd5db418fb9bc35f3a39dad8dea62dea910e4a506e739664944e5c6e2bbf253cef84920f320578e9dd3278b9cde6a918c756267a1c60ded075ed2d05929f794c0a22fbd5bd99526cc21dee8592313f86727d62eb6b89078190484f2c79b2976eba28bc72e06981c6685aa5cbe4aac059f9b516b171929932b14b39de5d56c666904e82e8519827c467af794ad9752305d43ae6c42d1262ad4ca3d15ab2ed5a4cbef287a5c828a4c848a95a6a8cb1316358afc232d2ea7cc7ab1dbdde3081231575f697784a2c5f904171b1c353e5588bff500000000000000000000000000060b1015202a"
             },
             "packages": []
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -4815,7 +4871,8 @@
             "applied",
             "applied",
             "applied",
-            "applied"
+            "applied",
+            null
           ],
           "final": {
             "alarm": null,
@@ -4982,6 +5039,9 @@
               "body": "016b616d6f726900000000000000000002000000016b616d6f72690000000000000000002000000000000000010000000000000001617a4f1637ad821251077aa4cea1c475eb234a32ff9f30b2b57ffae12550eea57e449c9d091abfab314c1e9e80bf249048e13bc7e92c06fec525d4be2a4e70426b616d6f72690000000000000000073700000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000006b616d6f726900000000000000000050000000000124242424242424242424242424242424242424242424242400000000000000405ca89fb077bfaa7d57ec8db3d5845c6b13a0aaed85b62eb7a3a2fe29280c51b800000000",
               "signature": "0001c9bbf9a266fc64419ba7957f5d725f99cf3aa0a8548030cf78b5e35a1258f8dca5b5093548a97fb515af3d4c24d4c74cb737387559496cde6ad5230eb4b6e803"
             }
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -4996,7 +5056,8 @@
             "key_package_recipient_mismatch",
             "log_reference_unknown",
             "accepted",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -5201,6 +5262,9 @@
               "body": "016b616d6f726900000000000000000002000000016b616d6f72690000000000000000002000000000000000010000000000000001617a4f1637ad821251077aa4cea1c475eb234a32ff9f30b2b57ffae12550eea57e449c9d091abfab314c1e9e80bf249048e13bc7e92c06fec525d4be2a4e70426b616d6f72690000000000000000073700000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000006b616d6f726900000000000000000050000000000124242424242424242424242424242424242424242424242400000000000000405ca89fb077bfaa7d57ec8db3d5845c6b13a0aaed85b62eb7a3a2fe29280c51b800000000",
               "signature": "0001c9bbf9a266fc64419ba7957f5d725f99cf3aa0a8548030cf78b5e35a1258f8dca5b5093548a97fb515af3d4c24d4c74cb737387559496cde6ad5230eb4b6e803"
             }
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -5234,7 +5298,7 @@
               "08ec284553e005d4437dce2d5b2da15ea1190cbd06e226961d218719fa3c6cd0": "rejected:manifest_change_not_permitted",
               "104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a": "applied"
             },
-            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000000000016b616d6f72690000000000000000001000000000000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000000000",
+            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000010000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a0000000000000000000000000000",
             "rebase": null,
             "restore": [],
             "rotation_due": false,
@@ -5394,6 +5458,7 @@
             null,
             "applied",
             "applied",
+            null,
             null
           ],
           "final": {
@@ -5742,6 +5807,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -5771,7 +5839,8 @@
             "key_package_recipient_mismatch",
             "accepted",
             "accepted",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -6217,6 +6286,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -6238,6 +6310,7 @@
             null,
             "applied",
             "applied",
+            null,
             null
           ],
           "final": {
@@ -6478,6 +6551,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -6499,7 +6575,8 @@
             "key_package_recipient_mismatch",
             "accepted",
             "accepted",
-            "accepted"
+            "accepted",
+            "not_sent"
           ],
           "packages": [
             {
@@ -6820,6 +6897,9 @@
                 "fill": 1
               }
             ]
+          },
+          {
+            "event": "reached_server_head"
           }
         ]
       }
@@ -7243,12 +7323,12 @@
     },
     {
       "class": "deterministic",
-      "description": "the device starts from the pins of an earlier session, which hold a manifest of seq 3, and reads the line up to it: the rotation of seq 2 opens epoch 2",
+      "description": "the device starts from the pins of an earlier session, which hold a manifest of seq 3, and reads the line up to it: before that manifest comes only the genesis applies, and then all does, and the rotation of seq 2 opens epoch 2",
       "expect": {
         "ok": {
           "after_step": [
             "applied",
-            "applied",
+            "waiting",
             "applied",
             null
           ],
@@ -7356,7 +7436,7 @@
     },
     {
       "class": "deterministic",
-      "description": "the device starts from the pins of an earlier session, which hold a manifest of seq 3, and reads the line up to it: the rotation of seq 2 opens epoch 2",
+      "description": "the device starts from the pins of an earlier session, which hold a manifest of seq 3, and reads the line up to it: before that manifest comes only the genesis applies, and then all does, and the rotation of seq 2 opens epoch 2",
       "expect": {
         "ok": {
           "after_step": [
@@ -7436,13 +7516,13 @@
     },
     {
       "class": "deterministic",
-      "description": "the pins hold a manifest of seq 3, and the server gives another rotation of seq 2, signed by an owner, and an entry of a member whom the pinned line took out: both apply before the server's head, but the epoch of that rotation is not of this space",
+      "description": "the pins hold a manifest of seq 3, and the server gives another rotation of seq 2, signed by an owner, and an entry of a member whom the pinned line took out: both wait for the pinned manifest, and the epoch of that rotation is not of this space",
       "expect": {
         "ok": {
           "after_step": [
             "applied",
-            "applied",
-            "applied"
+            "waiting",
+            "waiting"
           ],
           "final": {
             "alarm": null,
@@ -7462,8 +7542,8 @@
             "next_genesis": null,
             "outcomes": {
               "104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a": "applied",
-              "83860849a431d585b0b5a295276f60d57e0174171620b2d9865ca878d33e60ec": "applied",
-              "e92b2a77e3b1920ef08f7def3f078e411678b91cc2f96097662944d45c1d51f0": "applied"
+              "83860849a431d585b0b5a295276f60d57e0174171620b2d9865ca878d33e60ec": "waiting",
+              "e92b2a77e3b1920ef08f7def3f078e411678b91cc2f96097662944d45c1d51f0": "waiting"
             },
             "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000020000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a690734900000000000000016b616d6f726900000000000000000010000000000000000100000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a6907349000000000000",
             "rebase": null,
@@ -7541,7 +7621,7 @@
     },
     {
       "class": "deterministic",
-      "description": "the pins hold a manifest of seq 3, and the server gives another rotation of seq 2, signed by an owner, and an entry of a member whom the pinned line took out: both apply before the server's head, but the epoch of that rotation is not of this space",
+      "description": "the pins hold a manifest of seq 3, and the server gives another rotation of seq 2, signed by an owner, and an entry of a member whom the pinned line took out: both wait for the pinned manifest, and the epoch of that rotation is not of this space",
       "expect": {
         "ok": {
           "after_step": [
@@ -7617,15 +7697,15 @@
     },
     {
       "class": "deterministic",
-      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error. The rotation given first stays applied and still opens no epoch",
+      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error, and still only the genesis applies. Nothing of the rotation given first is in the pins: the next session, on the pinned line alone, is sound",
       "expect": {
         "ok": {
           "after_step": [
             "applied",
-            "applied",
-            "applied",
-            "rejected:manifest_stale",
-            "rejected:manifest_stale",
+            "waiting",
+            "waiting",
+            "waiting",
+            "waiting",
             null
           ],
           "final": {
@@ -7646,12 +7726,12 @@
             "next_genesis": null,
             "outcomes": {
               "104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a": "applied",
-              "83860849a431d585b0b5a295276f60d57e0174171620b2d9865ca878d33e60ec": "applied",
-              "9c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a6907349": "rejected:manifest_stale",
-              "dd92472efe0d3c9391edc4ca90f3b8092404966cfebf683a5daf7cee50df354a": "rejected:manifest_stale",
-              "e92b2a77e3b1920ef08f7def3f078e411678b91cc2f96097662944d45c1d51f0": "applied"
+              "83860849a431d585b0b5a295276f60d57e0174171620b2d9865ca878d33e60ec": "waiting",
+              "9c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a6907349": "waiting",
+              "dd92472efe0d3c9391edc4ca90f3b8092404966cfebf683a5daf7cee50df354a": "waiting",
+              "e92b2a77e3b1920ef08f7def3f078e411678b91cc2f96097662944d45c1d51f0": "waiting"
             },
-            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000020000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a690734900000000000000036b616d6f726900000000000000000010000000000000000100000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a69073496b616d6f7269000000000000000000110000000000000001000000000000000183860849a431d585b0b5a295276f60d57e0174171620b2d9865ca878d33e60ec6b616d6f72690000000000000000002000000000000000010000000000000001e92b2a77e3b1920ef08f7def3f078e411678b91cc2f96097662944d45c1d51f0000000000000",
+            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000020000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a690734900000000000000016b616d6f726900000000000000000010000000000000000100000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a6907349000000000000",
             "rebase": null,
             "restore": [],
             "rotation_due": false,
@@ -7742,7 +7822,7 @@
     },
     {
       "class": "deterministic",
-      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error. The rotation given first stays applied and still opens no epoch",
+      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error, and still only the genesis applies. Nothing of the rotation given first is in the pins: the next session, on the pinned line alone, is sound",
       "expect": {
         "ok": {
           "after_step": [

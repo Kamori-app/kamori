@@ -46,7 +46,7 @@ fn told(v: &SpaceView) -> SpaceStop {
     v.stop().expect("a stop")
 }
 
-fn causes(v: &SpaceView) -> Vec<&'static str> {
+pub(super) fn causes(v: &SpaceView) -> Vec<&'static str> {
     told(v).causes.iter().map(StopCause::as_str).collect()
 }
 
@@ -974,8 +974,9 @@ fn only_a_manifest_past_a_fork_is_an_error_of_its_own() {
     assert_eq!(causes(&v), [CONFLICT, INVALID]);
 }
 
-/// The last pinned manifest is here and is cut, since the one it stands on is
-/// gone: the server is behind, before its head too.
+/// The last pinned manifest is here and the rules cut it, since the one it
+/// stands on is gone: the server is behind, before its head too, and nothing
+/// but the genesis acts.
 #[test]
 fn a_pinned_manifest_that_is_cut_tells_the_server_is_behind() {
     let (mut w, q) = world_with_q();
@@ -988,10 +989,15 @@ fn a_pinned_manifest_that_is_cut_tells_the_server_is_behind() {
     before.reached_server_head();
     let rival = next_manifest(&w, &g, |m| closes(m, start_of(&w.p)));
     let rival = w.log.append(&q, 1, rival);
-    let mut v = of(&w, &w.m, before.pins(), &[&g, &rival, &third]);
+    let list = [&g, &rival, &third];
     let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
-    assert_eq!(v.outcome(&third.entry_ref), cut);
+    let new = of(&w, &w.m, None, &list);
+    assert_eq!(new.outcome(&third.entry_ref), cut);
+    let mut v = of(&w, &w.m, before.pins(), &list);
     for _ in 0..2 {
+        for s in &list[1..] {
+            assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Waiting));
+        }
         assert_eq!(v.write_gate(), WriteGate::ManifestPending);
         assert_eq!(causes(&v)[0], "server_behind");
         assert_eq!(told(&v).missing, [second.entry_ref]);

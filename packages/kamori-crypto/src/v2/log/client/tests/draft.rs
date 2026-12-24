@@ -273,7 +273,7 @@ fn no_draft_while_a_manifest_waits() {
     let k = case();
     let w = &k.w;
     let g = &w.genesis;
-    let pins = of(w, &w.m, None, &[g, &k.o1, &k.c, &k.a, &k.x]).pins();
+    let pins = at_head(w, &w.m, &[g, &k.o1, &k.c, &k.a, &k.x]).pins();
     let under = opd(k.x.entry_ref.entry_hash, 0xA31, vec![]);
     let under = w.log.clone().sign(&w.m, 1, under);
     let views = [

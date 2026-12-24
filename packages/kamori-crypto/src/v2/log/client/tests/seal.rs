@@ -158,6 +158,7 @@ fn a_seal_before_the_genesis_is_inert_and_acts_once_it_comes() {
     assert_eq!(v.next_genesis(), None);
     assert_eq!(close_of(&v), Some((s.hx(), Finality::Preliminary)));
     feed(&mut v, &s.w, &[In::Next(&s.gen2)]);
+    v.reached_server_head();
     assert_eq!(close_of(&v), Some((s.hx(), Finality::Final)));
     // Whatever comes first.
     let steps = [

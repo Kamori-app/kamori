@@ -19,7 +19,17 @@ pub(super) struct Honest {
     name: String,
     pub w: World,
     pub server: ServerSpace,
+    /// After the first generation: its base.
+    base: Option<GenerationBase>,
+    /// What a device that has read nothing yet trusts.
+    pub trusting: Pins,
     pub all: Vec<Signed>,
+    /// What the server refused, signed all the same.
+    pub refused: Vec<Signed>,
+    /// Of a log that parts from another one: where its op ids start.
+    pub ops: Option<u128>,
+    /// The place in `all` of an entry of a newer version.
+    pub newer: Option<usize>,
     /// The manifests the server took, and the checkpoints with their states.
     pub manifests: Vec<Signed>,
     pub points: Vec<(Signed, Vec<u8>)>,
@@ -46,13 +56,14 @@ struct Seen {
     back: usize,
 }
 
-/// What closes the generation, the state of the checkpoint and the genesis of
-/// the next one.
+/// What closes the generation, the state of the checkpoint, the genesis of the
+/// next one and its server.
 pub(super) struct End {
     point: Signed,
     close: Signed,
     state: Vec<u8>,
     next: Signed,
+    server: ServerSpace,
 }
 
 pub(super) fn hash(s: &Signed) -> [u8; 32] {
@@ -67,13 +78,71 @@ impl Honest {
         assert_eq!(send_to(&mut server, &w.certs, &g), Ok(g.entry_ref));
         Honest {
             name,
+            trusting: trusting(&w),
             w,
             server,
+            base: None,
             all: vec![g.clone()],
+            refused: Vec::new(),
+            ops: None,
+            newer: None,
             manifests: vec![g],
             points: Vec::new(),
             seen: Seen::default(),
         }
+    }
+
+    /// The generation after this one, which `end` opened.
+    pub fn next_generation(self, end: End) -> Honest {
+        let base = self.base_after(&end);
+        let mut v = self.view(None);
+        let all: Vec<&Signed> = self.all.iter().collect();
+        give_batch(&mut v, &self.w.certs, &parts(&all));
+        v.reached_server_head();
+        let (mut w, next) = (self.w, end.next);
+        w.log = LogBuilder::new(SPACE, 2);
+        w.log.advance(&next.entry_ref);
+        Honest {
+            name: self.name,
+            trusting: Pins::succeeding(&v.pins().unwrap(), hash(&next)).unwrap(),
+            w,
+            server: end.server,
+            base: Some(base),
+            all: vec![next.clone()],
+            refused: Vec::new(),
+            ops: None,
+            newer: None,
+            manifests: vec![next],
+            points: Vec::new(),
+            seen: Seen::default(),
+        }
+    }
+
+    /// The base of the generation that `end` opened.
+    fn base_after(&self, end: &End) -> GenerationBase {
+        let named = &end.point.entry.manifest_hash;
+        let named = self.manifests.iter().find(|m| hash(m) == *named).unwrap();
+        GenerationBase::verify(
+            &hash(&end.close),
+            (&end.close.body, &end.close.signature),
+            (&end.point.body, &end.point.signature),
+            &end.state,
+            &[&named.body],
+            None,
+            &self.w.certs,
+        )
+        .unwrap()
+    }
+
+    /// A device with `pins`, or a new one.
+    pub fn view(&self, pins: Option<Pins>) -> SpaceView {
+        let (generation, anchor) = match &self.base {
+            Some(base) => (2, base.anchor()),
+            None => (1, [0; 32]),
+        };
+        let pins = Some(pins.unwrap_or_else(|| self.trusting.clone()));
+        let base = self.base.clone();
+        SpaceView::new(Profile::Cloud, SPACE, generation, anchor, base, None, pins).unwrap()
     }
 
     pub fn signer(&self, who: usize) -> &Signer {
@@ -108,9 +177,15 @@ impl Honest {
     pub fn send(&mut self, who: usize, draft: Draft) -> Option<Signed> {
         let segment = self.segment(who)?;
         let mut log = self.w.log.clone();
+        let mut draft = draft;
+        if let Some(op) = &mut self.ops {
+            draft.op_id = Some(Uuid::from_u128(*op));
+            *op += 1;
+        }
         let s = log.append(self.signer(who), segment, draft);
         if send_to(&mut self.server, &self.w.certs, &s).is_err() {
             self.seen.refused += 1;
+            self.refused.push(s);
             return None;
         }
         self.w.log = log;
@@ -194,12 +269,20 @@ impl Honest {
             .filter(|s| covered(&s.entry_ref))
             .map(|s| (s.entry_ref, &s.entry))
             .collect();
-        let state = crate::v2::log::state::compute_state(&list, None)
+        let owners = [&self.w.o, &self.w.p].map(|s| s.device_id());
+        let owner = |e: &LogEntry| owners.contains(&e.chain.device_id);
+        let base = self.base.as_ref().map(|b| crate::v2::log::state::BaseView {
+            anchor: &b.anchor,
+            state: &b.state,
+            owner_signed: &owner,
+        });
+        let state = crate::v2::log::state::compute_state(&list, base.as_ref())
             .encode()
             .expect("a state");
         let last = self.points.last().map(|(p, _)| p);
         let seq = last.and_then(|p| point_section(&p.entry));
-        let first = crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1);
+        let generation = self.w.log.log_generation;
+        let first = crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, generation);
         let section = CpS {
             checkpoint_seq: seq.map_or(1, |p| p.checkpoint_seq + 1),
             prev_checkpoint_hash: last.map_or(first, hash),
@@ -317,7 +400,22 @@ impl Honest {
         }
     }
 
-    fn step(&mut self, r: &mut Random) {
+    /// An owner's control entry of a newer version, which a newer server took:
+    /// this one does not know it, and refuses what comes after it in its chain.
+    pub(super) fn write_newer(&mut self, r: &mut Random) {
+        let who = r.below(2);
+        if let Some(segment) = self.segment(who) {
+            let unknown = Section::UnknownControl(vec![]);
+            let mut draft = under(self.manifest(), 0x83, unknown);
+            draft.checkpoint_ref = self.points.last().map(|(p, _)| hash(p));
+            draft.op_id = Some(Uuid::from_u128(0x2_0000));
+            let signer = [&self.w.o, &self.w.p][who];
+            self.newer = Some(self.all.len());
+            self.all.push(self.w.log.append(signer, segment, draft));
+        }
+    }
+
+    pub(super) fn step(&mut self, r: &mut Random) {
         let who = r.below(4);
         match r.below(10) {
             // The first two are owners.
@@ -384,8 +482,8 @@ impl Honest {
                 &self.w.certs,
                 &|_| Some(64),
             );
-            match closing {
-                Ok(Closing::Opened(..)) => {}
+            let server = match closing {
+                Ok(Closing::Opened(server, _)) => *server,
                 Ok(Closing::Replayed) => unreachable!("closed once"),
                 Err(code) => {
                     // A new checkpoint over every head holds, whatever the
@@ -395,7 +493,7 @@ impl Honest {
                     self.seen.stale += usize::from(moved && code == ErrorCode::ManifestStale);
                     continue;
                 }
-            }
+            };
             if !again {
                 self.all.push(point.clone());
             }
@@ -407,6 +505,7 @@ impl Honest {
                 close,
                 state,
                 next,
+                server,
             });
         }
         None
@@ -506,18 +605,7 @@ pub(super) fn stops_no_device(h: &Honest, end: &Option<End>, r: &mut Random) {
     // A device with the pins of this generation and only the base goes on.
     if let Some(end) = end {
         assert_eq!(v.next_genesis(), Some(hash(&end.next)), "{name}");
-        let named = &end.point.entry.manifest_hash;
-        let named = h.manifests.iter().find(|m| hash(m) == *named).unwrap();
-        let base = GenerationBase::verify(
-            &hash(&end.close),
-            (&end.close.body, &end.close.signature),
-            (&end.point.body, &end.point.signature),
-            &end.state,
-            &[&named.body],
-            None,
-            &h.w.certs,
-        )
-        .unwrap();
+        let base = h.base_after(end);
         let pins = Pins::succeeding(&v.pins().unwrap(), hash(&end.next)).unwrap();
         let anchor = hash(&end.close);
         let base = Some(base);

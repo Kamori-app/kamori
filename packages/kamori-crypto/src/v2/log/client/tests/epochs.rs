@@ -148,7 +148,7 @@ fn a_forked_manifest_gives_no_epoch() {
         let by = if same_place { &w.o } else { &w.p };
         let other = w.log.sign(by, 1, other);
         for (a, b) in [(&first, &other), (&other, &first)] {
-            let mut v = of(&w, &w.m, None, &[&g, a]);
+            let mut v = at_head(&w, &w.m, &[&g, a]);
             let pins = v.pins();
             assert_eq!(epochs(&v), [opened(1, &g), opened(2, a)]);
             give(&mut v, &w, b);
@@ -204,9 +204,10 @@ fn a_line_beside_the_pinned_manifest_gives_no_epoch() {
 }
 
 /// In the cloud a view gives an epoch only of a manifest in one line with the
-/// last one its pins hold; read from the entries alone. In the own store only
-/// of the trusted genesis, and that one for every manifest applied with all
-/// those under it: one of them may still wait for its chain.
+/// last one its pins hold, or the last it applied with nothing wrong; read from
+/// the entries alone. In the own store only of the trusted genesis, and that one
+/// for every manifest applied with all those under it: one of them may still
+/// wait for its chain.
 pub(super) fn its_epochs_are_in_the_pinned_line(v: &SpaceView, what: &str) {
     let given = epochs(v);
     let Some(pins) = v.pins() else {
@@ -220,7 +221,8 @@ pub(super) fn its_epochs_are_in_the_pinned_line(v: &SpaceView, what: &str) {
         };
         core::iter::successors(Some(from), named).collect::<Vec<_>>()
     };
-    let last = pins.manifests.iter().max_by_key(|(seq, _)| *seq);
+    let last = [&pins].into_iter().chain(&v.last_good);
+    let last = last.flat_map(|p| &p.manifests).max_by_key(|(seq, _)| *seq);
     let last = last.map_or(pins.trusted_genesis, |(_, hash)| *hash);
     for (n, hash) in given {
         let in_line = v.profile == Profile::Cloud
@@ -338,7 +340,8 @@ impl Beside {
                 give_batch(&mut batch, &w.certs, &parts(order));
                 self.stays_in_line(&batch, &format!("order {n}, a batch, head {head}"));
                 assert_eq!(epochs(&one), epochs(&batch), "order {n}, head {head}");
-                let end = one.pins().unwrap();
+                let end = end(&mut one).unwrap();
+                self.stays_in_line(&one, &format!("order {n}, at its end"));
                 if !ends.contains(&end) {
                     ends.push(end);
                 }
@@ -385,8 +388,9 @@ fn a_rival_of_the_pinned_manifest_gives_no_epoch_in_any_order() {
     }
 }
 
-/// Without a pinned manifest the first line read is the one, and it stays: in
-/// this session and, by its pins, in the next.
+/// Without a pinned manifest the first line read is the one, and it stays in
+/// this session. The other one is an error, which pins nothing: the next session
+/// is given one line and takes it.
 #[test]
 fn the_first_line_read_gives_its_epochs_and_the_other_none() {
     for later in [false, true] {
@@ -404,13 +408,14 @@ fn the_first_line_read_gives_its_epochs_and_the_other_none() {
                 opener = given.get(1).copied();
             }
             let by = opener.expect("the epoch of one of the lines");
-            let line = if by == opened(2, rival) {
-                [&w.genesis, rival, above]
-            } else {
-                [&w.genesis, &b.first, &b.last]
-            };
-            let next = of(w, &w.o, v.pins(), &line);
-            assert_eq!(epochs(&next), [opened(1, &w.genesis), by]);
+            assert!([opened(2, rival), opened(2, &b.first)].contains(&by));
+            let pins = end(&mut v);
+            assert_eq!(epochs(&v), [opened(1, &w.genesis), by]);
+            for (one, two) in [(rival, above), (&b.first, &b.last)] {
+                let next = of(w, &w.o, pins.clone(), &[&w.genesis, one, two]);
+                let known = [opened(1, &w.genesis), opened(2, one)];
+                assert_eq!(epochs(&next), known);
+            }
         }
     }
 }
@@ -434,7 +439,8 @@ fn a_line_beside_the_pinned_one_gives_no_epoch_in_generation_2() {
         v
     };
     let known = [opened(2, &g), opened(3, &first)];
-    let seen = from(start.pins(), &[&g, &first, &last]);
+    let mut seen = from(start.pins(), &[&g, &first, &last]);
+    seen.reached_server_head();
     assert_eq!(epochs(&seen), known);
     for order in orders(&[&g, &first, &last, &rival]) {
         for n in 1..=order.len() {
@@ -726,7 +732,7 @@ fn the_current_manifest_is_the_last_the_rules_accept() {
     let v = of(&w, &w.o, None, &[g, plain, later]);
     assert_eq!(current(&v), hash(plain));
     // A device with a later one pinned knows that this is not the last.
-    let pins = of(&w, &w.o, None, &line.each_ref()).pins();
+    let pins = at_head(&w, &w.o, &line.each_ref()).pins();
     let v = of(&w, &w.o, pins, &[g, plain, second]);
     assert_eq!(current(&v), None);
     // A stop holds back what the rules accept; the next one stands on it.

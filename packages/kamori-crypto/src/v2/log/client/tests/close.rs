@@ -60,7 +60,7 @@ fn in_every_order(w: &World, next: &Signed, list: &[&Signed], check: impl Fn(&Sp
     for (n, order) in orders(list).iter().enumerate() {
         for batch in [false, true] {
             let cut = (n + usize::from(batch)) % (order.len() + 1);
-            let pins = read(w, None, next, &order[..cut], batch).pins();
+            let pins = end(&mut read(w, None, next, &order[..cut], batch));
             let mut v = read(w, pins, next, order, batch);
             check(&v);
             v.reached_server_head();
@@ -81,7 +81,7 @@ fn a_checkpoint_or_a_close_under_an_older_manifest_is_an_integrity_error() {
                 assert_eq!(v.write_gate(), WriteGate::SpaceStopped, "{what}");
                 assert_eq!(v.next_genesis(), None, "{what}");
                 assert_ne!(v.outcome(&c.x.entry_ref), Some(EntryOutcome::Applied));
-                assert_eq!(v.pins().unwrap().generation_close, None, "{what}");
+                assert!(!v.last_good.iter().any(|p| p.generation_close.is_some()));
             });
         }
         let c = ended(rotates, true, true);
@@ -365,7 +365,7 @@ fn a_close_under_a_newer_writers_predecessor_is_not_the_end() {
     let next = cloud_genesis_of(&g, &x, &w.o, 0x7841);
     in_every_order(&w, &next, &[&g, &newer, &k, &x], |v| {
         assert_eq!(v.health(), STALE);
-        assert_eq!(v.pins().unwrap().generation_close, None);
+        assert!(!v.last_good.iter().any(|p| p.generation_close.is_some()));
         assert_eq!(v.next_genesis(), None);
     });
 }

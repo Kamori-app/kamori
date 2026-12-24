@@ -90,9 +90,9 @@ impl SpaceView {
 
     /// While the last pinned manifest is not among those the rules accept: the
     /// trusted genesis and the line from that manifest down, by hash. A line
-    /// beside it may be applied then, and is not of this space (2a «Запись при
-    /// остановке», (в)). None in the own store too: there only the trusted
-    /// genesis opens an epoch.
+    /// beside it is not of this space (2a «Запись при остановке», (в)). None of
+    /// it should be applied either, but no key hangs on that alone. None in the
+    /// own store too: there only the trusted genesis opens an epoch.
     fn pinned_line(&self) -> Option<Keys> {
         let cloud = self.profile == Profile::Cloud;
         let mut at = self.lost_manifest().filter(|_| cloud)?;

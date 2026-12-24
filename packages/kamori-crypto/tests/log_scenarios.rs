@@ -97,11 +97,15 @@ fn beside_the_pins(input: &Map<String, Value>) -> Vec<String> {
     manifests.iter().map(|m| hex::encode(m.1)).collect()
 }
 
-/// No epoch of `state` is of a manifest of `beside`, whatever came first.
-fn opened_beside_none(state: &Value, beside: &[String], what: &str) {
+/// No manifest of `beside` is applied in `state` or gives an epoch, whatever
+/// came first.
+fn nothing_beside_acts(state: &Value, beside: &[String], what: &str) {
     for epoch in state["epochs"].as_array().expect("epochs") {
         let manifest = epoch["manifest"].as_str().expect("manifest");
         assert!(!beside.iter().any(|h| h == manifest), "{what}: {epoch}");
+    }
+    for hash in beside {
+        assert_ne!(state["outcomes"][hash], "applied", "{what}: {hash}");
     }
 }
 
@@ -122,15 +126,20 @@ fn client_permutations() {
             let got = run_client_steps(&input, &order).expect("a scenario");
             let got = &got["final"];
             let what = format!("{name}, order {k}: {order:?}");
-            opened_beside_none(got, &beside, &what);
+            nothing_beside_acts(got, &beside, &what);
             // In the cloud a recount error depends on arrival by definition:
             // only a manifest that comes after a candidate was taken undoes it.
             if (own && !sensitive) || want["health"] != "integrity_error:manifest_fork" {
                 assert_eq!(got["health"], want["health"], "{what}");
             }
+            // With something wrong the pins stay, whatever came first.
+            let health = got["health"].as_str().expect("health");
+            if health == "withheld" || health.starts_with("integrity_error") {
+                assert_eq!(got["pins"], input["pins"], "{what}");
+            }
             // A stop keeps what it had from that place on: the outcomes, the
-            // pins of the last sound state and the checkpoints applied before
-            // a fork depend on the order then.
+            // pins of what was applied before an unknown entry and the
+            // checkpoints applied before a fork depend on the order then.
             if !sensitive {
                 assert_eq!(got["states"], want["states"], "{what}");
                 assert_eq!(got["pins"], want["pins"], "{what}");
@@ -183,13 +192,20 @@ fn a_batch_equals_the_entries_one_by_one() {
             continue;
         };
         let beside = beside_the_pins(&input);
+        let steps = input["steps"].as_array().expect("steps");
         for (k, order) in orders(&input, n as u64).into_iter().enumerate() {
             let calls = calls(&input, &order, (n * 16 + k) as u64);
             let one = run_client_calls(&input, &calls, false).expect("a scenario");
             let got = run_client_calls(&input, &calls, true).expect("a scenario");
+            let mut pins = input.get("pins").unwrap_or(&Value::Null);
             for (at, (got, one)) in got.iter().zip(&one).enumerate() {
                 let what = format!("{name}, order {k}, call {at} of {calls:?}");
-                opened_beside_none(got, &beside, &what);
+                // Between two heads of the server the pins do not move.
+                if calls[at].iter().all(|&k| steps[k].get("event").is_none()) {
+                    assert_eq!(got["pins"], *pins, "{what}");
+                }
+                pins = &got["pins"];
+                nothing_beside_acts(got, &beside, &what);
                 for (field, want) in one.as_object().expect("a state") {
                     assert_eq!(got[field], *want, "{what}: {field}");
                 }

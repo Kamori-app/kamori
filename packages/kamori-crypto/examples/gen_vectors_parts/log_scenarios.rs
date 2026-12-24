@@ -173,9 +173,12 @@ struct Scenario {
     second_genesis: Vec<Value>,
     /// `changes` at the end, when not empty.
     changes: Option<Value>,
-    /// The pins at the end, when not those of the applied entries (an
-    /// integrity error keeps the last sound ones).
+    /// The pins at the end, when not those of the applied entries, or with an
+    /// error those of an earlier head.
     pins_from: Option<Vec<Signed>>,
+    /// The steps end before the server's head: what waits is not withheld yet,
+    /// and the pins stay those of the input.
+    unfinished: bool,
     /// Input fields beyond the world's: generation, anchor, the last manifest
     /// of the generation before, pins, state limit, certificates.
     input: Map<String, Value>,
@@ -187,8 +190,6 @@ struct Scenario {
     restore: Vec<EntryRef>,
     /// Manifests the end's pins acknowledge beyond those of the input.
     acknowledged: Vec<[u8; 32]>,
-    /// The end's pins are the input's: the alarm keeps them.
-    pins_held: bool,
     /// `final.write`, when not the one the trust and the alarm give.
     write: Option<&'static str>,
     /// `final.rebase`: the own device's manifest to carry, if any.
@@ -198,8 +199,6 @@ struct Scenario {
     /// `final.rotation_due`: the device is an owner's, and somebody was taken
     /// out without a rotation since.
     rotation_due: bool,
-    /// Manifests applied that do not lead to the pinned one: no epoch.
-    beside_the_pins: Vec<EntryRef>,
     /// The own store's close at the end is final: every chain sealed it.
     close_final: bool,
     /// The close of the input's pins is lifted and none takes its place.
@@ -267,17 +266,16 @@ impl Scenario {
             second_genesis: Vec::new(),
             changes: None,
             pins_from: None,
+            unfinished: false,
             input: Map::new(),
             states: Map::new(),
             alarm: Value::Null,
             restore: Vec::new(),
             acknowledged: Vec::new(),
-            pins_held: false,
             write: None,
             rebase: None,
             next_genesis: None,
             rotation_due: false,
-            beside_the_pins: vec![],
             close_final: false,
             close_lifted: false,
             taken: Vec::new(),
@@ -396,7 +394,18 @@ impl Scenario {
     }
 
     /// The two cases, with the space's final health.
-    fn cases(self, health: &str) -> Vec<Value> {
+    fn cases(mut self, health: &str) -> Vec<Value> {
+        // A read ends at the server's head. Only there the pins move, and only
+        // with nothing wrong; in the own store not while it is stopped. So a
+        // sound case ends with the head, unless with another event.
+        let own_store = self.input.get("profile") == Some(&json!("own_store"));
+        let sound =
+            matches!(health, "ok" | "syncing") || (health == "stopped_until_update" && !own_store);
+        let pins_move = sound && !self.unfinished;
+        let ends = self.steps.last().is_some_and(|s| s.get("event").is_some());
+        if pins_move && !ends {
+            self.reached_server_head();
+        }
         let mut outcomes = Map::new();
         let mut heads: Vec<EntryRef> = Vec::new();
         let mut manifests: Vec<(u64, [u8; 32])> = Vec::new();
@@ -436,14 +445,10 @@ impl Scenario {
             }
         }
         heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
-        // Of what is applied alone: a stop holds an epoch back. Nor of a line
-        // beside the pinned manifest.
+        // Of what is applied alone: a stop holds an epoch back.
         let applied = self.entries.iter().zip(&self.outcomes);
-        let applied = applied.filter(|(s, outcome)| {
-            *outcome == APPLIED && !self.beside_the_pins.contains(&s.entry_ref)
-        });
         let mut epochs: Vec<(u32, String)> = applied
-            .filter(|(s, _)| opens_epoch(s))
+            .filter(|(s, outcome)| *outcome == APPLIED && opens_epoch(s))
             .map(|(s, _)| (section_of(s).key_epoch, hex::encode(s.entry_ref.entry_hash)))
             .collect();
         epochs.sort();
@@ -520,7 +525,7 @@ impl Scenario {
         }
         let pins = match start {
             None => Value::Null,
-            Some(_) if self.pins_held => input["pins"].clone(),
+            Some(_) if !pins_move && self.pins_from.is_none() => input["pins"].clone(),
             Some(start) => {
                 // The cloud: the genesis and the last manifest; the own
                 // store: every candidate, those of the earlier session too.
@@ -1125,6 +1130,7 @@ fn newer_revocation_over_another_attempt() -> Vec<Value> {
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&attempt, APPLIED, ACCEPTED);
     s.entry(&revocation, WAITING, "encoding_non_canonical");
+    s.unfinished = true;
     s.write = Some("manifest_pending");
     s.cases("ok")
 }
@@ -1394,7 +1400,6 @@ fn cut_below_owner_seen() -> Vec<Value> {
     s.entry(&m2, APPLIED, ACCEPTED);
     s.entry(&seen, APPLIED, ACCEPTED);
     s.entry(&second, "rejected:cut_below_history", "cut_below_history");
-    s.pins_from = Some(vec![genesis, m1, m2, seen]);
     s.changes = Some(json!({
         "rolled_back": [],
         "blocked": [],
@@ -1463,7 +1468,6 @@ fn chain_fork_integrity_error() -> Vec<Value> {
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&a, APPLIED, ACCEPTED);
     s.entry(&b, WAITING, "log_chain_mismatch");
-    s.pins_from = Some(vec![genesis, a]);
     s.cases("integrity_error:log_fork")
 }
 
@@ -1563,7 +1567,6 @@ fn fork_closure_too_deep() -> Vec<Value> {
     s.entry(&a, APPLIED, ACCEPTED);
     s.evidence(&b);
     s.entry(&second, "rejected:fork_proof_invalid", "fork_proof_invalid");
-    s.pins_from = Some(vec![genesis, m1, a]);
     s.changes = Some(json!({
         "rolled_back": [],
         "blocked": [],
@@ -1874,6 +1877,7 @@ fn revocation_waits_for_its_checkpoint(at_head: bool) -> Vec<Value> {
     if at_head {
         s.reached_server_head();
     }
+    s.unfinished = !at_head;
     s.write = Some("manifest_pending");
     s.cases(health)
 }
@@ -1956,6 +1960,7 @@ fn revocation_waits_beside_its_rival(at_head: bool) -> Vec<Value> {
     if at_head {
         s.reached_server_head();
     }
+    s.unfinished = !at_head;
     s.write = Some("manifest_pending");
     s.cases(health)
 }
@@ -2272,6 +2277,8 @@ fn checkpoint_state_full() -> Vec<Value> {
     s.entry(&unknown, APPLIED, "log_kind_not_accepted");
     s.entry(&point, APPLIED, "log_reference_unknown");
     s.states.insert("1".into(), state_hash(&point));
+    // The parent of `unplaced` would be withheld at the head.
+    s.unfinished = true;
     // Only `e` moved into blocked: `f` and `cross` were blocked from the start.
     s.changes = Some(json!({
         "rolled_back": [],
@@ -2430,7 +2437,6 @@ fn checkpoint_below_a_self_closure() -> Vec<Value> {
         "rejected:checkpoint_not_closed",
         "checkpoint_not_closed",
     );
-    s.pins_from = Some(vec![genesis, m1, second, third]);
     s.cases("integrity_error:checkpoint_not_closed")
 }
 
@@ -2476,7 +2482,6 @@ fn fork_below_checkpoint_frontier() -> Vec<Value> {
     s.entry(&second, "rejected:cut_below_history", "cut_below_history");
     s.states.insert("1".into(), state_hash(&p1));
     s.changes = Some(reordered_stream());
-    s.pins_from = Some(vec![genesis, m1, a, p1]);
     s.cases("integrity_error:cut_below_history")
 }
 
@@ -2529,7 +2534,6 @@ fn mismatching_checkpoint_cloud() -> Vec<Value> {
         "rejected:checkpoint_mismatch",
         "checkpoint_mismatch",
     );
-    s.pins_from = Some(vec![genesis, m1]);
     s.cases("integrity_error:checkpoint_mismatch")
 }
 
@@ -2605,7 +2609,6 @@ fn checkpoint_regressed() -> Vec<Value> {
     s.entry(&p2, "rejected:checkpoint_regressed", "checkpoint_regressed");
     s.states.insert("1".into(), state_hash(&p1));
     s.changes = Some(reordered_stream());
-    s.pins_from = Some(vec![genesis, m1, m2, p1]);
     s.cases("integrity_error:checkpoint_regressed")
 }
 
@@ -2644,7 +2647,6 @@ fn checkpoint_not_closed() -> Vec<Value> {
         "rejected:checkpoint_not_closed",
         "checkpoint_not_closed",
     );
-    s.pins_from = Some(vec![genesis, p1, p2, m1]);
     s.cases("integrity_error:checkpoint_not_closed")
 }
 
@@ -2766,7 +2768,6 @@ fn entry_past_generation_close_served() -> Vec<Value> {
     s.order_sensitive = true;
     close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
     s.entry(&late, AFTER_CUT, "generation_closed");
-    s.pins_from = Some(vec![genesis, m1, point, close]);
     s.next_genesis = Some(next.entry_ref.entry_hash);
     s.cases("integrity_error:checkpoint_mismatch")
 }
@@ -2843,7 +2844,6 @@ fn generation_closed_refuses_entries() -> Vec<Value> {
     s.order_sensitive = true;
     close_steps(&mut s, &genesis, &m1, &point, &close, &next, ACCEPTED);
     s.entry(&late, AFTER_CUT, "generation_closed");
-    s.pins_from = Some(vec![genesis, m1, point, close]);
     s.next_genesis = Some(next.entry_ref.entry_hash);
     s.cases("integrity_error:checkpoint_mismatch")
 }
@@ -3461,7 +3461,6 @@ fn pin_rollback_below_pin() -> Vec<Value> {
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&m1, APPLIED, ACCEPTED);
     s.reached_server_head();
-    s.pins_from = Some(vec![genesis, m2]);
     s.cases("integrity_error:log_reference_regressed")
 }
 
@@ -3483,8 +3482,84 @@ fn pin_different_content() -> Vec<Value> {
     );
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&shown, WAITING, ACCEPTED);
-    s.pins_from = Some(vec![genesis, pinned]);
     s.cases("integrity_error:log_fork")
+}
+
+fn pins_move_only_at_the_server_head() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, op_draft(g, 0x852));
+    let first = after(&w, &genesis, |_| {});
+    let first = w.log.append(&w.o, 1, first);
+    let second = after(&w, &genesis, |_| {});
+    let second = w.log.append(&w.p, 1, second);
+    let mut s = Scenario::new(
+        "pins_move_only_at_the_server_head",
+        "a session that has read to the server's head goes on: it is given two manifests of seq 2, an integrity error. The one that came first applied, and between two heads that pins nothing: the pins are those of the first head",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.reached_server_head();
+    s.entry(&first, APPLIED, ACCEPTED);
+    s.entry(&second, "rejected:manifest_stale", "manifest_stale");
+    s.reached_server_head();
+    s.pins_from = Some(vec![genesis, m1]);
+    s.cases("integrity_error:manifest_stale")
+}
+
+/// An entry of a newer version stops the space, and an owner takes `m` out
+/// after it: the session that reads that, and the next one.
+fn a_removal_behind_an_unknown_kind() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, op_draft(g, 0x853));
+    let past = w.log.sign(&w.m, 1, op_draft(g, 0x854));
+    let unknown = Draft::control(0x83, g, Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.p, 1, unknown);
+    let removal = after(&w, &genesis, |next| {
+        next.members.remove(1);
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &m1.entry_ref)];
+    });
+    let removal = w.log.append(&w.o, 1, removal);
+
+    let mut first = Scenario::new(
+        "a_stop_pins_what_it_holds_back",
+        "a removal comes after an entry of an unknown control kind: it waits for an update, and is pinned all the same, so the server cannot hide it from the next session",
+        &w,
+    );
+    first.order_sensitive = true;
+    first.entry(&genesis, APPLIED, ACCEPTED);
+    first.entry(&m1, APPLIED, ACCEPTED);
+    first.entry(&unknown, WAITING, "log_control_kind_unknown");
+    first.entry(&removal, WAITING, ACCEPTED);
+    first.held.push(removal.entry_ref);
+
+    let mut again = Scenario::new(
+        "a_restart_in_a_stop_applies_what_came_before_it",
+        "the next session starts from those pins: before the removal comes only the genesis applies, and then what came before the unknown kind, as in the session before, without an entry that the removal cuts",
+        &w,
+    );
+    again.order_sensitive = true;
+    let heads = [removal.entry_ref, m1.entry_ref];
+    let mut pins = pins_of(GenesisSource::OwnCreation, &genesis, &heads);
+    pins.manifests.push((2, removal.entry_ref.entry_hash));
+    let pins = hex_of(&pins.encode().expect("pins"));
+    again.input.insert("pins".into(), pins);
+    again.entry(&genesis, APPLIED, ACCEPTED);
+    again.entry(&m1, WAITING, ACCEPTED);
+    again.entry(&past, WAITING, ACCEPTED);
+    again.entry(&unknown, WAITING, "log_control_kind_unknown");
+    again.entry(&removal, WAITING, "cut_stale");
+    again.settle(&m1, APPLIED);
+    again.held.push(removal.entry_ref);
+
+    let mut cases = first.cases("stopped_until_update");
+    cases.extend(again.cases("stopped_until_update"));
+    cases
 }
 
 fn unknown_certificate_waits_then_withheld() -> Vec<Value> {
@@ -3524,7 +3599,6 @@ fn cloud_second_genesis_is_integrity_error() -> Vec<Value> {
     s.entry(&genesis, APPLIED, ACCEPTED);
     s.entry(&m1, APPLIED, ACCEPTED);
     s.entry(&other, "rejected:manifest_fork", SERVER_SECOND_GENESIS);
-    s.pins_from = Some(vec![genesis, m1]);
     s.second_genesis = second(&other, false);
     s.cases("integrity_error:manifest_fork")
 }
@@ -3586,6 +3660,8 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(carry_scenario_cases());
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
+    cases.extend(pins_move_only_at_the_server_head());
+    cases.extend(a_removal_behind_an_unknown_kind());
     cases.extend(unknown_certificate_waits_then_withheld());
     cases.extend(cloud_second_genesis_is_integrity_error());
     cases.extend(cloud_genesis_of_another_anchor_is_integrity_error());
@@ -3694,7 +3770,7 @@ fn own_store_syncing_health() -> Vec<Value> {
     let b1 = w.log.append(&b, 1, op_draft(g, 0x913));
     let mut s = own_scenario(
         "own_store_syncing_health",
-        "a gap in a chain: what follows it waits until the file comes, and the space is syncing",
+        "a gap in a chain in the middle of a read: what follows it waits until the file comes, the space is syncing, and the pins do not move before the end of the read",
         &w,
         &[&b, &c],
     );
@@ -3702,6 +3778,7 @@ fn own_store_syncing_health() -> Vec<Value> {
     s.entry(&b1, APPLIED, NOT_SENT);
     s.entry(&c2, WAITING, NOT_SENT);
     let _ = c1;
+    s.unfinished = true;
     s.cases("syncing")
 }
 
@@ -3842,7 +3919,6 @@ fn own_store_recount_cancels_candidate() -> Vec<Value> {
     s.reached_server_head();
     s.settle(&late, WAITING);
     s.alarm = alarm(&[1], true);
-    s.pins_held = true;
     s.changes = Some(json!({
         "rolled_back": refs(&[&level3, &late]),
         "blocked": [],
@@ -4304,7 +4380,8 @@ fn own_store_single_owner_account() -> Vec<Value> {
     );
     s.entry(&genesis, DISCARDED, NOT_SENT);
     s.entry(&op, WAITING, NOT_SENT);
-    s.pins_from = Some(vec![]);
+    // At the end of the read the pinned genesis, no candidate, is an alarm.
+    s.unfinished = true;
     s.cases("syncing")
 }
 
@@ -4605,7 +4682,6 @@ fn own_store_c2_reply_after_pin_alarms() -> Vec<Value> {
     s.settle(&e[5], AFTER_CUT);
     s.settle(&e[7], WAITING);
     s.alarm = alarm(&[3], true);
-    s.pins_held = true;
     s.changes = Some(json!({
         "rolled_back": refs(&[&e[5], &e[7]]),
         "blocked": [],
@@ -4721,7 +4797,6 @@ fn own_store_alarm_same_in_any_order() -> Vec<Value> {
     s.settle(&e[3], AFTER_CUT);
     s.settle(&e[4], AFTER_CUT);
     s.alarm = alarm(&[3], true);
-    s.pins_held = true;
     s.changes = Some(json!({
         "rolled_back": refs(&[&e[3], &e[4]]),
         "blocked": [],
@@ -4777,7 +4852,6 @@ fn own_store_missing_pinned_manifest_alarms() -> Vec<Value> {
     s.reached_server_head();
     s.alarm = alarm(&[1], false);
     s.restore = vec![a3.entry_ref];
-    s.pins_held = true;
     s.changes = Some(json!({
         "rolled_back": [],
         "blocked": [],
@@ -4876,7 +4950,6 @@ fn own_store_late_manifest_past_full_pins_alarms() -> Vec<Value> {
     s.reached_server_head();
     s.settle(&m3c, AFTER_CUT);
     s.alarm = alarm(&[3], true);
-    s.pins_held = true;
     s.changes = Some(json!({
         "rolled_back": refs(&[&m3c]),
         "blocked": [],
@@ -5075,7 +5148,6 @@ fn own_store_newer_revocation_over_a_refused_unknown_kind() -> Vec<Value> {
     s.entry(&unknown, "rejected:log_author_not_permitted", NOT_SENT);
     s.entry(&revocation, WAITING, NOT_SENT);
     s.reached_server_head();
-    s.pins_held = true;
     s.cases("stopped_until_update")
 }
 
@@ -5106,7 +5178,6 @@ fn own_store_fork_at_pinned_manifest_keeps_revocation() -> Vec<Value> {
     s.entry(&b1, AFTER_CUT, NOT_SENT);
     s.entry(&x, WAITING, NOT_SENT);
     s.reached_server_head();
-    s.pins_held = true;
     s.cases("integrity_error:log_fork")
 }
 
@@ -5145,7 +5216,6 @@ fn own_store_two_manifests_at_one_place() -> Vec<Value> {
     s.entry(&c1, APPLIED, NOT_SENT);
     s.entry(&m2b, WAITING, NOT_SENT);
     s.reached_server_head();
-    s.pins_held = true;
     s.cases("integrity_error:log_fork")
 }
 
@@ -5273,7 +5343,6 @@ fn own_store_fork_after_sound_prefix_keeps_pins() -> Vec<Value> {
         s.settle(e, WAITING);
     }
     s.reached_server_head();
-    s.pins_held = true;
     s.changes = Some(json!({
         "rolled_back": refs(&[&m3, &m2, &x, &c1]),
         "blocked": [],
@@ -5313,7 +5382,6 @@ fn own_store_stopped_applies_the_same_in_any_order() -> Vec<Value> {
     s.reached_server_head();
     // The pins do not move while the store is stopped: `c`'s entry waits
     // for the update's next whole read.
-    s.pins_held = true;
     s.cases("stopped_until_update")
 }
 
@@ -5372,7 +5440,6 @@ fn own_store_missing_pinned_candidate_no_head_covers() -> Vec<Value> {
         position: 0,
         entry_hash: lost.entry_ref.entry_hash,
     }];
-    s.pins_held = true;
     s.cases("integrity_error:manifest_fork")
 }
 
@@ -6144,7 +6211,6 @@ fn own_store_final_close_lifted_integrity() -> Vec<Value> {
     // what it had.
     s.entry(&r.win.1, "rejected:checkpoint_mismatch", NOT_SENT);
     s.reached_server_head();
-    s.pins_held = true;
     s.order_sensitive = true;
     s.cases("integrity_error:checkpoint_mismatch")
 }
@@ -7094,35 +7160,32 @@ fn a_line_beside_the_pinned_manifest() -> Vec<Value> {
 
     let mut honest = scenario(
         "the_pinned_line_gives_its_epochs",
-        "the device starts from the pins of an earlier session, which hold a manifest of seq 3, and reads the line up to it: the rotation of seq 2 opens epoch 2",
+        "the device starts from the pins of an earlier session, which hold a manifest of seq 3, and reads the line up to it: before that manifest comes only the genesis applies, and then all does, and the rotation of seq 2 opens epoch 2",
     );
-    honest.entry(&first, APPLIED, ACCEPTED);
+    honest.entry(&first, WAITING, ACCEPTED);
     honest.entry(&last, APPLIED, ACCEPTED);
+    honest.settle(&first, APPLIED);
     honest.reached_server_head();
 
     let mut beside = scenario(
         "a_line_beside_the_pinned_manifest_gives_no_epoch",
-        "the pins hold a manifest of seq 3, and the server gives another rotation of seq 2, signed by an owner, and an entry of a member whom the pinned line took out: both apply before the server's head, but the epoch of that rotation is not of this space",
+        "the pins hold a manifest of seq 3, and the server gives another rotation of seq 2, signed by an owner, and an entry of a member whom the pinned line took out: both wait for the pinned manifest, and the epoch of that rotation is not of this space",
     );
-    beside.entry(&other, APPLIED, ACCEPTED);
-    beside.entry(&written, APPLIED, ACCEPTED);
-    beside.pins_from = Some(vec![last.clone()]);
-    beside.beside_the_pins = vec![other.entry_ref];
+    beside.entry(&other, WAITING, ACCEPTED);
+    beside.entry(&written, WAITING, ACCEPTED);
+    beside.unfinished = true;
     beside.write = Some("manifest_pending");
 
     let mut both = scenario(
         "the_pinned_line_after_another_one_gives_no_epoch_of_that",
-        "the same, and then the pinned line comes: two manifests of one level are an integrity error. The rotation given first stays applied and still opens no epoch",
+        "the same, and then the pinned line comes: two manifests of one level are an integrity error, and still only the genesis applies. Nothing of the rotation given first is in the pins: the next session, on the pinned line alone, is sound",
     );
     both.order_sensitive = true;
-    both.entry(&other, APPLIED, ACCEPTED);
-    both.entry(&written, APPLIED, ACCEPTED);
-    let stale = "rejected:manifest_stale";
-    both.entry(&first, stale, "manifest_stale");
-    both.entry(&last, stale, "log_reference_unknown");
+    both.entry(&other, WAITING, ACCEPTED);
+    both.entry(&written, WAITING, ACCEPTED);
+    both.entry(&first, WAITING, "manifest_stale");
+    both.entry(&last, WAITING, "log_reference_unknown");
     both.reached_server_head();
-    both.beside_the_pins = vec![other.entry_ref];
-    both.pins_from = Some(vec![other, written, last]);
 
     let mut cases = honest.cases("ok");
     cases.extend(beside.cases("ok"));

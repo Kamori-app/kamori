@@ -136,6 +136,12 @@ fn view(w: &World) -> SpaceView {
     sv(w, Profile::Cloud, None, None)
 }
 
+/// The pins `v` leaves when its read ends here.
+fn end(v: &mut SpaceView) -> Option<Pins> {
+    v.reached_server_head();
+    v.pins()
+}
+
 fn give(v: &mut SpaceView, w: &World, s: &Signed) {
     v.ingest(&s.body, &s.signature, &w.certs).unwrap();
 }
@@ -322,9 +328,13 @@ fn pins_hold_the_last_good_heads_through_an_error() {
     let mut v = view(&w);
     give(&mut v, &w, &w.genesis.clone());
     give(&mut v, &w, &op);
+    v.reached_server_head();
+    let pins = v.pins().unwrap();
+    assert!(pins.chain_heads.contains(&op.entry_ref));
     give(&mut v, &w, &rival);
+    v.reached_server_head();
     assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
-    assert!(v.pins().unwrap().chain_heads.contains(&op.entry_ref));
+    assert_eq!(v.pins(), Some(pins));
 }
 
 fn closing_m(w: &mut World, at: &Signed) -> Signed {
@@ -417,15 +427,7 @@ fn a_stopped_space_lets_nothing_new_act() {
     give(&mut v, &w, &m2);
     assert_eq!(v.outcome(&second.entry_ref), Some(EntryOutcome::Applied));
     assert!(v.take_changes().rolled_back.is_empty());
-    assert_eq!(
-        v.pins()
-            .unwrap()
-            .manifests
-            .iter()
-            .map(|(seq, _)| *seq)
-            .max(),
-        Some(1)
-    );
+    assert_eq!(end(&mut v).unwrap().manifests, vec![(1, mh)]);
 }
 
 #[test]
@@ -828,7 +830,7 @@ fn a_closure_with_an_unknown_anchor_keeps_what_was_applied() {
     let mh = g.entry_ref.entry_hash;
     let m1 = w.log.append(&w.m, 1, opd(mh, 0x3001, vec![]));
     let m2 = w.log.append(&w.m, 1, opd(mh, 0x3002, vec![]));
-    let _m3 = w.log.append(&w.m, 1, opd(mh, 0x3003, vec![]));
+    let m3 = w.log.append(&w.m, 1, opd(mh, 0x3003, vec![]));
     let m4 = w.log.append(&w.m, 1, opd(mh, 0x3004, vec![]));
     let man = closing_m(&mut w, &m4);
     let mut v = view(&w);
@@ -841,7 +843,15 @@ fn a_closure_with_an_unknown_anchor_keeps_what_was_applied() {
     assert!(v.take_changes().rolled_back.is_empty());
     v.reached_server_head();
     assert_eq!(v.health(), SpaceHealth::Withheld);
-    assert!(v.pins().unwrap().chain_heads.contains(&m2.entry_ref));
+    assert_eq!(v.outcome(&m2.entry_ref), Some(EntryOutcome::Applied));
+    // The read is not a whole one: the pins move with the rest of it.
+    assert_eq!(v.pins(), view(&w).pins());
+    for s in [&m3, &m4] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert!(v.pins().unwrap().chain_heads.contains(&m4.entry_ref));
 }
 
 #[test]
@@ -1174,12 +1184,14 @@ fn a_manifest_past_a_close_leaves_the_pins() {
     );
     let all = [&g, &m1, &cp, &close, &man];
     let mut v = view(&w);
-    for s in all {
+    for s in &all[..4] {
         give(&mut v, &w, s);
     }
-    v.reached_server_head();
-    let pins = v.pins().unwrap();
+    let pins = end(&mut v).unwrap();
     assert_eq!(pins.manifests, vec![(1, mh)]);
+    assert!(pins.generation_close.is_some());
+    give(&mut v, &w, &man);
+    assert_eq!(end(&mut v), Some(pins.clone()));
     let mut again = sv(&w, Profile::Cloud, None, Some(pins));
     for s in all {
         give(&mut again, &w, s);
@@ -1340,6 +1352,7 @@ mod anchor;
 mod batch;
 mod batch_random;
 mod close;
+mod deceived;
 mod draft;
 mod epochs;
 #[cfg(feature = "log-server")]
@@ -1350,6 +1363,8 @@ mod leaving;
 mod own;
 mod place;
 mod rest;
+#[cfg(feature = "log-server")]
+mod restarts;
 mod returned;
 mod review;
 mod rival;

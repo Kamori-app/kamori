@@ -8,7 +8,8 @@
 //! read, `integrity-withheld`, an integrity error), from which on nothing new
 //! is applied, and a closure whose anchor is not here, which leaves what was
 //! applied before it acted. [`SpaceView::ingest_batch`] tells what a batch
-//! may change in that.
+//! may change in that. In the cloud, too, nothing but the trusted genesis is
+//! applied before the last manifest of the earlier session's pins is accepted.
 
 use std::cell::RefCell;
 
@@ -587,6 +588,7 @@ struct Before {
     health: SpaceHealth,
     manifest_pending: bool,
     frozen: Option<Keys>,
+    unread: bool,
     manifests: Vec<usize>,
     level_candidates: Vec<usize>,
     orders: Vec<(Uuid, Vec<[u8; 32]>)>,
@@ -626,13 +628,16 @@ pub struct SpaceView {
     reached_head: bool,
     outcomes: Vec<EntryOutcome>,
     /// The entries that act, one without a place in its stream too: what stays
-    /// when the space stops ([`Pass::taken`]).
+    /// when the space stops ([`Pass::taken`]). While `unread`, those that would.
     taken: Vec<bool>,
-    /// Which entries the rules admit, before a stop holds them back: what the
-    /// pins record, whatever the order of arrival.
+    /// Which entries the rules admit, before a stop or an unread pinned
+    /// manifest holds them back: what the pins record, whatever the order of
+    /// arrival.
     admitted: Vec<bool>,
-    /// The pins of the last sound state.
+    /// The pins of the last sound state: what was applied then.
     last_good: Option<Pins>,
+    /// The cloud: the pins this session leaves, once a whole read moved them.
+    kept: Option<Pins>,
     health: SpaceHealth,
     /// The cloud: [`WriteGate::ManifestPending`] holds, by what the rules say
     /// and not by what a stop lets through.
@@ -640,6 +645,9 @@ pub struct SpaceView {
     /// The hashes `taken` when the space stopped; nothing else is applied
     /// while it stays stopped.
     frozen: Option<Keys>,
+    /// The cloud: in the last sound state the last manifest of the earlier
+    /// session's pins was not accepted yet, and nothing but the genesis acted.
+    unread: bool,
     manifests: Vec<usize>,
     /// The own store's candidates of every level, before any generation
     /// close: what the pins hold.
@@ -755,10 +763,12 @@ impl SpaceView {
             taken: Vec::new(),
             admitted: Vec::new(),
             last_good: None,
+            kept: None,
             health,
             // The pinned manifest is not read yet.
             manifest_pending: profile == Profile::Cloud,
             frozen: None,
+            unread: false,
             manifests: Vec::new(),
             level_candidates: Vec::new(),
             orders: Vec::new(),
@@ -1171,6 +1181,7 @@ impl SpaceView {
             health: self.health,
             manifest_pending: self.manifest_pending,
             frozen: self.frozen.clone(),
+            unread: self.unread,
             manifests: self.manifests.clone(),
             level_candidates: self.level_candidates.clone(),
             orders: self.orders.clone(),
@@ -1209,6 +1220,7 @@ impl SpaceView {
         self.health = before.health;
         self.manifest_pending = before.manifest_pending;
         self.frozen = before.frozen.clone();
+        self.unread = before.unread;
         self.manifests = before.manifests.clone();
         self.level_candidates = before.level_candidates.clone();
         self.orders = before.orders.clone();
@@ -1526,7 +1538,9 @@ impl SpaceView {
     }
 
     /// The client has read the log up to the server's head: what still waits
-    /// for something the server should have given is withheld.
+    /// for something the server should have given is withheld. Told at the end
+    /// of every read, not of the first alone: what a read gave moves the pins
+    /// here and nowhere else ([`SpaceView::pins`]).
     ///
     /// In the own store this is the end of a whole read: the alarm is judged
     /// here, by the view's pins and the whole set, and only here; a read
@@ -1543,18 +1557,41 @@ impl SpaceView {
             (self.alarm, extra) = self.recount();
         }
         self.evaluate();
-        if self.profile == Profile::OwnStore
-            && !matches!(self.health, SpaceHealth::IntegrityError(_))
-            && let Some(pins) = self.pins()
-        {
-            self.pins = Some(if self.pins_back() {
-                acknowledging(pins, &extra)
+        if let Some(next) = self.whole_read() {
+            if self.profile == Profile::Cloud {
+                self.kept = Some(next);
             } else {
-                pins
-            });
-            self.evaluate();
+                self.pins = Some(acknowledging(next, &extra));
+                self.evaluate();
+            }
         }
         self.note_reopened(before);
+    }
+
+    /// The pins that a read which ends here leaves; `None` when it moves none:
+    /// with an integrity error, with something withheld, and without the
+    /// history the earlier session pinned, which is a read of a part.
+    ///
+    /// A cloud space stopped until an update pins what the rules admit, held
+    /// back or not: else the server could hide a revocation that was read, and
+    /// the next session would go on without it.
+    fn whole_read(&self) -> Option<Pins> {
+        if !self.pins_back() {
+            return None;
+        }
+        match (self.health, self.profile) {
+            (SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld, _) => None,
+            // What the stop holds back waits for the update's next whole read.
+            (SpaceHealth::StoppedUntilUpdate, Profile::OwnStore) => self.pins.clone(),
+            // The stop is in the pinned line, and what came may stand beside it.
+            (SpaceHealth::StoppedUntilUpdate, Profile::Cloud)
+                if self.lost_of(self.pins.iter(), &self.admitted).is_some() =>
+            {
+                None
+            }
+            // The cloud stopped: not below what it had applied either.
+            _ => self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate),
+        }
     }
 
     /// A preliminary close the pins held is gone from them, or another one
@@ -2037,35 +2074,14 @@ impl SpaceView {
         self.own_rules(&run, &ix, entry, next, &before, &certificates)
     }
 
-    /// The pins to keep: in an integrity error or withheld, in the cloud the
-    /// last ones of a sound state (or those of the earlier session), never
-    /// lower; in the own store the view's, those of the last whole read: a
-    /// sound state in the middle of a read depends on the order of the
-    /// files. `None` without a trusted genesis.
+    /// The pins to keep: those the last whole read left, or before one those of
+    /// the earlier session. A read moves them only at its end, in
+    /// [`SpaceView::reached_server_head`]: what it has given so far depends on
+    /// what the server, or the order of the files, put first, and a device that
+    /// pinned it could find an error in every honest log after. `None` without
+    /// a trusted genesis.
     pub fn pins(&self) -> Option<Pins> {
-        let earlier = self.pins.as_ref()?;
-        // While the earlier session's heads are not all back, what is read
-        // is a part of the files: the pins do not move, whatever its health;
-        // nor under the own store's alarm, nor while it is stopped: what the
-        // stop holds back waits for the update's next whole read.
-        if !self.pins_back()
-            || self.alarm.is_some()
-            || (self.profile == Profile::OwnStore && self.health == SpaceHealth::StoppedUntilUpdate)
-        {
-            return Some(earlier.clone());
-        }
-        if matches!(
-            self.health,
-            SpaceHealth::IntegrityError(_) | SpaceHealth::Withheld
-        ) {
-            let last_good = self
-                .last_good
-                .as_ref()
-                .filter(|_| self.profile == Profile::Cloud);
-            return Some(last_good.unwrap_or(earlier).clone());
-        }
-        // The cloud stopped: not below the last sound state either.
-        self.current_pins(self.health == SpaceHealth::StoppedUntilUpdate)
+        self.kept.as_ref().or(self.pins.as_ref()).cloned()
     }
 
     /// `next` holds no more than the pins' bytes and the limit of heads.
@@ -2144,16 +2160,16 @@ impl SpaceView {
         }
     }
 
-    /// The pins of the entries the rules admit, never below those of the
-    /// earlier session; with `hold`, nor below those of the last sound state.
-    /// In a sound state they are a function of the set of entries. `None`
+    /// The pins of the entries the rules admit, never below those kept already;
+    /// with `hold`, nor below those of the last sound state. In a sound state
+    /// they are a function of the set of entries and of what is kept. `None`
     /// without the earlier session's pins: no trusted genesis.
     fn current_pins(&self, hold: bool) -> Option<Pins> {
         self.fitted_pins(hold).map(|(pins, _)| pins)
     }
 
     /// `current_pins`, and whether the pins of the set fit: when they do
-    /// not, the earlier session's stay.
+    /// not, those kept already stay.
     fn fitted_pins(&self, hold: bool) -> Option<(Pins, bool)> {
         let first = self.pins.as_ref()?;
         // `last_good` is a source of pins only in the cloud (see `pins`).
@@ -2161,12 +2177,13 @@ impl SpaceView {
             .last_good
             .iter()
             .filter(|_| hold && self.profile == Profile::Cloud);
-        let earlier: Vec<&Pins> = self.pins.iter().chain(last_good).collect();
+        let kept = self.pins.iter().chain(&self.kept);
+        let earlier: Vec<&Pins> = kept.chain(last_good).collect();
         let next = self.pins_of(first, &earlier);
         Some(if self.fits(&next) {
             (next, true)
         } else {
-            (first.clone(), false)
+            (self.pins()?, false)
         })
     }
 
@@ -2475,9 +2492,24 @@ impl SpaceView {
                 .pins
                 .as_ref()
                 .is_some_and(|p| self.fitting(&p.manifests, &level_candidates).1);
+        // The cloud: before the rules accept the last manifest of the earlier
+        // session, nothing but the trusted genesis acts. What came so far may
+        // stand on another line, which that manifest forbids (2a «Порядок
+        // прихода и закреплённый состав»).
+        let unread =
+            self.profile == Profile::Cloud && self.lost_of(self.pins.iter(), &admitted).is_some();
+        let mut genesis = Keys::default();
+        genesis.insert(trusted.to_vec(), 0);
         let pass = if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing) {
-            self.frozen = None;
-            full
+            (self.frozen, self.unread) = (None, unread);
+            if unread {
+                Pass {
+                    taken: full.taken,
+                    ..self.settle(&ix, Some(&genesis))
+                }
+            } else {
+                full
+            }
         } else if self.alarm.is_some() || self.profile == Profile::OwnStore {
             // Under the own store's alarm, its fork and its stop, only what
             // the pinned heads cover is applied, not what was applied when it
@@ -2503,7 +2535,22 @@ impl SpaceView {
                     taken
                 }
             };
-            let pass = self.settle(&ix, Some(&frozen));
+            let pass = if !self.unread {
+                self.settle(&ix, Some(&frozen))
+            } else if unread {
+                self.settle(&ix, Some(&genesis))
+            } else {
+                // The pinned manifest came after the stop: what was here
+                // before acts, as far as the rules take it beside that one.
+                let mut beside = Keys::default();
+                for (item, _) in self.items.iter().zip(&full.taken).filter(|(_, t)| **t) {
+                    let hash = &item.entry_ref.entry_hash;
+                    if frozen.get(hash).is_some() {
+                        beside.insert(hash.to_vec(), 0);
+                    }
+                }
+                self.settle(&ix, Some(&beside))
+            };
             self.frozen = Some(frozen);
             pass
         };
@@ -2526,9 +2573,10 @@ impl SpaceView {
         self.orders = pass.orders;
         // After every field above: the pins read them. In the own store,
         // remembered only from a read that has the earlier session's
-        // history back; the cloud confirms what it applied by `last_good`,
-        // and `pins()` does not move before that history is back anyway.
+        // history back; in the cloud not while the pinned manifest is unread:
+        // nothing is applied then that a closure could be held to.
         if matches!(health, SpaceHealth::Ok | SpaceHealth::Syncing)
+            && !unread
             && (self.profile == Profile::Cloud || self.pins_back())
         {
             self.last_good = self.current_pins(false);
@@ -2636,14 +2684,22 @@ impl SpaceView {
 
     /// The last manifest the pins hold, when it is not among those the rules
     /// accept (2a «Запись при остановке», (в)): of the earlier session, or of
-    /// the last sound state, which the next session starts from.
+    /// the last sound state.
     fn lost_manifest(&self) -> Option<[u8; 32]> {
         let pins = self.pins.iter().chain(&self.last_good);
-        let (_, hash) = pins
-            .flat_map(|p| &p.manifests)
-            .max_by_key(|(seq, _)| *seq)?;
-        let admitted = self.by_body.get(hash).is_some_and(|i| self.admitted[i]);
-        (!admitted).then_some(*hash)
+        self.lost_of(pins, &self.admitted)
+    }
+
+    /// The last manifest of `pins`, when it is not among `admitted`.
+    fn lost_of<'p>(
+        &self,
+        pins: impl Iterator<Item = &'p Pins>,
+        admitted: &[bool],
+    ) -> Option<[u8; 32]> {
+        let manifests = pins.flat_map(|p| &p.manifests);
+        let (_, hash) = manifests.max_by_key(|(seq, _)| *seq)?;
+        let is_here = self.by_body.get(hash).is_some_and(|i| admitted[i]);
+        (!is_here).then_some(*hash)
     }
 
     /// The own store's recount against the view's pins `P` (2b «Пересчёт

@@ -80,11 +80,11 @@ fn a_stopping_entry_keeps_the_good_prefix_of_its_batch() {
     let mut v = view(&w);
     assert_eq!(give_batch(&mut v, &w.certs, &list), vec![Ok(()); 7]);
     assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
-    assert_eq!(v.health(), one.health());
-    assert_eq!(v.pins(), one.pins());
-    for s in &all {
-        assert_eq!(v.outcome(&s.entry_ref), one.outcome(&s.entry_ref));
-    }
+    assert_eq!(state(&v), state(&one));
+    let pins = end(&mut v);
+    assert_eq!(pins, end(&mut one));
+    let last = all[4].entry_ref.entry_hash;
+    assert!(pins.unwrap().manifests.contains(&(2, last)));
     assert_eq!(v.outcome(&all[1].entry_ref), Some(EntryOutcome::Applied));
     assert_eq!(
         v.outcome(&all[2].entry_ref),
@@ -128,8 +128,7 @@ fn a_batch_that_stops_goes_on_and_stops_again_equals_its_entries() {
     }
     give_batch(&mut v, &w.certs, &parts(&all.iter().collect::<Vec<_>>()));
     assert_eq!(one.health(), SpaceHealth::Withheld);
-    assert_eq!(v.health(), one.health());
-    assert_eq!(v.pins(), one.pins());
+    assert_eq!(state(&v), state(&one));
     for s in &all[..7] {
         assert_eq!(one.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
         assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
@@ -153,14 +152,14 @@ fn an_empty_batch_changes_nothing() {
     let all = history(&mut w);
     let mut v = view(&w);
     give_batch(&mut v, &w.certs, &parts(&all.iter().collect::<Vec<_>>()));
-    let pins = v.pins();
+    let left = state(&v);
     v.take_changes();
     assert_eq!(give_batch(&mut v, &w.certs, &[]), vec![]);
     // Nothing but bytes that are no entry is no entry either.
     let broken = give_batch(&mut v, &w.certs, &[(vec![1], vec![])]);
     assert!(matches!(broken[..], [Err(_)]));
     assert_eq!(v.evaluations, 1);
-    assert_eq!((v.pins(), v.take_changes()), (pins, Changes::default()));
+    assert_eq!((state(&v), v.take_changes()), (left, Changes::default()));
     assert_eq!(v.items.len(), all.len());
 }
 
@@ -250,7 +249,7 @@ pub(super) type State = (
     Vec<(EntryRef, EntryOutcome)>,
     SpaceHealth,
     Option<Alarm>,
-    Option<Pins>,
+    [Option<Pins>; 2],
     WriteGate,
     Vec<(Uuid, Vec<[u8; 32]>)>,
 );
@@ -258,11 +257,14 @@ pub(super) type State = (
 /// What a view tells of its entries and of the space.
 pub(super) fn state(v: &SpaceView) -> State {
     let refs = v.items.iter().map(|i| i.entry_ref);
+    // With an error the own store goes by the pins, not by what it applied.
+    let good = v.profile == Profile::Cloud || sound(v.health());
     (
         refs.zip(v.outcomes.iter().copied()).collect(),
         v.health(),
         v.alarm(),
-        v.pins(),
+        // Those of the last read, and of what is applied now.
+        [v.pins(), v.last_good.clone().filter(|_| good)],
         v.write_gate(),
         v.orders.clone(),
     )
