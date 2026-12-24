@@ -567,7 +567,8 @@ the second command's hidden prompt. Do not pipe the commands together.
 - **Dependencies:** admin login and reauthentication depend on it. Losing it
   makes existing encrypted operator TOTP seeds unreadable.
 - **Rotation:** requires an explicit decrypt-and-reencrypt migration; never
-  overwrite it directly.
+  overwrite it directly. It changes every decoy passkey and no real one, so
+  whoever compares the answers before and after it learns which usernames exist.
 
 ```bash
 openssl rand -base64 32

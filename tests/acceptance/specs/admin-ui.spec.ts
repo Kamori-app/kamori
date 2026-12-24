@@ -110,6 +110,19 @@ test("setting mutation requires confirmation and a fresh ceremony, exposes pendi
   expect(writes(http.calls)).toEqual([]);
   expect(http.calls.filter(c => c.path.includes("/reauth/"))).toEqual([]);
   await page.getByLabel("Typed setting confirmation").fill("SET registration_enabled");
+  // A code works once: no mistake the console can see may spend it.
+  await page.getByLabel("registration_enabled", { exact: true }).fill("maybe");
+  await apply.click();
+  await expect(page.getByText(/Setting update failed: Use true or false/)).toBeVisible();
+  await page.getByLabel("registration_enabled", { exact: true }).fill("false");
+  await page.getByLabel("Reason (10–500 characters)").fill("short");
+  await apply.click();
+  await expect(page.getByText(/Setting update failed: Give a reason/)).toBeVisible();
+  await page.getByLabel("Reason (10–500 characters)").fill("Close registration for maintenance");
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(page.getByText(/Passkey removal failed: .*REMOVE PASSKEY key-1/)).toBeVisible();
+  expect(http.calls.filter(c => c.path.includes("/reauth/"))).toEqual([]);
+  await expect(page.getByLabel("Fresh TOTP for next action")).toHaveValue("654321");
   await page.getByLabel("Fresh TOTP for next action").fill("");
   await apply.click();
   await expect(page.getByText(/Current operator TOTP is required/)).toBeVisible();

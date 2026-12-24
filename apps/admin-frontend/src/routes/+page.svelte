@@ -137,7 +137,16 @@
     );
   };
 
-  const reauthenticate = async (): Promise<string> => {
+  // The server takes a code once, so whatever can be checked without it is
+  // checked first: a typo must not cost the wait for the next code.
+  const reauthenticate = async (typed: string, confirmation: string): Promise<string> => {
+    if (typed !== confirmation) {
+      throw new Error(`Typed confirmation does not match. Type: ${confirmation}`);
+    }
+    const reasonBytes = new TextEncoder().encode(mutationReason.trim()).length;
+    if (reasonBytes < 10 || reasonBytes > 500) {
+      throw new Error("Give a reason of 10 to 500 characters.");
+    }
     if (!mutationTotp.trim()) throw new Error("Current operator TOTP is required.");
     const start = await adminApi.reauthStart(baseUrl, sessionToken);
     const finish = await adminApi.reauthFinish(baseUrl, sessionToken, {
@@ -165,13 +174,11 @@
   const updateSetting = async (setting: RuntimeSetting) => {
     busy = `setting-${setting.key}`;
     try {
-      if (settingConfirmation !== `SET ${setting.key}`) {
-        throw new Error("Typed setting confirmation does not match.");
-      }
-      const reauthToken = await reauthenticate();
+      const value = parsedSetting(setting);
+      const reauthToken = await reauthenticate(settingConfirmation, `SET ${setting.key}`);
       await adminApi.updateSetting(baseUrl, sessionToken, {
         key: setting.key,
-        value: parsedSetting(setting),
+        value,
         expected_version: setting.version,
         reauth_token: reauthToken,
         reason: mutationReason,
@@ -191,7 +198,10 @@
   const changeSuspension = async () => {
     busy = "suspension";
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(
+        suspensionConfirmation,
+        `${suspensionEnabled ? "SUSPEND" : "UNSUSPEND"} ${suspensionUserId.trim()}`,
+      );
       await adminApi.suspend(baseUrl, sessionToken, {
         user_id: suspensionUserId.trim(),
         suspended: suspensionEnabled,
@@ -213,7 +223,7 @@
   const addSecurityKey = async () => {
     busy = "add-security-key";
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(securityKeyConfirmation, "ADD PASSKEY");
       const start = await adminApi.addSecurityKeyStart(baseUrl, sessionToken);
       const credential = (await navigator.credentials.create({
         publicKey: parseCreationOptions(start.public_key_credential_creation_options),
@@ -241,7 +251,10 @@
   const removeSecurityKey = async (keyId: string) => {
     busy = `remove-security-key-${keyId}`;
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(
+        removeSecurityKeyConfirmation,
+        `REMOVE PASSKEY ${keyId}`,
+      );
       await adminApi.removeSecurityKey(baseUrl, sessionToken, {
         key_id: keyId,
         reauth_token: reauthToken,
@@ -262,7 +275,10 @@
   const renamePasskey = async (keyId: string) => {
     busy = `rename-passkey-${keyId}`;
     try {
-      const reauthToken = await reauthenticate();
+      const reauthToken = await reauthenticate(
+        renamePasskeyConfirmation,
+        `RENAME PASSKEY ${keyId}`,
+      );
       const result = await adminApi.renamePasskey(baseUrl, sessionToken, {
         key_id: keyId,
         name: passkeyNames[keyId]?.trim() ?? "",

@@ -247,12 +247,20 @@ impl Console {
         })
     }
 
-    /// The refused codes in the operators' log: the address and user agent.
+    /// The refused codes the operators' log has for this passkey: the address and
+    /// user agent.
     async fn logged_refusals(&self, operator: &Operator) -> Vec<(Option<String>, Option<String>)> {
         sqlx::query_as(
-            "SELECT ip_address, user_agent FROM admin_audit_log WHERE event_kind = 'operator_code_refused' AND actor_admin_user_id = $1 AND target_id = $1::text",
+            r#"
+            SELECT log.ip_address, log.user_agent
+            FROM admin_audit_log log
+            JOIN admin_security_keys key ON key.id::text = log.target_id
+            WHERE log.event_kind = 'operator_code_refused' AND log.target_kind = 'admin_passkey'
+              AND log.actor_admin_user_id = $1 AND key.credential_id = $2
+            "#,
         )
         .bind(operator.id)
+        .bind(&operator.passkey.credential_id)
         .fetch_all(&self.pool)
         .await
         .unwrap()
@@ -412,6 +420,20 @@ impl TryFrom<String> for Base64Url {
 async fn the_start_does_not_tell_whether_the_operator_exists() {
     let console = Console::new().await;
     let operator = console.enroll().await;
+    // As stored for a provider that answers with a packed attestation.
+    sqlx::query(
+        r#"
+        UPDATE admin_security_keys SET security_key_data = convert_to(jsonb_set(
+            convert_from(security_key_data, 'UTF8')::jsonb,
+            '{cred,transports}', '["usb", "nfc"]'
+        )::text, 'UTF8')
+        WHERE admin_user_id = $1
+        "#,
+    )
+    .bind(operator.id)
+    .execute(&console.pool)
+    .await
+    .unwrap();
     let (pending, _) = console.invite().await;
     let form = |mut options: Value| {
         let challenge = options["challenge"].take();
@@ -558,6 +580,9 @@ async fn a_code_works_once() {
     };
     assert_eq!(refusal.status, StatusCode::UNAUTHORIZED);
     assert!(refusal.message.contains("already used"), "{refusal:?}");
+    // It says nothing about the code another operator has in the same seconds.
+    let other = console.enroll().await;
+    console.sign_in(&other, 1, other.code(0)).await.unwrap();
 
     let bearer = format!("Bearer {}", session.token);
     let headers = [("authorization", bearer.as_str())];
@@ -574,6 +599,39 @@ async fn a_code_works_once() {
         let finished = console.finish(REAUTH, &headers, &request).await;
         assert_eq!(finished.is_ok(), accepted, "{finished:?}");
     }
+}
+
+/// Suspending an operator in the database is how the runbook stops a stolen
+/// passkey that is their only one. Their name is then like one nobody has.
+#[tokio::test]
+async fn a_suspended_operator_is_out_at_once() {
+    let console = Console::new().await;
+    let operator = console.enroll().await;
+    let session = console
+        .sign_in(&operator, 1, operator.code(0))
+        .await
+        .unwrap();
+    let offered = options(&console.start(&operator.username).await)["allowCredentials"].take();
+    sqlx::query("UPDATE admin_users SET status = 'suspended' WHERE username = $1")
+        .bind(&operator.username)
+        .execute(&console.pool)
+        .await
+        .unwrap();
+
+    let bearer = format!("Bearer {}", session.token);
+    let headers = [("authorization", bearer.as_str())];
+    let reauth = send(
+        &console.app,
+        &format!("{REAUTH}/start"),
+        &headers,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(reauth.status(), StatusCode::UNAUTHORIZED);
+    let decoys = options(&console.start(&operator.username).await)["allowCredentials"].take();
+    assert_ne!(decoys, offered);
+    let refusal = console.sign_in(&operator, 2, operator.code(1)).await;
+    assert_eq!(refusal.unwrap_err().status, StatusCode::UNAUTHORIZED);
 }
 
 /// The enrollment token is checked before the code, so only its holder can try
@@ -681,6 +739,7 @@ async fn only_a_refused_code_after_the_passkey_is_logged() {
     console.state.config.trusted_proxy_cidrs = vec!["172.30.0.2/32".parse().unwrap()];
     console.app = build_router(console.state.clone()).unwrap();
     let operator = console.enroll().await;
+    console.add_passkey(&operator).await;
     let from = [
         ("x-forwarded-for", "203.0.113.7"),
         ("user-agent", "Browser/1.0"),
@@ -712,4 +771,11 @@ async fn only_a_refused_code_after_the_passkey_is_logged() {
         console.finish(LOGIN, &from, &request).await.unwrap_err();
     }
     assert_eq!(console.logged_refusals(&operator).await, vec![entry; 10]);
+    // Another operator's stolen passkey is still logged.
+    let other = console.enroll().await;
+    console
+        .sign_in(&other, 1, other.wrong_code())
+        .await
+        .unwrap_err();
+    assert_eq!(console.logged_refusals(&other).await.len(), 1);
 }

@@ -57,6 +57,6 @@ sign-in and a reauthentication have the IP address and the user agent, a change
 made in the console has the IP address. Both are erased 90 days after the event; the entry
 stays. The only failure in the log is `operator_code_refused`: the passkey was
 right and the code was not, so unless the operator mistyped it, the passkey may
-be stolen. It has the IP address and the user agent, and an operator gets at
-most ten such entries a day. Other failed sign-ins are only counted in the
+be stolen. It has the id of the passkey, the IP address and the user agent, and
+an operator gets at most ten such entries a day. Other failed sign-ins are only counted in the
 server's `/metrics`.

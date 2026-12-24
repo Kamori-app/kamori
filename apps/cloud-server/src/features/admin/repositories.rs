@@ -277,14 +277,15 @@ pub(crate) async fn load_active_identity(
     }))
 }
 
-/// Records a use of the passkey: the time and its signature counter.
+/// Records a use of the passkey, the time and its signature counter, and returns
+/// the id the console shows for it.
 pub(crate) async fn persist_security_key_result(
     pool: &PgPool,
     admin_id: Uuid,
     result: &AuthenticationResult,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Uuid> {
     let row = sqlx::query(
-        "SELECT security_key_data FROM admin_security_keys WHERE admin_user_id = $1 AND credential_id = $2",
+        "SELECT id, security_key_data FROM admin_security_keys WHERE admin_user_id = $1 AND credential_id = $2",
     )
     .bind(admin_id)
     .bind(result.cred_id().as_slice())
@@ -308,7 +309,7 @@ pub(crate) async fn persist_security_key_result(
     .bind(encode_passkey(&key)?)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(row.try_get("id")?)
 }
 
 pub(crate) async fn add_security_key(
@@ -547,10 +548,12 @@ pub(crate) async fn issue_token(
     Ok(IssuedAdminToken { token, expires_at })
 }
 
-/// Records that a right passkey of the operator came with a refused code.
+/// Records that a right passkey of the operator came with a refused code, and
+/// which one: it is the one to remove if it was stolen.
 pub(crate) async fn log_refused_code(
     pool: &PgPool,
     admin_id: Uuid,
+    key_id: Uuid,
     user_agent: Option<&str>,
     ip_address: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -558,12 +561,12 @@ pub(crate) async fn log_refused_code(
         r#"
         INSERT INTO admin_audit_log (
             id, actor_admin_user_id, event_kind, target_kind, target_id, ip_address, user_agent
-        ) VALUES ($1, $2, 'operator_code_refused', 'admin_user', $3, $4, $5)
+        ) VALUES ($1, $2, 'operator_code_refused', 'admin_passkey', $3, $4, $5)
         "#,
     )
     .bind(Uuid::new_v4())
     .bind(admin_id)
-    .bind(admin_id.to_string())
+    .bind(key_id.to_string())
     .bind(ip_address)
     .bind(user_agent)
     .execute(pool)

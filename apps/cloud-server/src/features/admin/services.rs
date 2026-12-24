@@ -327,6 +327,7 @@ async fn log_refused_code(
     state: &AppState,
     headers: &HeaderMap,
     admin_id: Uuid,
+    key_id: Uuid,
 ) -> Result<(), ApiError> {
     let logged = state
         .state_store
@@ -343,6 +344,7 @@ async fn log_refused_code(
     repositories::log_refused_code(
         &state.pool,
         admin_id,
+        key_id,
         client.user_agent.as_deref(),
         client.ip_address.as_deref(),
     )
@@ -378,7 +380,7 @@ async fn finish_passkey_and_totp(
         .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Name))?;
     // The passkey was used, whatever the code: a copy of it must not be able to
     // repeat this signature counter.
-    repositories::persist_security_key_result(&state.pool, identity.id, &result)
+    let key_id = repositories::persist_security_key_result(&state.pool, identity.id, &result)
         .await
         .map_err(internal_error)?;
     let refusal =
@@ -395,7 +397,7 @@ async fn finish_passkey_and_totp(
     state
         .operator_sign_in_metrics
         .record_failure(OperatorSignInStep::Code);
-    log_refused_code(state, headers, identity.id).await?;
+    log_refused_code(state, headers, identity.id, key_id).await?;
     Err(refusal)
 }
 
@@ -1021,6 +1023,15 @@ mod tests {
             error.1.0.message,
             "passkey registration failed; start a new enrollment attempt"
         );
+    }
+
+    #[test]
+    fn operator_codes_are_remembered_and_blocked_as_long_as_promised() {
+        let totp = TotpConfig::default();
+        let accepted_for = (2 * totp.allowed_skew_steps + 1) * totp.step_seconds;
+        assert!(USED_CODE_MEMORY.as_secs() > u64::try_from(accepted_for).unwrap());
+        let promise = format!("wait {} minutes", CODE_ATTEMPTS_WINDOW.as_secs() / 60);
+        assert!(code_blocked().1.0.message.contains(&promise));
     }
 
     #[test]

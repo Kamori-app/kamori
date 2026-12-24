@@ -293,7 +293,13 @@ impl PasskeyService {
             )
             .await
             .map_err(map_store_error)?;
-        let options = serde_json::to_vec(&request_options.public_key)?;
+        let mut options = request_options.public_key;
+        // Only some providers make the library keep the transports. A decoy
+        // passkey has none, so they would tell that the operator exists.
+        for passkey in &mut options.allow_credentials {
+            passkey.transports = None;
+        }
+        let options = serde_json::to_vec(&options)?;
         Ok(PasskeyChallenge {
             challenge: extract_challenge_from_json(&options)?,
             public_key_credential_request_options: options,

@@ -1383,7 +1383,7 @@ func TestOperatorSignInAlertsExist(t *testing.T) {
 	requireAlerts(t, []wantedAlert{
 		{
 			"KamoriOperatorPasskeyWithoutCode",
-			`expr: sum(increase(kamori_operator_sign_in_failures_total{step="code"}[15m])) >= 3`,
+			`expr: sum(increase(kamori_operator_sign_in_failures_total{step="code"}[15m])) >= 5 or sum(increase(kamori_operator_sign_in_failures_total{step="code"}[1d])) >= 20`,
 			"",
 			"severity: critical",
 		},
