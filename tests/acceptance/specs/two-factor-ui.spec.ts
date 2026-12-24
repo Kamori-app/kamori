@@ -77,7 +77,7 @@ test("the sign-in dialog tells a wrong, a used and a blocked code apart", async 
   for (const [refusal, text] of [
     [refusals.wrong, "The two-factor code is wrong. Enter the current code."],
     [refusals.used, "This code was already used. Wait up to 30 seconds for the next one."],
-    [refusals.blocked, "Too many wrong codes. Try again in 30 min or enter a backup code."],
+    [refusals.blocked, "Too many wrong codes. Try again in 30 min or enter a backup code. If it was not you, someone knows your password: change it."],
   ] as const) {
     refuse(refusal);
     await code(page).fill("123456");
@@ -130,7 +130,7 @@ test("turning TOTP off sends one code to both of its steps, and never a backup c
   refuse(refusals.blocked);
   await code(page).fill("123456");
   await disable.click();
-  await expect(notice(page)).toHaveText("Не удалось отключить TOTP: Слишком много неверных кодов. Попробуйте через 30 мин. или введите резервный код.");
+  await expect(notice(page)).toHaveText("Не удалось отключить TOTP: Слишком много неверных кодов. Попробуйте через 30 мин. или введите резервный код. Если коды вводили не вы, кто-то знает ваш пароль: смените его.");
 
   await disable.click();
   await expect(notice(page)).toHaveText("TOTP отключён.");

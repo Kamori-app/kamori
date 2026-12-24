@@ -114,7 +114,7 @@ class AppLocalizations {
       'signInCodeUsed':
           'This code was already used. Wait up to 30 seconds for the next one.',
       'signInCodesBlocked':
-          'Too many wrong codes. Wait up to an hour, or enter a backup code.',
+          'Too many wrong codes. Wait up to an hour, or enter a backup code. If it was not you, someone knows your password: change it in the web app.',
       'login': 'Sign in',
       'cacheUnreadable': 'Local data on this device cannot be opened',
       'cacheReset': 'Reset local data',
@@ -432,7 +432,7 @@ class AppLocalizations {
       'signInCodeUsed':
           'Этот код уже использован. Подождите следующего, до 30 секунд.',
       'signInCodesBlocked':
-          'Слишком много неверных кодов. Подождите до часа или введите резервный код.',
+          'Слишком много неверных кодов. Подождите до часа или введите резервный код. Если коды вводили не вы, кто-то знает ваш пароль: смените его в веб-приложении.',
       'login': 'Войти',
       'cacheUnreadable': 'Локальные данные на этом устройстве не открываются',
       'cacheReset': 'Сбросить локальные данные',

@@ -123,7 +123,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       find.text('Too many wrong codes. Wait up to an hour, or enter a backup '
-          'code.'),
+          'code. If it was not you, someone knows your password: change it in '
+          'the web app.'),
       findsOneWidget,
     );
   });

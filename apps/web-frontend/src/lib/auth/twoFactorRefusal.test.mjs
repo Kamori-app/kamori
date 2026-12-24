@@ -21,8 +21,8 @@ test("a refused two-factor code is explained in the language of the page", () =>
 
 test("a block says how many minutes are left, and names the way past it", () => {
   const blocked = (seconds) => refusal(423, "two_factor_code_blocked", seconds);
-  expect(text(blocked(3_541), "en")).toBe("Too many wrong codes. Try again in 60 min or enter a backup code.");
-  expect(text(blocked(61), "ru")).toBe("Слишком много неверных кодов. Попробуйте через 2 мин. или введите резервный код.");
+  expect(text(blocked(3_541), "en")).toBe("Too many wrong codes. Try again in 60 min or enter a backup code. If it was not you, someone knows your password: change it.");
+  expect(text(blocked(61), "ru")).toBe("Слишком много неверных кодов. Попробуйте через 2 мин. или введите резервный код. Если коды вводили не вы, кто-то знает ваш пароль: смените его.");
   expect(text(blocked(1), "ru")).toContain("через 1 мин.");
   // A proxy may drop the header.
   expect(text(blocked(undefined), "en")).toContain("in 60 min");

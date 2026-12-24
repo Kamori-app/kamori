@@ -355,12 +355,12 @@ test("a refused two-factor code says why, in English and in Russian", async ({ p
   await refused("en", {
     two_factor_code_wrong: "Sign-in failed: The two-factor code is wrong. Enter the current code.",
     two_factor_code_used: "Sign-in failed: This code was already used. Wait up to 30 seconds for the next one.",
-    two_factor_code_blocked: "Sign-in failed: Too many wrong codes. Try again in 30 min or enter a backup code.",
+    two_factor_code_blocked: "Sign-in failed: Too many wrong codes. Try again in 30 min or enter a backup code. If it was not you, someone knows your password: change it in the web app.",
   });
   await refused("ru", {
     two_factor_code_wrong: "Не удалось войти: Неверный код двухфакторной аутентификации. Введите текущий код.",
     two_factor_code_used: "Не удалось войти: Этот код уже использован. Подождите следующего, до 30 секунд.",
-    two_factor_code_blocked: "Не удалось войти: Слишком много неверных кодов. Попробуйте через 30 мин. или введите резервный код.",
+    two_factor_code_blocked: "Не удалось войти: Слишком много неверных кодов. Попробуйте через 30 мин. или введите резервный код. Если коды вводили не вы, кто-то знает ваш пароль: смените его в веб-приложении.",
   });
 });
 

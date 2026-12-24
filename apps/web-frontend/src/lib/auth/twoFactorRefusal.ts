@@ -23,11 +23,13 @@ export const explainTwoFactorRefusal = (error: unknown, locale: AppLocale): unkn
         "This code was already used. Wait up to 30 seconds for the next one.",
         "Этот код уже использован. Подождите следующего, до 30 секунд.",
       );
+    // Codes count only after the right password, so a block that is not the owner's own
+    // doing means that somebody else has it.
     case "two_factor_code_blocked": {
       const minutes = Math.max(1, Math.ceil((retryAfter ?? BLOCK_SECONDS) / 60));
       return text(
-        `Too many wrong codes. Try again in ${minutes} min or enter a backup code.`,
-        `Слишком много неверных кодов. Попробуйте через ${minutes} мин. или введите резервный код.`,
+        `Too many wrong codes. Try again in ${minutes} min or enter a backup code. If it was not you, someone knows your password: change it.`,
+        `Слишком много неверных кодов. Попробуйте через ${minutes} мин. или введите резервный код. Если коды вводили не вы, кто-то знает ваш пароль: смените его.`,
       );
     }
     default:
