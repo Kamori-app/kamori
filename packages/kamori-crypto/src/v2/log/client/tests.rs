@@ -1340,6 +1340,8 @@ mod anchor;
 mod batch;
 mod batch_random;
 mod close;
+mod draft;
+mod epochs;
 #[cfg(feature = "log-server")]
 mod honest;
 mod kept;

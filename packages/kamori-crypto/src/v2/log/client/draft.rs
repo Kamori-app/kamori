@@ -1,0 +1,115 @@
+//! What the cloud's rules say of an entry this device has not signed yet: a
+//! manifest, or the close of the generation (2a «Запись при остановке»).
+
+use super::epochs::adds_rights;
+use super::stop::taken;
+use super::*;
+
+impl SpaceView {
+    /// [`SpaceView::check_draft_manifest`] in the cloud: the checks of the
+    /// server, on top of the last manifest and the last checkpoint the rules
+    /// accept, applied or held back by a stop.
+    pub(super) fn check_cloud_draft(
+        &self,
+        ix: &Index,
+        entry: &LogEntry,
+        next: &ManifestSection,
+        certificates: &dyn CertificateLookup,
+    ) -> Result<(), ErrorCode> {
+        let gate = self.write_gate();
+        if gate == WriteGate::ManifestPending {
+            return Err(ErrorCode::ManifestStale);
+        }
+        let pass = self.settle(ix, None);
+        let on = self.ground(ix, &pass);
+        let hash = |i: usize| self.items[i].entry_ref.entry_hash;
+        let tip = pass.manifests.last().ok_or(ErrorCode::ManifestStale)?;
+        let current = manifest_section(&self.items[*tip].entry);
+        let current = current
+            .filter(|_| hash(*tip) == entry.manifest_hash)
+            .ok_or(ErrorCode::ManifestStale)?;
+        if self.closes_generation(&pass.out) {
+            return Err(ErrorCode::GenerationClosed);
+        }
+        if gate == WriteGate::SpaceStopped && adds_rights(current, next) {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
+        // Past the signer's own fork it would put that below the history, and
+        // the other device could not close it any more.
+        let chain = entry.chain;
+        let forks = self.forks(&on);
+        if forks
+            .iter()
+            .any(|f| f.chain == chain && f.closure.is_some())
+        {
+            return Err(ErrorCode::LogFork);
+        }
+        let place = self.next_place(&on, &chain, taken);
+        let place = place.map_err(|i| match pass.out[i] {
+            EntryOutcome::Rejected(code) => code,
+            EntryOutcome::ReturnedToQueue => ErrorCode::LogAfterCut,
+            _ => ErrorCode::LogReferenceUnknown,
+        })?;
+        if place != (entry.position, entry.prev_entry_hash) {
+            return Err(ErrorCode::LogChainMismatch);
+        }
+        if entry.checkpoint_ref != on.points.last().map(|&p| hash(p)) {
+            return Err(ErrorCode::ManifestStale);
+        }
+        let mut seen = entry.seen_heads.iter();
+        if !seen.all(|r| self.is_here(&r.entry_hash, Some(r))) {
+            return Err(ErrorCode::LogReferenceUnknown);
+        }
+        let same_op = |item: &Item| {
+            item.entry.op_id == entry.op_id && item.entry.chain.device_id == chain.device_id
+        };
+        let mut all = self.items.iter().zip(&pass.out);
+        if all.any(|(item, out)| taken(*out) && same_op(item)) || self.is_base_op(entry) {
+            return Err(ErrorCode::LogOpIdConflict);
+        }
+        let run = self.run_on(&on);
+        let line = self.line(&run, &chain, entry.position);
+        let certificates = Beside {
+            kept: &self.certificates,
+            given: certificates,
+        };
+        self.check_next(&run, &line, &certificates, entry, &[0; 32], false)
+    }
+
+    /// Whether this device may sign the close `entry` of the generation: under
+    /// the current manifest, by an owner, and only while the space is sound
+    /// and its gate open or [`WriteGate::PinsFull`]. How a stopped device
+    /// closes one is not decided yet (2a «Запись при остановке»), so there it is
+    /// `log_kind_not_accepted`; while a manifest waits, `manifest_stale`. The
+    /// checkpoint it stands on is not signed yet either: the server checks the
+    /// two together.
+    pub fn check_draft_close(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
+        let open = match self.write_gate() {
+            WriteGate::GenesisUntrusted => return Err(ErrorCode::LogReferenceUnknown),
+            WriteGate::ManifestPending => return Err(ErrorCode::ManifestStale),
+            WriteGate::Open | WriteGate::PinsFull => sound(self.health),
+            _ => false,
+        };
+        if !open || !matches!(entry.section, Section::GenerationClose) {
+            return Err(ErrorCode::LogKindNotAccepted);
+        }
+        if self.closes_generation(&self.outcomes) {
+            return Err(ErrorCode::GenerationClosed);
+        }
+        let current = self.current_manifest();
+        let (_, manifest) = current
+            .filter(|(hash, _)| *hash == entry.manifest_hash)
+            .ok_or(ErrorCode::ManifestStale)?;
+        match manifest.device(&entry.chain.device_id) {
+            Some((member, slot))
+                if member.role() == Role::Owner
+                    && slot.chain() == entry.chain
+                    && slot.device_certificate_hash == entry.device_certificate_hash
+                    && manifest.key_epoch == entry.key_epoch =>
+            {
+                Ok(())
+            }
+            _ => Err(ErrorCode::LogAuthorNotPermitted),
+        }
+    }
+}

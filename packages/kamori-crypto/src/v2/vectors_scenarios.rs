@@ -6,9 +6,10 @@
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Case, ErrorCode, Expect};
+use super::{Case, ErrorCode, Expect, Input, fields_or_code, package_kind};
 use crate::v2::identity::DeviceCertificate;
-use crate::v2::key_package::PackageFor;
+use crate::v2::kem::KemSecretKey;
+use crate::v2::key_package::{self, PackageFor, Recipient};
 use crate::v2::log::base::GenerationBase;
 use crate::v2::log::client::{
     ALARM_CANDIDATE_LOST, ALARM_CLOSURE_LOST, ALARM_LATE_MANIFEST, Changes, EntryOutcome,
@@ -455,6 +456,12 @@ fn client_state(
         "write": write_name(view.write_gate()),
         "rebase": rebase,
         "next_genesis": view.next_genesis().map(|h| hex_of(&h)),
+        "epochs": view
+            .epochs()
+            .iter()
+            .map(|e| json!({"epoch": e.key_epoch(), "manifest": hex_of(e.manifest_hash())}))
+            .collect::<Vec<_>>(),
+        "rotation_due": view.rotation_due(),
     }))
 }
 
@@ -735,6 +742,45 @@ fn attempts_of(value: &Value) -> Result<Vec<Attempt>, ErrorCode> {
             })
         })
         .collect()
+}
+
+/// A case of epoch-packages.json: a view reads `log` (the input of a
+/// scenario), and `recipient` takes the package of the epoch that the entries
+/// under `manifest` are in.
+pub(super) fn epoch_package_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
+    let input = &case.input;
+    if input.str("fn")? != "accept" {
+        return Err(MALFORMED);
+    }
+    let object = |name: &str| {
+        input
+            .0
+            .get(name)
+            .and_then(Value::as_object)
+            .ok_or(MALFORMED)
+    };
+    let s = scenario(object("log")?)?;
+    let mut view = client_view(&s)?;
+    for step in &s.steps {
+        client_step(&mut view, step, &s.certificates)?;
+    }
+    let epoch = view.epoch_of(&input.hex32("manifest")?).ok_or(MALFORMED)?;
+    let to = Input(object("recipient")?);
+    let to = Recipient {
+        kind: package_kind(&to)?,
+        account_identity_hash: to.hex32("account_identity_hash")?,
+        identity_generation: to.counter("identity_generation")?,
+        key_hash: to.hex32("key_hash")?,
+    };
+    let sk = KemSecretKey::from_seed(&input.hex32("recipient_seed")?);
+    let key = key_package::accept(&epoch, &to, &sk, &input.hex("package")?);
+    let told = key.map(|key| {
+        vec![
+            ("key_epoch", json!(epoch.key_epoch())),
+            ("epoch_key", hex_of(&key[..])),
+        ]
+    });
+    fields_or_code(case, told)
 }
 
 /// A `/p08` case: what the own chain's head says after a lost reply, and

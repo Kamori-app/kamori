@@ -195,6 +195,9 @@ struct Scenario {
     rebase: Option<ManifestSection>,
     /// `final.next_genesis`: the genesis of `g + 1` the view takes.
     next_genesis: Option<[u8; 32]>,
+    /// `final.rotation_due`: the device is an owner's, and somebody was taken
+    /// out without a rotation since.
+    rotation_due: bool,
     /// The own store's close at the end is final: every chain sealed it.
     close_final: bool,
     /// The close of the input's pins is lifted and none takes its place.
@@ -271,6 +274,7 @@ impl Scenario {
             write: None,
             rebase: None,
             next_genesis: None,
+            rotation_due: false,
             close_final: false,
             close_lifted: false,
             taken: Vec::new(),
@@ -429,6 +433,18 @@ impl Scenario {
             }
         }
         heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
+        // Of what is applied alone: a stop holds an epoch back.
+        let applied = self.entries.iter().zip(&self.outcomes);
+        let applied = applied.filter(|(_, outcome)| *outcome == APPLIED);
+        let mut epochs: Vec<(u32, String)> = applied
+            .filter(|(s, _)| opens_epoch(s))
+            .map(|(s, _)| (section_of(s).key_epoch, hex::encode(s.entry_ref.entry_hash)))
+            .collect();
+        epochs.sort();
+        let epochs: Vec<Value> = epochs
+            .iter()
+            .map(|(epoch, manifest)| json!({ "epoch": epoch, "manifest": manifest }))
+            .collect();
         let mut ciphertexts = vec![];
         for stream in STREAM..STREAM + 6 {
             ciphertexts.push(json!({
@@ -589,6 +605,8 @@ impl Scenario {
                         "write": write,
                         "rebase": self.rebase.as_ref().map(|m| hex_of(&m.encode().expect("a section"))),
                         "next_genesis": self.next_genesis.map(|h| hex_of(&h)),
+                        "epochs": epochs,
+                        "rotation_due": self.rotation_due,
                     },
                 }}),
             ),
@@ -2009,6 +2027,42 @@ fn fork_closure_over_a_revocation() -> Vec<Value> {
     s.cases("integrity_error:fork_proof_invalid")
 }
 
+/// The same after a restart, and the device is taken out.
+fn cut_below_a_pinned_own_entry_requeues_it() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let first = genesis.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, op_draft(first, 0x833));
+    let m2 = w.log.append(&w.m, 1, op_draft(first, 0x834));
+    let draft = after(&w, &genesis, |next| {
+        next.members[1].devices.clear();
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &m1.entry_ref)];
+    });
+    let second = w.log.append(&w.o, 1, draft);
+    let mut s = Scenario::new(
+        "cut_below_a_pinned_own_entry_requeues_it",
+        "a closure cuts an entry that its author had confirmed in an earlier session, and leaves the device no segment: the entry goes back to the queue all the same, and that is no integrity error; the server refuses such a closure as stale",
+        &w,
+    );
+    s.own(&w.m);
+    let heads = [genesis.entry_ref, m2.entry_ref];
+    s.input.insert("pins".into(), pins_value(&heads, &genesis));
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry(&m2, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, "cut_stale");
+    s.settle(&m2, REQUEUED);
+    // The head of an earlier session never goes back.
+    s.pins_from = Some(vec![genesis, m1, m2.clone(), second]);
+    s.reached_server_head();
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&m2]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.cases("ok")
+}
+
 fn closure_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(self_closure_owner_downgrades_self());
@@ -2024,6 +2078,7 @@ fn closure_scenario_cases() -> Vec<Value> {
     cases.extend(restore_from_backup());
     cases.extend(retroactive_closure_rolls_back());
     cases.extend(cut_below_an_own_entry_requeues_it());
+    cases.extend(cut_below_a_pinned_own_entry_requeues_it());
     cases.extend(late_placement_reorders_stream());
     cases.extend(withheld_closure_reference());
     cases.extend(another_entry_and_a_closure(true));
@@ -5991,6 +6046,9 @@ pub fn keys_scenario_cases() -> Vec<Value> {
     cases.extend(member_added_without_rotation());
     cases.extend(next_generation_opens_an_epoch());
     cases.extend(a_removal_before_the_close_does_not_leave_the_key());
+    cases.extend(a_removal_leaves_the_key_due_to_change(false));
+    cases.extend(a_removal_leaves_the_key_due_to_change(true));
+    cases.extend(p08_rotation_cases());
     cases
 }
 
@@ -6527,4 +6585,76 @@ fn a_removal_before_the_close_does_not_leave_the_key() -> Vec<Value> {
     s.states.insert("1".into(), state_hash(&point));
     s.next_genesis = Some(next.entry_ref.entry_hash);
     s.cases("ok")
+}
+
+/// An owner takes a member out and stays in the epoch; the device of another
+/// owner reads that, and `rotated`, the rotation after it.
+fn a_removal_leaves_the_key_due_to_change(rotated: bool) -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let draft = after(&w, &genesis, |next| {
+        next.members.remove(2);
+        next.closed_chains = vec![plain_closure(chain(&w.r, 1), &chain_start(chain(&w.r, 1)))];
+    });
+    let second = w.log.append(&w.p, 1, draft);
+    let mut s = Scenario::new(
+        if rotated {
+            "a_rotation_after_a_removal_leaves_nothing_due"
+        } else {
+            "a_removal_leaves_the_key_due_to_change"
+        },
+        if rotated {
+            "a member is taken out without a rotation, and the next manifest opens epoch 2: the key the removed device has opens nothing new, so nothing is left to do"
+        } else {
+            "a member is taken out without a rotation, and the device of an owner has read to the server's head: the removed device still has the key of the epoch, so this one is to change it"
+        },
+        &w,
+    );
+    s.own(&w.o);
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, ACCEPTED);
+    if rotated {
+        let third = after(&w, &second, rotate);
+        let third = w.log.append(&w.p, 1, third);
+        s.entry(&third, APPLIED, ACCEPTED);
+    }
+    s.reached_server_head();
+    s.rotation_due = !rotated;
+    s.cases("ok")
+}
+
+/// The reply to a rotation is lost: its manifest answers for the packages of
+/// the same request too.
+fn p08_rotation_cases() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let before = genesis.entry_ref;
+    let mut rotation = after(&w, &genesis, rotate);
+    rotation.op_id = Some(id(0x8010));
+    let tried = w.log.sign(&w.o, 1, rotation);
+    let other = after(&w, &genesis, |_| {});
+    let other = w.log.append(&w.p, 1, other);
+    let taken = Lost {
+        name: "p08_rotation_accepted",
+        description: "the head of the own chain is the manifest that opens epoch 2: it was accepted, and so were its packages, in one transaction",
+        head: Some(tried.entry_ref),
+        attempts: vec![&tried],
+        batch: None,
+        current: (tried.entry_ref.entry_hash, 2, None),
+        p08: "accepted:0".into(),
+        repack: false,
+        batch_index: None,
+    };
+    let refused = Lost {
+        name: "p08_rotation_behind_another_manifest",
+        description: "the manifest that opens epoch 2 was not accepted, and another one is current since: a new entry over it, with a new key and new packages",
+        head: Some(before),
+        current: (other.entry_ref.entry_hash, 1, None),
+        attempts: vec![&tried],
+        batch: None,
+        p08: "not_accepted".into(),
+        repack: true,
+        batch_index: None,
+    };
+    vec![taken.case(), refused.case()]
 }

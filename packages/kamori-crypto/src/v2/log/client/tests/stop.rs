@@ -15,7 +15,7 @@ fn close_fork(at: &Signed) -> [StopAction; 2] {
 }
 
 /// The view of `own` after `list`, before the server's head.
-fn of(w: &World, own: &Signer, pins: Option<Pins>, list: &[&Signed]) -> SpaceView {
+pub(super) fn of(w: &World, own: &Signer, pins: Option<Pins>, list: &[&Signed]) -> SpaceView {
     let own = OwnIdentity {
         device_id: own.device_id(),
         account_identity_hash: own.certificate.account_identity_hash,
@@ -36,7 +36,7 @@ fn of(w: &World, own: &Signer, pins: Option<Pins>, list: &[&Signed]) -> SpaceVie
 }
 
 /// The same at the server's head.
-fn at_head(w: &World, own: &Signer, list: &[&Signed]) -> SpaceView {
+pub(super) fn at_head(w: &World, own: &Signer, list: &[&Signed]) -> SpaceView {
     let mut v = of(w, own, None, list);
     v.reached_server_head();
     v
@@ -50,14 +50,14 @@ fn causes(v: &SpaceView) -> Vec<&'static str> {
     told(v).causes.iter().map(StopCause::as_str).collect()
 }
 
-fn unknown_kind(w: &World) -> Draft {
+pub(super) fn unknown_kind(w: &World) -> Draft {
     let mh = w.genesis.entry_ref.entry_hash;
     Draft::control(0x83, mh, Section::UnknownControl(vec![]))
 }
 
 /// The world with other members of its genesis; `more` devices have
 /// certificates too.
-fn remade(mut w: World, more: &[&Signer], edit: impl FnOnce(&mut Vec<Member>)) -> World {
+pub(super) fn remade(mut w: World, more: &[&Signer], edit: impl FnOnce(&mut Vec<Member>)) -> World {
     let mut section = manifest_section(&w.genesis.entry).unwrap().clone();
     edit(&mut section.members);
     w.log = LogBuilder::new(SPACE, 1);
@@ -70,12 +70,12 @@ fn remade(mut w: World, more: &[&Signer], edit: impl FnOnce(&mut Vec<Member>)) -
 }
 
 /// A second device of the account of `of`, whose chain comes last.
-fn second_device(account: &Signer) -> Signer {
+pub(super) fn second_device(account: &Signer) -> Signer {
     let account = account.certificate.account_identity_hash;
     Signer::new(7, account, Uuid::from_u128(0x60), &["pim"])
 }
 
-fn slot_of(s: &Signer) -> DeviceSlot {
+pub(super) fn slot_of(s: &Signer) -> DeviceSlot {
     DeviceSlot {
         device_id: s.device_id(),
         chain_segment: 1,

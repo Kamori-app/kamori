@@ -29,9 +29,12 @@ use super::transition::{self, CertificateLookup, EntryLookup, Profile, Transitio
 use crate::v2::error::ErrorCode;
 
 mod closures;
+mod draft;
+mod epochs;
 mod line;
 mod stop;
 use closures::Closures;
+pub use epochs::VerifiedEpoch;
 use line::{Grown, Held, Highest, Line};
 pub use stop::{SpaceStop, StopAction, StopCause};
 
@@ -1893,13 +1896,19 @@ impl SpaceView {
             })
     }
 
-    /// The rules of the own store's manifest `entry`, not signed yet, on top
-    /// of the main branch's tip, with the context a candidate is judged by:
-    /// the builder calls it before it signs (2b F6). `manifest_stale` for a
-    /// manifest that names anything else (in the cloud there is no main
-    /// branch: the server checks there); `log_reference_unknown` while
-    /// something it needs is not here, or without a trusted genesis. A new
-    /// certificate no manifest given names yet comes in `certificates`.
+    /// The rules of the manifest `entry`, not signed yet: the builder calls it
+    /// before it signs (2b F6, «Порядок смены»). `manifest_stale` for one that
+    /// does not stand on [`SpaceView::current_manifest`];
+    /// `log_reference_unknown` while something it needs is not here, or
+    /// without a trusted genesis. A new certificate no manifest given names
+    /// yet comes in `certificates`.
+    ///
+    /// In the cloud also `manifest_stale` while a manifest waits, and
+    /// `log_fork` while the signer's own chain is forked and another device
+    /// can close that. A stopped space takes no manifest that adds rights
+    /// (`manifest_change_not_permitted`), the own store none but through an
+    /// open gate and in a sound state. The other stops of the own store are
+    /// the caller's to read, from `write_gate` and `health`.
     pub fn check_draft_manifest(
         &self,
         entry: &LogEntry,
@@ -1914,6 +1923,9 @@ impl SpaceView {
             .map(|p| p.trusted_genesis)
             .ok_or(ErrorCode::LogReferenceUnknown)?;
         let ix = self.index(&trusted);
+        if self.profile == Profile::Cloud {
+            return self.check_cloud_draft(&ix, entry, next, certificates);
+        }
         let seals = self.seals_of(&ix);
         let levels = self.own_levels(&ix, None, &seals);
         let t = *self
@@ -1922,6 +1934,11 @@ impl SpaceView {
             .ok_or(ErrorCode::ManifestStale)?;
         if self.items[t].entry_ref.entry_hash != entry.manifest_hash {
             return Err(ErrorCode::ManifestStale);
+        }
+        let open = self.write_gate() == WriteGate::Open && sound(self.health);
+        let current = manifest_section(&self.items[t].entry);
+        if !open && current.is_some_and(|m| epochs::adds_rights(m, next)) {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
         }
         let held = |verdict: Verdict| match verdict {
             Verdict::Refused(code) => code,
@@ -4360,8 +4377,8 @@ impl SpaceView {
                 Profile::OwnStore => Decision::Skip(EntryOutcome::Discarded),
             };
         }
-        if let Some(next) = manifest_section(entry) {
-            return self.decide_manifest(run, grown, i, next, is_genesis, seq);
+        if manifest_section(entry).is_some() {
+            return self.decide_manifest(run, grown, i, is_genesis, seq);
         }
         // A newer writer's genesis names no manifest the rules could check.
         if is_genesis {
@@ -4726,7 +4743,6 @@ impl SpaceView {
         run: &Run<'_>,
         grown: &Grown<'_>,
         i: usize,
-        next: &ManifestSection,
         is_genesis: bool,
         seq: u64,
     ) -> Decision {
@@ -4736,7 +4752,15 @@ impl SpaceView {
         let line = grown.line(&entry.chain);
         #[cfg(test)]
         line.same_as(&self.line(run, &entry.chain, entry.position));
-        match self.check_next(run, &line, entry, &entry_ref.entry_hash, next, is_genesis) {
+        let certificates = &self.certificates;
+        match self.check_next(
+            run,
+            &line,
+            certificates,
+            entry,
+            &entry_ref.entry_hash,
+            is_genesis,
+        ) {
             // Monotonicity counts the manifest an entry names (2a «Модель
             // журнала»): a manifest names the one before it.
             Ok(()) => Decision::Apply {
@@ -4769,16 +4793,19 @@ impl SpaceView {
         }
     }
 
-    /// The rules of the manifest `next` in `entry` after those `run` accepts.
+    /// The rules of the manifest `entry` after those `run` accepts.
     fn check_next(
         &self,
         run: &Run<'_>,
         line: &Line<'_>,
+        certificates: &dyn CertificateLookup,
         entry: &LogEntry,
         hash: &[u8; 32],
-        next: &ManifestSection,
         is_genesis: bool,
     ) -> Result<(), ErrorCode> {
+        let Section::Manifest(next) = &entry.section else {
+            return Err(ErrorCode::LogKindNotAccepted);
+        };
         let listed = match line.devices {
             Some(devices) => devices.opened_by(next),
             None => self.listed_devices(run.manifests, next),
@@ -4793,7 +4820,7 @@ impl SpaceView {
             profile: self.profile,
             space_id: self.space_id,
             log_generation: self.log_generation,
-            certificates: &self.certificates,
+            certificates,
             entries: &proofs,
             accepted_frontiers: &line.frontiers,
             history_positions: &line.history,

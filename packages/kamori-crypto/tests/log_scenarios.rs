@@ -96,6 +96,8 @@ fn client_permutations() {
                 assert_eq!(got["rebase"], want["rebase"], "{what}");
                 assert_eq!(got["next_genesis"], want["next_genesis"], "{what}");
                 assert_eq!(got["write"], want["write"], "{what}");
+                assert_eq!(got["epochs"], want["epochs"], "{what}");
+                assert_eq!(got["rotation_due"], want["rotation_due"], "{what}");
             }
         }
     }

@@ -7,10 +7,12 @@ use uuid::Uuid;
 
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, OrdinarySection, Section};
 use super::manifest::ManifestSection;
+use super::transition::CertificateLookup;
 use crate::purpose::Purpose;
-use crate::v2::identity::DeviceCertificate;
+use crate::v2::identity::{AccountIdentity, DeviceCertificate};
 use crate::v2::kem_key::KemPublicKey;
 use crate::v2::key_package::{KEY_PACKAGE_BYTES, PackageFor};
+use crate::v2::rotation::RecipientKeys;
 use crate::v2::sig::{self, SigAlg, SigningKey};
 use crate::v2::tlv::Tlv;
 use crate::v2::{epoch, kdf, log_kind};
@@ -54,7 +56,7 @@ impl Signer {
             cert_generation: 1,
             sig_public_key: key.public_key(),
             kem_generation: 1,
-            kem_public_key: KemPublicKey::from_private_seed(&[seed ^ 0x5A; 32]),
+            kem_public_key: KemPublicKey::from_private_seed(&kem_seed(seed)),
             device_modules: modules.iter().map(|m| (*m).to_owned()).collect(),
             issued_at: 0,
             ext: Tlv::default(),
@@ -72,6 +74,11 @@ impl Signer {
         self.certificate.device_id
     }
 
+    /// The secret half of the KEM key of its certificate.
+    pub fn kem_seed(&self) -> [u8; 32] {
+        kem_seed(self.seed)
+    }
+
     /// The same device and key with its next certificate, `edit` applied.
     pub fn reissued(&self, edit: impl FnOnce(&mut DeviceCertificate)) -> Signer {
         let mut certificate = self.certificate.clone();
@@ -84,6 +91,64 @@ impl Signer {
             certificate,
             certificate_hash,
         }
+    }
+}
+
+fn kem_seed(seed: u8) -> [u8; 32] {
+    [seed ^ 0x5A; 32]
+}
+
+/// An account with keys from a fixed seed, for what reads its identity: most
+/// tests name an account by any 32 bytes.
+pub struct Account {
+    seed: u8,
+    pub identity: AccountIdentity,
+    pub hash: [u8; 32],
+}
+
+impl Account {
+    pub fn new(seed: u8) -> Account {
+        let identity = AccountIdentity {
+            service_scope: SCOPE.into(),
+            identity_generation: 1,
+            sig_public_key: SigningKey::from_seed(&[seed; 32]).public_key(),
+            recovery_kem_public_key: KemPublicKey::from_private_seed(&kem_seed(seed)),
+            ext: Tlv::default(),
+        };
+        let hash = identity.hash();
+        Account {
+            seed,
+            identity,
+            hash,
+        }
+    }
+
+    /// The secret half of its recovery key.
+    pub fn recovery_seed(&self) -> [u8; 32] {
+        kem_seed(self.seed)
+    }
+}
+
+/// The certificates and identities somebody holds, found by hash.
+#[derive(Default)]
+pub struct Directory {
+    pub devices: Vec<DeviceCertificate>,
+    pub accounts: Vec<AccountIdentity>,
+}
+
+impl RecipientKeys for Directory {
+    fn device(&self, certificate_hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.devices.iter().find(|c| c.hash() == *certificate_hash)
+    }
+
+    fn account(&self, identity_hash: &[u8; 32]) -> Option<&AccountIdentity> {
+        self.accounts.iter().find(|a| a.hash() == *identity_hash)
+    }
+}
+
+impl CertificateLookup for Directory {
+    fn certificate(&self, hash: &[u8; 32]) -> Option<&DeviceCertificate> {
+        self.device(hash)
     }
 }
 

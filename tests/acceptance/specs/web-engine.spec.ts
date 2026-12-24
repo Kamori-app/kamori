@@ -342,7 +342,7 @@ test("the engine module passes the stage 4 crypto vectors", async ({ page }) => 
   // and refused by their own code. A new file fails here until it is put in one list.
   const inModule = [
     "account-identity.json", "certificate-succession.json", "device-certificate.json",
-    "hpke-psk.json", "kdf.json", "key-package.json", "keys-scenarios.json", "log-entry.json",
+    "epoch-packages.json", "hpke-psk.json", "kdf.json", "key-package.json", "keys-scenarios.json", "log-entry.json",
     "log-scenarios.json", "pins.json", "routing-binding.json", "sig-hybrid.json",
     "sig-keys.json", "tlv.json", "transcript.json",
   ];
