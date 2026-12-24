@@ -8,6 +8,18 @@
 //! A key comes only through [`accept`] (2b «Ключ эпохи принимается только
 //! так»): the view has accepted the manifest that opened the epoch, the package
 //! opens under the `info` that names it, and the key matches its commitment.
+//!
+//! ```
+//! use kamori_crypto::v2::key_package::accept;
+//! ```
+//!
+//! It goes out only through [`NewEpoch::seal`](super::rotation::NewEpoch::seal)
+//! and [`seal_epoch`](super::rotation::seal_epoch), which look the recipient up
+//! in a manifest; nobody else seals one:
+//!
+//! ```compile_fail,E0603
+//! use kamori_crypto::v2::key_package::seal;
+//! ```
 
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -90,15 +102,26 @@ impl Recipient {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Context {
-    pub kind: Kind,
-    pub space_id: Uuid,
-    pub key_epoch: u32,
-    pub recipient_identity_hash: [u8; 32],
-    pub identity_generation: u32,
-    pub recipient_key_hash: [u8; 32],
-    pub manifest_hash: [u8; 32],
+/// What `info` says of a package. Outside the crate only the vectors build one:
+/// whom a key is for is a manifest's to say.
+#[cfg(feature = "vectors")]
+pub use context::Context;
+#[cfg(not(feature = "vectors"))]
+pub(crate) use context::Context;
+
+mod context {
+    use super::{Kind, Uuid};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Context {
+        pub kind: Kind,
+        pub space_id: Uuid,
+        pub key_epoch: u32,
+        pub recipient_identity_hash: [u8; 32],
+        pub identity_generation: u32,
+        pub recipient_key_hash: [u8; 32],
+        pub manifest_hash: [u8; 32],
+    }
 }
 
 impl Context {
@@ -131,8 +154,9 @@ fn assemble(enc: &[u8], ct: &[u8]) -> [u8; KEY_PACKAGE_BYTES] {
     package
 }
 
-/// Seals `epoch_key` for `to` under `ctx`.
-pub fn seal(
+/// Seals `epoch_key` for `to` under `ctx`. Crate-private: whether `to` is a
+/// recipient is not asked here.
+pub(crate) fn seal(
     ctx: &Context,
     to: &KemPublicKey,
     epoch_key: &[u8; 32],

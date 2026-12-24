@@ -101,7 +101,8 @@ fn open(
 /// `Base` mode, one `seal`, empty AAD: `(enc, ct)`. The sender does not refuse
 /// a public key whose X25519 half has small order: such a key weakens only its
 /// own holder's classical half, ML-KEM-768 still protects the secret.
-pub fn seal_base(
+/// Crate-private, as `open_base`: the mode is that of the key packages alone.
+pub(crate) fn seal_base(
     to: &KemPublicKey,
     info: &[u8],
     plaintext: &[u8],
@@ -109,7 +110,7 @@ pub fn seal_base(
     seal(&OpModeS::Base, to, info, plaintext)
 }
 
-pub fn open_base(
+pub(crate) fn open_base(
     sk: &KemSecretKey,
     enc: &[u8],
     info: &[u8],
@@ -206,7 +207,7 @@ fn seal_with_randomness(
 
 /// `seal_base` with the 64 bytes of encapsulation randomness given (vectors).
 #[cfg(feature = "vectors")]
-pub fn seal_base_with_randomness(
+pub(crate) fn seal_base_with_randomness(
     to: &KemPublicKey,
     info: &[u8],
     plaintext: &[u8],
