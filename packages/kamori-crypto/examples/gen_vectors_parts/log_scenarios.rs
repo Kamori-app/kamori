@@ -4203,29 +4203,35 @@ fn own_store_close_cuts_a_later_manifest() -> Vec<Value> {
     s.cases("ok")
 }
 
-/// `a` signs the last checkpoint; `b`, which had not seen it, wrote two
-/// manifests on a branch that wins, and `a` closes under the second.
+/// `a` signs the last checkpoint under a manifest of `c` that stands past a
+/// closure; `b`, which had seen neither, wrote two manifests on a branch that
+/// wins, and `a` closes under the second.
 fn own_store_close_under_a_newer_manifest() -> Vec<Value> {
     let (mut w, b, c) = own_world();
     let genesis = w.genesis();
-    let g = genesis.entry_ref.entry_hash;
-    let c1 = w.log.append(&c, 1, op_draft(g, 0xA98));
+    let start = w.log.head(&chain(&c, 1));
+    let b1 = op_draft(genesis.entry_ref.entry_hash, 0xA98);
+    let b1 = w.log.append(&b, 1, b1);
     let second = after(&w, &genesis, |_| {});
-    let loses = w.log.append(&w.o, 1, second.clone());
-    let frontier = heads_of(&w, &own_chains(&w, &b, &c));
-    let named = loses.entry_ref.entry_hash;
-    let point = point_by(&mut w.log, &w.o, 1, None, named, frontier, &[&c1]);
-    let wins = grind_by(&mut w.log, &b, &second, 0x1_0000, |s| below(s, &loses));
+    let of_c = w.log.append(&c, 1, second.clone());
+    // `a` takes `c` out below that manifest, at its level, and loses it.
+    let d = without_last(&w, &genesis, &start);
+    let out = grind_by(&mut w.log, &w.o, &d, 0x1_0000, |s| below(&of_c, s));
+    let mut heads = heads_of(&w, &own_chains(&w, &b, &c)[..2]);
+    heads.push(start);
+    let named = of_c.entry_ref.entry_hash;
+    let point = point_by(&mut w.log, &w.o, 1, None, named, heads, &[&b1]);
+    let wins = grind_by(&mut w.log, &b, &second, 0x1_0000, |s| below(s, &of_c));
     let d = after(&w, &wins, |_| {});
     let newer = w.log.append(&b, 1, d);
     let close = close_over(&mut w.log, &w.o, newer.entry_ref.entry_hash, &point);
     let mut s = own_scenario(
         "own_store_close_under_a_newer_manifest",
-        "the author of the last checkpoint reads two newer manifests, of a branch that wins, and closes the generation under the second: no frontier reaches them, but the close stands on them, so it leaves them, and the manifest of its checkpoint too",
+        "the author of the last checkpoint reads two newer manifests, of a branch that wins, and closes the generation under the second: no frontier reaches them, nor the manifest of the checkpoint, which stands past a closure; but the close stands on the first two and the checkpoint on the third, so the close leaves them all",
         &w,
         &[&b, &c],
     );
-    for x in [&genesis, &c1, &loses, &point, &wins, &newer, &close] {
+    for x in [&genesis, &b1, &of_c, &out, &point, &wins, &newer, &close] {
         s.entry(x, APPLIED, NOT_SENT);
     }
     s.states.insert("1".into(), state_hash(&point));

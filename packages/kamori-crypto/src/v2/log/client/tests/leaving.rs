@@ -649,6 +649,27 @@ fn a_close_keeps_the_newer_manifest_it_names() {
     }
 }
 
+/// `a` signs the checkpoint under a manifest of `c` past a closure, reads a newer
+/// one of another branch and closes under that: the first is held by the
+/// checkpoint alone, and the close keeps both.
+#[test]
+fn a_close_keeps_the_manifest_only_its_checkpoint_names() {
+    let mut w = ow();
+    let (g, cc) = (w.g.clone(), ch(&w.c, 1));
+    let of_c = w.log.append(&w.c, 1, nm(&g, |_| {}));
+    let out = grind(&mut w.log, &w.a, 1, &revoking(&g, cc, gen0(&cc)), |m| {
+        hash_of(m) > hash_of(&of_c)
+    });
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), cc];
+    let point = at_head(pt(&w.log, &chains, 1, None, &[]), gen0(&cc));
+    let k = w.log.append(&w.a, 1, cpd(hash_of(&of_c), point, None));
+    let late = grind(&mut w.log, &w.b, 1, &nm(&g, |_| {}), |m| {
+        hash_of(m) < hash_of(&of_c)
+    });
+    let x = w.log.append(&w.a, 1, closed(hash_of(&late), &k));
+    all_apply(&w, &[&g, &of_c, &out, &k, &late, &x], &[]);
+}
+
 /// `c` moved to its next segment by a manifest that lost its level, and others
 /// saw that: it is a seen head of an entry of the set, of the checkpoint or of
 /// the close. None of them stands on it, so the close cuts it.
