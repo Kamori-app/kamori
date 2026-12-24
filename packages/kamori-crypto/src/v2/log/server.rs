@@ -362,16 +362,14 @@ impl ServerSpace {
     ) -> Result<Vec<AcceptedPackages>, ErrorCode> {
         // Each with the 64 bytes of its epoch and its recipient.
         let bytes: usize = packages.iter().map(|(_, _, p)| 64 + p.len()).sum();
+        if packages.len() > ROTATION_PACKAGE_MAX_COUNT || bytes > ROTATION_REQUEST_MAX_BYTES {
+            return Err(ErrorCode::EncodingLengthExceeded);
+        }
         let mut epochs = Keys::default();
         for (epoch_manifest, ..) in packages {
-            if epochs.get(epoch_manifest).is_none() {
-                epochs.insert(epoch_manifest.to_vec(), epochs.len());
-            }
+            epochs.insert(epoch_manifest.to_vec(), 0);
         }
-        if packages.len() > ROTATION_PACKAGE_MAX_COUNT
-            || bytes > ROTATION_REQUEST_MAX_BYTES
-            || epochs.len() > PACKAGE_GRANT_EPOCH_MAX
-        {
+        if epochs.len() > PACKAGE_GRANT_EPOCH_MAX {
             return Err(ErrorCode::EncodingLengthExceeded);
         }
         if self.closed {
