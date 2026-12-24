@@ -17,6 +17,8 @@ struct Needs {
     taken: Box<dyn Fn(&SpaceView) -> bool>,
 }
 
+type Way = fn(&mut World) -> Needs;
+
 /// An operation, given as an entry of the log.
 fn an_operation(w: &mut World) -> Needs {
     let mh = w.genesis.entry_ref.entry_hash;
@@ -39,7 +41,9 @@ fn a_proof(w: &mut World) -> Needs {
     let mended = mending(w, &g, 1, &[a.clone(), b.clone()]);
     let mended = w.log.append(&w.p, 1, mended);
     let mut view = view(w);
-    [&g, &a, &mended].map(|s| give(&mut view, w, s));
+    for s in [&g, &a, &mended] {
+        give(&mut view, w, s);
+    }
     Needs {
         view,
         entry: b,
@@ -54,7 +58,9 @@ fn a_genesis(w: &mut World) -> Needs {
     let g = w.genesis.clone();
     let entry = cloud_genesis_of(&g, &close, &w.o, 0xCE3);
     let mut view = view(w);
-    [&g, &op, &point, &close].map(|s| give(&mut view, w, s));
+    for s in [&g, &op, &point, &close] {
+        give(&mut view, w, s);
+    }
     let hash = entry.entry_ref.entry_hash;
     Needs {
         view,
@@ -65,7 +71,7 @@ fn a_genesis(w: &mut World) -> Needs {
 }
 
 fn each_way(judge: impl Fn(Needs, &World, &str)) {
-    let ways: [(&str, fn(&mut World) -> Needs); 3] = [
+    let ways: [(&str, Way); 3] = [
         ("operation", an_operation),
         ("proof", a_proof),
         ("genesis", a_genesis),

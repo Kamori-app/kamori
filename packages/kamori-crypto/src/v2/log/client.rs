@@ -28,6 +28,7 @@ use super::rights::{self, ManifestHistory};
 use super::state::{BaseBranches, Over, Resolver, StreamOrder, order_resolved};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
 use crate::v2::error::ErrorCode;
+use crate::v2::sig;
 
 mod closures;
 mod draft;
@@ -191,11 +192,13 @@ struct Item {
 }
 
 impl Item {
-    /// The entry of `body` as it was given, not checked yet.
+    /// The entry of `body` as it was given, not checked yet. Of a signature that
+    /// is too long only so much is kept that it still is.
     fn given(body: &[u8], signature: &[u8], entry: LogEntry, hash: [u8; 32]) -> Item {
+        let most = signature.len().min(sig::SIGNATURE_HYBRID_LEN + 1);
         Item {
             body: body.to_vec(),
-            signatures: vec![signature.to_vec()],
+            signatures: vec![signature[..most].to_vec()],
             overflowed: false,
             entry_ref: entry.entry_ref(hash),
             entry,
@@ -5946,7 +5949,7 @@ impl Signatures {
     ) {
         let possible = matches!(
             signature.len(),
-            crate::v2::sig::SIGNATURE_ED25519_LEN | crate::v2::sig::SIGNATURE_HYBRID_LEN
+            sig::SIGNATURE_ED25519_LEN | sig::SIGNATURE_HYBRID_LEN
         );
         if !possible
             || matches!(item.status, Status::Verified)
