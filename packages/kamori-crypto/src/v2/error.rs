@@ -51,10 +51,6 @@ pub enum ErrorCode {
     KeyPackageMalformed,
     /// A key package that does not open for this context and key.
     KeyPackageOpenFailed,
-    /// A key package whose hash is not in the signed set.
-    KeyPackageNotInSet,
-    /// A package hash list whose hash is not the signed one.
-    PackageSetHashMismatch,
     /// Key packages that are not one for each recipient, or that come without the
     /// one manifest that opens their epoch.
     KeyPackageRecipientMismatch,
@@ -159,14 +155,6 @@ pub enum ErrorCode {
     SpaceStreamLimit,
     /// A successor certificate whose KEM generation does not follow.
     KemGenerationMismatch,
-    /// An epoch without its rotation commitment.
-    RotationCommitmentMissing,
-    /// A rotation commitment that does not fit its manifest or packages.
-    RotationCommitmentMismatch,
-    /// A second rotation commitment of one manifest.
-    RotationCommitmentFork,
-    /// A package grant that does not fit its manifest, epoch or recipients.
-    PackageGrantMismatch,
     /// An invite in an own store, where it gives nothing.
     InviteGrantVoid,
     /// An invite past its term, or a term outside the bounds.
@@ -206,8 +194,6 @@ impl ErrorCode {
         ErrorCode::IdentityMismatch,
         ErrorCode::KeyPackageMalformed,
         ErrorCode::KeyPackageOpenFailed,
-        ErrorCode::KeyPackageNotInSet,
-        ErrorCode::PackageSetHashMismatch,
         ErrorCode::KeyPackageRecipientMismatch,
         ErrorCode::EpochKeyCommitmentMismatch,
         ErrorCode::PskInvalid,
@@ -257,10 +243,6 @@ impl ErrorCode {
         ErrorCode::SpaceRecipientLimit,
         ErrorCode::SpaceStreamLimit,
         ErrorCode::KemGenerationMismatch,
-        ErrorCode::RotationCommitmentMissing,
-        ErrorCode::RotationCommitmentMismatch,
-        ErrorCode::RotationCommitmentFork,
-        ErrorCode::PackageGrantMismatch,
         ErrorCode::InviteGrantVoid,
         ErrorCode::InviteExpired,
         ErrorCode::InviteRevoked,
@@ -293,8 +275,6 @@ impl ErrorCode {
             ErrorCode::IdentityMismatch => "identity_mismatch",
             ErrorCode::KeyPackageMalformed => "key_package_malformed",
             ErrorCode::KeyPackageOpenFailed => "key_package_open_failed",
-            ErrorCode::KeyPackageNotInSet => "key_package_not_in_set",
-            ErrorCode::PackageSetHashMismatch => "package_set_hash_mismatch",
             ErrorCode::KeyPackageRecipientMismatch => "key_package_recipient_mismatch",
             ErrorCode::EpochKeyCommitmentMismatch => "epoch_key_commitment_mismatch",
             ErrorCode::PskInvalid => "psk_invalid",
@@ -344,10 +324,6 @@ impl ErrorCode {
             ErrorCode::SpaceRecipientLimit => "space_recipient_limit",
             ErrorCode::SpaceStreamLimit => "space_stream_limit",
             ErrorCode::KemGenerationMismatch => "kem_generation_mismatch",
-            ErrorCode::RotationCommitmentMissing => "rotation_commitment_missing",
-            ErrorCode::RotationCommitmentMismatch => "rotation_commitment_mismatch",
-            ErrorCode::RotationCommitmentFork => "rotation_commitment_fork",
-            ErrorCode::PackageGrantMismatch => "package_grant_mismatch",
             ErrorCode::InviteGrantVoid => "invite_grant_void",
             ErrorCode::InviteExpired => "invite_expired",
             ErrorCode::InviteRevoked => "invite_revoked",
@@ -444,19 +420,6 @@ mod tests {
             ("space_stream_limit", ErrorCode::SpaceStreamLimit),
             ("kem_generation_mismatch", ErrorCode::KemGenerationMismatch),
             (
-                "rotation_commitment_missing",
-                ErrorCode::RotationCommitmentMissing,
-            ),
-            (
-                "rotation_commitment_mismatch",
-                ErrorCode::RotationCommitmentMismatch,
-            ),
-            (
-                "rotation_commitment_fork",
-                ErrorCode::RotationCommitmentFork,
-            ),
-            ("package_grant_mismatch", ErrorCode::PackageGrantMismatch),
-            (
                 "key_package_recipient_mismatch",
                 ErrorCode::KeyPackageRecipientMismatch,
             ),
@@ -476,6 +439,20 @@ mod tests {
         ] {
             assert_eq!(ErrorCode::from_name(name), Some(code));
             assert_eq!(code.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn codes_document_2b_withdrew_are_gone() {
+        for name in [
+            "rotation_commitment_missing",
+            "rotation_commitment_mismatch",
+            "rotation_commitment_fork",
+            "package_grant_mismatch",
+            "package_set_hash_mismatch",
+            "key_package_not_in_set",
+        ] {
+            assert_eq!(ErrorCode::from_name(name), None, "{name}");
         }
     }
 }
