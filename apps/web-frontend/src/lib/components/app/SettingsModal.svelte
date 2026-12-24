@@ -1421,6 +1421,52 @@
     }
 </script>
 
+{#snippet securityConfirmation()}
+    <div class="border-t border-slate/15 pt-3">
+        <p
+            class="text-xs font-semibold uppercase tracking-wide text-slate/70"
+        >
+            {localized("Security confirmation", "Подтверждение безопасности")}
+        </p>
+        {#if !$appState.accessToken}
+            <p class="mt-2 text-xs text-slate/70">
+                {localized(
+                    "Sign in to manage security settings.",
+                    "Войдите, чтобы управлять настройками безопасности.",
+                )}
+            </p>
+        {:else}
+            <div class="mt-2 grid gap-2 sm:grid-cols-2">
+                <Input
+                    bind:value={securityCurrentPassword}
+                    type="password"
+                    autocomplete="current-password"
+                    placeholder={localized(
+                        "Current password for protected changes",
+                        "Текущий пароль для защищённых изменений",
+                    )}
+                />
+                {#if totpEnabled}
+                    <Input
+                        bind:value={securityCurrentTotp}
+                        autocomplete="one-time-code"
+                        placeholder={localized(
+                            "Current TOTP or backup code",
+                            "Текущий TOTP или backup-код",
+                        )}
+                    />
+                {/if}
+            </div>
+            <p class="mt-2 text-xs text-slate/70">
+                {localized(
+                    "Adding or deleting a passkey, changing two-factor settings, and revoking a device or session require a fresh password check. A two-factor code works once: each further change needs a new one. These values stay in memory only.",
+                    "Добавление и удаление passkey, изменение двухфакторной защиты, отзыв устройства или сессии требуют свежей проверки пароля. Код действует один раз: для следующего изменения нужен новый. Эти значения хранятся только в памяти.",
+                )}
+            </p>
+        {/if}
+    </div>
+{/snippet}
+
 <Modal {open} title={t("Web Settings")} {onClose} {embedded}>
     <div class="space-y-4">
         {#if formNotice}
@@ -1669,6 +1715,8 @@
         {/if}
 
         {#if section === "devices"}
+        {@render securityConfirmation()}
+
         <div class="border-t border-slate/15 pt-3">
             <div class="flex items-center justify-between gap-2">
                 <p
@@ -1807,49 +1855,7 @@
         </div>
 
         {#if securityPanel === "passkeys" || securityPanel === "totp"}
-        <div class="border-t border-slate/15 pt-3">
-            <p
-                class="text-xs font-semibold uppercase tracking-wide text-slate/70"
-            >
-                {localized("Security confirmation", "Подтверждение безопасности")}
-            </p>
-            {#if !$appState.accessToken}
-                <p class="mt-2 text-xs text-slate/70">
-                    {localized(
-                        "Sign in to manage security settings.",
-                        "Войдите, чтобы управлять настройками безопасности.",
-                    )}
-                </p>
-            {:else}
-                <div class="mt-2 grid gap-2 sm:grid-cols-2">
-                    <Input
-                        bind:value={securityCurrentPassword}
-                        type="password"
-                        autocomplete="current-password"
-                        placeholder={localized(
-                            "Current password for protected changes",
-                            "Текущий пароль для защищённых изменений",
-                        )}
-                    />
-                    {#if totpEnabled}
-                        <Input
-                            bind:value={securityCurrentTotp}
-                            autocomplete="one-time-code"
-                            placeholder={localized(
-                                "Current TOTP or backup code",
-                                "Текущий TOTP или backup-код",
-                            )}
-                        />
-                    {/if}
-                </div>
-                <p class="mt-2 text-xs text-slate/70">
-                    {localized(
-                        "Adding or deleting a passkey and changing two-factor settings require a fresh password check. These values stay in memory only and are cleared after a successful protected change.",
-                        "Добавление или удаление passkey и изменение двухфакторной защиты требуют свежей проверки пароля. Эти значения хранятся только в памяти и очищаются после успешного защищённого изменения.",
-                    )}
-                </p>
-            {/if}
-        </div>
+        {@render securityConfirmation()}
         {/if}
 
         {#if securityPanel === "recovery"}

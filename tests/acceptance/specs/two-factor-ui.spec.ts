@@ -139,3 +139,18 @@ test("turning TOTP off sends one code to both of its steps, and never a backup c
     { path: "/auth/totp/disable", body: { reauth_token: "proof", code: "123456" } },
   ]);
 });
+
+test("sessions are revoked where they are listed, each with a code of its own", async ({ page }) => {
+  const { calls } = await server(page);
+  await open(page, "settings", "en", "devices");
+  await page.getByPlaceholder("Current password for protected changes").fill("synthetic password");
+  await code(page).fill("123456");
+  const revoke = page.getByRole("button", { name: "Revoke", exact: true });
+  await revoke.click();
+  await expect(notice(page)).toHaveText("Session revoked.");
+  // The code is spent; the password stays for the next session.
+  await expect(code(page)).toHaveValue("");
+  await revoke.click();
+  await expect(notice(page)).toHaveText("Failed to revoke session: Enter your current two-factor or backup code.");
+  expect(calls.map(call => call.path)).toEqual(["/auth/reauth/finish", "/auth/revoke"]);
+});
