@@ -4350,8 +4350,10 @@ impl SpaceView {
         };
         let let_go = self.heads_let_go(&pass.manifests);
         // A closure whose anchor has not come may be accepted in one run and not
-        // in the next: an entry that it cuts is no fork yet.
-        let may_go = self.heads_let_go(&pass.alternating);
+        // in the next: an entry that it cuts is no fork yet. It carries the older
+        // closures too, so whether a chain closed itself is read from them all.
+        let some_run = [&pass.manifests[..], &pass.alternating].concat();
+        let may_go = self.heads_let_go(&some_run);
         for pinned in &pins.chain_heads {
             // Either entry of a fork at the place may be the pinned one;
             // the fork itself is the walk's to judge.

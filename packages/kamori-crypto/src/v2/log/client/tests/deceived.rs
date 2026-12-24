@@ -930,6 +930,63 @@ fn a_closure_that_waits_for_the_anchor_hides_no_fork_of_another_chain() {
     }
 }
 
+/// Nor for one of a chain that closed itself before: the closure that waits carries
+/// that one on, and the manifest that did it is accepted in every run.
+#[test]
+fn a_closure_that_waits_for_the_anchor_hides_no_fork_with_an_accepted_manifest() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let pinned = w.log.clone().append(&w.m, 1, edit(&g, 0x97B));
+    let leaving = next_manifest(&w, &g, |m| {
+        closes(m, start_of(&w.m));
+        m.members[1].devices.clear();
+    });
+    let left = w.log.append(&w.m, 1, leaving);
+    let one = w.log.append(&w.o, 1, edit(&left, 0x97C));
+    let mut section = point_over(&w, 1, None, &[&one]);
+    let start = start_of(&w.m);
+    let heads = section.frontier.iter_mut();
+    heads
+        .filter(|r| r.chain == start.chain)
+        .for_each(|r| *r = start);
+    let section = Section::Checkpoint(section);
+    let point = Draft::control(entry::KIND_CHECKPOINT, hash(&left), section);
+    let point = w.log.append(&w.o, 1, point);
+    let mut anchor = edit(&left, 0x97D);
+    anchor.checkpoint_ref = Some(hash(&point));
+    let anchor = w.log.append(&w.o, 1, anchor);
+    let mut closing = without(&w, &left, &w.o);
+    closing.checkpoint_ref = Some(hash(&point));
+    let closing = w.log.append(&w.p, 1, closing);
+    let mut v = view(&w);
+    [&g, &pinned].iter().for_each(|s| give(&mut v, &w, s));
+    let pins = end(&mut v);
+    let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);
+    for order in orders(&[&one, &point, &closing, &anchor]) {
+        // With the head told after each entry, or not at all.
+        for early in [false, true] {
+            let mut v = sv(&w, Profile::Cloud, None, pins.clone());
+            [&g, &left].iter().for_each(|s| give(&mut v, &w, s));
+            for s in &order {
+                give(&mut v, &w, s);
+                assert_eq!(v.health(), fork);
+                if early {
+                    assert_eq!(end(&mut v), pins);
+                    assert_eq!(v.health(), fork);
+                }
+            }
+        }
+    }
+    // For who pinned nothing there the log is sound.
+    let mut v = view(&w);
+    [&g, &left, &one, &point, &anchor, &closing]
+        .iter()
+        .for_each(|s| give(&mut v, &w, s));
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&closing.entry_ref), APPLIED);
+}
+
 /// Nor for an entry that is not given at all: at the head the closure is still not
 /// accepted, so the server owes what the pins hold.
 #[test]
