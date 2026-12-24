@@ -521,6 +521,14 @@ impl ManifestHistory for UpTo<'_, '_> {
     }
 }
 
+/// Whether the entry the closure `closed` names is here, at its place. One of
+/// another place tells nothing of the chain it closes (2a, rule 3).
+fn anchored(items: &[Item], by_hash: &Keys, closed: &Closed) -> bool {
+    by_hash
+        .get(&closed.entry_hash)
+        .is_some_and(|i| items[i].entry_ref == closed.anchor())
+}
+
 /// The manifests of a run, without the closures whose anchor is unknown and
 /// stands past `position`.
 struct Confirmed<'r, 'a> {
@@ -537,7 +545,7 @@ impl ManifestHistory for Confirmed<'_, '_> {
             .closures(chain)
             .into_iter()
             .filter(|c| {
-                c.position <= self.position || self.run.by_hash.get(&c.entry_hash).is_some()
+                c.position <= self.position || anchored(self.run.items, self.run.by_hash, c)
             })
             .collect()
     }
@@ -2467,7 +2475,7 @@ impl SpaceView {
         for &i in runs.iter().rev().flat_map(|run| run.accepted.iter().rev()) {
             let closures = manifest_section(&self.items[i].entry).map(|m| &m.closed_chains);
             for c in closures.into_iter().flatten() {
-                if c.position > 0 && ix.by_hash.get(&c.entry_hash).is_none() {
+                if c.position > 0 && !anchored(&self.items, &ix.by_hash, c) {
                     let mut key = place_key(&c.chain, c.position);
                     key.extend_from_slice(&c.entry_hash);
                     open_closures.insert(key, i);
@@ -4122,12 +4130,9 @@ impl SpaceView {
 
         // References to entries that are not here: the anchors of the
         // accepted closures, and the `seen_heads` of applied entries.
-        let mut dangling = accepted.each(None).filter(|c| c.position > 0).any(|c| {
-            !ix.by_hash.get(&c.entry_hash).is_some_and(|j| {
-                let r = &self.items[j].entry_ref;
-                r.chain == c.chain && r.position == c.position
-            })
-        });
+        let mut dangling = accepted
+            .each(None)
+            .any(|c| c.position > 0 && !anchored(&self.items, &ix.by_hash, c));
         for (i, item) in self.items.iter().enumerate() {
             if out[i] != EntryOutcome::Applied {
                 continue;

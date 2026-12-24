@@ -552,3 +552,50 @@ fn the_causes_of_a_round_do_not_depend_on_its_last_run() {
     let told = told_beside_a_fork(&w, &[&close, &point]);
     assert_eq!(told, two);
 }
+
+/// A closure of `o`'s chain at 4 names `x`, an entry of `p`'s chain. What `o`
+/// had confirmed before it stands, whether `x` is here or not, and comes before
+/// the closure or after it: only the entry of that chain at that place would
+/// check the closure (2a, rule 3).
+#[test]
+fn an_entry_of_another_chain_checks_no_closure() {
+    let (mut w, q) = world_with_q();
+    let g = w.genesis.clone();
+    let x = w
+        .log
+        .append(&w.p, 1, opd(g.entry_ref.entry_hash, 0x1, vec![]));
+    let m2 = next_manifest(&w, &g, |m| closes(m, start_of(&w.m)));
+    let m2 = w.log.append(&w.o, 1, m2);
+    let foreign = EntryRef {
+        chain: chain_of(&w.o),
+        position: 4,
+        ..x.entry_ref
+    };
+    let m3 = next_manifest(&w, &m2, |m| closes(m, foreign));
+    let m3 = w.log.append(&q, 1, m3);
+    // `None`: the head of the server is told.
+    let orders = [
+        [Some(&m3), None, Some(&x)],
+        [None, Some(&m3), Some(&x)],
+        [Some(&m3), Some(&x), None],
+        [Some(&x), Some(&m3), None],
+        [None, Some(&x), Some(&m3)],
+    ];
+    for (n, order) in orders.iter().enumerate() {
+        let mut v = view(&w);
+        give(&mut v, &w, &g);
+        give(&mut v, &w, &m2);
+        let applied =
+            |v: &SpaceView, s: &Signed| v.outcome(&s.entry_ref) == Some(EntryOutcome::Applied);
+        let mut has = vec![&g, &m2];
+        for step in order {
+            match step {
+                Some(s) => give(&mut v, &w, s),
+                None => v.reached_server_head(),
+            }
+            assert!(has.iter().all(|s| applied(&v, s)), "order {n}");
+            has.extend(step.filter(|s| applied(&v, s)));
+        }
+        assert_eq!(v.health(), SpaceHealth::Withheld, "order {n}");
+    }
+}
