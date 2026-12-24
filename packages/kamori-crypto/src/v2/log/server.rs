@@ -3,18 +3,21 @@
 //! accepted. No clock, storage or routes: the rate of manifests and the
 //! owner's lease are state with time and come with the server's wiring.
 //!
-//! The order is 2a's, with one exception: the chain's CAS (check 5) runs
+//! The order is 2a's, with two exceptions. The chain's CAS (check 5) runs
 //! before the rights (check 4), so that a stale position is always
-//! `log_chain_mismatch`, the answer P08 rereads the head on.
+//! `log_chain_mismatch`, the answer P08 rereads the head on. And packages
+//! beside an entry that opens no epoch are refused before its signature.
 
 use uuid::Uuid;
 
 use super::base::GenerationBase;
-use super::bounds::{LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES, PACKAGE_GRANT_EPOCH_MAX};
+use super::bounds::{
+    FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES, PACKAGE_GRANT_EPOCH_MAX,
+};
 use super::checkpoint::{CheckpointSection, CheckpointState};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key};
-use super::manifest::{self, Closed, ManifestSection, Role};
+use super::manifest::{self, Closed, ForkProof, ManifestSection, Role};
 use super::rights::{self, ManifestHistory, PrevCheckpoint};
 use super::state::{BaseBranches, BaseView, StateSize};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
@@ -65,7 +68,8 @@ struct Mark {
 pub struct AcceptedPackages {
     /// The hash of the manifest that opened the epoch.
     pub epoch_manifest: [u8; 32],
-    /// The device that sent them: nobody signs that.
+    /// Who gave them, which nobody signs: the author of the manifest that opens
+    /// the epoch, or outside a rotation the device of the session.
     pub issuer: Uuid,
     pub packages: Vec<(PackageFor, Vec<u8>)>,
 }
@@ -850,14 +854,11 @@ impl ServerSpace {
             .iter()
             .filter(|c| current.is_none_or(|m| m.closure(&c.chain) != Some(*c)))
             .collect();
-        // Only the evidence a new fork closure names, each verified once.
-        let named = |hash: &[u8; 32]| {
-            added.iter().any(|c| {
-                c.fork
-                    .as_ref()
-                    .is_some_and(|p| p.hash_a == *hash || p.hash_b == *hash)
-            })
-        };
+        // Only the evidence a new fork closure names, each verified once; with
+        // no such closure none of it is read.
+        let forks: Vec<ForkProof> = added.iter().filter_map(|c| c.fork).collect();
+        let named = |hash: &[u8; 32]| forks.iter().any(|p| p.hash_a == *hash || p.hash_b == *hash);
+        let evidence = if forks.is_empty() { &[] } else { evidence };
         let mut proofs = Vec::new();
         for (body, signature) in evidence {
             let hash = entry::entry_hash(body);
@@ -953,7 +954,7 @@ impl ServerSpace {
             return Ok(None);
         };
         transition::check_transition(current, entry, next, &ctx)?;
-        if !added.iter().any(|c| c.fork.is_some()) {
+        if forks.is_empty() {
             return Ok(None);
         }
         let with = WithClosures {
@@ -1234,7 +1235,7 @@ fn check_request(
     evidence: &[(&[u8], &[u8])],
     packages: &[(PackageFor, &[u8])],
 ) -> Result<(), ErrorCode> {
-    if batch.len() > LOG_BATCH_MAX_ENTRIES {
+    if batch.len() > LOG_BATCH_MAX_ENTRIES || evidence.len() > FORK_PROOF_MAX_ENTRIES {
         return Err(ErrorCode::EncodingLengthExceeded);
     }
     let max = match packages.is_empty() {

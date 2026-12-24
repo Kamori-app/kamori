@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::rotation_bounds::{ROTATION_PACKAGE_MAX_COUNT, ROTATION_REQUEST_MAX_BYTES};
-use crate::v2::log::bounds::{LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES};
+use crate::v2::log::bounds::{FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES};
 
 type Packages = Vec<(PackageFor, Vec<u8>)>;
 /// A change of a set, given a recipient that is not in it.
@@ -85,10 +85,20 @@ fn bad_sets(s: &Signed) -> Vec<(&'static str, Packages, ErrorCode)> {
 impl World {
     /// The answer to one request, which does not move the builder.
     fn request(&mut self, batch: &[&Signed], packages: &Packages) -> Appended {
+        self.request_with(batch, &[], packages)
+    }
+
+    fn request_with(
+        &mut self,
+        batch: &[&Signed],
+        evidence: &[&Signed],
+        packages: &Packages,
+    ) -> Appended {
         let batch: Vec<_> = batch.iter().map(|s| pair_of(s)).collect();
+        let proofs: Vec<_> = evidence.iter().map(|s| pair_of(s)).collect();
         let sent = carried(packages);
         self.space
-            .append(&batch, &[], &sent, &self.certs, &|_| Some(64))
+            .append(&batch, &proofs, &sent, &self.certs, &|_| Some(64))
     }
 }
 
@@ -366,6 +376,33 @@ fn a_removed_device_gets_no_package() {
     assert_eq!(got.answers, [Ok(rotation.entry_ref)]);
 }
 
+/// A rotation that closes a fork carries the proof beside its packages, as any
+/// other manifest does.
+#[test]
+fn a_rotation_that_closes_a_fork_brings_its_proof() {
+    let mut w = world();
+    let first = w.write(Who::M);
+    let second = w.write(Who::M);
+    let rival = unseen(&w, Some(&first.entry_ref), 0x740, OTHER);
+    let anchor = first.entry_ref.entry_hash;
+    let closing = fork_closing(&mut w, 1, anchor, [&second, &rival]);
+    let Section::Manifest(closed) = closing.entry.section else {
+        unreachable!()
+    };
+    let rotation = w.rotation(Who::O, |m| {
+        m.members = closed.members;
+        m.closed_chains = closed.closed_chains;
+    });
+    let packages = packages_of(&rotation, 1);
+    let before = whole(&w.space);
+    let got = w.request(&[&rotation], &packages);
+    assert_eq!(got, refused(ForkProofInvalid));
+    assert!(whole(&w.space) == before);
+    let got = w.request_with(&[&rotation], &[&rival], &packages);
+    assert_eq!(got.answers, [Ok(rotation.entry_ref)]);
+    assert_eq!(got.packages.expect("packages").packages, packages);
+}
+
 #[test]
 fn a_rotation_of_the_most_recipients_is_taken() {
     let mut w = world();
@@ -471,4 +508,33 @@ fn a_batch_over_its_bounds_is_refused_whole() {
     let answers = [Ok(op.entry_ref), Err(EncodingTruncated)];
     assert_eq!(send(&batch), answers);
     assert_eq!(send(&[one, (&at, empty)])[0], Ok(op.entry_ref));
+}
+
+/// The proofs of a request have a number of their own: two for each closure a
+/// manifest may hold. Past it nothing is read, with packages or without.
+#[test]
+fn more_proofs_than_closures_need_are_refused() {
+    let mut w = world();
+    let op = w.op(Who::M);
+    let rotation = w.rotation(Who::O, |_| {});
+    let packages = packages_of(&rotation, 1);
+    let no_packages = vec![];
+    let before = whole(&w.space);
+    // Of the wrong bytes: a proof nothing names is never parsed.
+    let junk = Signed {
+        body: vec![0],
+        signature: vec![],
+        ..op.clone()
+    };
+    let mut proofs = vec![&junk; FORK_PROOF_MAX_ENTRIES + 1];
+    for (one, packages) in [(&op, &no_packages), (&rotation, &packages)] {
+        let got = w.request_with(&[one], &proofs, packages);
+        assert_eq!(got, refused(EncodingLengthExceeded));
+        assert!(whole(&w.space) == before);
+    }
+    proofs.pop();
+    for (one, packages) in [(&op, &no_packages), (&rotation, &packages)] {
+        let got = w.request_with(&[one], &proofs, packages);
+        assert_eq!(got.answers, [Ok(one.entry_ref)]);
+    }
 }

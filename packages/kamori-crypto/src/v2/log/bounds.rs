@@ -47,8 +47,13 @@ pub const SPACE_STREAM_WARNING_COUNT: usize = 52_428;
 pub const SPACE_STATE_WARNING_BYTES: u64 = 13_421_772;
 /// The most entries of one request.
 pub const LOG_BATCH_MAX_ENTRIES: usize = 1_024;
-/// The most bytes of one request's entries.
+/// The most bytes of one request's entries, with the entries that prove a
+/// fork. The core sees no ciphertext, only its length: a route that takes them
+/// in the same request counts them itself.
 pub const LOG_BATCH_MAX_BYTES: usize = 8_388_608;
+/// The most entries that prove forks in one request: two for each closure one
+/// manifest may hold.
+pub const FORK_PROOF_MAX_ENTRIES: usize = 1_024;
 /// The most epochs of one package grant.
 pub const PACKAGE_GRANT_EPOCH_MAX: usize = 64;
 /// The most pending invites of one space.
@@ -125,6 +130,8 @@ mod tests {
         );
         assert_eq!(LOG_BATCH_MAX_ENTRIES, 1_024);
         assert_eq!(LOG_BATCH_MAX_BYTES, 8_388_608);
+        assert_eq!(FORK_PROOF_MAX_ENTRIES, 1_024);
+        assert_eq!(FORK_PROOF_MAX_ENTRIES, 2 * MANIFEST_CLOSED_CHAIN_MAX);
         assert_eq!(PACKAGE_GRANT_EPOCH_MAX, 64);
         assert_eq!(INVITE_PENDING_MAX, 64);
         assert_eq!(INVITE_CLAIM_DEVICE_MAX, 32);
