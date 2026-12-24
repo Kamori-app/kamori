@@ -2608,19 +2608,47 @@ fn next_generation_epoch_out_of_range() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// `p` opens epoch 2 and `o` writes in it; then `o` signs a checkpoint over all
+/// of that under the manifest before.
+fn checkpoint_under_an_older_manifest() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let rotation = after(&w, &genesis, |next| {
+        next.key_epoch = 2;
+        next.epoch_key_commitment = World::commitment(2);
+    });
+    let rotation = w.log.append(&w.p, 1, rotation);
+    let op = Draft::ordinary(rotation.entry_ref.entry_hash, id(STREAM), vec![]);
+    let op = w.log.append(&w.o, 1, op.in_epoch(2));
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let point = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &rotation, &op]);
+    let mut s = Scenario::new(
+        "checkpoint_under_an_older_manifest",
+        "a checkpoint over a manifest that opened epoch 2 and over its author's own entry in it, under the manifest before: the server takes a checkpoint only under the current manifest, and served anyway it is an integrity error, not only an entry whose references go back",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&rotation, APPLIED, ACCEPTED);
+    s.entry(&op, APPLIED, ACCEPTED);
+    s.entry(&point, "rejected:manifest_stale", "manifest_stale");
+    s.cases("integrity_error:manifest_stale")
+}
+
 /// The other owner opens epoch 2; then `o` closes the generation, with the
 /// last checkpoint, the close or both under the manifest before that.
 fn generation_close_under_an_older_manifest() -> Vec<Value> {
     let ways = [
         (
             "generation_close_under_an_older_manifest",
-            "the last checkpoint covers a manifest that opened epoch 2, and it and the close are both under the manifest before; the genesis of the next generation opens the same epoch 2 again: the server refuses all three as stale, and served anyway the close is an integrity error, so the view takes no genesis",
+            "the last checkpoint covers a manifest that opened epoch 2, and it and the close are both under the manifest before; the genesis of the next generation opens the same epoch 2 again: the server refuses all three as stale, and served anyway the checkpoint is an integrity error, so the view takes no genesis",
             false,
             false,
         ),
         (
             "generation_close_checkpoint_under_an_older_manifest",
-            "the last checkpoint covers a manifest that opened epoch 2 and is under the one before, the close is under the new one: the server refuses all three as stale, and served anyway the close is an integrity error",
+            "the last checkpoint covers a manifest that opened epoch 2 and is under the one before, the close is under the new one: the server refuses all three as stale, and served anyway the checkpoint is an integrity error",
             false,
             true,
         ),
@@ -2667,10 +2695,14 @@ fn generation_close_under_an_older_manifest() -> Vec<Value> {
         s.entry(&genesis, APPLIED, ACCEPTED);
         s.entry(&m1, APPLIED, ACCEPTED);
         s.entry(&rotation, APPLIED, ACCEPTED);
-        s.entry_in(&point, APPLIED, "manifest_stale", 1);
-        s.entry_in(&close, "rejected:manifest_stale", "manifest_stale", 1);
+        let refused = "rejected:manifest_stale";
+        let taken = if k_new { APPLIED } else { refused };
+        s.entry_in(&point, taken, "manifest_stale", 1);
+        s.entry_in(&close, refused, "manifest_stale", 1);
         s.next_genesis(&next, "manifest_stale", 1);
-        s.states.insert("1".into(), state_hash(&point));
+        if k_new {
+            s.states.insert("1".into(), state_hash(&point));
+        }
         cases.extend(s.cases("integrity_error:manifest_stale"));
     }
     cases
@@ -3253,6 +3285,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(checkpoint_not_owner());
     cases.extend(checkpoint_regressed());
     cases.extend(checkpoint_not_closed());
+    cases.extend(checkpoint_under_an_older_manifest());
     cases.extend(space_state_full());
     cases.extend(generation_close());
     cases.extend(entry_past_generation_close_served());

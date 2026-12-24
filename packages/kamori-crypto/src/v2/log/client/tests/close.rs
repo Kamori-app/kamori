@@ -39,10 +39,10 @@ fn ended(rotates: bool, k_under_new: bool, x_under_new: bool) -> Ended {
     Ended { w, m2, k, x, next }
 }
 
-/// The view from `pins` after `list`, one by one or as one batch, with `next`
-/// given to it.
+/// The view of `p` from `pins` after `list`, one by one or as one batch, with
+/// `next` given to it.
 fn read(w: &World, pins: Option<Pins>, next: &Signed, list: &[&Signed], batch: bool) -> SpaceView {
-    let mut v = sv(w, Profile::Cloud, None, pins);
+    let mut v = sv(w, Profile::Cloud, Some(w.p.device_id()), pins);
     v.ingest_next_genesis(&next.body, &next.signature, &w.certs)
         .unwrap();
     if batch {
@@ -94,7 +94,8 @@ fn a_checkpoint_or_a_close_under_an_older_manifest_is_an_integrity_error() {
 }
 
 /// The space goes on once an owner takes out the device that signed them: its
-/// chain ends at the checkpoint, which stays.
+/// chain ends at the last entry the rules take, the checkpoint only when that
+/// is under the last manifest.
 #[test]
 fn a_close_under_an_older_manifest_goes_with_its_author() {
     for (k_new, x_new) in [(false, false), (false, true), (true, false)] {
@@ -113,14 +114,17 @@ fn a_close_under_an_older_manifest_goes_with_its_author() {
             [StopAction::RemoveAccess { own_only: false }],
             "{what}"
         );
+        let last = if k_new { &c.k } else { &g };
         let out = next_manifest(&c.w, &c.m2, |m| {
-            closes(m, c.k.entry_ref);
+            closes(m, last.entry_ref);
             m.members.remove(0);
         });
         let out = c.w.log.append(&c.w.p, 1, out);
         in_every_order(&c.w, &c.next, &[&g, &c.m2, &c.k, &c.x, &out], |v| {
             assert_eq!(v.health(), SpaceHealth::Ok, "{what}");
             assert_eq!(v.outcome(&out.entry_ref), Some(EntryOutcome::Applied));
+            let kept = v.outcome(&c.k.entry_ref) == Some(EntryOutcome::Applied);
+            assert_eq!(kept, k_new, "{what}");
             assert_eq!(v.next_genesis(), None, "{what}");
         });
     }
@@ -176,6 +180,161 @@ fn a_fork_of_manifests_under_a_close_is_an_integrity_error() {
             }
         });
     }
+}
+
+/// A checkpoint names the last manifest of its set, the last one of the
+/// generation or not: the server takes it only under the current one.
+#[test]
+fn a_checkpoint_under_an_older_manifest_than_its_set_is_an_integrity_error() {
+    for (n, what) in [
+        "over the manifest",
+        "over an entry of another under it",
+        "over its author's own entry under it",
+        "after a checkpoint of another under it",
+        "after a checkpoint of its author under it",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let m2 = next_manifest(&w, &g, |m| set_epoch(&SPACE, m, 2));
+        let m2 = w.log.append(&w.p, 1, m2);
+        let op = opd(m2.entry_ref.entry_hash, 0x7861, vec![]).in_epoch(2);
+        let before = Section::Checkpoint(point_over(&w, 1, None, &[]));
+        let before = under(&m2, entry::KIND_CHECKPOINT, before);
+        let between = match n {
+            0 => None,
+            1 => Some(w.log.append(&w.m, 1, op)),
+            2 => Some(w.log.append(&w.o, 1, op)),
+            3 => Some(w.log.append(&w.p, 1, before)),
+            _ => Some(w.log.append(&w.o, 1, before)),
+        };
+        let prev = between.as_ref().filter(|_| n > 2);
+        let prev = prev.map(|k| k.entry_ref.entry_hash);
+        let ops: Vec<&Signed> = between.iter().filter(|_| n < 3).collect();
+        let section = point_over(&w, 1 + u64::from(n > 2), prev, &ops);
+        let mut k = under(&g, entry::KIND_CHECKPOINT, Section::Checkpoint(section));
+        k.checkpoint_ref = prev;
+        let k = w.log.append(&w.o, 1, k);
+        let next = cloud_genesis_of(&g, &k, &w.o, 0x7841);
+        let mut list = vec![&g, &m2];
+        list.extend(&between);
+        list.push(&k);
+        let remove = StopAction::RemoveAccess { own_only: false };
+        in_every_order(&w, &next, &list, |v| {
+            assert_eq!(v.health(), STALE, "{what}");
+            assert_ne!(v.outcome(&k.entry_ref), Some(EntryOutcome::Applied));
+            assert_eq!(v.stop().unwrap().offers, [remove], "{what}");
+        });
+    }
+}
+
+/// The manifest took an editor out below its entry, and an owner counts that
+/// entry in a checkpoint under the manifest before: whichever chain is read
+/// first, the checkpoint is the error, and not the manifest. Its author goes,
+/// and the next checkpoint stands on the set the manifest left.
+#[test]
+fn a_checkpoint_under_an_older_manifest_counts_nothing_the_later_one_cut() {
+    for (out, by) in [(0, 3), (3, 0)] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let mh = g.entry_ref.entry_hash;
+        let start = w.log.head(&chain_of(&w.m));
+        let op = w.log.append(&w.m, 1, opd(mh, 0x7871, vec![]));
+        let signers = [&w.o, &w.m, &w.r, &w.p];
+        let m2 = next_manifest(&w, &g, |m| {
+            closes(m, start);
+            m.members.remove(1);
+        });
+        let m2 = w.log.append(signers[by], 1, m2);
+        let last = w.log.head(&chain_of(signers[out]));
+        let section = Section::Checkpoint(point_over(&w, 1, None, &[&op]));
+        let k = under(&g, entry::KIND_CHECKPOINT, section);
+        let k = w.log.append(signers[out], 1, k);
+        let next = cloud_genesis_of(&g, &k, &w.o, 0x7841);
+        in_every_order(&w, &next, &[&g, &op, &m2, &k], |v| {
+            assert_eq!(v.health(), STALE, "{out} signs");
+            assert_ne!(v.outcome(&k.entry_ref), Some(EntryOutcome::Applied));
+            // `p` reads: past its own refused checkpoint it signs nothing.
+            assert_eq!(v.stop().unwrap().offers.is_empty(), out == 3);
+        });
+        let m3 = next_manifest(&w, &m2, |m| {
+            closes(m, last);
+            m.members.remove([0, 0, 0, 2][out]);
+        });
+        let m3 = w.log.append(signers[by], 1, m3);
+        let mut section = point_over(&w, 1, None, &[]);
+        for r in &mut section.frontier {
+            for end in [start, last] {
+                if r.chain == end.chain {
+                    *r = end;
+                }
+            }
+        }
+        let honest = under(&m3, entry::KIND_CHECKPOINT, Section::Checkpoint(section));
+        let honest = w.log.append(signers[by], 1, honest);
+        let list = [&g, &op, &m2, &k, &m3, &honest];
+        for (n, order) in orders(&list).iter().enumerate().filter(|(n, _)| n % 5 == 0) {
+            let mut v = read(&w, None, &next, order, n % 2 == 0);
+            v.reached_server_head();
+            assert_eq!(v.health(), SpaceHealth::Ok, "{out} signs");
+            assert_eq!(v.outcome(&honest.entry_ref), Some(EntryOutcome::Applied));
+        }
+    }
+}
+
+/// An owner the manifest took out signs past the end of its chain, over that
+/// manifest and under the one before: dropped as any entry past a closure,
+/// whichever of the two chains is read first.
+#[test]
+fn an_owner_out_of_the_space_does_not_stop_it_with_a_close() {
+    for first in [true, false] {
+        let mut w = world();
+        let g = w.genesis.clone();
+        let (out, by) = if first { (&w.o, &w.p) } else { (&w.p, &w.o) };
+        let head = w.log.head(&chain_of(out));
+        let m2 = next_manifest(&w, &g, |m| {
+            set_epoch(&SPACE, m, 2);
+            closes(m, head);
+            m.members.remove(if first { 0 } else { 3 });
+        });
+        let m2 = w.log.append(by, 1, m2);
+        let section = Section::Checkpoint(point_over(&w, 1, None, &[]));
+        let k = under(&g, entry::KIND_CHECKPOINT, section);
+        let k = w.log.append(out, 1, k);
+        let x = w.log.append(out, 1, close_of(&g, &k));
+        let next = cloud_genesis_of(&g, &x, out, 0x7841);
+        for list in [vec![&g, &m2, &k], vec![&g, &m2, &k, &x]] {
+            for order in orders(&list) {
+                let mut v = read(&w, None, &next, &order, false);
+                v.reached_server_head();
+                assert_eq!(v.health(), SpaceHealth::Ok, "read first: {first}");
+                assert_eq!(v.outcome(&m2.entry_ref), Some(EntryOutcome::Applied));
+                assert_eq!(v.next_genesis(), None);
+            }
+        }
+    }
+}
+
+/// The later manifest is of a newer writer: this version cannot read it, and
+/// takes no close under the one before for the end.
+#[test]
+fn a_close_under_a_newer_writers_predecessor_is_not_the_end() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let newer = next_manifest(&w, &g, |_| {});
+    let newer = tagged(&mut w.log, &w.p, newer, 0x8007);
+    let section = Section::Checkpoint(point_over(&w, 1, None, &[]));
+    let k = under(&g, entry::KIND_CHECKPOINT, section);
+    let k = w.log.append(&w.o, 1, k);
+    let x = w.log.append(&w.o, 1, close_of(&g, &k));
+    let next = cloud_genesis_of(&g, &x, &w.o, 0x7841);
+    in_every_order(&w, &next, &[&g, &newer, &k, &x], |v| {
+        assert_eq!(v.health(), STALE);
+        assert_eq!(v.pins().unwrap().generation_close, None);
+        assert_eq!(v.next_genesis(), None);
+    });
 }
 
 /// The server took the checkpoint before, as any other, and since then a
@@ -283,5 +442,32 @@ fn a_base_of_two_manifests_is_only_the_own_stores() {
             let expected = (k_new != x_new).then_some(ErrorCode::CheckpointMismatch);
             assert_eq!(space.err(), expected, "K {k_new}, X {x_new}, the server");
         }
+    }
+}
+
+/// In the own store the files come one by one: a closing manifest may stand
+/// between the last checkpoint and the close, which names it then.
+#[test]
+fn the_own_store_closes_over_a_manifest_past_the_checkpoint() {
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let chains = [own::ch(&w.a, 1), own::ch(&w.b, 1), own::ch(&w.c, 1)];
+    let section = own::pt(&w.log, &chains, 1, None, &[]);
+    let k = own::cpd(g.entry_ref.entry_hash, section, None);
+    let k = w.log.append(&w.a, 1, k);
+    let end = w.log.head(&own::ch(&w.c, 1));
+    let mut out = own::nm(&g, |m| {
+        closes(m, end);
+        m.members[0].devices.remove(2);
+    });
+    out.checkpoint_ref = Some(k.entry_ref.entry_hash);
+    let out = w.log.append(&w.b, 1, out);
+    let x = w.log.append(&w.a, 1, close_of(&out, &k));
+    for order in orders(&[&g, &k, &out, &x]) {
+        let mut v = own::ov(Some(w.b.device_id()), None);
+        order.iter().for_each(|s| own::gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(v.outcome(&x.entry_ref), Some(EntryOutcome::Applied));
     }
 }

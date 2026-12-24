@@ -105,6 +105,13 @@ pub(crate) fn next_state(
     base: Option<&BaseView<'_>>,
 ) -> Result<(Vec<EntryRef>, Vec<u8>), ErrorCode> {
     let mut set = checkpoint_set(prev_set, frontier, entries)?;
+    // The checkpoint names the last manifest of its set (2a «Состав точки»).
+    if let Some(last) = manifests.last_of_set() {
+        let mut held = set.iter().filter_map(|r| entries.by_hash(&r.entry_hash));
+        if held.any(|e| matches!(&e.section, Section::Manifest(m) if m.manifest_seq > last)) {
+            return Err(ErrorCode::ManifestStale);
+        }
+    }
     add_self_closing(&mut set, frontier, manifests, entries)?;
     let named: Vec<&LogEntry> = set
         .iter()

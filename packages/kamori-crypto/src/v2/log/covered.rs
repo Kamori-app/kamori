@@ -56,6 +56,9 @@ pub(crate) struct Addition {
     before: Option<Covered>,
     refs: Vec<EntryRef>,
     hashes: Keys,
+    /// The highest `manifest_seq` of a manifest up to the frontier; zero
+    /// without one.
+    last_manifest: u64,
     /// The positions of the new set that were read: all, or what is new.
     whole: bool,
     admitted: Vec<(usize, bool)>,
@@ -155,6 +158,14 @@ impl Covered {
             ..Addition::default()
         };
         self.reach(&mut added, &section.frontier, entries)?;
+        // The checkpoint names the last manifest of its set (2a «Состав
+        // точки»); the set before was checked so with its own.
+        if manifests
+            .last_of_set()
+            .is_some_and(|last| added.last_manifest > last)
+        {
+            return Err(ErrorCode::ManifestStale);
+        }
         self.add_self_closing(&mut added, &section.frontier, manifests, entries)?;
         // What the set named as past a closure has come into it.
         added.whole |= added
@@ -272,6 +283,10 @@ impl Covered {
                     return Err(ErrorCode::LogChainMismatch);
                 }
                 self.add(added, at);
+                // A newer writer's manifest too: its level is known.
+                if let Section::Manifest(m) = &found.section {
+                    added.last_manifest = added.last_manifest.max(m.manifest_seq);
+                }
                 if at.position == 1
                     && found.prev_entry_hash
                         != entry::chain_genesis(&found.space_id, found.log_generation, &found.chain)

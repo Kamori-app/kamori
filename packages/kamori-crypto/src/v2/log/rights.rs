@@ -23,6 +23,13 @@ pub trait ManifestHistory {
     /// for a manifest of level `seq`, a closure independent of it. Its own
     /// closure and those its descendants carry on are of its level or above.
     fn closed_below(&self, closed: &Closed, seq: u64) -> bool;
+    /// The level of the last manifest a checkpoint's set may hold, the one the
+    /// checkpoint names (2a «Состав точки»). `None` where the rule is not: in
+    /// the own store, and on the server, which takes a checkpoint only under
+    /// the current manifest.
+    fn last_of_set(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// `m` is of a level below `seq` and closes `closed`'s chain at its place.
