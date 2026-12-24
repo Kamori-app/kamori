@@ -13,6 +13,7 @@
         type WorkspaceMember,
     } from "#lib/api/cloud.ts";
     import { runWithAccessRefreshRetry } from "#lib/auth/session-flow.js";
+    import { explainTwoFactorRefusal } from "#lib/auth/twoFactorRefusal.ts";
     import {
         generateQrSvg,
         masterKeyToRecoveryPhrase,
@@ -196,7 +197,7 @@
     async function withAccessRetry<T>(
         operation: (accessToken: string) => Promise<T>,
     ): Promise<T> {
-        return runWithAccessRefreshRetry({
+        const result: Promise<T> = runWithAccessRefreshRetry({
             getAccessToken: () => tokenStore.getAccessToken(),
             operation,
             refresh: () => cloudApi.refresh($appState.cloudBaseUrl),
@@ -214,6 +215,9 @@
                     totpContinuationToken: null,
                 }));
             },
+        });
+        return result.catch((error) => {
+            throw explainTwoFactorRefusal(error, $locale);
         });
     }
 
@@ -255,6 +259,8 @@
                 accessToken,
             ),
         );
+        // The server takes a code once.
+        securityCurrentTotp = "";
         return finished.reauth_token;
     };
 
@@ -450,6 +456,14 @@
             setNotice(localized("Enter current TOTP code to disable.", "Введите текущий TOTP-код для отключения."));
             return;
         }
+        // The reauthentication would take a backup code, and spend it in vain.
+        if (!/^\d{6}$/.test(code)) {
+            setNotice(localized(
+                "To turn TOTP off, enter the 6-digit code of the authenticator. A backup code does not work here.",
+                "Чтобы отключить TOTP, введите 6-значный код из аутентификатора: резервный код здесь не подходит.",
+            ));
+            return;
+        }
 
         setBusyAction("totp-disable");
         try {
@@ -463,7 +477,6 @@
             );
             totpEnabled = Boolean(response.enabled);
             securityCurrentPassword = "";
-            securityCurrentTotp = "";
             clearTotpSetupDraft();
             setNotice(localized("TOTP disabled.", "TOTP отключён."));
         } catch (error) {
@@ -525,6 +538,7 @@
                     accessToken,
                 ),
             );
+            passwordChangeTotp = "";
             const start = await opaqueSignupStart(nextPassword);
             const startResponse = await withAccessRetry((accessToken) =>
                 cloudApi.passwordChangeStart(
@@ -597,7 +611,6 @@
             totpRecoveryCodes = response.recovery_codes ?? [];
             totpRecoveryCodesRemaining = totpRecoveryCodes.length;
             securityCurrentPassword = "";
-            securityCurrentTotp = "";
             setNotice(
                 localized(
                     "TOTP backup codes regenerated. Old unused codes are revoked.",
@@ -794,7 +807,6 @@
             );
             newPasskeyName = "";
             securityCurrentPassword = "";
-            securityCurrentTotp = "";
             await loadPasskeys();
             setNotice(
                 localized(
@@ -853,7 +865,6 @@
                 ),
             );
             securityCurrentPassword = "";
-            securityCurrentTotp = "";
             await loadPasskeys();
             setNotice(
                 localized(
@@ -1255,6 +1266,7 @@
                     accessToken,
                 ),
             );
+            accountDeleteTotp = "";
             await withAccessRetry((accessToken) =>
                 cloudApi.deleteAccount(
                     $appState.cloudBaseUrl,
