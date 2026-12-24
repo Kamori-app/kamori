@@ -192,9 +192,12 @@ fn a_line_beside_the_pinned_manifest_gives_no_epoch() {
         assert_eq!(epochs(&v), [opened(1, &g)], "{head}");
         assert_eq!(epoch_of(&v, &rival), None, "{head}");
     }
-    // The pinned line comes after all: it is not applied any more.
+    // The pinned line comes after all: it is applied as before the restart,
+    // though the space is stopped, and the rival still opens nothing.
     [&first, &last].iter().for_each(|s| give(&mut v, &w, s));
-    assert_eq!(epochs(&v), [opened(1, &g)]);
+    assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+    assert_eq!(epochs(&v), [opened(1, &g), opened(2, &first)]);
+    assert_eq!(epoch_of(&v, &rival), None);
     // The honest order gives each epoch once the pinned manifest is here.
     let mut v = of(&w, &w.r, pins, &[&g, &first]);
     assert_eq!(epochs(&v), [opened(1, &g)]);

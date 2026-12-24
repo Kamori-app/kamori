@@ -525,6 +525,124 @@ fn a_rival_of_the_pinned_manifest_takes_nothing_back() {
     assert_ne!(v.outcome(&rival.entry_ref), APPLIED);
 }
 
+/// Each entry the pins cover is applied in a stopped space after a restart, as
+/// it was before, in whatever order the server gives it: before the entry that
+/// stops the space or after it, with the head told first or last. A rival of a
+/// pinned entry does not take its place.
+#[test]
+fn a_restart_hides_nothing_of_a_stopped_space() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mut early = w.log.clone();
+    let one = w.log.append(&w.m, 1, edit(&g, 0x931));
+    let second = w.log.append(&w.o, 1, next_manifest(&w, &g, |_| {}));
+    let mut before = w.log.clone();
+    let two = w.log.append(&w.m, 1, edit(&second, 0x932));
+    let other = w.log.append(&w.p, 1, edit(&g, 0x933));
+    let third = w.log.append(&w.o, 1, without(&w, &second, &w.r));
+    let three = w.log.append(&w.m, 1, edit(&third, 0x934));
+    let honest = [&g, &one, &second, &two, &other, &third, &three];
+
+    let mut sees = edit(&third, 0x935);
+    sees.seen_heads = vec![EntryRef {
+        position: 4,
+        ..three.entry_ref
+    }];
+    let rival = next_manifest(&w, &second, |_| {});
+    let stops = [
+        ("a missing entry", w.log.clone().append(&w.p, 1, sees)),
+        ("a fork below", early.append(&w.m, 1, edit(&g, 0x936))),
+        ("a fork", before.append(&w.m, 1, edit(&second, 0x937))),
+        ("a fork of manifests", before.append(&w.o, 1, rival)),
+    ];
+    for (what, stop) in &stops {
+        let mut v = view(&w);
+        honest.iter().for_each(|s| give(&mut v, &w, s));
+        let pins = end(&mut v).unwrap();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        let shown = |v: &SpaceView| honest.map(|s| v.outcome(&s.entry_ref) == APPLIED);
+        give(&mut v, &w, stop);
+        let health = v.health();
+        assert!(v.stopped() && shown(&v) == [true; 7], "{what}");
+        let mut list = [&[stop][..], &honest].concat();
+        for turn in 0..2 * list.len() {
+            list.rotate_left(1);
+            if turn == list.len() {
+                list.reverse();
+            }
+            for head_first in [false, true] {
+                let what = format!("{what}, order {turn}, head first: {head_first}");
+                let mut next = sv(&w, Profile::Cloud, None, Some(pins.clone()));
+                if head_first {
+                    next.reached_server_head();
+                }
+                for (at, s) in list.iter().enumerate() {
+                    give(&mut next, &w, s);
+                    // Before the pinned manifest only the genesis applies.
+                    let here = |s: &Signed| list[..=at].iter().any(|x| hash(x) == hash(s));
+                    let read = here(&g) && here(&second) && here(&third);
+                    assert!(read || !shown(&next)[1..].contains(&true), "{what}");
+                }
+                next.reached_server_head();
+                assert_eq!(next.health(), health, "{what}");
+                assert_eq!(shown(&next), [true; 7], "{what}");
+                let taken = next.outcome(&stop.entry_ref) == APPLIED;
+                assert!(!taken || !stop.entry.seen_heads.is_empty(), "{what}");
+                assert_eq!(next.pins(), Some(pins.clone()), "{what}");
+            }
+        }
+    }
+}
+
+/// The genesis comes last, and with it the space stops at once: it applies all
+/// the same, and what waited for it stays as the stop leaves it.
+#[test]
+fn the_genesis_applies_though_the_space_stops_with_it() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let unknown = Draft::control(0x83, hash(&g), Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.p, 1, unknown);
+    let early = w.log.append(&w.m, 1, edit(&g, 0x93A));
+    let mut v = view(&w);
+    for s in [&unknown, &early, &g] {
+        give(&mut v, &w, s);
+    }
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+    let shown = [&g, &early].map(|s| v.outcome(&s.entry_ref));
+    assert_eq!(shown, [APPLIED, WAITING]);
+}
+
+/// The pinned manifest stands under a pinned head that is not read yet, and a
+/// removal closes its chain above both. The pins confirm it: it does not wait
+/// for the entry the removal names, and the space goes on once all is here.
+#[test]
+fn a_closure_above_the_pinned_manifest_does_not_take_it_back() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let second = w.log.append(&w.o, 1, next_manifest(&w, &g, |_| {}));
+    let pinned = w.log.append(&w.o, 1, edit(&second, 0x938));
+    let mut v = view(&w);
+    for s in [&g, &second, &pinned] {
+        give(&mut v, &w, s);
+    }
+    let pins = end(&mut v);
+    let last = w.log.append(&w.o, 1, edit(&second, 0x939));
+    let removal = w.log.append(&w.p, 1, without(&w, &second, &w.o));
+
+    let mut next = sv(&w, Profile::Cloud, None, pins);
+    next.reached_server_head();
+    let mut given = Vec::new();
+    for s in [&g, &second, &removal, &pinned, &last] {
+        give(&mut next, &w, s);
+        given.push(s);
+        let read = given.len() >= 2;
+        let applied = |s: &Signed| next.outcome(&s.entry_ref) == APPLIED;
+        assert_eq!(applied(&second), read, "{}", given.len());
+    }
+    assert_eq!(next.health(), SpaceHealth::Ok);
+    assert!(given.iter().all(|s| next.outcome(&s.entry_ref) == APPLIED));
+}
+
 /// The space stops before the pinned manifest is read. Then the order in which
 /// the rest of that line comes tells nothing: what a later removal cuts is not
 /// applied, whichever of the two was read first.

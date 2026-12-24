@@ -7697,7 +7697,7 @@
     },
     {
       "class": "deterministic",
-      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error, and still only the genesis applies. Nothing of the rotation given first is in the pins: the next session, on the pinned line alone, is sound",
+      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error, and the pinned line applies all the same, as it did before the device started again. The rotation given first opens no epoch, and nothing of it is in the pins: the next session, on the pinned line alone, is sound",
       "expect": {
         "ok": {
           "after_step": [
@@ -7705,7 +7705,7 @@
             "waiting",
             "waiting",
             "waiting",
-            "waiting",
+            "applied",
             null
           ],
           "final": {
@@ -7720,16 +7720,20 @@
               {
                 "epoch": 1,
                 "manifest": "104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a"
+              },
+              {
+                "epoch": 2,
+                "manifest": "dd92472efe0d3c9391edc4ca90f3b8092404966cfebf683a5daf7cee50df354a"
               }
             ],
             "health": "integrity_error:manifest_stale",
             "next_genesis": null,
             "outcomes": {
               "104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a": "applied",
-              "83860849a431d585b0b5a295276f60d57e0174171620b2d9865ca878d33e60ec": "waiting",
-              "9c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a6907349": "waiting",
-              "dd92472efe0d3c9391edc4ca90f3b8092404966cfebf683a5daf7cee50df354a": "waiting",
-              "e92b2a77e3b1920ef08f7def3f078e411678b91cc2f96097662944d45c1d51f0": "waiting"
+              "83860849a431d585b0b5a295276f60d57e0174171620b2d9865ca878d33e60ec": "rejected:manifest_stale",
+              "9c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a6907349": "applied",
+              "dd92472efe0d3c9391edc4ca90f3b8092404966cfebf683a5daf7cee50df354a": "applied",
+              "e92b2a77e3b1920ef08f7def3f078e411678b91cc2f96097662944d45c1d51f0": "rejected:log_after_cut"
             },
             "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a000000020000000000000001104c3fc694e8c6b43b5e7b5b52709d7fbec4b7dab3e46caddae7cb5f2082773a00000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a690734900000000000000016b616d6f726900000000000000000010000000000000000100000000000000039c8728ae4e326d9b4809444433bccfc1b5358cbe715e7cb935088be5a6907349000000000000",
             "rebase": null,
@@ -7822,7 +7826,7 @@
     },
     {
       "class": "deterministic",
-      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error, and still only the genesis applies. Nothing of the rotation given first is in the pins: the next session, on the pinned line alone, is sound",
+      "description": "the same, and then the pinned line comes: two manifests of one level are an integrity error, and the pinned line applies all the same, as it did before the device started again. The rotation given first opens no epoch, and nothing of it is in the pins: the next session, on the pinned line alone, is sound",
       "expect": {
         "ok": {
           "after_step": [

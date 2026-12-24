@@ -7446,13 +7446,16 @@ fn a_line_beside_the_pinned_manifest() -> Vec<Value> {
 
     let mut both = scenario(
         "the_pinned_line_after_another_one_gives_no_epoch_of_that",
-        "the same, and then the pinned line comes: two manifests of one level are an integrity error, and still only the genesis applies. Nothing of the rotation given first is in the pins: the next session, on the pinned line alone, is sound",
+        "the same, and then the pinned line comes: two manifests of one level are an integrity error, and the pinned line applies all the same, as it did before the device started again. The rotation given first opens no epoch, and nothing of it is in the pins: the next session, on the pinned line alone, is sound",
     );
     both.order_sensitive = true;
     both.entry(&other, WAITING, ACCEPTED);
     both.entry(&written, WAITING, ACCEPTED);
     both.entry(&first, WAITING, "manifest_stale");
-    both.entry(&last, WAITING, "log_reference_unknown");
+    both.entry(&last, APPLIED, "log_reference_unknown");
+    both.settle(&first, APPLIED);
+    both.settle(&other, "rejected:manifest_stale");
+    both.settle(&written, "rejected:log_after_cut");
     both.reached_server_head();
 
     let mut cases = honest.cases("ok");

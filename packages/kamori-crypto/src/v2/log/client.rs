@@ -674,8 +674,9 @@ pub struct SpaceView {
     /// The hashes `taken` when the space stopped; nothing else is applied
     /// while it stays stopped.
     frozen: Option<Keys>,
-    /// The cloud: in the last sound state the last manifest of the earlier
-    /// session's pins was not accepted yet, and nothing but the genesis acted.
+    /// The cloud: in the last sound state, or before any, the last manifest of
+    /// the earlier session's pins was not accepted yet, and nothing but the
+    /// genesis acted.
     unread: bool,
     manifests: Vec<usize>,
     /// The own store's candidates of every level, before any generation
@@ -797,7 +798,7 @@ impl SpaceView {
             // The pinned manifest is not read yet.
             manifest_pending: profile == Profile::Cloud,
             frozen: None,
-            unread: false,
+            unread: profile == Profile::Cloud,
             manifests: Vec::new(),
             level_candidates: Vec::new(),
             orders: Vec::new(),
@@ -2516,11 +2517,11 @@ impl SpaceView {
             let covered = self.pinned_cover(&ix);
             self.settle(&ix, Some(&covered))
         } else {
-            // From the moment the space stops (in the cloud, or in the own
-            // store by any other error), nothing new is applied and nothing
-            // new acts: the run takes only what was taken then. An entry
-            // without a place in its stream was: its chain went on past it, and
-            // what was applied there stays (2a «Обнаружение сокрытия»).
+            // From the moment the space stops nothing new is applied and
+            // nothing new acts: the run takes only what was taken then, or
+            // before the restart. An entry without a place in its stream was:
+            // its chain went on past it, and what was applied there stays (2a
+            // «Обнаружение сокрытия»).
             let frozen = match self.frozen.take() {
                 Some(frozen) => frozen,
                 None => {
@@ -2531,21 +2532,13 @@ impl SpaceView {
                     taken
                 }
             };
-            let pass = if !self.unread {
-                self.settle(&ix, Some(&frozen))
-            } else if unread {
+            let pass = if self.unread && unread {
                 self.settle(&ix, Some(&genesis))
             } else {
-                // The pinned manifest came after the stop: what was here
-                // before acts, as far as the rules take it beside that one.
-                let mut beside = Keys::default();
-                for (item, _) in self.items.iter().zip(&full.taken).filter(|(_, t)| **t) {
-                    let hash = &item.entry_ref.entry_hash;
-                    if frozen.get(hash).is_some() {
-                        beside.insert(hash.to_vec(), 0);
-                    }
-                }
-                self.settle(&ix, Some(&beside))
+                self.settle(
+                    &ix,
+                    Some(&self.kept_at_a_stop(&ix, &full, &frozen, genesis)),
+                )
             };
             self.frozen = Some(frozen);
             pass
@@ -2579,6 +2572,30 @@ impl SpaceView {
         }
         self.manifest_pending = waits_for_manifest
             || (self.profile == Profile::Cloud && self.lost_manifest().is_some());
+    }
+
+    /// The only entries that may apply in a stopped space of the cloud, by hash:
+    /// the `genesis`, what was taken before the stop (`frozen`), and what the
+    /// pins cover, for a restart does not make that new (2a «Обнаружение
+    /// сокрытия»). `full` is what the rules say of all that is here.
+    ///
+    /// A stop until an update pins what it holds back too, and the pins do not
+    /// tell the two apart: there only what came before the stop applies.
+    fn kept_at_a_stop(&self, ix: &Index, full: &Pass, frozen: &Keys, genesis: Keys) -> Keys {
+        let mut kept = if full.stopped {
+            genesis
+        } else {
+            self.pinned_cover(ix)
+        };
+        for (item, taken) in self.items.iter().zip(&full.taken) {
+            // The pinned manifest came after the stop: what was here before
+            // acts, as far as the rules take it beside that one.
+            let hash = &item.entry_ref.entry_hash;
+            if frozen.get(hash).is_some() && (!self.unread || *taken) {
+                kept.insert(hash.to_vec(), 0);
+            }
+        }
+        kept
     }
 
     /// The entries that tell of a manifest the rules do not accept yet (2a
@@ -2906,15 +2923,19 @@ impl SpaceView {
 
     /// The entries the pins confirm: each pinned head (the earlier session's
     /// pins and, in the cloud, the last good state of this session) that is
-    /// here, and its ancestors by hash as far as they are here. In the own
-    /// store the middle of a read confirms nothing: what it confirms would
-    /// depend on the order of the files.
+    /// here, and its ancestors by hash as far as they are here. In the cloud
+    /// the pinned manifest too, though the head above it is not here yet. In
+    /// the own store the middle of a read confirms nothing: what it confirms
+    /// would depend on the order of the files.
     fn confirmed(&self, ix: &Index) -> Keys {
-        let last_good = self
-            .last_good
-            .iter()
-            .filter(|_| self.profile == Profile::Cloud);
-        self.ancestors(ix, self.pins.iter().chain(last_good))
+        if self.profile == Profile::OwnStore {
+            return self.ancestors(ix, self.pins.iter());
+        }
+        let mut set = self.pinned_cover(ix);
+        for head in self.last_good.iter().flat_map(|p| &p.chain_heads) {
+            self.add_ancestors(ix, &mut set, &head.chain, head.entry_hash);
+        }
+        set
     }
 
     /// The pinned heads of `pins` that are here, and their ancestors by hash.
@@ -3136,9 +3157,10 @@ impl SpaceView {
                     // whatever the order of arrival, the place goes to the
                     // entry the pinned heads cover, else to a manifest, else
                     // to the smaller hash (2b «Развилка на месте состава»);
-                    // in the cloud the first one that could take it keeps it:
-                    // one that was applied there is not overwritten (2a
-                    // «Развилка»), though another was given before it.
+                    // in the cloud to the entry the pinned heads cover too,
+                    // else the first one that could take it keeps it: one that
+                    // was applied there is not overwritten (2a «Развилка»),
+                    // though another was given before it.
                     let rank = |j: usize| {
                         let item = &self.items[j];
                         (
@@ -3147,8 +3169,9 @@ impl SpaceView {
                             item.entry_ref.entry_hash,
                         )
                     };
+                    let since = |j: usize| (rank(j).0, lineages[j].1);
                     let goes_first = |h: usize| match self.profile {
-                        Profile::Cloud => lineages[i].1 < lineages[h].1,
+                        Profile::Cloud => since(i) < since(h),
                         Profile::OwnStore => rank(i) < rank(h),
                     };
                     match ix.places.get(&place) {
