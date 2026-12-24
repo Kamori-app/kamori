@@ -1,0 +1,494 @@
+//! Random logs that an honest server took and then closed: no device ever
+//! stops at one, in the server's order or in any other, and each goes on to the
+//! next generation (2a: what the client checks and the server does not may
+//! not stop the space for all).
+
+use super::batch::{give_batch, parts};
+use super::batch_random::{Random, op_of};
+use super::*;
+use crate::v2::log::base::GenerationBase;
+use crate::v2::log::server::Closing;
+
+/// How many logs, and the first of them; others with `KAMORI_HONEST_LOGS` and
+/// `KAMORI_HONEST_FROM`.
+const LOGS: u64 = 100;
+
+/// The cloud's space and its server.
+struct Honest {
+    w: World,
+    server: ServerSpace,
+    all: Vec<Signed>,
+    /// The manifests the server took, and the checkpoints with their states.
+    manifests: Vec<Signed>,
+    points: Vec<(Signed, Vec<u8>)>,
+    seen: Seen,
+}
+
+/// How often what the test is for came up.
+#[derive(Debug, Default)]
+struct Seen {
+    refused: usize,
+    closed: usize,
+    /// Closed with a checkpoint the server had before.
+    earlier: usize,
+    /// The server refused that: a manifest came since.
+    stale: usize,
+    points: usize,
+    manifests: usize,
+    epochs: usize,
+    /// Manifests that let go of a closure the last checkpoint covers.
+    dropped: usize,
+}
+
+/// What closes the generation, the state of the checkpoint and the genesis of
+/// the next one.
+struct End {
+    point: Signed,
+    close: Signed,
+    state: Vec<u8>,
+    next: Signed,
+}
+
+fn hash(s: &Signed) -> [u8; 32] {
+    s.entry_ref.entry_hash
+}
+
+impl Honest {
+    fn new() -> Honest {
+        let w = world();
+        let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
+        let g = w.genesis.clone();
+        let taken = server.append(&[(&g.body, &g.signature)], &[], &w.certs, &|_| None);
+        assert_eq!(taken, [Ok(g.entry_ref)]);
+        Honest {
+            w,
+            server,
+            all: vec![g.clone()],
+            manifests: vec![g],
+            points: Vec::new(),
+            seen: Seen::default(),
+        }
+    }
+
+    fn signer(&self, who: usize) -> &Signer {
+        [&self.w.o, &self.w.p, &self.w.m, &self.w.r][who]
+    }
+
+    fn manifest(&self) -> &Signed {
+        self.manifests.last().unwrap()
+    }
+
+    fn section(&self) -> &ManifestSection {
+        manifest_section(&self.manifest().entry).unwrap()
+    }
+
+    /// The segment `who` writes to; none for one out of the space.
+    fn segment(&self, who: usize) -> Option<u64> {
+        let device = self.signer(who).device_id();
+        let slot = self.section().device(&device).map(|(_, slot)| slot);
+        slot.map(|slot| slot.chain_segment)
+    }
+
+    /// Sends `draft` of `who` to the server; what it refuses is not written.
+    fn send(&mut self, who: usize, draft: Draft) -> Option<Signed> {
+        let segment = self.segment(who)?;
+        let mut log = self.w.log.clone();
+        let s = log.append(self.signer(who), segment, draft);
+        let sent = [(&s.body[..], &s.signature[..])];
+        let taken = self
+            .server
+            .append(&sent, &[], &self.w.certs, &|_| Some(64))
+            .remove(0);
+        if taken.is_err() {
+            self.seen.refused += 1;
+            return None;
+        }
+        self.w.log = log;
+        self.all.push(s.clone());
+        Some(s)
+    }
+
+    /// The checkpoint an entry names: the last, or seldom the one before.
+    fn named_point(&self, r: &mut Random) -> Option<[u8; 32]> {
+        let behind = usize::from(r.one_in(8));
+        let named = self.points.iter().rev().nth(behind);
+        named.or(self.points.last()).map(|(p, _)| hash(p))
+    }
+
+    fn write(&mut self, r: &mut Random, who: usize) {
+        let stream = Uuid::from_u128(0x50 + r.below(2) as u128);
+        let of_stream =
+            |s: &&Signed| matches!(&s.entry.section, Section::Ordinary(o) if o.stream_id == stream);
+        let earlier: Vec<&Signed> = self.all.iter().filter(of_stream).collect();
+        let mut parents = Vec::new();
+        if !earlier.is_empty() && r.one_in(2) {
+            parents.push(op_of(
+                earlier[earlier.len() - 1 - r.below(earlier.len().min(3))],
+            ));
+        }
+        let at = match r.one_in(10) {
+            true => &self.manifests[r.below(self.manifests.len())],
+            false => self.manifest(),
+        };
+        let epoch = manifest_section(&at.entry).unwrap().key_epoch;
+        let mut draft = Draft::ordinary(hash(at), stream, parents).in_epoch(epoch);
+        draft.checkpoint_ref = self.named_point(r);
+        if r.one_in(3) {
+            let seen = self.all[r.below(self.all.len())].entry_ref;
+            if seen.chain.device_id != self.signer(who).device_id() {
+                draft.seen_heads.push(seen);
+            }
+        }
+        self.send(who, draft);
+    }
+
+    /// A checkpoint of `who`; it names the heads, or for some chains an entry
+    /// below, and always all of them with `whole`.
+    fn checkpoint(&self, r: &mut Random, who: usize, whole: bool) -> (Draft, Vec<u8>) {
+        let m = self.section();
+        let own = self.signer(who).device_id();
+        let open = m.members.iter().flat_map(|m| &m.devices);
+        let mut frontier: Vec<EntryRef> = open
+            .map(|slot| {
+                let chain = slot.chain();
+                let below = self.all.iter().map(|s| s.entry_ref);
+                let below: Vec<EntryRef> = below.filter(|e| e.chain == chain).collect();
+                match below.len() {
+                    n if n > 0 && !whole && chain.device_id != own && r.one_in(4) => {
+                        below[r.below(n)]
+                    }
+                    _ => self.w.log.head(&chain),
+                }
+            })
+            .chain(m.closed_chains.iter().map(|c| EntryRef {
+                chain: c.chain,
+                position: c.position,
+                entry_hash: c.entry_hash,
+            }))
+            .collect();
+        frontier.sort_by_key(|e| e.chain);
+        // What the frontier names, and the chains a checkpoint before did
+        // that no manifest names any more.
+        let before = self
+            .points
+            .iter()
+            .filter_map(|(p, _)| point_section(&p.entry));
+        let before: Vec<EntryRef> = before.flat_map(|p| p.frontier.clone()).collect();
+        let covered = |e: &EntryRef| {
+            let mut heads = frontier.iter().chain(&before);
+            heads.any(|h| h.chain == e.chain && h.position >= e.position)
+        };
+        let ordinary = |s: &&Signed| matches!(s.entry.section, Section::Ordinary(_));
+        let list = self.all.iter().filter(ordinary);
+        let list: Vec<(EntryRef, &LogEntry)> = list
+            .filter(|s| covered(&s.entry_ref))
+            .map(|s| (s.entry_ref, &s.entry))
+            .collect();
+        let state = crate::v2::log::state::compute_state(&list, None)
+            .encode()
+            .expect("a state");
+        let last = self.points.last().map(|(p, _)| p);
+        let seq = last.and_then(|p| point_section(&p.entry));
+        let first = crate::v2::log::checkpoint::checkpoint_genesis(&SPACE, 1);
+        let section = CpS {
+            checkpoint_seq: seq.map_or(1, |p| p.checkpoint_seq + 1),
+            prev_checkpoint_hash: last.map_or(first, hash),
+            frontier,
+            replaces_prefix: REPLACES_PREFIX_NONE,
+            state_len: state.len() as u64,
+            state_sha256: crate::v2::kdf::sha256(&state),
+        };
+        let section = Section::Checkpoint(section);
+        let mut draft = under(self.manifest(), entry::KIND_CHECKPOINT, section);
+        draft.checkpoint_ref = last.map(hash);
+        (draft, state)
+    }
+
+    fn point(&mut self, r: &mut Random, who: usize) {
+        let (draft, state) = self.checkpoint(r, who, false);
+        if let Some(p) = self.send(who, draft) {
+            self.points.push((p, state));
+            self.seen.points += 1;
+        }
+    }
+
+    /// The next manifest, by `who`: closes the chain of `whom` and takes it out
+    /// or opens its next segment, or renews its certificate.
+    fn change(&mut self, r: &mut Random, who: usize, whom: usize) {
+        let Some(segment) = self.segment(whom) else {
+            return;
+        };
+        let device = self.signer(whom).device_id();
+        let chain = ChainId {
+            device_id: device,
+            chain_segment: segment,
+        };
+        let end = self.w.log.head(&chain);
+        let (closes_it, stays) = (!r.one_in(5), !r.one_in(3));
+        let renewed = (!closes_it || r.one_in(4)).then(|| self.signer(whom).reissued(|_| {}));
+        if let Some(next) = &renewed {
+            self.w.certs.0.push(next.certificate.clone());
+        }
+        let (rotates, drops) = (r.one_in(4), r.one_in(3));
+        let mut dropped = false;
+        let mut draft = next_manifest(&self.w, self.manifest(), |m| {
+            if closes_it {
+                closes(m, end);
+            }
+            for member in &mut m.members {
+                let slots = member.devices.iter_mut().filter(|s| s.device_id == device);
+                for slot in slots {
+                    if let Some(next) = &renewed {
+                        slot.device_certificate_hash = next.certificate_hash;
+                    }
+                }
+                member
+                    .devices
+                    .retain(|s| stays || !closes_it || s.device_id != device);
+            }
+            m.members.retain(|m| !m.devices.is_empty());
+            // One the last checkpoint covers may go (2a «Закрытие»).
+            if drops && let Some(at) = m.closed_chains.iter().position(|c| c.chain != chain) {
+                m.closed_chains.remove(at);
+                dropped = true;
+            }
+            if rotates {
+                set_epoch(&SPACE, m, m.key_epoch + 1);
+            }
+        });
+        draft.checkpoint_ref = self.points.last().map(|(p, _)| hash(p));
+        let Some(s) = self.send(who, draft) else {
+            return;
+        };
+        self.manifests.push(s);
+        self.seen.manifests += 1;
+        self.seen.epochs += usize::from(rotates);
+        self.seen.dropped += usize::from(dropped);
+        if let Some(next) = renewed {
+            *[&mut self.w.o, &mut self.w.p, &mut self.w.m, &mut self.w.r][whom] = next;
+        }
+    }
+
+    fn step(&mut self, r: &mut Random) {
+        let who = r.below(4);
+        match r.below(10) {
+            // The first two are owners.
+            0 | 1 => self.point(r, who % 2),
+            2..=5 => self.write(r, who),
+            _ => {
+                let whom = if r.one_in(2) { who } else { r.below(4) };
+                self.change(r, who, whom);
+            }
+        }
+    }
+
+    /// Closes the generation, as the author of the last checkpoint if it can,
+    /// with that very one; refused, with a new one.
+    fn close(&mut self, r: &mut Random) -> Option<End> {
+        let owners = if r.one_in(2) { [0, 1] } else { [1, 0] };
+        for (again, who) in [true, false]
+            .into_iter()
+            .flat_map(|a| owners.map(|w| (a, w)))
+        {
+            let Some(segment) = self.segment(who) else {
+                continue;
+            };
+            let chain = ChainId {
+                device_id: self.signer(who).device_id(),
+                chain_segment: segment,
+            };
+            let mut log = self.w.log.clone();
+            let (point, state) = if again {
+                let head = self.w.log.head(&chain);
+                match self.points.last() {
+                    Some(last) if last.0.entry_ref == head => last.clone(),
+                    _ => continue,
+                }
+            } else {
+                let (draft, state) = self.checkpoint(r, who, true);
+                (log.append(self.signer(who), segment, draft), state)
+            };
+            let close = close_of(self.manifest(), &point);
+            let close = log.append(self.signer(who), segment, close);
+            let next = cloud_genesis_of(self.manifest(), &close, self.signer(who), 0x7841);
+            // The members go on in first segments, with nothing closed.
+            let Section::Manifest(mut m) = next.entry.section.clone() else {
+                unreachable!()
+            };
+            m.manifest_seq = 1;
+            m.closed_chains.clear();
+            for slot in m.members.iter_mut().flat_map(|m| &mut m.devices) {
+                slot.chain_segment = 1;
+            }
+            let mut draft = Draft::control(
+                entry::KIND_MANIFEST,
+                m.prev_manifest_hash,
+                Section::Manifest(m),
+            );
+            draft.op_id = Some(next.entry.op_id);
+            draft.key_epoch = next.entry.key_epoch;
+            let next = LogBuilder::new(SPACE, 2).append(self.signer(who), 1, draft);
+            let closing = self.server.close_generation(
+                (&point.body, &point.signature),
+                (&close.body, &close.signature),
+                (&next.body, &next.signature),
+                &self.w.certs,
+                &|_| Some(64),
+            );
+            match closing {
+                Ok(Closing::Opened(_)) => {}
+                Ok(Closing::Replayed) => unreachable!("closed once"),
+                Err(code) => {
+                    let moved = again && point.entry.manifest_hash != hash(self.manifest());
+                    self.seen.stale += usize::from(moved && code == ErrorCode::ManifestStale);
+                    continue;
+                }
+            }
+            if !again {
+                self.all.push(point.clone());
+            }
+            self.all.push(close.clone());
+            self.seen.closed += 1;
+            self.seen.earlier += usize::from(again);
+            return Some(End {
+                point,
+                close,
+                state,
+                next,
+            });
+        }
+        None
+    }
+}
+
+fn given(v: &mut SpaceView, h: &Honest, end: &Option<End>) {
+    if let Some(end) = end {
+        v.ingest_next_genesis(&end.next.body, &end.next.signature, &h.w.certs)
+            .unwrap();
+    }
+}
+
+fn run(seed: u64, all: &mut Seen) {
+    let r = &mut Random::new(seed);
+    let mut h = Honest::new();
+    for _ in 0..4 + r.below(14) {
+        h.step(r);
+    }
+    // Often a checkpoint comes last, or a device leaves right after it.
+    if r.one_in(2) {
+        let who = r.below(2);
+        h.point(r, who);
+        if r.one_in(2) {
+            let who = r.below(4);
+            h.change(r, who, who);
+        }
+    }
+    let end = h.close(r);
+    let ok = |v: &SpaceView, what: &str| {
+        let health = (v.health(), v.write_gate());
+        assert_eq!(
+            health,
+            (SpaceHealth::Ok, WriteGate::Open),
+            "log {seed}: {what}"
+        );
+    };
+
+    // In the server's order, by calls of any size, each up to its head; the
+    // device starts again now and then.
+    let mut v = view(&h.w);
+    let mut at = 0;
+    while at < h.all.len() {
+        let to = (at + 1 + r.below(4)).min(h.all.len());
+        let call: Vec<&Signed> = h.all[at..to].iter().collect();
+        give_batch(&mut v, &h.w.certs, &parts(&call));
+        ok(&v, "in the server's order");
+        v.reached_server_head();
+        ok(&v, "at the server's head");
+        at = to;
+        if r.one_in(4) {
+            let mut again = sv(&h.w, Profile::Cloud, None, v.pins());
+            let read: Vec<&Signed> = h.all[..at].iter().collect();
+            give_batch(&mut again, &h.w.certs, &parts(&read));
+            ok(&again, "started again");
+            v = again;
+        }
+    }
+    let pins = v.pins();
+
+    // In any other order, from where the device was or from the start.
+    let mut order: Vec<&Signed> = h.all.iter().collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, r.below(i + 1));
+    }
+    let pins = pins.filter(|_| r.one_in(2));
+    let mut v = sv(&h.w, Profile::Cloud, None, pins);
+    given(&mut v, &h, &end);
+    for s in order {
+        give(&mut v, &h.w, s);
+        assert_eq!(v.health(), SpaceHealth::Ok, "log {seed}: in any order");
+    }
+    v.reached_server_head();
+    ok(&v, "all of it, in any order");
+    for s in &h.all {
+        let outcome = v.outcome(&s.entry_ref);
+        let fine = matches!(
+            outcome,
+            Some(EntryOutcome::Applied | EntryOutcome::BlockedCausalHistory)
+        );
+        assert!(fine, "log {seed}: {outcome:?}");
+    }
+
+    // A device with the pins of this generation and only the base goes on.
+    if let Some(end) = &end {
+        assert_eq!(v.next_genesis(), Some(hash(&end.next)), "log {seed}");
+        let named = &end.point.entry.manifest_hash;
+        let named = h.manifests.iter().find(|m| hash(m) == *named).unwrap();
+        let base = GenerationBase::verify(
+            &hash(&end.close),
+            (&end.close.body, &end.close.signature),
+            (&end.point.body, &end.point.signature),
+            &end.state,
+            &[&named.body],
+            None,
+            &h.w.certs,
+        )
+        .unwrap();
+        let pins = Pins::succeeding(&v.pins().unwrap(), hash(&end.next)).unwrap();
+        let anchor = hash(&end.close);
+        let base = Some(base);
+        let next = SpaceView::new(Profile::Cloud, SPACE, 2, anchor, base, None, Some(pins));
+        let mut next = next.unwrap();
+        give(&mut next, &h.w, &end.next);
+        next.reached_server_head();
+        ok(&next, "the next generation");
+    }
+    let seen = &h.seen;
+    all.refused += seen.refused;
+    all.closed += seen.closed;
+    all.earlier += seen.earlier;
+    all.stale += seen.stale;
+    all.points += seen.points;
+    all.manifests += seen.manifests;
+    all.epochs += seen.epochs;
+    all.dropped += seen.dropped;
+}
+
+#[test]
+fn a_log_an_honest_server_took_stops_no_device() {
+    let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let logs = number("KAMORI_HONEST_LOGS").unwrap_or(LOGS);
+    let from = number("KAMORI_HONEST_FROM").unwrap_or(0);
+    let mut seen = Seen::default();
+    for seed in from..from + logs {
+        run(seed, &mut seen);
+    }
+    if logs != LOGS {
+        println!("{seen:?}");
+    }
+    if logs < LOGS {
+        return;
+    }
+    assert!(seen.closed as u64 * 2 > logs, "{seen:?}");
+    assert!(seen.earlier > 0 && seen.stale > 0, "{seen:?}");
+    assert!(seen.epochs > 0 && seen.dropped > 0, "{seen:?}");
+}

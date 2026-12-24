@@ -11,21 +11,21 @@ const LOGS: u64 = 100;
 const FROM: u64 = 300;
 
 /// A xorshift: the same logs in every run.
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Random {
+    pub(super) fn new(seed: u64) -> Random {
         Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         ((self.0 >> 16) % n as u64) as usize
     }
 
-    fn one_in(&mut self, n: usize) -> bool {
+    pub(super) fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0
     }
 }
@@ -882,7 +882,7 @@ impl Writers {
 }
 
 /// The operation `s` is.
-fn op_of(s: &Signed) -> OpRef {
+pub(super) fn op_of(s: &Signed) -> OpRef {
     OpRef {
         device_id: s.entry.chain.device_id,
         op_id: s.entry.op_id,
