@@ -179,7 +179,8 @@ impl ServerSpace {
     /// checkpoint (`CHECKPOINT_STATE_MAX_BYTES` in service, smaller in
     /// scenarios). `Err` from generation 2 on without a base
     /// (`log_reference_unknown`), or with a base of another anchor, space or
-    /// generation (`checkpoint_mismatch`), as `SpaceView::new`.
+    /// generation or of two manifests (`checkpoint_mismatch`), as
+    /// `SpaceView::new`.
     pub fn genesis(
         space_id: Uuid,
         log_generation: u32,
@@ -192,7 +193,8 @@ impl ServerSpace {
             Some(b)
                 if b.anchor != anchor
                     || b.close.space_id != space_id
-                    || b.close.log_generation.checked_add(1) != Some(log_generation) =>
+                    || b.close.log_generation.checked_add(1) != Some(log_generation)
+                    || !b.one_manifest() =>
             {
                 return Err(ErrorCode::CheckpointMismatch);
             }

@@ -656,7 +656,8 @@ impl SpaceView {
     /// The view of `space_id` in `log_generation` after `anchor`. `Err` for
     /// pins of another space, generation or profile, and from generation 2
     /// on without the `base` of `anchor` (`log_reference_unknown`) or with
-    /// another one (`checkpoint_mismatch`).
+    /// another one, in the cloud one of two manifests too
+    /// (`checkpoint_mismatch`).
     pub fn new(
         profile: Profile,
         space_id: Uuid,
@@ -676,7 +677,8 @@ impl SpaceView {
             Some(b)
                 if b.anchor() != anchor
                     || b.close.space_id != space_id
-                    || b.close.log_generation.checked_add(1) != Some(log_generation) =>
+                    || b.close.log_generation.checked_add(1) != Some(log_generation)
+                    || profile == Profile::Cloud && !b.one_manifest() =>
             {
                 return Err(ErrorCode::CheckpointMismatch);
             }

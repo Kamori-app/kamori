@@ -248,3 +248,40 @@ fn a_checkpoint_under_the_manifest_before_closes_no_generation() {
         assert_eq!(closed(&k, &x), None, "{what}");
     }
 }
+
+/// A device without the files of the generation before has only its base: in
+/// the cloud its checkpoint and its close name one manifest. In the own store
+/// a closing manifest may come between them.
+#[test]
+fn a_base_of_two_manifests_is_only_the_own_stores() {
+    for (k_new, x_new) in [(false, true), (true, false), (true, true)] {
+        let c = ended(false, k_new, x_new);
+        let g = &c.w.genesis;
+        let state = crate::v2::log::state::compute_state(&[], None)
+            .encode()
+            .expect("a state");
+        let anchor = c.x.entry_ref.entry_hash;
+        let base = GenerationBase::verify(
+            &anchor,
+            (&c.x.body, &c.x.signature),
+            (&c.k.body, &c.k.signature),
+            &state,
+            &[if k_new { &c.m2.body } else { &g.body }],
+            None,
+            &c.w.certs,
+        )
+        .unwrap();
+        for profile in [Profile::Cloud, Profile::OwnStore] {
+            let v = SpaceView::new(profile, SPACE, 2, anchor, Some(base.clone()), None, None);
+            let refused = profile == Profile::Cloud && k_new != x_new;
+            let expected = refused.then_some(ErrorCode::CheckpointMismatch);
+            assert_eq!(v.err(), expected, "K {k_new}, X {x_new}, {profile:?}");
+        }
+        #[cfg(feature = "log-server")]
+        {
+            let space = ServerSpace::genesis(SPACE, 2, anchor, Some(base), 1 << 24);
+            let expected = (k_new != x_new).then_some(ErrorCode::CheckpointMismatch);
+            assert_eq!(space.err(), expected, "K {k_new}, X {x_new}, the server");
+        }
+    }
+}

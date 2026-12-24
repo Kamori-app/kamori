@@ -33,6 +33,13 @@ impl GenerationBase {
         self.anchor
     }
 
+    /// Whether `K` and `X` name one manifest. In the cloud they do: the server
+    /// compares them (2b «Закрытие»). In the own store a closing manifest may
+    /// come between them.
+    pub(crate) fn one_manifest(&self) -> bool {
+        self.close.manifest_hash == self.point.manifest_hash
+    }
+
     /// The commitment to the key of the last epoch of the generation before,
     /// from the manifest `K` names: `verify` checked that it is of the epoch
     /// of `X`, and one epoch has one commitment.
@@ -45,7 +52,9 @@ impl GenerationBase {
 
     /// Checks a base given as bytes, each signed entry as `(body,
     /// signature)`, against `anchor`. `previous_pins` are the pins of
-    /// generation `g − 1`, when the device has them.
+    /// generation `g − 1`, when the device has them. That `K` and `X` name one
+    /// manifest is a rule of the cloud alone, checked where the profile is
+    /// known (`one_manifest`).
     pub fn verify(
         anchor: &[u8; 32],
         close: (&[u8], &[u8]),
