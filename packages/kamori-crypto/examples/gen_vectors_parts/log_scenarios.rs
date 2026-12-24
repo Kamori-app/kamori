@@ -5772,6 +5772,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_close_past_a_waiting_checkpoint());
     cases.extend(own_store_late_checkpoint_lifts_no_close());
     cases.extend(own_store_author_cannot_lift_its_close());
+    cases.extend(own_store_early_seal_bars_a_rival_close());
     cases.extend(own_store_next_genesis_of_another_account_ignored());
     cases.extend(own_store_f6_rebase_device_addition());
     cases.extend(own_store_f6_empty_difference());
@@ -6499,14 +6500,10 @@ fn own_store_preliminary_close_lifted_by_closure_resend() -> Vec<Value> {
     s.cases("ok")
 }
 
-fn own_store_sealed_device_cannot_lift_close() -> Vec<Value> {
-    let mut o = own_closed(0x9FC);
+/// `b` goes on above its last entry: the next checkpoint over `k`, and a close
+/// with a smaller hash than that of `x`, by op ids from `op` on.
+fn rival_of_b(o: &mut OwnClosed, op: u128) -> (Signed, Signed) {
     let g = o.g();
-    let hx = o.x.entry_ref.entry_hash;
-    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
-    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
-    // b, above its seal: the next checkpoint over k and a close of its own
-    // with a smaller hash, and the genesis of its generation 2.
     let frontier: Vec<EntryRef> = own_chains(&o.w, &o.b, &o.c)
         .iter()
         .map(|ch| {
@@ -6528,9 +6525,17 @@ fn own_store_sealed_device_cannot_lift_close() -> Vec<Value> {
     );
     let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
     d.checkpoint_ref = Some(k2.entry_ref.entry_hash);
-    let x2 = grind_by(&mut o.w.log, &o.b, &d, 0x9FD_0000, |e| {
-        e.entry_ref.entry_hash < hx
-    });
+    let x2 = grind_by(&mut o.w.log, &o.b, &d, op, |s| below(s, &o.x));
+    (k2, x2)
+}
+
+fn own_store_sealed_device_cannot_lift_close() -> Vec<Value> {
+    let mut o = own_closed(0x9FC);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    // b, above its seal, and the genesis of its generation 2.
+    let (k2, x2) = rival_of_b(&mut o, 0x9FD_0000);
     let gen_b = next_genesis_of(&o.w, &x2, &o.b, 1, 0x9FE);
     let mut s = o.scenario(
         "own_store_sealed_device_cannot_lift_close",
@@ -6673,6 +6678,35 @@ fn own_store_author_cannot_lift_its_close() -> Vec<Value> {
     s.entry(&sc, APPLIED, NOT_SENT);
     s.next_genesis(&second, NOT_SENT, 1);
     s.next_genesis(&o.next, NOT_SENT, 2);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
+    s.cases("ok")
+}
+
+/// `b` seals the close of `a` before the genesis of the next generation is
+/// there, which no honest device does, and closes the generation itself above
+/// that seal. The genesis after its close comes first, and `c` seals when that
+/// after the close of `a` is there.
+fn own_store_early_seal_bars_a_rival_close() -> Vec<Value> {
+    let mut o = own_closed(0xAAC);
+    let g = o.g();
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let (k2, x2) = rival_of_b(&mut o, 0x1_0000);
+    let second = next_genesis_of(&o.w, &x2, &o.b, 1, 0xAAE);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = o.scenario(
+        "own_store_early_seal_bars_a_rival_close",
+        "a device seals the close before the genesis of the next generation is there and writes above the seal a checkpoint and a rival close with a smaller hash: that one does not act without that genesis either, so the genesis that comes late lifts nothing, and with it the seal counts for the finality",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&k2, AFTER_CUT, NOT_SENT);
+    s.entry(&x2, "rejected:checkpoint_mismatch", NOT_SENT);
+    s.next_genesis(&second, NOT_SENT, 1);
+    s.next_genesis(&o.next, NOT_SENT, 2);
+    s.entry(&sc, APPLIED, NOT_SENT);
     s.next_genesis = Some(o.next.entry_ref.entry_hash);
     s.close_final = true;
     s.cases("ok")
