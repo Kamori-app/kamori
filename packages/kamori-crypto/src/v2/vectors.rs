@@ -1200,14 +1200,8 @@ fn key_package_case(case: &Case<'_>) -> Result<Verdict, ErrorCode> {
             }
             #[cfg(feature = "vectors")]
             {
-                key_package::seal_with_randomness(&ctx, &to, &epoch_key, &randomness).map(
-                    |package| {
-                        vec![
-                            ("package", hex_value(&package)),
-                            ("package_hash", hex_value(&key_package::hash(&package))),
-                        ]
-                    },
-                )
+                key_package::seal_with_randomness(&ctx, &to, &epoch_key, &randomness)
+                    .map(|package| vec![("package", hex_value(&package))])
             }
             #[cfg(not(feature = "vectors"))]
             {

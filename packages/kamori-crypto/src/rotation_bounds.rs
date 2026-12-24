@@ -33,12 +33,12 @@ pub const ROTATION_UNSNAPSHOTTED_STREAM_MAX_COUNT: usize = 65_536;
 pub const ROTATION_MANIFEST_MAX_BYTES: usize = 262_144;
 // The manifest is a signed body: it must fit the signature layer's limit.
 const _: () = assert!(ROTATION_MANIFEST_MAX_BYTES <= crate::v2::sig::BODY_MAX_LEN);
-/// The largest rotation commitment body with its two signatures (commitment and
-/// manifest).
+/// The signatures and the frame of a rotation request (2b «Пересчёт C41»). Named
+/// after the commitment document 1 had here; the manifest commits to the key now.
 pub const ROTATION_COMMITMENT_MAX_BYTES: usize = 16_384;
 /// The owner is warned at 80 % of `ROTATION_PACKAGE_MAX_COUNT` recipients.
 pub const SPACE_RECIPIENT_WARNING_COUNT: usize = 1_638;
-/// The largest rotation request of version 2: the manifest, the commitment and
+/// The largest rotation request of version 2: the manifest, its signature and
 /// the packages; a request that closes a generation too (2b «Пересчёт C41»).
 /// Snapshots are not in it.
 pub const ROTATION_REQUEST_MAX_BYTES: usize = 4_194_304;
@@ -154,10 +154,6 @@ mod tests {
     #[test]
     fn a_key_package_fits_its_wire_bound() {
         const _: () = assert!(KEY_PACKAGE_WIRE_MAX >= crate::v2::key_package::KEY_PACKAGE_BYTES);
-        assert_eq!(
-            ROTATION_PACKAGE_MAX_COUNT,
-            crate::v2::key_package::PACKAGE_SET_MAX
-        );
         // The owner is warned at 80 % of the recipients.
         assert_eq!(
             SPACE_RECIPIENT_WARNING_COUNT,

@@ -59,27 +59,32 @@ fn write(name: &'static str, cases: Vec<Value>) -> &'static str {
     name
 }
 
+/// The numbers of the labels that left the registry. No other label takes one,
+/// so the cases of the rest stay as they are.
+const LABELS_GONE: [usize; 3] = [51, 52, 63];
+
 /// One `derive` and one `H` case for every label of the registry. The context
-/// is empty for every second label, so both shapes of `info` are covered.
+/// is empty for every second number, so both shapes of `info` are covered.
 fn kdf_cases() -> Vec<Value> {
     let ikm = bytes(0x00..0x20);
     let data = bytes(0x00..0x30);
     let mut cases = Vec::new();
-    for (index, label) in labels::ALL.iter().enumerate() {
-        let context = if index % 2 == 0 {
+    let numbers = (1..).filter(|n| !LABELS_GONE.contains(n));
+    for (number, label) in numbers.zip(labels::ALL) {
+        let context = if number % 2 == 1 {
             Vec::new()
         } else {
             bytes(0xa0..0xa8)
         };
         cases.push(json!({
-            "id": format!("kdf-derive-{:03}", index + 1),
+            "id": format!("kdf-derive-{number:03}"),
             "class": "deterministic",
             "description": format!("derive with {label}"),
             "input": { "fn": "derive", "ikm": hex::encode(&ikm), "label": label, "context": hex::encode(&context) },
             "expect": { "ok": { "okm": hex::encode(*kdf::derive(&ikm, label, &context)) } },
         }));
         cases.push(json!({
-            "id": format!("kdf-h-{:03}", index + 1),
+            "id": format!("kdf-h-{number:03}"),
             "class": "deterministic",
             "description": format!("H with {label}"),
             "input": { "fn": "h", "label": label, "data": hex::encode(&data) },
@@ -2572,7 +2577,7 @@ fn key_package_cases() -> Vec<Value> {
             "fixed-randomness",
             if kind == 1 { "a device package, sealed with 64 given bytes of randomness (1 171 bytes)" } else { "a recovery package, sealed with 64 given bytes of randomness" },
             json!({ "fn": "seal", "context": json, "recipient_seed": hex::encode(seed), "epoch_key": hex::encode(epoch_key), "randomness": hex::encode(randomness) }),
-            json!({ "ok": { "package": hex::encode(package), "package_hash": hex::encode(key_package::hash(&package)) } }),
+            json!({ "ok": { "package": hex::encode(package) } }),
         ));
         cases.push(case(
             format!("package-open-{:03}", n + 1),

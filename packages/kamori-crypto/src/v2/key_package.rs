@@ -26,7 +26,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::error::ErrorCode;
-use super::kdf;
 use super::kem::{self, ENC_LEN, KemSecretKey};
 use super::kem_key::{KEM_SUITE_XWING, KemPublicKey};
 use super::log::client::VerifiedEpoch;
@@ -37,8 +36,6 @@ const VERSION: u8 = 0x02;
 const CT_LEN: usize = 48;
 pub const KEY_PACKAGE_BYTES: usize = 1 + 2 + ENC_LEN + CT_LEN;
 pub const INFO_LEN: usize = 149;
-/// The most packages one epoch has.
-pub const PACKAGE_SET_MAX: usize = 2048;
 
 /// The exact wire length of a package of `kem_suite`.
 pub fn wire_len(kem_suite: u16) -> Result<usize, ErrorCode> {
@@ -228,11 +225,6 @@ pub fn open_unverified(
     package: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, ErrorCode> {
     open(ctx, sk, package)
-}
-
-/// `key_package_hash = H(labels::HASH_KEY_PACKAGE, key_package)`.
-pub fn hash(package: &[u8]) -> [u8; 32] {
-    kdf::h(labels::HASH_KEY_PACKAGE, package)
 }
 
 /// The key of `epoch` out of a package for `to`. A server that knows every
