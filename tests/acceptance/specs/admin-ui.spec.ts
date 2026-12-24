@@ -72,7 +72,7 @@ test("operator authentication waits for the authenticator and recovers from canc
   const http = await consoleUi(page);
   await page.evaluate(() => { (window as any).authenticatorMode = "cancel"; });
   await signIn(page);
-  await expect(page.getByText(/Sign-in failed: The passkey request was cancelled/)).toBeVisible();
+  await expect(page.getByText(/Sign-in failed: The passkey request was cancelled.* If no passkey was offered, check the operator username\./)).toBeVisible();
   expect(http.calls.map(c => c.path)).toEqual(["/admin-api/auth/start"]);
   await expect(page.getByRole("heading", { name: "Runtime controls" })).toHaveCount(0);
   await page.evaluate(() => { (window as any).authenticatorMode = "hold"; });

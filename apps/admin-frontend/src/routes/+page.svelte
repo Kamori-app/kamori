@@ -107,7 +107,13 @@
       notice = "Operator session established. It expires after 15 minutes.";
     } catch (error) {
       sessionToken = "";
-      notice = `Sign-in failed: ${errorMessage(error)}`;
+      // The server does not say that a username is unknown: it asks for a passkey
+      // that no authenticator has, and the browser then offers none.
+      const hint =
+        error instanceof DOMException && error.name === "NotAllowedError"
+          ? " If no passkey was offered, check the operator username."
+          : "";
+      notice = `Sign-in failed: ${errorMessage(error)}${hint}`;
     } finally {
       busy = "";
     }
@@ -385,7 +391,7 @@
 
     <section>
       <h2>Runtime controls</h2>
-      <p class="muted">Every write needs a fresh passkey assertion, TOTP, reason, exact typed confirmation, and optimistic version match.</p>
+      <p class="muted">Every write needs a fresh passkey assertion, a TOTP not used before, reason, exact typed confirmation, and optimistic version match.</p>
       <div class="danger-grid">
         <label>Fresh TOTP for next action<input bind:value={mutationTotp} inputmode="numeric" autocomplete="one-time-code" /></label>
         <label>Reason (10–500 characters)<textarea bind:value={mutationReason}></textarea></label>
