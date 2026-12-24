@@ -1071,6 +1071,18 @@ fn point_over(w: &World, seq: u64, prev: Option<[u8; 32]>, admitted: &[&Signed])
 }
 #[cfg(feature = "log-server")]
 use crate::v2::log::server::ServerSpace;
+#[cfg(feature = "log-server")]
+use crate::v2::log::testkit::{carried, packages_of};
+
+/// `server`'s answer to `s`, sent with a package for each recipient of the
+/// epoch it opens.
+#[cfg(feature = "log-server")]
+fn send_to(server: &mut ServerSpace, certs: &Certs, s: &Signed) -> Result<EntryRef, ErrorCode> {
+    let packages = packages_of(s, 0);
+    let one = [(&s.body[..], &s.signature[..])];
+    let got = server.append(&one, &[], &carried(&packages), certs, &|_| Some(64));
+    got.answers[0]
+}
 
 #[test]
 fn an_entry_without_checkpoint_ref_after_one_named_is_regressed() {
@@ -1253,16 +1265,14 @@ fn an_honest_history_with_checkpoints_and_a_close_does_not_depend_on_order() {
     // the honest server takes it
     let mut s = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
     for e in &all[..7] {
-        let r = s.append(&[(&e.body[..], &e.signature[..])], &[], &w.certs, &|_| {
-            Some(64)
-        });
-        assert!(r.iter().all(|x| x.is_ok()), "{r:?}");
+        assert_eq!(send_to(&mut s, &w.certs, e), Ok(e.entry_ref));
     }
     let genesis = cloud_genesis_of(&all[0], &all[8], &w.o, 0x7830);
     let r = s.close_generation(
         (&all[7].body[..], &all[7].signature[..]),
         (&all[8].body[..], &all[8].signature[..]),
         (&genesis.body[..], &genesis.signature[..]),
+        &carried(&packages_of(&genesis, 0)),
         &w.certs,
         &|_| Some(64),
     );

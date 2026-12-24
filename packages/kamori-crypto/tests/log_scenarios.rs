@@ -223,7 +223,7 @@ fn server_rejects_what_client_stops() {
         if input["profile"] != "cloud" {
             continue;
         }
-        let answers = run_server_steps(&input).expect("a scenario");
+        let answers = &run_server_steps(&input).expect("a scenario")["after_step"];
         let hashes = step_hashes(&input);
         for (k, blamed) in client_blames(&input).into_iter().enumerate() {
             // Every entry the client refused, or found withheld, the server
@@ -264,7 +264,7 @@ fn client_accepts_what_server_accepts() {
         let Some(pins) = pins.filter(|p| p.chain_heads.is_empty()) else {
             continue;
         };
-        let answers = run_server_steps(&input).expect("a scenario");
+        let answers = &run_server_steps(&input).expect("a scenario")["after_step"];
         let steps = input["steps"].as_array().expect("steps");
         // What the server took, with the events and evidence kept in place.
         let kept: Vec<Value> = steps

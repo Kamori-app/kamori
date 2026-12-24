@@ -55,6 +55,9 @@ pub enum ErrorCode {
     KeyPackageNotInSet,
     /// A package hash list whose hash is not the signed one.
     PackageSetHashMismatch,
+    /// Key packages that are not one for each recipient, or that come without the
+    /// one manifest that opens their epoch.
+    KeyPackageRecipientMismatch,
     /// An epoch key that does not match its signed commitment.
     EpochKeyCommitmentMismatch,
     /// A pre-shared key that is not 32 bytes, or an empty psk_id.
@@ -205,6 +208,7 @@ impl ErrorCode {
         ErrorCode::KeyPackageOpenFailed,
         ErrorCode::KeyPackageNotInSet,
         ErrorCode::PackageSetHashMismatch,
+        ErrorCode::KeyPackageRecipientMismatch,
         ErrorCode::EpochKeyCommitmentMismatch,
         ErrorCode::PskInvalid,
         ErrorCode::HpkeMalformed,
@@ -291,6 +295,7 @@ impl ErrorCode {
             ErrorCode::KeyPackageOpenFailed => "key_package_open_failed",
             ErrorCode::KeyPackageNotInSet => "key_package_not_in_set",
             ErrorCode::PackageSetHashMismatch => "package_set_hash_mismatch",
+            ErrorCode::KeyPackageRecipientMismatch => "key_package_recipient_mismatch",
             ErrorCode::EpochKeyCommitmentMismatch => "epoch_key_commitment_mismatch",
             ErrorCode::PskInvalid => "psk_invalid",
             ErrorCode::HpkeMalformed => "hpke_malformed",
@@ -451,6 +456,10 @@ mod tests {
                 ErrorCode::RotationCommitmentFork,
             ),
             ("package_grant_mismatch", ErrorCode::PackageGrantMismatch),
+            (
+                "key_package_recipient_mismatch",
+                ErrorCode::KeyPackageRecipientMismatch,
+            ),
             ("invite_grant_void", ErrorCode::InviteGrantVoid),
             ("invite_expired", ErrorCode::InviteExpired),
             ("invite_revoked", ErrorCode::InviteRevoked),

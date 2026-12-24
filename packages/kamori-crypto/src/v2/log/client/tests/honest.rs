@@ -58,8 +58,7 @@ impl Honest {
         let w = world();
         let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
         let g = w.genesis.clone();
-        let taken = server.append(&[(&g.body, &g.signature)], &[], &w.certs, &|_| None);
-        assert_eq!(taken, [Ok(g.entry_ref)]);
+        assert_eq!(send_to(&mut server, &w.certs, &g), Ok(g.entry_ref));
         Honest {
             w,
             server,
@@ -94,12 +93,7 @@ impl Honest {
         let segment = self.segment(who)?;
         let mut log = self.w.log.clone();
         let s = log.append(self.signer(who), segment, draft);
-        let sent = [(&s.body[..], &s.signature[..])];
-        let taken = self
-            .server
-            .append(&sent, &[], &self.w.certs, &|_| Some(64))
-            .remove(0);
-        if taken.is_err() {
+        if send_to(&mut self.server, &self.w.certs, &s).is_err() {
             self.seen.refused += 1;
             return None;
         }
@@ -332,11 +326,12 @@ impl Honest {
                 (&point.body, &point.signature),
                 (&close.body, &close.signature),
                 (&next.body, &next.signature),
+                &carried(&packages_of(&next, 0)),
                 &self.w.certs,
                 &|_| Some(64),
             );
             match closing {
-                Ok(Closing::Opened(_)) => {}
+                Ok(Closing::Opened(..)) => {}
                 Ok(Closing::Replayed) => unreachable!("closed once"),
                 Err(code) => {
                     let moved = again && point.entry.manifest_hash != hash(self.manifest());

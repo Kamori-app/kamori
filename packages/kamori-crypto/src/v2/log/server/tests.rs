@@ -9,7 +9,8 @@ use crate::v2::log::checkpoint::{self, REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET
 use crate::v2::log::manifest::{DeviceSlot, ForkProof, Member, Role, Source, SourceKind};
 use crate::v2::log::state::compute_state;
 use crate::v2::log::testkit::{
-    Draft, LogBuilder, Signed, Signer, epoch_commitment, set_epoch, sign_body,
+    Draft, LogBuilder, Signed, Signer, carried, epoch_commitment, package, packages_of, set_epoch,
+    sign_body,
 };
 
 const SPACE: Uuid = Uuid::from_u128(1);
@@ -192,18 +193,27 @@ impl World {
         LogBuilder::new(SPACE, 2).append(self.signer(who), 1, draft.in_epoch(epoch))
     }
 
-    /// `close_generation` with `point`, `close` and `genesis`; the builder
-    /// follows what was accepted.
+    /// `close_generation` with `point`, `close` and `genesis`, and a package for
+    /// each recipient of the genesis; the builder follows what was accepted.
     fn close_generation(
         &mut self,
         point: &Signed,
         close: &Signed,
         genesis: &Signed,
     ) -> Result<Closing, ErrorCode> {
+        self.close_with([point, close, genesis], &packages_of(genesis, 0))
+    }
+
+    fn close_with(
+        &mut self,
+        [point, close, genesis]: [&Signed; 3],
+        packages: &[(PackageFor, Vec<u8>)],
+    ) -> Result<Closing, ErrorCode> {
         let next = self.space.close_generation(
             (&point.body, &point.signature),
             (&close.body, &close.signature),
             (&genesis.body, &genesis.signature),
+            &carried(packages),
             &self.certs,
             &|_| Some(64),
         );
@@ -224,6 +234,11 @@ impl World {
         evidence: &[&Signed],
         ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
     ) -> Vec<Result<EntryRef, ErrorCode>> {
+        // One entry comes with the packages of the epoch it opens.
+        let packages = match batch {
+            [one] => packages_of(one, 0),
+            _ => vec![],
+        };
         let pairs: Vec<(&[u8], &[u8])> = batch
             .iter()
             .map(|s| (s.body.as_slice(), s.signature.as_slice()))
@@ -232,7 +247,12 @@ impl World {
             .iter()
             .map(|s| (s.body.as_slice(), s.signature.as_slice()))
             .collect();
-        let answers = self.space.append(&pairs, &proofs, &self.certs, ciphertexts);
+        let sent = carried(&packages);
+        let certs = &self.certs;
+        let got = self
+            .space
+            .append(&pairs, &proofs, &sent, certs, ciphertexts);
+        let answers = got.answers;
         // The builder's chains follow what was accepted.
         for (s, answer) in batch.iter().zip(&answers) {
             if answer.is_ok() {
@@ -365,8 +385,9 @@ fn nothing_but_the_manifest_of_seq_1_opens_it() {
     let mut log = LogBuilder::new(SPACE, 1);
     let op = log.sign(&o, 1, Draft::ordinary([0x11; 32], STREAM, vec![]));
     let certs = Certs(vec![o.certificate.clone()]);
-    let answers = space.append(&[(&op.body, &op.signature)], &[], &certs, &|_| Some(64));
-    assert_eq!(answers, vec![Err(LogReferenceUnknown)]);
+    let one = [(&op.body[..], &op.signature[..])];
+    let got = space.append(&one, &[], &[], &certs, &|_| Some(64));
+    assert_eq!(got.answers, vec![Err(LogReferenceUnknown)]);
 }
 
 // 1. Limits, parse, `ext`, signature.
@@ -1379,7 +1400,7 @@ fn close_generation_is_one_transaction() {
     let point = w.point(1, None);
     let close = w.close_after(&point);
     let genesis = w.next_genesis(&close, Who::O);
-    let Ok(Closing::Opened(mut next)) = w.close_generation(&point, &close, &genesis) else {
+    let Ok(Closing::Opened(mut next, _)) = w.close_generation(&point, &close, &genesis) else {
         panic!("generation 2 is opened");
     };
     let after = w.op(Who::M);
@@ -1396,10 +1417,9 @@ fn close_generation_is_one_transaction() {
         1,
         Draft::ordinary(genesis.entry_ref.entry_hash, STREAM, vec![]).in_epoch(2),
     );
-    assert_eq!(
-        next.append(&[(&op.body, &op.signature)], &[], &w.certs, &|_| Some(64)),
-        vec![Ok(op.entry_ref)]
-    );
+    let one = [(&op.body[..], &op.signature[..])];
+    let got = next.append(&one, &[], &[], &w.certs, &|_| Some(64));
+    assert_eq!(got.answers, vec![Ok(op.entry_ref)]);
     // The base the server put together.
     let base = next.base.as_ref().unwrap();
     assert_eq!(base.anchor(), close.entry_ref.entry_hash);
@@ -1557,6 +1577,7 @@ fn an_editor_does_not_open_the_next_generation() {
         pair_of(&point),
         pair_of(&b),
         pair_of(&genesis),
+        &carried(&packages_of(&genesis, 0)),
         &w.certs,
         &|_| Some(64),
     );
@@ -1578,6 +1599,7 @@ fn replayed_old_entries_do_not_open_the_next_generation() {
         pair_of(&point),
         pair_of(&b),
         pair_of(&genesis),
+        &carried(&packages_of(&genesis, 0)),
         &w.certs,
         &|_| Some(64),
     );
@@ -1617,6 +1639,7 @@ fn a_manifest_in_the_place_of_the_point_is_taken_back() {
         pair_of(&m2),
         pair_of(&junk),
         pair_of(&genesis),
+        &carried(&packages_of(&genesis, 0)),
         &w.certs,
         &|_| Some(64),
     );
@@ -1642,6 +1665,7 @@ fn an_operation_in_the_place_of_the_point_leaves_no_state() {
             pair_of(&a),
             pair_of(&junk),
             pair_of(&genesis),
+            &carried(&packages_of(&genesis, 0)),
             &w.certs,
             &|_| Some(64),
         );
@@ -1664,7 +1688,7 @@ fn a_closed_generation_answers_its_own_close_as_a_replay() {
     let genesis = w.next_genesis(&close, Who::O);
     assert!(matches!(
         w.close_generation(&point, &close, &genesis),
-        Ok(Closing::Opened(_))
+        Ok(Closing::Opened(..))
     ));
     // The same three entries: a replay, no second space of generation 2.
     assert!(matches!(
@@ -1698,7 +1722,7 @@ fn second_generation(w: &mut World, op: u128) -> (ServerSpace, LogBuilder, Signe
     let point = w.point(1, None);
     let close = w.close_after(&point);
     let genesis = w.next_genesis(&close, Who::O);
-    let Ok(Closing::Opened(next)) = w.close_generation(&point, &close, &genesis) else {
+    let Ok(Closing::Opened(next, _)) = w.close_generation(&point, &close, &genesis) else {
         panic!("generation 2 is opened");
     };
     let mut log = LogBuilder::new(SPACE, 2);
@@ -1712,7 +1736,9 @@ fn an_op_id_of_a_base_branch_is_refused() {
     let (mut next, mut log, genesis, first) = second_generation(&mut w, 0x7101);
     let mh = genesis.entry_ref.entry_hash;
     let send = |next: &mut ServerSpace, s: &Signed| {
-        next.append(&[(&s.body, &s.signature)], &[], &w.certs, &|_| Some(64))
+        let one = [(&s.body[..], &s.signature[..])];
+        let got = next.append(&one, &[], &[], &w.certs, &|_| Some(64));
+        got.answers
     };
     // `m`'s operation is a branch of the base: its op id is taken.
     let mut d = Draft::ordinary(mh, STREAM, vec![]).in_epoch(2);
@@ -1754,3 +1780,5 @@ fn a_base_of_another_anchor_opens_no_space() {
         Some(LogReferenceUnknown)
     );
 }
+
+mod packages;

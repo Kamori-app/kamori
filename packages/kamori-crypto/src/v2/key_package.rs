@@ -43,6 +43,15 @@ pub enum Kind {
     Recovery = 2,
 }
 
+/// Who a package is for, by the `recipient_key_hash` of its `info`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageFor {
+    /// A device: the hash of its certificate.
+    Device([u8; 32]),
+    /// The recovery key of an account: the hash of its identity.
+    Recovery([u8; 32]),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     pub kind: Kind,
@@ -108,7 +117,7 @@ pub fn seal_with_randomness(
 
 /// The form: version, suite, exact length. Any other is `key_package_malformed`,
 /// an unknown suite `unsupported_suite`.
-fn check_form(package: &[u8]) -> Result<(), ErrorCode> {
+pub(crate) fn check_form(package: &[u8]) -> Result<(), ErrorCode> {
     let header = package.get(..3).ok_or(ErrorCode::KeyPackageMalformed)?;
     if header[0] != VERSION {
         return Err(ErrorCode::KeyPackageMalformed);

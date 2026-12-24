@@ -169,6 +169,16 @@ impl LogEntry {
         }
     }
 
+    /// The manifest of this entry, if it opens an epoch: `seq 1` of any
+    /// generation, or one whose epoch is not that of its header (2b «Ключ
+    /// эпохи: отпечаток в составе»).
+    pub fn opens_epoch(&self) -> Option<&ManifestSection> {
+        match &self.section {
+            Section::Manifest(m) if m.manifest_seq == 1 || m.key_epoch != self.key_epoch => Some(m),
+            _ => None,
+        }
+    }
+
     /// Whether a newer writer made this entry (2b M-4): its `ext` holds a
     /// critical tag, or an ordinary entry has an `aead_suite` this version
     /// does not know. Such an entry is kept and its chain goes on; an

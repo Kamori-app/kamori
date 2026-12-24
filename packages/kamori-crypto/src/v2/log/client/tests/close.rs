@@ -398,11 +398,12 @@ fn a_checkpoint_under_the_manifest_before_closes_no_generation() {
         let own = w.log.append(&w.p, 1, own);
         let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
         for s in [&g, &old, &own] {
-            let taken = server.append(&[(&s.body, &s.signature)], &[], &w.certs, &|_| None);
-            assert_eq!(taken, [Ok(s.entry_ref)], "{what}");
+            let taken = send_to(&mut server, &w.certs, s);
+            assert_eq!(taken, Ok(s.entry_ref), "{what}");
         }
         let mut closed = |k: &Signed, x: &Signed| {
             let next = cloud_genesis_of(&g, x, &w.o, 0x7841);
+            let packages = packages_of(&next, 0);
             let pair = |s: &Signed| (s.body.clone(), s.signature.clone());
             let [k, x, next] = [k, x, &next].map(pair);
             server
@@ -410,6 +411,7 @@ fn a_checkpoint_under_the_manifest_before_closes_no_generation() {
                     (&k.0, &k.1),
                     (&x.0, &x.1),
                     (&next.0, &next.1),
+                    &carried(&packages),
                     &w.certs,
                     &|_| None,
                 )

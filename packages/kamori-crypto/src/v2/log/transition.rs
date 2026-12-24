@@ -396,12 +396,7 @@ pub fn is_closing_manifest(
 /// The recipients of a manifest: its devices plus its members (2a
 /// «Получатели»). At most `ROTATION_PACKAGE_MAX_COUNT`.
 pub fn recipients(section: &ManifestSection) -> usize {
-    section.members.len()
-        + section
-            .members
-            .iter()
-            .map(|m| m.devices.len())
-            .sum::<usize>()
+    section.recipients().count()
 }
 
 /// The recipients fit (invariant 7, 2b «Допуск»), whoever adds one: before

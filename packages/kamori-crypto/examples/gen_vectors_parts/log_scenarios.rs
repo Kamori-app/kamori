@@ -7,6 +7,7 @@
 
 use kamori_crypto::v2::epoch;
 use kamori_crypto::v2::kdf;
+use kamori_crypto::v2::key_package::PackageFor;
 use kamori_crypto::v2::log::checkpoint::{self, CheckpointSection, REPLACES_PREFIX_SET};
 use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, OpRef, Section};
 use kamori_crypto::v2::log::manifest::{
@@ -198,6 +199,44 @@ struct Scenario {
     close_final: bool,
     /// The close of the input's pins is lifted and none takes its place.
     close_lifted: bool,
+    /// The packages the server takes, by the manifest that opened the epoch
+    /// and its signer's device; an expectation of the case only when a step
+    /// names packages.
+    taken: Vec<(Uuid, [u8; 32], Packages)>,
+    names_packages: bool,
+}
+
+/// The packages of a request: a recipient and the filler of its package.
+type Packages = Vec<(PackageFor, u8)>;
+
+/// One package for each recovery key and each device of `s`.
+fn everyone(s: &Signed, fill: u8) -> Packages {
+    let mut all = Vec::new();
+    for member in &section_of(s).members {
+        all.push((PackageFor::Recovery(member.account_identity_hash), fill));
+        for slot in &member.devices {
+            all.push((PackageFor::Device(slot.device_certificate_hash), fill));
+        }
+    }
+    all
+}
+
+/// Whether `s` is a manifest that opens an epoch: the first of its generation,
+/// or one of another epoch than the one it is signed in.
+fn opens_epoch(s: &Signed) -> bool {
+    match &s.entry.section {
+        Section::Manifest(m) => m.manifest_seq == 1 || m.key_epoch != s.entry.key_epoch,
+        _ => false,
+    }
+}
+
+/// `to` and its fillers under the names of the vectors.
+fn package_value(to: &PackageFor, name: &str, fill: Value) -> Value {
+    let (kind, hash) = match to {
+        PackageFor::Device(hash) => ("device", hash),
+        PackageFor::Recovery(hash) => ("recovery", hash),
+    };
+    json!({ kind: hex_of(hash), name: fill })
 }
 
 impl Scenario {
@@ -234,7 +273,39 @@ impl Scenario {
             next_genesis: None,
             close_final: false,
             close_lifted: false,
+            taken: Vec::new(),
+            names_packages: false,
         }
+    }
+
+    /// The last step's request gives `packages`, for the epoch `s` opens or
+    /// for none; without them it has one for everyone, not named in the input.
+    /// The server keeps those of the request it takes first.
+    fn packages(&mut self, s: &Signed, packages: Option<&Packages>, server: &str) {
+        if let (Some(packages), Some(last)) = (packages, self.steps.last_mut()) {
+            let list = packages.iter();
+            let list = list.map(|(to, fill)| package_value(to, "fill", json!(fill)));
+            last["packages"] = list.collect();
+            self.names_packages = true;
+        }
+        let epoch = s.entry_ref.entry_hash;
+        if server == ACCEPTED && opens_epoch(s) && self.taken.iter().all(|t| t.1 != epoch) {
+            let packages = packages.cloned().unwrap_or_else(|| everyone(s, 0));
+            let issuer = s.entry_ref.chain.device_id;
+            self.taken.push((issuer, epoch, packages));
+        }
+    }
+
+    /// The entry `s` with `packages` in its request.
+    fn entry_with(&mut self, s: &Signed, packages: &Packages, client: &str, server: &str) {
+        self.step(s, client, server);
+        self.packages(s, Some(packages), server);
+    }
+
+    /// `next_genesis` with `packages` in its request.
+    fn next_genesis_with(&mut self, s: &Signed, packages: &Packages, server: &str, batch: u64) {
+        self.next_step(s, server, batch);
+        self.packages(s, Some(packages), server);
     }
 
     /// The device of `signer` reads the space.
@@ -262,6 +333,11 @@ impl Scenario {
     /// The entry `s`; the client's outcome right after it; the server's
     /// answer. Its final outcome is the last one given for it.
     fn entry(&mut self, s: &Signed, client: &str, server: &str) {
+        self.step(s, client, server);
+        self.packages(s, None, server);
+    }
+
+    fn step(&mut self, s: &Signed, client: &str, server: &str) {
         self.steps.push(json!({
             "entry": { "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) },
         }));
@@ -285,6 +361,11 @@ impl Scenario {
     /// server takes it in one request with the checkpoint and the close of
     /// `batch`.
     fn next_genesis(&mut self, s: &Signed, server: &str, batch: u64) {
+        self.next_step(s, server, batch);
+        self.packages(s, None, server);
+    }
+
+    fn next_step(&mut self, s: &Signed, server: &str, batch: u64) {
         self.steps.push(json!({
             "next_genesis": { "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) },
             "batch": batch,
@@ -475,6 +556,19 @@ impl Scenario {
                 hex_of(&end.encode().expect("pins"))
             }
         };
+        let mut served = json!({ "after_step": self.server_after });
+        if self.names_packages {
+            let mut all = Vec::new();
+            for (issuer, epoch, packages) in &self.taken {
+                for (to, fill) in packages {
+                    let mut one = package_value(to, "fills", json!([fill]));
+                    one["epoch"] = hex_of(epoch);
+                    one["issuer"] = json!(issuer.to_string());
+                    all.push(one);
+                }
+            }
+            served["packages"] = Value::Array(all);
+        }
         vec![
             case(
                 format!("{}/client", self.name),
@@ -503,7 +597,7 @@ impl Scenario {
                 "deterministic",
                 self.description,
                 input,
-                json!({ "ok": { "after_step": self.server_after } }),
+                json!({ "ok": served }),
             ),
         ]
     }
@@ -2428,11 +2522,24 @@ fn closed_generation() -> (World, Signed, Signed, Signed, Signed, Signed) {
 /// The genesis of generation 2 after `close`: the members of the world's
 /// genesis at `epoch`, signed by `signer` with the op id `op`.
 fn next_genesis_of(w: &World, close: &Signed, signer: &Signer, epoch: u32, op: u128) -> Signed {
+    next_genesis_edited(w, close, signer, epoch, op, |_| {})
+}
+
+/// The same, changed by `edit`.
+fn next_genesis_edited(
+    w: &World,
+    close: &Signed,
+    signer: &Signer,
+    epoch: u32,
+    op: u128,
+    edit: impl FnOnce(&mut ManifestSection),
+) -> Signed {
     let mut section = w.genesis_section.clone();
     section.prev_manifest_hash =
         manifest::manifest_genesis(&id(SPACE), 2, &close.entry_ref.entry_hash);
     section.key_epoch = epoch;
     section.epoch_key_commitment = World::commitment(epoch);
+    edit(&mut section);
     let mut d = Draft::control(
         entry::KIND_MANIFEST,
         section.prev_manifest_hash,
@@ -5873,6 +5980,17 @@ pub fn keys_scenario_cases() -> Vec<Value> {
     cases.extend(fork_closed_after_certificate_replaced());
     cases.extend(device_id_at_another_account());
     cases.extend(certificate_rollback_by_a_new_segment());
+    cases.extend(rotation_accepted());
+    cases.extend(rotation_package_missing());
+    cases.extend(rotation_package_for_a_stranger());
+    cases.extend(rotation_package_repeated());
+    cases.extend(packages_beside_a_plain_manifest());
+    cases.extend(rotation_stale_then_retried());
+    cases.extend(rotation_replayed());
+    cases.extend(genesis_without_packages());
+    cases.extend(member_added_without_rotation());
+    cases.extend(next_generation_opens_an_epoch());
+    cases.extend(a_removal_before_the_close_does_not_leave_the_key());
     cases
 }
 
@@ -6051,4 +6169,362 @@ fn certificate_rollback_by_a_new_segment() -> Vec<Value> {
         "manifest_change_not_permitted",
     );
     s.cases("integrity_error:manifest_change_not_permitted")
+}
+
+const NOT_TO_EVERYONE: &str = "key_package_recipient_mismatch";
+
+/// `next` opens epoch 2.
+fn rotate(next: &mut ManifestSection) {
+    next.key_epoch = 2;
+    next.epoch_key_commitment = World::commitment(2);
+}
+
+/// The packages of `set` without the one at `k`.
+fn without(set: &Packages, k: usize) -> Packages {
+    let mut set = set.clone();
+    set.remove(k);
+    set
+}
+
+fn rotation_accepted() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let first = genesis.entry_ref.entry_hash;
+    let new = Signer::new(0x46, [0xE5; 32], id(0x40), &["pim"]);
+    let draft = after(&w, &genesis, |next| {
+        rotate(next);
+        next.members
+            .push(member([0xE5; 32], Role::Editor, vec![slot(&new, 2)]));
+    });
+    let before = w.log.append(&w.m, 1, op_draft(first, 0x730));
+    let second = w.log.append(&w.o, 1, draft);
+    let mh = second.entry_ref.entry_hash;
+    let op = w.log.append(&new, 2, op_draft(mh, 0x731).in_epoch(2));
+    let late = w.log.append(&w.p, 1, op_draft(first, 0x732));
+    let mut s = Scenario::new(
+        "rotation_accepted",
+        "a manifest admits an account and opens epoch 2, with one package for the recovery key of each member and for each device, the new ones too: from then on the server takes ordinary entries of epoch 2 only, and the view applies a late one of epoch 1 all the same",
+        &w,
+    );
+    s.world_certificates
+        .push(hex_of(&new.certificate.encode_body()));
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&before, APPLIED, ACCEPTED);
+    s.entry_with(&second, &everyone(&second, 1), APPLIED, ACCEPTED);
+    s.entry(&op, APPLIED, ACCEPTED);
+    s.entry(&late, APPLIED, "manifest_stale");
+    s.cases("ok")
+}
+
+fn rotation_package_missing() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let second = after(&w, &genesis, rotate);
+    let second = w.log.append(&w.o, 1, second);
+    let op = w
+        .log
+        .append(&w.m, 1, op_draft(genesis.entry_ref.entry_hash, 0x733));
+    let all = everyone(&second, 1);
+    let mut s = Scenario::new(
+        "rotation_package_missing",
+        "a manifest that opens epoch 2 without the package of a device, without the one of a recovery key and with none: the server refuses it each time and stays in epoch 1, where it takes an entry; the same manifest with every package is taken after that. The packages are not in the log, so the view applies the manifest",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry_with(&second, &without(&all, 7), APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&second, &without(&all, 0), APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&second, &vec![], APPLIED, NOT_TO_EVERYONE);
+    s.entry(&op, APPLIED, ACCEPTED);
+    s.entry_with(&second, &all, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn rotation_package_for_a_stranger() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let removed = PackageFor::Device(w.r.certificate_hash);
+    let draft = after(&w, &genesis, |next| {
+        rotate(next);
+        next.members.remove(2);
+        next.closed_chains = vec![plain_closure(chain(&w.r, 1), &chain_start(chain(&w.r, 1)))];
+    });
+    let second = w.log.append(&w.o, 1, draft);
+    let all = everyone(&second, 1);
+    let mut more = all.clone();
+    more.push((removed, 1));
+    let mut instead = all.clone();
+    instead[1].0 = removed;
+    // A device's hash as an account's.
+    let mut other_kind = all.clone();
+    other_kind[1].0 = PackageFor::Recovery(w.o.certificate_hash);
+    let mut s = Scenario::new(
+        "rotation_package_for_a_stranger",
+        "a manifest takes a member out and opens epoch 2, with a package for the removed device beside the others and in place of another, then with a device's package as a recovery one: the server refuses each, and takes the manifest with one package for everyone who is left",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry_with(&second, &more, APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&second, &instead, APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&second, &other_kind, APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&second, &all, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn rotation_package_repeated() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let second = after(&w, &genesis, rotate);
+    let second = w.log.append(&w.o, 1, second);
+    let all = everyone(&second, 1);
+    let mut twice = all.clone();
+    twice.push((all[1].0, 2));
+    let mut instead = all.clone();
+    instead[2] = all[1];
+    let mut s = Scenario::new(
+        "rotation_package_repeated",
+        "a manifest that opens epoch 2 with two packages for one device, beside all the others and in place of another: the server refuses both and takes it with one for each",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry_with(&second, &twice, APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&second, &instead, APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&second, &all, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn packages_beside_a_plain_manifest() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let second = after(&w, &genesis, |next| {
+        next.members[2].sources = vec![direct(Role::Editor)];
+    });
+    let second = w.log.append(&w.o, 1, second);
+    let op = w
+        .log
+        .append(&w.m, 1, op_draft(second.entry_ref.entry_hash, 0x734));
+    let third = after(&w, &second, rotate);
+    let third = w.log.append(&w.o, 1, third);
+    let all = everyone(&third, 1);
+    let mut s = Scenario::new(
+        "packages_beside_a_plain_manifest",
+        "packages come only with the one manifest that opens an epoch: beside a manifest that opens none, beside an ordinary entry and beside an entry and a rotation together the server refuses the whole request; without the packages it takes the first two, and the rotation with them alone",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry_with(&second, &everyone(&second, 1), APPLIED, NOT_TO_EVERYONE);
+    s.entry(&second, APPLIED, ACCEPTED);
+    s.entry_with(&op, &all, APPLIED, NOT_TO_EVERYONE);
+    s.entry_in(&op, APPLIED, NOT_TO_EVERYONE, 1);
+    s.entry_with(&third, &all, APPLIED, NOT_SENT);
+    s.steps.last_mut().expect("a step")["batch"] = json!(1);
+    s.entry(&op, APPLIED, ACCEPTED);
+    s.entry_with(&third, &all, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn rotation_stale_then_retried() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let stale = after(&w, &genesis, rotate);
+    let stale = w.log.sign(&w.o, 1, stale);
+    let second = after(&w, &genesis, |next| {
+        next.members[2].sources = vec![direct(Role::Editor)];
+    });
+    let second = w.log.append(&w.p, 1, second);
+    // Another key than the refused one: another commitment.
+    let key = testkit::epoch_key(0x22);
+    let retried = after(&w, &second, |next| {
+        next.key_epoch = 2;
+        next.epoch_key_commitment = epoch::key_commitment(&key, &id(SPACE), 2);
+    });
+    // By the other owner: `o` would sign it in the place of the refused one,
+    // a fork for the view it is served to.
+    let retried = w.log.append(&w.p, 1, retried);
+    let op = op_draft(retried.entry_ref.entry_hash, 0x735).in_epoch(2);
+    let op = w.log.append(&w.m, 1, op);
+    let mut s = Scenario::new(
+        "rotation_stale_then_retried",
+        "another owner's manifest came first: the server refuses the rotation as stale and keeps neither its commitment nor its packages; a rotation over the new manifest opens the same epoch with another key and commitment and is taken with its own packages. The refused one served anyway is an integrity error",
+        &w,
+    );
+    // The space stops at the refused one: what came before stays applied.
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, ACCEPTED);
+    s.entry_with(
+        &stale,
+        &everyone(&stale, 1),
+        "rejected:manifest_stale",
+        "manifest_stale",
+    );
+    s.entry_with(&retried, &everyone(&retried, 2), WAITING, ACCEPTED);
+    s.entry(&op, WAITING, ACCEPTED);
+    // The stop holds back the manifest signed again.
+    s.write = Some("manifest_pending");
+    s.cases("integrity_error:manifest_stale")
+}
+
+fn rotation_replayed() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let second = after(&w, &genesis, rotate);
+    let second = w.log.append(&w.o, 1, second);
+    let op = op_draft(second.entry_ref.entry_hash, 0x736).in_epoch(2);
+    let op = w.log.append(&w.m, 1, op);
+    let all = everyone(&second, 1);
+    let mut s = Scenario::new(
+        "rotation_replayed",
+        "a rotation the server took comes again with the same packages, with others, without one and with none: the answer is the one of the first time, and the first packages stay",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry_with(&second, &all, APPLIED, ACCEPTED);
+    s.entry_with(&second, &all, APPLIED, ACCEPTED);
+    s.entry(&op, APPLIED, ACCEPTED);
+    s.entry_with(&second, &everyone(&second, 2), APPLIED, ACCEPTED);
+    s.entry_with(&second, &without(&all, 0), APPLIED, ACCEPTED);
+    s.entry_with(&second, &vec![], APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn genesis_without_packages() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let op = w
+        .log
+        .append(&w.m, 1, op_draft(genesis.entry_ref.entry_hash, 0x737));
+    let all = everyone(&genesis, 1);
+    let mut s = Scenario::new(
+        "genesis_without_packages",
+        "the first manifest opens epoch 1, so it comes with a package for everyone too: with none and without one the server refuses it and has no manifest for the next entry to name",
+        &w,
+    );
+    s.entry_with(&genesis, &vec![], APPLIED, NOT_TO_EVERYONE);
+    s.entry_with(&genesis, &without(&all, 1), APPLIED, NOT_TO_EVERYONE);
+    s.entry(&op, APPLIED, "log_reference_unknown");
+    s.entry_with(&genesis, &all, APPLIED, ACCEPTED);
+    s.entry(&op, APPLIED, ACCEPTED);
+    s.cases("ok")
+}
+
+fn member_added_without_rotation() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let new = Signer::new(0x46, [0xE5; 32], id(0x40), &["pim"]);
+    let draft = after(&w, &genesis, |next| {
+        next.members
+            .push(member([0xE5; 32], Role::Reader, vec![slot(&new, 2)]));
+    });
+    let second = w.log.append(&w.o, 1, draft);
+    let mut s = Scenario::new(
+        "member_added_without_rotation",
+        "a manifest admits an account and stays in epoch 1, whose key would open what was written before: the server refuses it; one it served is an integrity error",
+        &w,
+    );
+    s.world_certificates
+        .push(hex_of(&new.certificate.encode_body()));
+    // The stop holds back whatever comes after it, so the outcomes depend on
+    // the order of arrival.
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(
+        &second,
+        "rejected:manifest_change_not_permitted",
+        "manifest_change_not_permitted",
+    );
+    s.cases("integrity_error:manifest_change_not_permitted")
+}
+
+/// Requests that close a generation, by `batch`: each is its last checkpoint
+/// `point`, its close and a genesis of the next generation.
+struct Closes<'a> {
+    point: &'a Signed,
+    close: &'a Signed,
+    batch: u64,
+}
+
+impl Closes<'_> {
+    fn send(&mut self, s: &mut Scenario, next: &Signed, packages: &Packages, server: &str) {
+        self.batch += 1;
+        s.entry_in(self.point, APPLIED, server, self.batch);
+        s.entry_in(self.close, APPLIED, server, self.batch);
+        s.next_genesis_with(next, packages, server, self.batch);
+    }
+}
+
+fn next_generation_opens_an_epoch() -> Vec<Value> {
+    let (w, genesis, m1, point, close, _) = closed_generation();
+    let same = next_genesis_of(&w, &close, &w.o, 1, 0x9E0);
+    let old_key = next_genesis_edited(&w, &close, &w.o, 2, 0x9E1, |next| {
+        next.epoch_key_commitment = World::commitment(1);
+    });
+    let next = next_genesis_of(&w, &close, &w.o, 2, 0x9E2);
+    let all = everyone(&next, 1);
+    let mut s = Scenario::new(
+        "next_generation_opens_an_epoch",
+        "in the cloud the genesis of the next generation opens the next key epoch: in the epoch before, or with the commitment before, the server refuses all three entries of the request; so it does when the packages are not one for everyone; with them it closes the generation and opens the next",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    let refused = "manifest_change_not_permitted";
+    let mut closes = Closes {
+        point: &point,
+        close: &close,
+        batch: 0,
+    };
+    closes.send(&mut s, &same, &everyone(&same, 1), refused);
+    closes.send(&mut s, &same, &vec![], refused);
+    closes.send(&mut s, &old_key, &everyone(&old_key, 1), refused);
+    closes.send(&mut s, &next, &without(&all, 3), NOT_TO_EVERYONE);
+    closes.send(&mut s, &next, &vec![], NOT_TO_EVERYONE);
+    closes.send(&mut s, &next, &all, ACCEPTED);
+    s.states.insert("1".into(), state_hash(&point));
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.cases("ok")
+}
+
+fn a_removal_before_the_close_does_not_leave_the_key() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let removed = PackageFor::Device(w.r.certificate_hash);
+    let chains = genesis_chains(&w);
+    let draft = after(&w, &genesis, |next| {
+        next.members.remove(2);
+        next.closed_chains = vec![plain_closure(chain(&w.r, 1), &chain_start(chain(&w.r, 1)))];
+    });
+    let second = w.log.append(&w.p, 1, draft);
+    let mh = second.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, op_draft(mh, 0x738));
+    let frontier = heads_of(&w, &chains);
+    let point = point_by_o(&mut w, 1, None, mh, frontier, &[&genesis, &second, &op]);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh, Section::GenerationClose);
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let left = |next: &mut ManifestSection| drop(next.members.remove(2));
+    let same = next_genesis_edited(&w, &close, &w.o, 1, 0x9E3, left);
+    let next = next_genesis_edited(&w, &close, &w.o, 2, 0x9E4, left);
+    let all = everyone(&next, 1);
+    let mut more = all.clone();
+    more.push((removed, 1));
+    let mut s = Scenario::new(
+        "a_removal_before_the_close_does_not_leave_the_key",
+        "a member is taken out without a rotation, and then the generation is closed: the next one does not go on under the key the removed device has, nor gives it the new one, so the server refuses its genesis in the same epoch and with a package for that device",
+        &w,
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&second, APPLIED, ACCEPTED);
+    s.entry(&op, APPLIED, ACCEPTED);
+    let mut closes = Closes {
+        point: &point,
+        close: &close,
+        batch: 0,
+    };
+    let refused = "manifest_change_not_permitted";
+    closes.send(&mut s, &same, &everyone(&same, 1), refused);
+    closes.send(&mut s, &next, &more, NOT_TO_EVERYONE);
+    closes.send(&mut s, &next, &all, ACCEPTED);
+    s.states.insert("1".into(), state_hash(&point));
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.cases("ok")
 }

@@ -11,6 +11,7 @@ use crate::v2::codec::{Reader, Writer};
 use crate::v2::error::ErrorCode;
 use crate::v2::identity::is_module_id;
 use crate::v2::kdf;
+use crate::v2::key_package::PackageFor;
 
 /// The longest `module_id` (document 1, «Модули устройства»).
 const MODULE_ID_MAX_LEN: usize = 32;
@@ -233,6 +234,16 @@ impl ManifestSection {
     /// The epoch with the commitment to its key: neither changes alone.
     pub(crate) fn epoch(&self) -> (u32, [u8; 32]) {
         (self.key_epoch, self.epoch_key_commitment)
+    }
+
+    /// Who gets the key of the epoch: the recovery key of each member and each
+    /// device (2a «Состав участников»).
+    pub fn recipients(&self) -> impl Iterator<Item = PackageFor> + '_ {
+        self.members.iter().flat_map(|member| {
+            let devices = member.devices.iter();
+            core::iter::once(PackageFor::Recovery(member.account_identity_hash))
+                .chain(devices.map(|slot| PackageFor::Device(slot.device_certificate_hash)))
+        })
     }
 
     /// The member that holds `device_id`, and its slot.

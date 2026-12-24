@@ -956,10 +956,7 @@ mod honest {
     fn taken(r: &mut Random, n: usize) -> (World, Vec<Signed>) {
         let mut w = world();
         let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
-        let mut take = |s: &Signed, certs: &Certs| {
-            let one = [(&s.body[..], &s.signature[..])];
-            server.append(&one, &[], certs, &|_| Some(64))[0].is_ok()
-        };
+        let mut take = |s: &Signed, certs: &Certs| send_to(&mut server, certs, s).is_ok();
         let mut all = vec![w.genesis.clone()];
         assert!(take(&w.genesis, &w.certs));
         let mut manifest = w.genesis.clone();

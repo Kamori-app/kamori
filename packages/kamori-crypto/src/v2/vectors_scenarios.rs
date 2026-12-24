@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::{Case, ErrorCode, Expect};
 use crate::v2::identity::DeviceCertificate;
+use crate::v2::key_package::PackageFor;
 use crate::v2::log::base::GenerationBase;
 use crate::v2::log::client::{
     ALARM_CANDIDATE_LOST, ALARM_CLOSURE_LOST, ALARM_LATE_MANIFEST, Changes, EntryOutcome,
@@ -93,13 +94,20 @@ impl CertificateLookup for Certificates {
     }
 }
 
+/// An entry of a request to the server.
+#[cfg_attr(not(feature = "log-server"), allow(dead_code))]
+struct Sent {
+    body: Vec<u8>,
+    signature: Vec<u8>,
+    /// Steps of one `batch`, one after another, are one request.
+    batch: Option<u64>,
+    /// The packages the step adds to the request, by recipient and filler.
+    /// Not named: one for each recipient of the epoch the entry opens.
+    packages: Option<Vec<(PackageFor, u8)>>,
+}
+
 enum Step {
-    Entry {
-        body: Vec<u8>,
-        signature: Vec<u8>,
-        #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
-        batch: Option<u64>,
-    },
+    Entry(Sent),
     Evidence {
         body: Vec<u8>,
         signature: Vec<u8>,
@@ -109,12 +117,7 @@ enum Step {
     Continue,
     /// The genesis of generation `g + 1`, given to the view of `g`; the
     /// server takes it with the checkpoint and the close of its batch.
-    NextGenesis {
-        body: Vec<u8>,
-        signature: Vec<u8>,
-        #[cfg_attr(not(feature = "log-server"), allow(dead_code))]
-        batch: Option<u64>,
-    },
+    NextGenesis(Sent),
 }
 
 /// The input of one scenario.
@@ -138,6 +141,41 @@ struct Scenario {
 
 fn signed(map: &Map<String, Value>) -> Result<(Vec<u8>, Vec<u8>), ErrorCode> {
     Ok((hex_field(map, "body")?, hex_field(map, "signature")?))
+}
+
+/// The entry `name` of a step.
+fn sent(step: &Map<String, Value>, name: &str) -> Result<Sent, ErrorCode> {
+    let (body, signature) = signed(step.get(name).and_then(Value::as_object).ok_or(MALFORMED)?)?;
+    let packages = match step.get("packages") {
+        None => None,
+        Some(list) => {
+            let list = list.as_array().ok_or(MALFORMED)?;
+            Some(list.iter().map(package).collect::<Result<_, _>>()?)
+        }
+    };
+    let batch = step.get("batch").map(|b| b.as_u64().ok_or(MALFORMED));
+    Ok(Sent {
+        body,
+        signature,
+        batch: batch.transpose()?,
+        packages,
+    })
+}
+
+/// `{device | recovery: hex, fill}`: a package of the right form filled with
+/// `fill`; the server does not open one.
+fn package(value: &Value) -> Result<(PackageFor, u8), ErrorCode> {
+    let map = value.as_object().ok_or(MALFORMED)?;
+    let to = match map.contains_key("device") {
+        true => PackageFor::Device(hex32(map, "device")?),
+        false => PackageFor::Recovery(hex32(map, "recovery")?),
+    };
+    let fill = map.get("fill").and_then(Value::as_u64);
+    let fill = fill.and_then(|f| u8::try_from(f).ok()).ok_or(MALFORMED)?;
+    match map.len() {
+        2 => Ok((to, fill)),
+        _ => Err(MALFORMED),
+    }
 }
 
 /// The base of the generation (2b «База поколения»), checked by its hashes:
@@ -215,28 +253,10 @@ fn scenario(input: &Map<String, Value>) -> Result<Scenario, ErrorCode> {
         .ok_or(MALFORMED)?
     {
         let map = v.as_object().ok_or(MALFORMED)?;
-        let step = if let Some(e) = map.get("entry") {
-            let (body, signature) = signed(e.as_object().ok_or(MALFORMED)?)?;
-            let batch = match map.get("batch") {
-                None => None,
-                Some(b) => Some(b.as_u64().ok_or(MALFORMED)?),
-            };
-            Step::Entry {
-                body,
-                signature,
-                batch,
-            }
-        } else if let Some(e) = map.get("next_genesis") {
-            let (body, signature) = signed(e.as_object().ok_or(MALFORMED)?)?;
-            let batch = match map.get("batch") {
-                None => None,
-                Some(b) => Some(b.as_u64().ok_or(MALFORMED)?),
-            };
-            Step::NextGenesis {
-                body,
-                signature,
-                batch,
-            }
+        let step = if map.contains_key("entry") {
+            Step::Entry(sent(map, "entry")?)
+        } else if map.contains_key("next_genesis") {
+            Step::NextGenesis(sent(map, "next_genesis")?)
         } else if let Some(e) = map.get("evidence") {
             let (body, signature) = signed(e.as_object().ok_or(MALFORMED)?)?;
             Step::Evidence { body, signature }
@@ -329,12 +349,10 @@ fn client_step(
     certificates: &Certificates,
 ) -> Result<Value, ErrorCode> {
     Ok(match step {
-        Step::Entry {
-            body, signature, ..
-        } => {
-            view.ingest(body, signature, certificates)
+        Step::Entry(e) => {
+            view.ingest(&e.body, &e.signature, certificates)
                 .map_err(|_| MALFORMED)?;
-            let outcome = view.outcome(&entry_ref_of(body)?).ok_or(MALFORMED)?;
+            let outcome = view.outcome(&entry_ref_of(&e.body)?).ok_or(MALFORMED)?;
             Value::String(outcome_name(outcome))
         }
         Step::Evidence { body, signature } => {
@@ -346,9 +364,8 @@ fn client_step(
             view.reached_server_head();
             Value::Null
         }
-        Step::NextGenesis {
-            body, signature, ..
-        } => match view.ingest_next_genesis(body, signature, certificates) {
+        Step::NextGenesis(e) => match view.ingest_next_genesis(&e.body, &e.signature, certificates)
+        {
             Ok(()) => Value::Null,
             Err(code) => Value::String(code.as_str().into()),
         },
@@ -457,8 +474,8 @@ pub fn run_client_steps(input: &Map<String, Value>, order: &[usize]) -> Result<V
         let step = s.steps.get(k).ok_or(MALFORMED)?;
         after.push(client_step(&mut view, step, &s.certificates)?);
         add_changes(&mut changes, view.take_changes());
-        if let Step::Entry { body, .. } = step {
-            let r = entry_ref_of(body)?;
+        if let Step::Entry(e) = step {
+            let r = entry_ref_of(&e.body)?;
             if !entries.contains(&r) {
                 entries.push(r);
             }
@@ -485,16 +502,13 @@ pub fn run_client_calls(
         let mut batch: Vec<(&[u8], &[u8])> = Vec::new();
         for &k in call {
             let step = s.steps.get(k).ok_or(MALFORMED)?;
-            if let Step::Entry {
-                body, signature, ..
-            } = step
-            {
-                let r = entry_ref_of(body)?;
+            if let Step::Entry(e) = step {
+                let r = entry_ref_of(&e.body)?;
                 if !entries.contains(&r) {
                     entries.push(r);
                 }
                 if in_batches {
-                    batch.push((body, signature));
+                    batch.push((&e.body, &e.signature));
                     continue;
                 }
             }
@@ -508,9 +522,80 @@ pub fn run_client_calls(
     Ok(states)
 }
 
-/// The server's answers to the steps of `input`, in the given order:
-/// `accepted`, a code, or `not_sent` (an event, evidence, the own store, an
-/// entry of a request that stopped before it).
+#[cfg(feature = "log-server")]
+impl Sent {
+    fn pair(&self) -> (&[u8], &[u8]) {
+        (&self.body, &self.signature)
+    }
+
+    /// The packages this entry adds to its request.
+    fn packages(&self) -> Vec<(PackageFor, Vec<u8>)> {
+        let filled = |(to, fill): (PackageFor, u8)| (to, filler(fill));
+        if let Some(named) = &self.packages {
+            return named.iter().copied().map(filled).collect();
+        }
+        let entry = LogEntry::parse(&self.body).ok();
+        let opened = entry.as_ref().and_then(LogEntry::opens_epoch);
+        let all = opened.into_iter().flat_map(|m| m.recipients());
+        all.map(|to| filled((to, 0))).collect()
+    }
+}
+
+/// A package only the server takes: its form and `fill`.
+#[cfg(feature = "log-server")]
+fn filler(fill: u8) -> Vec<u8> {
+    let mut package = vec![fill; crate::v2::key_package::KEY_PACKAGE_BYTES];
+    package[..3].copy_from_slice(&[0x02, 0x00, 0x01]);
+    package
+}
+
+/// What the server's caller stores of the packages it took.
+#[cfg(feature = "log-server")]
+#[derive(Default)]
+struct Stored(Vec<crate::v2::log::server::AcceptedPackages>);
+
+#[cfg(feature = "log-server")]
+impl Stored {
+    /// The packages of the epoch `epoch_manifest` opened that are for `to`.
+    fn packages(&self, epoch_manifest: &[u8; 32], to: &PackageFor) -> Vec<&[u8]> {
+        let of_epoch = self
+            .0
+            .iter()
+            .filter(|a| a.epoch_manifest == *epoch_manifest);
+        let all = of_epoch.flat_map(|a| &a.packages);
+        all.filter(|(r, _)| r == to)
+            .map(|(_, p)| p.as_slice())
+            .collect()
+    }
+
+    /// Every recipient with the fillers of its packages, in the order taken.
+    fn value(&self) -> Value {
+        let mut all = Vec::new();
+        for taken in &self.0 {
+            for (to, _) in &taken.packages {
+                let (name, hash) = match to {
+                    PackageFor::Device(hash) => ("device", hash),
+                    PackageFor::Recovery(hash) => ("recovery", hash),
+                };
+                let held = self.packages(&taken.epoch_manifest, to);
+                // `null` for bytes that are not the filler sent.
+                let fills = held.iter().map(|p| p.get(3).filter(|f| filler(**f) == *p));
+                all.push(json!({
+                    "epoch": hex_of(&taken.epoch_manifest),
+                    "issuer": taken.issuer.to_string(),
+                    name: hex_of(hash),
+                    "fills": fills.collect::<Vec<_>>(),
+                }));
+            }
+        }
+        Value::Array(all)
+    }
+}
+
+/// The server's run of the steps of `input`, in the given order:
+/// `after_step`, its answers (`accepted`, a code, or `not_sent`: an event,
+/// evidence, the own store, an entry of a request that stopped before it), and
+/// `packages`, what its caller holds at the end.
 #[cfg(feature = "log-server")]
 pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
     use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
@@ -519,8 +604,9 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
     let s = scenario(input)?;
     let mut answers = vec![Value::String("not_sent".into()); s.steps.len()];
     if s.profile == Profile::OwnStore {
-        return Ok(Value::Array(answers));
+        return Ok(json!({ "after_step": answers, "packages": [] }));
     }
+    let mut stored = Stored::default();
     let mut space = ServerSpace::genesis(
         s.space_id,
         s.log_generation,
@@ -549,47 +635,50 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                 k += 1;
                 continue;
             }
-            Step::Entry { batch, .. } | Step::NextGenesis { batch, .. } => batch,
+            Step::Entry(e) | Step::NextGenesis(e) => e.batch,
         };
         // The steps of one request: the same batch, one after another.
         let mut end = k + 1;
-        while let (
-            Some(b),
-            Some(Step::Entry { batch: n, .. } | Step::NextGenesis { batch: n, .. }),
-        ) = (batch, s.steps.get(end))
+        while let (Some(_), Some(Step::Entry(e) | Step::NextGenesis(e))) = (batch, s.steps.get(end))
         {
-            if n.as_ref() != Some(b) {
+            if e.batch != batch {
                 break;
             }
             end += 1;
         }
-        let request: Vec<(&[u8], &[u8])> = s.steps[k..end]
+        let sent: Vec<&Sent> = s.steps[k..end]
             .iter()
             .map(|step| match step {
-                Step::Entry {
-                    body, signature, ..
-                }
-                | Step::NextGenesis {
-                    body, signature, ..
-                } => Ok((body.as_slice(), signature.as_slice())),
+                Step::Entry(e) | Step::NextGenesis(e) => Ok(e),
                 _ => Err(MALFORMED),
             })
             .collect::<Result<_, _>>()?;
+        let request: Vec<(&[u8], &[u8])> = sent.iter().map(|e| e.pair()).collect();
+        let packages: Vec<_> = sent.iter().flat_map(|e| e.packages()).collect();
+        let packages: Vec<_> = packages.iter().map(|(to, p)| (*to, &p[..])).collect();
         let with_genesis = s.steps[k..end]
             .iter()
-            .any(|step| matches!(step, Step::NextGenesis { .. }));
+            .any(|step| matches!(step, Step::NextGenesis(_)));
         let got: Vec<Result<(), ErrorCode>> = match request[..] {
             // The checkpoint, the close and the next genesis: one
             // transaction.
             [point, close, genesis] if with_genesis => {
-                if !matches!(s.steps[end - 1], Step::NextGenesis { .. }) {
+                if !matches!(s.steps[end - 1], Step::NextGenesis(_)) {
                     return Err(MALFORMED);
                 }
                 let answer = space
-                    .close_generation(point, close, genesis, &s.certificates, &ciphertexts)
+                    .close_generation(
+                        point,
+                        close,
+                        genesis,
+                        &packages,
+                        &s.certificates,
+                        &ciphertexts,
+                    )
                     .map(|closing| {
-                        if let Closing::Opened(space) = closing {
+                        if let Closing::Opened(space, taken) = closing {
                             next = Some(*space);
+                            stored.0.push(taken);
                         }
                     });
                 vec![answer, answer, answer]
@@ -603,11 +692,15 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                     (Some(n), true) => n,
                     _ => &mut space,
                 };
-                target
-                    .append(&request, &evidence, &s.certificates, &ciphertexts)
-                    .into_iter()
-                    .map(|a| a.map(|_| ()))
-                    .collect()
+                let got = target.append(
+                    &request,
+                    &evidence,
+                    &packages,
+                    &s.certificates,
+                    &ciphertexts,
+                );
+                stored.0.extend(got.packages);
+                got.answers.into_iter().map(|a| a.map(|_| ())).collect()
             }
         };
         for (j, answer) in got.iter().enumerate() {
@@ -619,7 +712,7 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
         evidence.clear();
         k = end;
     }
-    Ok(Value::Array(answers))
+    Ok(json!({ "after_step": answers, "packages": stored.value() }))
 }
 
 /// The attempts of one operation, as bodies.
@@ -754,13 +847,19 @@ pub(super) fn log_scenarios_case(case: &Case<'_>) -> Result<Option<bool>, ErrorC
         ));
     }
     if case.id.ends_with("/server") {
-        if expect.len() != 1 || !expect.contains_key("after_step") {
+        // A case with packages of its own says what the server holds, too.
+        let steps = input.get("steps").and_then(Value::as_array);
+        let own = steps.is_some_and(|s| s.iter().any(|step| step.get("packages").is_some()));
+        if expect.len() != 1 + usize::from(own)
+            || !expect.contains_key("after_step")
+            || own != expect.contains_key("packages")
+        {
             return Err(MALFORMED);
         }
         #[cfg(feature = "log-server")]
         {
             let got = run_server_steps(input)?;
-            return Ok(Some(expect.get("after_step") == Some(&got)));
+            return Ok(Some(expect.iter().all(|(k, v)| got.get(k) == Some(v))));
         }
         #[cfg(not(feature = "log-server"))]
         {

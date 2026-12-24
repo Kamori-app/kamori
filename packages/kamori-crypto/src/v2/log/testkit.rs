@@ -10,6 +10,7 @@ use super::manifest::ManifestSection;
 use crate::purpose::Purpose;
 use crate::v2::identity::DeviceCertificate;
 use crate::v2::kem_key::KemPublicKey;
+use crate::v2::key_package::{KEY_PACKAGE_BYTES, PackageFor};
 use crate::v2::sig::{self, SigAlg, SigningKey};
 use crate::v2::tlv::Tlv;
 use crate::v2::{epoch, kdf, log_kind};
@@ -181,6 +182,26 @@ impl Draft {
         d.checkpoint_ref = close.entry.checkpoint_ref;
         d
     }
+}
+
+/// A package of the right form filled with `fill`: no recipient opens it, the
+/// server does not try.
+pub fn package(fill: u8) -> Vec<u8> {
+    let mut package = vec![fill; KEY_PACKAGE_BYTES];
+    package[..3].copy_from_slice(&[0x02, 0x00, 0x01]);
+    package
+}
+
+/// A package for each recipient of the epoch `s` opens; none if it opens none.
+pub fn packages_of(s: &Signed, fill: u8) -> Vec<(PackageFor, Vec<u8>)> {
+    let opened = s.entry.opens_epoch().into_iter();
+    let all = opened.flat_map(ManifestSection::recipients);
+    all.map(|to| (to, package(fill))).collect()
+}
+
+/// `packages` as a request carries them.
+pub fn carried(packages: &[(PackageFor, Vec<u8>)]) -> Vec<(PackageFor, &[u8])> {
+    packages.iter().map(|(to, p)| (*to, &p[..])).collect()
 }
 
 /// Keeps the head of every chain and appends signed entries to them.
