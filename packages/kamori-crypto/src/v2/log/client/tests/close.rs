@@ -287,6 +287,7 @@ fn a_checkpoint_under_an_older_manifest_counts_nothing_the_later_one_cut() {
 /// The server refused a checkpoint under the manifest before, its author signed
 /// it again under the current one, and the server shows both. The fork is
 /// closed below them: the first never counted, so it is no history to cut.
+/// The server that took the second does not take this closure.
 #[test]
 fn a_fork_with_a_refused_checkpoint_can_be_closed() {
     let mut w = world();

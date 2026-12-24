@@ -4077,3 +4077,28 @@ fn a_rebase_leaves_out_an_addition_that_rolls_the_lines_certificate_back() {
         assert!(rebase_drafts_pass(&w, &all, &w.b) > 0);
     }
 }
+
+/// In the own store a checkpoint is no exception: under an older manifest than
+/// the entry before it, it is refused as any entry is.
+#[test]
+fn a_checkpoint_keeps_the_order_of_manifests_in_its_chain() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let op = opd(m2.entry_ref.entry_hash, 0x7881, vec![]);
+    let op = w.log.append(&w.b, 1, op);
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+    let section = pt(&w.log, &chains, 1, None, &[&op]);
+    let k = cpd(g.entry_ref.entry_hash, section, None);
+    let k = w.log.append(&w.b, 1, k);
+    for order in super::withheld::orders(&[&g, &m2, &op, &k]) {
+        let mut v = ov(Some(w.a.device_id()), None);
+        for s in order {
+            gv(&mut v, &w, s);
+        }
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        let regressed = EntryOutcome::Rejected(ErrorCode::LogReferenceRegressed);
+        assert_eq!(v.outcome(&k.entry_ref), Some(regressed));
+    }
+}
