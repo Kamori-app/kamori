@@ -198,6 +198,8 @@ struct Scenario {
     /// `final.rotation_due`: the device is an owner's, and somebody was taken
     /// out without a rotation since.
     rotation_due: bool,
+    /// Manifests applied that do not lead to the pinned one: no epoch.
+    beside_the_pins: Vec<EntryRef>,
     /// The own store's close at the end is final: every chain sealed it.
     close_final: bool,
     /// The close of the input's pins is lifted and none takes its place.
@@ -275,6 +277,7 @@ impl Scenario {
             rebase: None,
             next_genesis: None,
             rotation_due: false,
+            beside_the_pins: vec![],
             close_final: false,
             close_lifted: false,
             taken: Vec::new(),
@@ -433,9 +436,12 @@ impl Scenario {
             }
         }
         heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
-        // Of what is applied alone: a stop holds an epoch back.
+        // Of what is applied alone: a stop holds an epoch back. Nor of a line
+        // beside the pinned manifest.
         let applied = self.entries.iter().zip(&self.outcomes);
-        let applied = applied.filter(|(_, outcome)| *outcome == APPLIED);
+        let applied = applied.filter(|(s, outcome)| {
+            *outcome == APPLIED && !self.beside_the_pins.contains(&s.entry_ref)
+        });
         let mut epochs: Vec<(u32, String)> = applied
             .filter(|(s, _)| opens_epoch(s))
             .map(|(s, _)| (section_of(s).key_epoch, hex::encode(s.entry_ref.entry_hash)))
@@ -6049,6 +6055,7 @@ pub fn keys_scenario_cases() -> Vec<Value> {
     cases.extend(a_removal_leaves_the_key_due_to_change(false));
     cases.extend(a_removal_leaves_the_key_due_to_change(true));
     cases.extend(p08_rotation_cases());
+    cases.extend(a_line_beside_the_pinned_manifest());
     cases
 }
 
@@ -6657,4 +6664,74 @@ fn p08_rotation_cases() -> Vec<Value> {
         batch_index: None,
     };
     vec![taken.case(), refused.case()]
+}
+
+/// The pins of an earlier session hold a manifest of seq 3, over a rotation
+/// that took `m` out. The server gives the device that line, or another
+/// rotation of seq 2 by an owner with an entry of `m` under it, or both.
+fn a_line_beside_the_pinned_manifest() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let first = after(&w, &genesis, |next| {
+        next.members.remove(1);
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &chain_start(chain(&w.m, 1)))];
+        rotate(next);
+    });
+    let first = w.log.append(&w.o, 1, first);
+    let last = after(&w, &first, |_| {});
+    let last = w.log.append(&w.o, 1, last);
+    let other = after(&w, &genesis, |next| {
+        next.key_epoch = 2;
+        next.epoch_key_commitment = [0x66; 32];
+    });
+    let other = w.log.append(&w.p, 1, other);
+    let written = op_draft(other.entry_ref.entry_hash, 0x8020).in_epoch(2);
+    let written = w.log.append(&w.m, 1, written);
+    let mut pins = pins_of(GenesisSource::OwnCreation, &genesis, &[last.entry_ref]);
+    pins.manifests.push((3, last.entry_ref.entry_hash));
+    let pins = hex_of(&pins.encode().expect("pins"));
+    let scenario = |name, description| {
+        let mut s = Scenario::new(name, description, &w);
+        s.own(&w.o);
+        s.input.insert("pins".into(), pins.clone());
+        s.entry(&genesis, APPLIED, ACCEPTED);
+        s
+    };
+
+    let mut honest = scenario(
+        "the_pinned_line_gives_its_epochs",
+        "the device starts from the pins of an earlier session, which hold a manifest of seq 3, and reads the line up to it: the rotation of seq 2 opens epoch 2",
+    );
+    honest.entry(&first, APPLIED, ACCEPTED);
+    honest.entry(&last, APPLIED, ACCEPTED);
+    honest.reached_server_head();
+
+    let mut beside = scenario(
+        "a_line_beside_the_pinned_manifest_gives_no_epoch",
+        "the pins hold a manifest of seq 3, and the server gives another rotation of seq 2, signed by an owner, and an entry of a member whom the pinned line took out: both apply before the server's head, but the epoch of that rotation is not of this space",
+    );
+    beside.entry(&other, APPLIED, ACCEPTED);
+    beside.entry(&written, APPLIED, ACCEPTED);
+    beside.pins_from = Some(vec![last.clone()]);
+    beside.beside_the_pins = vec![other.entry_ref];
+    beside.write = Some("manifest_pending");
+
+    let mut both = scenario(
+        "the_pinned_line_after_another_one_gives_no_epoch_of_that",
+        "the same, and then the pinned line comes: two manifests of one level are an integrity error. The rotation given first stays applied and still opens no epoch",
+    );
+    both.order_sensitive = true;
+    both.entry(&other, APPLIED, ACCEPTED);
+    both.entry(&written, APPLIED, ACCEPTED);
+    let stale = "rejected:manifest_stale";
+    both.entry(&first, stale, "manifest_stale");
+    both.entry(&last, stale, "log_reference_unknown");
+    both.reached_server_head();
+    both.beside_the_pins = vec![other.entry_ref];
+    both.pins_from = Some(vec![other, written, last]);
+
+    let mut cases = honest.cases("ok");
+    cases.extend(beside.cases("ok"));
+    cases.extend(both.cases("integrity_error:manifest_stale"));
+    cases
 }

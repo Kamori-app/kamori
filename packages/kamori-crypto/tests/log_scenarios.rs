@@ -64,6 +64,47 @@ fn orders(input: &Map<String, Value>, seed: u64) -> Vec<Vec<usize>> {
     all
 }
 
+/// The manifests of a cloud case, by hash, up to the level of the last one
+/// its pins hold that do not lead to that one.
+fn beside_the_pins(input: &Map<String, Value>) -> Vec<String> {
+    let pins = input.get("pins").and_then(Value::as_str);
+    let pins = pins.filter(|_| input["profile"] == "cloud");
+    let Some(pins) = pins.map(|h| Pins::parse(&hex::decode(h).expect("hex")).expect("pins")) else {
+        return vec![];
+    };
+    // Level, own hash and the one before.
+    let mut manifests: Vec<(u64, [u8; 32], [u8; 32])> = Vec::new();
+    for step in input["steps"].as_array().expect("steps") {
+        let Some(body) = step.get("entry").and_then(|e| e["body"].as_str()) else {
+            continue;
+        };
+        let body = hex::decode(body).expect("hex");
+        // One case sends bytes that are no entry.
+        if let Ok(entry) = entry::LogEntry::parse(&body)
+            && let entry::Section::Manifest(m) = &entry.section
+        {
+            let hash = entry::entry_hash(&body);
+            manifests.push((m.manifest_seq, hash, m.prev_manifest_hash));
+        }
+    }
+    let last = pins.manifests.iter().max_by_key(|(seq, _)| *seq);
+    let (level, last) = *last.expect("the genesis");
+    let mut line = vec![pins.trusted_genesis, last];
+    while let Some(m) = manifests.iter().find(|m| m.1 == line[line.len() - 1]) {
+        line.push(m.2);
+    }
+    manifests.retain(|(seq, hash, _)| *seq <= level && !line.contains(hash));
+    manifests.iter().map(|m| hex::encode(m.1)).collect()
+}
+
+/// No epoch of `state` is of a manifest of `beside`, whatever came first.
+fn opened_beside_none(state: &Value, beside: &[String], what: &str) {
+    for epoch in state["epochs"].as_array().expect("epochs") {
+        let manifest = epoch["manifest"].as_str().expect("manifest");
+        assert!(!beside.iter().any(|h| h == manifest), "{what}: {epoch}");
+    }
+}
+
 #[test]
 fn client_permutations() {
     for (n, (id, input, expect)) in scenarios().into_iter().enumerate() {
@@ -76,10 +117,12 @@ fn client_permutations() {
         // it does not depend on arrival.
         let own = input["profile"] == "own_store";
         let want = &expect["final"];
+        let beside = beside_the_pins(&input);
         for (k, order) in orders(&input, n as u64).into_iter().enumerate() {
             let got = run_client_steps(&input, &order).expect("a scenario");
             let got = &got["final"];
             let what = format!("{name}, order {k}: {order:?}");
+            opened_beside_none(got, &beside, &what);
             // In the cloud a recount error depends on arrival by definition:
             // only a manifest that comes after a candidate was taken undoes it.
             if (own && !sensitive) || want["health"] != "integrity_error:manifest_fork" {
@@ -139,12 +182,14 @@ fn a_batch_equals_the_entries_one_by_one() {
         let Some(name) = id.strip_suffix("/client") else {
             continue;
         };
+        let beside = beside_the_pins(&input);
         for (k, order) in orders(&input, n as u64).into_iter().enumerate() {
             let calls = calls(&input, &order, (n * 16 + k) as u64);
             let one = run_client_calls(&input, &calls, false).expect("a scenario");
             let got = run_client_calls(&input, &calls, true).expect("a scenario");
             for (at, (got, one)) in got.iter().zip(&one).enumerate() {
                 let what = format!("{name}, order {k}, call {at} of {calls:?}");
+                opened_beside_none(got, &beside, &what);
                 for (field, want) in one.as_object().expect("a state") {
                     assert_eq!(got[field], *want, "{what}: {field}");
                 }
