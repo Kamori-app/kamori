@@ -28,6 +28,9 @@ class AppLocalizations {
     'earlierSessionNotEnded',
     'staleNativeLibrary',
     'logoutNotConfirmed',
+    'signInCodeWrong',
+    'signInCodeUsed',
+    'signInCodesBlocked',
     'spaceLimitReached',
     'inviteQuotaExceeded',
     'inviteTooLarge',
@@ -105,7 +108,13 @@ class AppLocalizations {
           'Registration is available in the Kamori web app. Use your existing account here.',
       'username': 'Username',
       'password': 'Password',
-      'totp': 'TOTP (optional)',
+      'totp': 'TOTP or backup code (optional)',
+      'signInCodeWrong':
+          'The two-factor code is wrong. Enter the current code.',
+      'signInCodeUsed':
+          'This code was already used. Wait up to 30 seconds for the next one.',
+      'signInCodesBlocked':
+          'Too many wrong codes. Wait up to an hour, or enter a backup code.',
       'login': 'Sign in',
       'cacheUnreadable': 'Local data on this device cannot be opened',
       'cacheReset': 'Reset local data',
@@ -417,7 +426,13 @@ class AppLocalizations {
           'Регистрация доступна в веб-приложении Kamori. Здесь войдите в существующий аккаунт.',
       'username': 'Имя пользователя',
       'password': 'Пароль',
-      'totp': 'TOTP (необязательно)',
+      'totp': 'TOTP или резервный код (необязательно)',
+      'signInCodeWrong':
+          'Неверный код двухфакторной аутентификации. Введите текущий код.',
+      'signInCodeUsed':
+          'Этот код уже использован. Подождите следующего, до 30 секунд.',
+      'signInCodesBlocked':
+          'Слишком много неверных кодов. Подождите до часа или введите резервный код.',
       'login': 'Войти',
       'cacheUnreadable': 'Локальные данные на этом устройстве не открываются',
       'cacheReset': 'Сбросить локальные данные',

@@ -189,7 +189,10 @@ class _LoginForm extends StatelessWidget {
           const SizedBox(height: 12),
           TextField(
             controller: totpController,
-            keyboardType: TextInputType.number,
+            // Digits and letters: a backup code has both.
+            keyboardType: TextInputType.visiblePassword,
+            autocorrect: false,
+            enableSuggestions: false,
             decoration: InputDecoration(
               labelText: context.strings.text('totp'),
             ),

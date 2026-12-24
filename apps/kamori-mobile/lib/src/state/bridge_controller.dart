@@ -84,6 +84,23 @@ String? rotationRefusalKey(String error) {
   };
 }
 
+/// The status of an answer that refused a two-factor code, or null. The core gives a
+/// refused sign-in as reqwest's text, with the status and the address but not the
+/// server's code, so the server has a status of its own for each reason.
+String? _codeRefusalStatus(String error, {String step = 'totp|finish'}) =>
+    RegExp('\\((\\d{3}) [^)]*\\) for url \\([^)]*/auth/signin/(?:$step)\\)')
+        .firstMatch(error)
+        ?.group(1);
+
+/// The phrase key for a two-factor code that a sign-in was refused for, or null when
+/// the error is another one.
+String? codeRefusalKey(String error) => switch (_codeRefusalStatus(error)) {
+      '403' => 'signInCodeWrong',
+      '409' => 'signInCodeUsed',
+      '423' => 'signInCodesBlocked',
+      _ => null,
+    };
+
 /// What became of a confirmed discard of a blocked edit.
 enum DiscardOutcome {
   /// The edit and the edits made from it are gone.
@@ -356,15 +373,15 @@ class BridgeController extends Notifier<BridgeState> {
     } catch (error) {
       debugPrint('a queued session revocation failed again: $error');
     }
+    final code = totpCode?.trim().isEmpty == true ? null : totpCode?.trim();
     LoginResult? login;
     try {
       // Before the password is spent: a file without its key cannot be used.
       await _cacheKeyOrThrow();
-      login = await _rustBridge.passwordLogin(
-        cloudBaseUrl: state.cloudBaseUrl,
+      login = await _passwordLogin(
         username: username.trim(),
         password: password,
-        totpCode: totpCode?.trim().isEmpty == true ? null : totpCode?.trim(),
+        totpCode: code,
       );
 
       if (login.accessToken == null) {
@@ -394,7 +411,9 @@ class BridgeController extends Notifier<BridgeState> {
       // The sign-in screen has its own message for an unreadable cache. A session
       // that could not be revoked must still be reported.
       final message = [
-        if (!cacheUnreadable) 'Login failed: $error',
+        if (!cacheUnreadable)
+          (code == null ? null : codeRefusalKey('$error')) ??
+              'Login failed: $error',
         if (rollbackWarning != null) rollbackWarning,
       ].join('. ');
       state = state.copyWith(
@@ -410,6 +429,29 @@ class BridgeController extends Notifier<BridgeState> {
         error: message,
         clearError: message.isEmpty,
       );
+    }
+  }
+
+  /// The core sends a code to the password step that waits for it, which the server
+  /// ends after five minutes or five codes and then answers with 401. The code was not
+  /// looked at then: a sign-in without it begins a new step, and the code goes there.
+  Future<LoginResult> _passwordLogin({
+    required String username,
+    required String password,
+    String? totpCode,
+  }) async {
+    Future<LoginResult> send(String? code) => _rustBridge.passwordLogin(
+          cloudBaseUrl: state.cloudBaseUrl,
+          username: username,
+          password: password,
+          totpCode: code,
+        );
+    try {
+      return await send(totpCode);
+    } catch (error) {
+      if (_codeRefusalStatus('$error', step: 'totp') != '401') rethrow;
+      final started = await send(null);
+      return started.accessToken == null ? await send(totpCode) : started;
     }
   }
 
