@@ -4321,6 +4321,9 @@ impl SpaceView {
             return list;
         };
         let let_go = self.heads_let_go(&pass.manifests);
+        // A closure whose anchor has not come may be accepted in one run and not
+        // in the next: an entry that it cuts is no fork yet.
+        let may_go = self.heads_let_go(&pass.alternating);
         for pinned in &pins.chain_heads {
             // Either entry of a fork at the place may be the pinned one;
             // the fork itself is the walk's to judge.
@@ -4333,7 +4336,9 @@ impl SpaceView {
                 self.profile == Profile::Cloud && matches!(pass.out[i], EntryOutcome::Rejected(_))
             };
             let fault = match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
-                Some(i) if !either && (other(i) || refused(i)) => ErrorCode::LogFork,
+                Some(i) if !either && (other(i) || refused(i)) && !may_go(pinned) => {
+                    ErrorCode::LogFork
+                }
                 None if self.reached_head => ErrorCode::LogReferenceRegressed,
                 _ => continue,
             };

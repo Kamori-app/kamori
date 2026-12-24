@@ -7,7 +7,7 @@ use super::alarm::reply;
 use super::batch::{give_batch, parts, state};
 use super::own::{gv, nm, ov, ow};
 use super::stop::causes;
-use super::withheld::{forked, mending, orders, without};
+use super::withheld::{case, forked, mending, orders, without};
 use super::*;
 use crate::v2::log::base::GenerationBase;
 
@@ -826,6 +826,116 @@ fn another_entry_under_a_pinned_head_is_a_fork() {
             assert_eq!(v.pins(), pins);
         }
     }
+}
+
+/// A closure takes the pinned entry away, and its anchor has not come: until it
+/// does, the rules accept that closure in one run and not in the next. In no
+/// order of the read is the entry an error, nor is another one in its place that
+/// the closure cuts as well.
+#[test]
+fn a_cut_entry_is_no_error_while_its_closure_waits_for_the_anchor() {
+    let k = case();
+    let g = k.w.genesis.clone();
+    let [lost, other] = [0x971, 0x976].map(|op| {
+        let mut draft = edit(&g, op);
+        draft.checkpoint_ref = Some(hash(&k.c));
+        k.w.log.clone().append(&k.w.o, 1, draft)
+    });
+    let mut v = view(&k.w);
+    [&g, &k.o1, &k.c, &k.a, &lost]
+        .iter()
+        .for_each(|s| give(&mut v, &k.w, s));
+    let pins = end(&mut v);
+    assert!(pins.as_ref().unwrap().chain_heads.contains(&lost.entry_ref));
+    let all_right = |v: &mut SpaceView| {
+        assert_ne!(end(v), pins);
+        let at_head = (v.health(), v.write_gate());
+        assert_eq!(at_head, (SpaceHealth::Ok, WriteGate::Open));
+    };
+    for order in orders(&[&g, &k.o1, &k.c, &k.a, &k.x, &lost]) {
+        let mut v = sv(&k.w, Profile::Cloud, None, pins.clone());
+        for s in order {
+            give(&mut v, &k.w, s);
+            assert_eq!(v.health(), SpaceHealth::Ok);
+        }
+        all_right(&mut v);
+    }
+    for shown in [&lost, &other] {
+        let without_the_anchor = || {
+            let mut v = sv(&k.w, Profile::Cloud, None, pins.clone());
+            for s in [&g, &k.x, &k.o1, &k.c, shown] {
+                give(&mut v, &k.w, s);
+                assert_eq!(v.health(), SpaceHealth::Ok);
+            }
+            assert_eq!(v.outcome(&k.x.entry_ref), WAITING);
+            v
+        };
+        let mut v = without_the_anchor();
+        give(&mut v, &k.w, &k.a);
+        all_right(&mut v);
+        // When it never comes, the server is behind.
+        let mut v = without_the_anchor();
+        assert_eq!(end(&mut v), pins);
+        let regressed = SpaceHealth::IntegrityError(ErrorCode::LogReferenceRegressed);
+        assert_eq!(v.health(), regressed);
+    }
+}
+
+/// But it is no excuse for an entry of another chain: the server could hold the
+/// anchor back for as long as it likes.
+#[test]
+fn a_closure_that_waits_for_the_anchor_hides_no_fork_of_another_chain() {
+    let mut k = case();
+    let g = k.w.genesis.clone();
+    let rival = k.w.log.clone().append(&k.w.m, 1, edit(&g, 0x977));
+    let [one, two] = [0x978, 0x979].map(|op| k.w.log.append(&k.w.m, 1, edit(&g, op)));
+    let mut v = view(&k.w);
+    [&g, &one, &two].iter().for_each(|s| give(&mut v, &k.w, s));
+    let pins = end(&mut v);
+    for order in orders(&[&k.o1, &k.c, &k.x, &rival, &two]) {
+        let mut v = sv(&k.w, Profile::Cloud, None, pins.clone());
+        give(&mut v, &k.w, &g);
+        order.iter().for_each(|s| give(&mut v, &k.w, s));
+        for _ in 0..2 {
+            assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+            assert_eq!(end(&mut v), pins);
+        }
+    }
+}
+
+/// Nor for an entry that is not given at all: at the head the closure is still not
+/// accepted, so the server owes what the pins hold.
+#[test]
+fn a_closure_that_waits_for_the_anchor_excuses_no_missing_entry() {
+    let k = case();
+    let g = k.w.genesis.clone();
+    let mut log = LogBuilder::new(SPACE, 1);
+    for s in [&g, &k.o1, &k.c, &k.a] {
+        log.advance(&s.entry_ref);
+    }
+    let gone = log.clone().append(&k.w.m, 1, edit(&g, 0x97A));
+    let mut closing = next_manifest(&k.w, &g, |m| {
+        closes(m, k.a.entry_ref);
+        closes(m, start_of(&k.w.m));
+    });
+    closing.checkpoint_ref = Some(hash(&k.c));
+    let closing = log.append(&k.w.p, 1, closing);
+    let mut v = view(&k.w);
+    [&g, &gone].iter().for_each(|s| give(&mut v, &k.w, s));
+    let pins = end(&mut v);
+    let mut v = sv(&k.w, Profile::Cloud, None, pins.clone());
+    for s in [&g, &closing, &k.o1, &k.c] {
+        give(&mut v, &k.w, s);
+        assert_eq!(v.health(), SpaceHealth::Ok);
+    }
+    assert_eq!(v.outcome(&closing.entry_ref), WAITING);
+    assert_eq!(end(&mut v), pins);
+    let regressed = SpaceHealth::IntegrityError(ErrorCode::LogReferenceRegressed);
+    assert_eq!(v.health(), regressed);
+    give(&mut v, &k.w, &k.a);
+    assert_ne!(end(&mut v), pins);
+    let at_head = (v.health(), v.write_gate());
+    assert_eq!(at_head, (SpaceHealth::Ok, WriteGate::Open));
 }
 
 /// A pinned close of the generation is final: a closure below it does not let
