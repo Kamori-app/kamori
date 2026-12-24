@@ -762,6 +762,41 @@ fn a_closure_hides_no_pinned_manifest_or_checkpoint() {
     }
 }
 
+/// The server gives a pinned head and, under it, another entry than the pinned
+/// one: the rules refuse the head and all from that place on, so this is an
+/// error, as another entry at the place of the head is.
+#[test]
+fn another_entry_under_a_pinned_head_is_a_fork() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let [one, two, last] = [0x96B, 0x96C, 0x96D].map(|op| w.log.append(&w.m, 1, edit(&g, op)));
+    let mut v = view(&w);
+    let honest = [&g, &one, &two, &last];
+    honest.iter().for_each(|s| give(&mut v, &w, s));
+    let pins = end(&mut v);
+    let instead = |under: &[&Signed], op| {
+        let mut log = LogBuilder::new(SPACE, 1);
+        under.iter().for_each(|s| log.advance(&s.entry_ref));
+        log.append(&w.m, 1, edit(&g, op))
+    };
+    // The last one is refused for its own op id, and the head after it.
+    let others = [
+        [&g, &instead(&[], 0x96E), &two, &last],
+        [&g, &one, &instead(&[&one], 0x96F), &last],
+        [&g, &one, &instead(&[&one], 0x96B), &last],
+    ];
+    for shown in others {
+        for order in orders(&shown) {
+            let mut v = sv(&w, Profile::Cloud, None, pins.clone());
+            order.iter().for_each(|s| give(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+            assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+            assert_eq!(v.pins(), pins);
+        }
+    }
+}
+
 /// A pinned close of the generation is final: a closure below it does not let
 /// the server hide it, whether the device has it or not.
 #[test]

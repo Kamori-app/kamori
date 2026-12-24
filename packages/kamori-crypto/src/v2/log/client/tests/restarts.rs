@@ -17,17 +17,24 @@ use super::batch_random::Random;
 use super::honest::Honest;
 use super::*;
 
-/// How many logs, and the first of them; others with `KAMORI_RESTARTS_LOGS`
-/// and `KAMORI_RESTARTS_FROM`.
+/// How many logs.
 const LOGS: u64 = 60;
+
+/// The seeds of `logs` logs, or those that `KAMORI_RESTARTS_LOGS` and
+/// `KAMORI_RESTARTS_FROM` name.
+fn seeds(logs: u64) -> std::ops::Range<u64> {
+    let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let from = number("KAMORI_RESTARTS_FROM").unwrap_or(0);
+    from..from + number("KAMORI_RESTARTS_LOGS").unwrap_or(logs)
+}
 
 fn hash(s: &Signed) -> [u8; 32] {
     s.entry_ref.entry_hash
 }
 
-/// The honest log of `seed`, in generation 1 or 2; with `parts_at`, another
-/// one that is the same up to that step.
-fn log_of(seed: u64, parts_at: Option<usize>) -> (Honest, usize) {
+/// The honest log of `seed`, in generation 1 or 2, whole or up to the step
+/// `to`; and how many steps it has.
+fn log_to(seed: u64, to: Option<usize>) -> (Honest, usize) {
     let r = &mut Random::new(seed);
     let mut h = Honest::new(format!("log {seed}"));
     if r.one_in(3) {
@@ -41,21 +48,24 @@ fn log_of(seed: u64, parts_at: Option<usize>) -> (Honest, usize) {
     }
     let steps = 5 + r.below(12);
     let newer = r.one_in(4).then(|| r.below(steps));
-    for at in 0..steps {
-        if parts_at == Some(at) {
-            h.ops = Some(0x1_0000);
-            let r = &mut Random::new(seed + (1 << 40));
-            for _ in 0..1 + r.below(6) {
-                h.step(r);
-            }
-            break;
-        }
+    for at in 0..to.unwrap_or(steps) {
         if newer == Some(at) {
             h.write_newer(r);
         }
         h.step(r);
     }
     (h, steps)
+}
+
+/// Another log that is the same up to the step `parts_at` of that one.
+fn log_beside(seed: u64, parts_at: usize) -> Honest {
+    let (mut h, _) = log_to(seed, Some(parts_at));
+    h.ops = Some(0x1_0000);
+    let r = &mut Random::new(seed + (1 << 40));
+    for _ in 0..1 + r.below(6) {
+        h.step(r);
+    }
+    h
 }
 
 /// A device that has read `to` entries of the honest log.
@@ -409,19 +419,17 @@ fn deceived(r: &mut Random, a: &Honest, b: &Honest, seen: &mut Seen, what: &str)
 
 #[test]
 fn a_device_that_starts_again_is_neither_stopped_nor_deceived() {
-    let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
-    let logs = number("KAMORI_RESTARTS_LOGS").unwrap_or(LOGS);
-    let from = number("KAMORI_RESTARTS_FROM").unwrap_or(0);
     let mut seen = Seen::default();
-    for seed in from..from + logs {
+    let (seeds, logs) = (seeds(LOGS), seeds(LOGS).count() as u64);
+    for seed in seeds {
         let r = &mut Random::new(seed ^ 0x5EED);
         let what = format!("log {seed}");
-        let (a, steps) = log_of(seed, None);
+        let (a, steps) = log_to(seed, None);
         seen.second += usize::from(a.view(None).log_generation == 2);
         seen.newer += usize::from(a.newer.is_some());
         honest(r, &a, &what);
         for _ in 0..4 {
-            let (b, _) = log_of(seed, Some(r.below(steps)));
+            let b = log_beside(seed, r.below(steps));
             deceived(r, &a, &b, &mut seen, &what);
         }
     }
@@ -435,4 +443,87 @@ fn a_device_that_starts_again_is_neither_stopped_nor_deceived() {
         assert!(!some.contains(&0), "{seen:?}");
         assert!(seen.found * 3 > seen.deceived, "{seen:?}");
     }
+}
+
+/// What a device goes by. A refused entry is one, whatever the reason.
+fn goes_by(v: &SpaceView, list: &[Signed]) -> impl PartialEq + std::fmt::Debug + use<> {
+    let refused = |o: &EntryOutcome| matches!(o, EntryOutcome::Rejected(_));
+    let outcomes = list.iter().map(|s| v.outcome(&s.entry_ref));
+    let outcomes = outcomes.map(|o| o.filter(|o| !refused(o)));
+    (
+        (v.health(), v.write_gate(), v.pins()),
+        outcomes.collect::<Vec<_>>(),
+        (v.epochs(), v.current_manifest().map(|(hash, _)| hash)),
+    )
+}
+
+/// The server lost entries that a device had read, and then an owner, or the
+/// device that wrote them, closed their chains below them. The server gains
+/// nothing by hiding them from a device that starts again: it goes on as with
+/// them, or stops as with them.
+#[test]
+fn hiding_what_a_closure_cuts_changes_nothing() {
+    let (mut sound, logs) = (0, seeds(LOGS / 3).count());
+    for seed in seeds(LOGS / 3) {
+        let r = &mut Random::new(seed ^ 0xC105E);
+        let (a, steps) = log_to(seed, None);
+        for _ in 0..12 {
+            let (mut b, _) = log_to(seed, Some(r.below(steps)));
+            let common = b.all.len();
+            let known = (common + 1 + r.below(4)).min(a.all.len());
+            let lost = a.all.get(common..known).unwrap_or_default();
+            b.ops = Some(0x1_0000);
+            for s in lost {
+                let author = |w: &usize| b.signer(*w).device_id() == s.entry_ref.chain.device_id;
+                let whom = (0..4).find(author).unwrap();
+                let owner = usize::from(whom == 0);
+                let who = if r.one_in(4) { whom } else { owner };
+                if let Some(end) = b.head(whom) {
+                    b.next(who, |m| closes(m, end));
+                }
+            }
+            for _ in 0..r.below(4) {
+                b.step(r);
+            }
+            // Some of them the server gives all the same.
+            let (shown, hidden): (Vec<Signed>, Vec<Signed>) =
+                lost.iter().cloned().partition(|_| r.one_in(4));
+            let sections = b
+                .manifests
+                .iter()
+                .filter_map(|m| manifest_section(&m.entry));
+            let closed: Vec<&Closed> = sections.flat_map(|m| &m.closed_chains).collect();
+            // An entry of a newer version is in no pins: nobody would miss it.
+            let cut = |s: &Signed| {
+                let (r, mut closed) = (s.entry_ref, closed.iter());
+                closed.any(|c| c.chain == r.chain && c.position < r.position)
+                    && !s.entry.is_unknown_control()
+            };
+            if hidden.is_empty() || !hidden.iter().all(cut) {
+                continue;
+            }
+            let certs = certificates(&a, &b);
+            let read = |r: &mut Random, pins, list: &[Signed]| {
+                let mut v = a.view(pins);
+                in_calls(r, &mut v, &certs, list, 4, |_, _, _| {});
+                v.reached_server_head();
+                v
+            };
+            let pins = read(r, None, &a.all[..known]).pins();
+            let list = [&b.all[..], &shown[..]].concat();
+            let mut all = list.clone();
+            for s in hidden {
+                all.insert(r.below(all.len() + 1), s);
+            }
+            let views = [&list, &all].map(|given| read(r, pins.clone(), given));
+            let is_sound = |v: &SpaceView| v.pins() != pins;
+            if views.iter().any(is_sound) {
+                let [without, with] = views.map(|v| goes_by(&v, &list));
+                assert_eq!(without, with, "log {seed}");
+                sound += 1;
+            }
+        }
+    }
+    // One for a log, more or less.
+    assert!(logs < 20 || sound * 2 > logs, "{sound}");
 }

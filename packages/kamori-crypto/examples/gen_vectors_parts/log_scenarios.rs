@@ -3483,6 +3483,29 @@ fn pin_different_content() -> Vec<Value> {
     s.cases("integrity_error:log_fork")
 }
 
+fn pin_different_content_below_pin() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let shown = w.log.sign(&w.m, 1, op_draft(g, 0x855));
+    w.log.append(&w.m, 1, op_draft(g, 0x856));
+    let pinned = w.log.append(&w.m, 1, op_draft(g, 0x857));
+    let mut s = Scenario::new(
+        "pin_different_content_below_pin",
+        "the pinned entry is given, and under it another one than it stands on: the rules refuse the pinned entry, an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.input.insert(
+        "pins".into(),
+        pins_value(&[genesis.entry_ref, pinned.entry_ref], &genesis),
+    );
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&shown, APPLIED, ACCEPTED);
+    s.entry(&pinned, "rejected:log_chain_mismatch", "log_chain_mismatch");
+    s.cases("integrity_error:log_fork")
+}
+
 /// The earlier session pinned an entry of `m` that the server no longer gives,
 /// and a manifest takes `m` out below it: the manifest of an owner, and one of
 /// `m`'s own at the place of the entry.
@@ -3697,6 +3720,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(carry_scenario_cases());
     cases.extend(pin_rollback_below_pin());
     cases.extend(pin_different_content());
+    cases.extend(pin_different_content_below_pin());
     cases.extend(a_closure_below_a_pinned_head());
     cases.extend(pins_move_only_at_the_server_head());
     cases.extend(a_removal_behind_an_unknown_kind());

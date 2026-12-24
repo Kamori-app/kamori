@@ -4316,9 +4316,9 @@ impl SpaceView {
     }
 
     /// Where the entries do not bear out the pins of an earlier session:
-    /// `log_fork` for another entry at a pinned place, and once the head is
-    /// read `log_reference_regressed` for nothing there. A head that a closure
-    /// cuts binds nobody any more ([`SpaceView::heads_let_go`]).
+    /// `log_fork` for another entry at a pinned place or under it, and once the
+    /// head is read `log_reference_regressed` for nothing there. A head that a
+    /// closure cuts binds nobody any more ([`SpaceView::heads_let_go`]).
     fn pin_faults(&self, ix: &Index, pass: &Pass) -> Vec<ErrorCode> {
         let mut list = Vec::new();
         let Some(pins) = &self.pins else {
@@ -4330,8 +4330,14 @@ impl SpaceView {
             // the fork itself is the walk's to judge.
             let either = ix.forks.iter().any(|&j| self.items[j].entry_ref == *pinned);
             let other = |i: usize| self.items[i].entry_ref.entry_hash != pinned.entry_hash;
+            // The pinned entry was good by the rules, and no honest server takes
+            // that back: it is refused only over another entry under it. In the
+            // own store the file of the right one may still come.
+            let refused = |i: usize| {
+                self.profile == Profile::Cloud && matches!(pass.out[i], EntryOutcome::Rejected(_))
+            };
             let fault = match ix.places.get(&place_key(&pinned.chain, pinned.position)) {
-                Some(i) if !either && other(i) => ErrorCode::LogFork,
+                Some(i) if !either && (other(i) || refused(i)) => ErrorCode::LogFork,
                 None if self.reached_head => ErrorCode::LogReferenceRegressed,
                 _ => continue,
             };
