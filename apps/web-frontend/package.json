@@ -22,7 +22,7 @@
     "@noble/ciphers": "^2.5.0",
     "@sveltejs/kit": "^3.5.3",
     "rrule": "^2.8.1",
-    "svelte": "^5.62.0"
+    "svelte": "^5.63.0"
   },
   "devDependencies": {
     "@sveltejs/adapter-node": "^6.0.7",
