@@ -5,13 +5,14 @@ import type { EngineReply } from "../../../apps/web-frontend/src/lib/engine/prot
 import { accessTokenAnswers, answerEngineTokenRequests } from "../../../apps/web-frontend/src/lib/engine/tokens";
 
 type Outcome = { ok: true; value: unknown } | { ok: false; error: unknown };
-type Bytes = { $bytes: number[] };
+type Bytes = { $bytes: string };
+const fromBase64 = (text: string) => Uint8Array.from(atob(text), char => char.charCodeAt(0));
 
-// Playwright carries plain values only, so the spec marks bytes as `{ $bytes: [...] }`.
+// Playwright carries plain values only, so the spec marks bytes as `{ $bytes: base64 }`.
 function revive(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(revive);
   if (value && typeof value === "object") {
-    if ("$bytes" in value) return new Uint8Array((value as Bytes).$bytes);
+    if ("$bytes" in value) return fromBase64((value as Bytes).$bytes);
     return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, revive(inner)]));
   }
   return value;
@@ -137,7 +138,7 @@ async function seal(fields: {
   ) as Record<string, unknown>;
   // Back to plain values for the spec, which sends it as MessagePack.
   return Object.fromEntries(Object.entries(envelope).map(([key, value]) =>
-    [key, value instanceof Uint8Array ? { $bytes: Array.from(value) } : value]));
+    [key, value instanceof Uint8Array ? { $bytes: btoa(String.fromCharCode(...value)) } : value]));
 }
 
 Object.assign(globalThis, {
