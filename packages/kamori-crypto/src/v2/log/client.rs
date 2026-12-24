@@ -1946,9 +1946,12 @@ impl SpaceView {
     /// open gate and in a sound state. The other stops of the own store are
     /// the caller's to read, from `write_gate` and `health`.
     ///
-    /// Under [`WriteGate::SpaceStopped`] a refused draft is not to be made
-    /// again, not for `manifest_stale` either: that may be the code of an own
-    /// refused entry, and its place in the chain stays taken.
+    /// Under [`WriteGate::SpaceStopped`] the same draft is not to be made again
+    /// until something new is read, not after `manifest_stale` either: that may
+    /// be the code of an own refused entry, and its place in the chain stays
+    /// taken. After `cut_below_history` a draft whose closure stands at the true
+    /// head of the chain, not below what [`SpaceStop::missing`] names there,
+    /// passes.
     pub fn check_draft_manifest(
         &self,
         entry: &LogEntry,
