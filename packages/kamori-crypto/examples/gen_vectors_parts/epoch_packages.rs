@@ -3,6 +3,7 @@
 //! epoch that a manifest of that log opened.
 
 use kamori_crypto::v2::key_package::{self, Context, KEY_PACKAGE_BYTES, Kind, PackageFor};
+use kamori_crypto::v2::log::client::{OwnIdentity, SpaceView};
 use kamori_crypto::v2::log::entry::{self, Section};
 use kamori_crypto::v2::log::manifest::{
     self, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
@@ -27,6 +28,9 @@ struct World {
     b: Account,
     a1: Signer,
     b1: Signer,
+    known: Directory,
+    pins: Pins,
+    builder: LogBuilder,
     log: Value,
     manifests: [Signed; 3],
     /// The packages of the epochs 1 and 2.
@@ -113,32 +117,66 @@ impl World {
         let genesis = &manifests[0];
         let hash = genesis.entry_ref.entry_hash;
         let pins = Pins::created(Profile::Cloud, &genesis.entry, hash, &a.hash);
-        let pins = pins.expect("pins of own creation").encode();
-        let mut steps: Vec<Value> = manifests
-            .iter()
-            .map(|s| json!({ "entry": { "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) } }))
-            .collect();
-        steps.push(json!({ "event": "reached_server_head" }));
-        let certificates = [&a1, &b1].map(|s| hex::encode(s.certificate.encode_body()));
-        let log = json!({
-            "profile": "cloud",
-            "space_id": SPACE.to_string(),
-            "log_generation": 1,
-            "anchor": hex::encode([0u8; 32]),
-            "certificates": certificates,
-            "ciphertexts": [],
-            "pins": hex::encode(pins.expect("the bytes of the pins")),
-            "steps": steps,
-        });
+        let pins = pins.expect("pins of own creation");
+        let log_json = log_of(&pins, &[&a1, &b1], &manifests.each_ref());
         World {
             a,
             b,
             a1,
             b1,
-            log,
+            known,
+            pins,
+            builder: log,
+            log: log_json,
             manifests,
             sealed,
         }
+    }
+
+    /// `b` adds the device `b2` after the last manifest, and `b1` gives it the
+    /// key of epoch 1 out of its view: the log now, the device and the package.
+    fn given(&mut self) -> (Value, Signer, [u8; KEY_PACKAGE_BYTES]) {
+        let b2 = Signer::new(0x55, self.b.hash, Uuid::from_u128(0x21), &["pim"]);
+        let Section::Manifest(last) = &self.manifests[2].entry.section else {
+            unreachable!("a manifest")
+        };
+        let mut section = last.clone();
+        section.manifest_seq += 1;
+        section.prev_manifest_hash = self.hash(2);
+        let of_b = section.members.iter_mut();
+        let mut of_b = of_b.filter(|m| m.account_identity_hash == self.b.hash);
+        of_b.next().expect("a member").devices.push(DeviceSlot {
+            device_id: b2.device_id(),
+            chain_segment: section.manifest_seq,
+            device_certificate_hash: b2.certificate_hash,
+        });
+        let draft = Section::Manifest(section);
+        let draft = Draft::control(entry::KIND_MANIFEST, self.hash(2), draft).in_epoch(2);
+        let added = self.builder.append(&self.b1, 1, draft);
+        self.known.devices.push(b2.certificate.clone());
+
+        let [first, plain, second] = &self.manifests;
+        let all = [first, plain, second, &added];
+        let own = OwnIdentity {
+            device_id: self.b1.device_id(),
+            account_identity_hash: self.b.hash,
+        };
+        let (own, pins) = (Some(own), Some(self.pins.clone()));
+        let view = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, own, pins);
+        let mut view = view.expect("a view");
+        for s in all {
+            let read = view.ingest(&s.body, &s.signature, &self.known);
+            read.expect("an entry");
+        }
+        view.reached_server_head();
+        let to = [PackageFor::Device(b2.certificate_hash)];
+        let randomness = || randomness64(130);
+        let known = &self.known;
+        let sealed =
+            view.seal_epoch_with_randomness(&self.hash(0), &key_of(1), &to, known, randomness);
+        let package = sealed.expect("a package")[0].1;
+        let log = log_of(&self.pins, &[&self.a1, &self.b1, &b2], &all);
+        (log, b2, package)
     }
 
     fn hash(&self, k: usize) -> [u8; 32] {
@@ -157,6 +195,27 @@ impl World {
             manifest_hash: self.hash(2),
         }
     }
+}
+
+/// The input of a scenario whose view reads `manifests` to the server's head.
+fn log_of(pins: &Pins, signers: &[&Signer], manifests: &[&Signed]) -> Value {
+    let mut steps: Vec<Value> = manifests
+        .iter()
+        .map(|s| json!({ "entry": { "body": hex::encode(&s.body), "signature": hex::encode(&s.signature) } }))
+        .collect();
+    steps.push(json!({ "event": "reached_server_head" }));
+    let certificates = signers.iter();
+    let certificates = certificates.map(|s| hex::encode(s.certificate.encode_body()));
+    json!({
+        "profile": "cloud",
+        "space_id": SPACE.to_string(),
+        "log_generation": 1,
+        "anchor": hex::encode([0u8; 32]),
+        "certificates": certificates.collect::<Vec<_>>(),
+        "ciphertexts": [],
+        "pins": hex::encode(pins.encode().expect("the bytes of the pins")),
+        "steps": steps,
+    })
 }
 
 /// Who takes a package, with the seed of its KEM key.
@@ -187,10 +246,14 @@ fn recovery(account: &Account) -> Taker {
 
 /// `to` takes `package` of the epoch of the entries under `manifest`.
 fn accept(w: &World, manifest: usize, to: &Taker, package: &[u8]) -> Value {
+    accept_in(&w.log, &w.hash(manifest), to, package)
+}
+
+fn accept_in(log: &Value, manifest: &[u8; 32], to: &Taker, package: &[u8]) -> Value {
     json!({
         "fn": "accept",
-        "log": w.log,
-        "manifest": hex::encode(w.hash(manifest)),
+        "log": log,
+        "manifest": hex::encode(manifest),
         "recipient": {
             "kind": to.kind as u8,
             "account_identity_hash": hex::encode(to.account),
@@ -208,7 +271,9 @@ fn package_of(sealed: &SealedEpoch, to: PackageFor) -> [u8; KEY_PACKAGE_BYTES] {
 }
 
 pub fn epoch_package_cases() -> Vec<Value> {
-    let w = World::new();
+    let mut w = World::new();
+    let (later, b2, given) = w.given();
+    let w = w;
     let [first, second] = &w.sealed;
     let of_device = PackageFor::Device(w.b1.certificate_hash);
     let of_account = PackageFor::Recovery(w.b.hash);
@@ -254,6 +319,14 @@ pub fn epoch_package_cases() -> Vec<Value> {
             json!({ "ok": { "key_epoch": epoch, "epoch_key": hex::encode(&key_of(epoch)[..]) } }),
         ));
     }
+
+    cases.push(case(
+        format!("epoch-package-{:03}", cases.len() + 1),
+        "deterministic",
+        "a device that a later manifest let in takes the package another device of its account gave it outside a rotation: the info names the manifest that opened the epoch, not the one that named the device",
+        accept_in(&later, &w.hash(0), &device(&b2), &given),
+        json!({ "ok": { "key_epoch": 1, "epoch_key": hex::encode(&key_of(1)[..]) } }),
+    ));
 
     // Sealed to the device's own key by somebody who knows all of `info`.
     let public = KemSecretKey::from_seed(&w.b1.kem_seed()).public_key();

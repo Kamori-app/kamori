@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 use super::case;
 
+#[path = "grants.rs"]
+mod grants;
+
 fn hex_of(bytes: &[u8]) -> Value {
     Value::String(hex::encode(bytes))
 }
@@ -203,9 +206,9 @@ struct Scenario {
     close_final: bool,
     /// The close of the input's pins is lifted and none takes its place.
     close_lifted: bool,
-    /// The packages the server takes, by the manifest that opened the epoch
-    /// and its signer's device; an expectation of the case only when a step
-    /// names packages.
+    /// The packages the server takes, in the order of the requests: the device
+    /// that gave them and the manifest that opened the epoch; an expectation of
+    /// the case only when a step names packages.
     taken: Vec<(Uuid, [u8; 32], Packages)>,
     names_packages: bool,
 }
@@ -583,12 +586,20 @@ impl Scenario {
         };
         let mut served = json!({ "after_step": self.server_after });
         if self.names_packages {
-            let mut all = Vec::new();
+            // Of an epoch and a recipient the first one and the last.
+            let mut held: Vec<(&[u8; 32], &PackageFor)> = Vec::new();
+            let mut all: Vec<Value> = Vec::new();
             for (issuer, epoch, packages) in &self.taken {
                 for (to, fill) in packages {
+                    if let Some(i) = held.iter().position(|h| *h == (epoch, to)) {
+                        all[i]["fills"] = json!([all[i]["fills"][0], fill]);
+                        all[i]["last_issuer"] = json!(issuer.to_string());
+                        continue;
+                    }
                     let mut one = package_value(to, "fills", json!([fill]));
                     one["epoch"] = hex_of(epoch);
                     one["issuer"] = json!(issuer.to_string());
+                    held.push((epoch, to));
                     all.push(one);
                 }
             }
@@ -6772,6 +6783,7 @@ pub fn keys_scenario_cases() -> Vec<Value> {
     cases.extend(a_removal_leaves_the_key_due_to_change(true));
     cases.extend(p08_rotation_cases());
     cases.extend(a_line_beside_the_pinned_manifest());
+    cases.extend(grants::grant_scenario_cases());
     cases
 }
 
