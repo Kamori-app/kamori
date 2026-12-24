@@ -11,13 +11,12 @@
 use uuid::Uuid;
 
 use super::base::GenerationBase;
-use super::bounds::{
-    FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES, PACKAGE_GRANT_EPOCH_MAX,
-};
+use super::bounds::{FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES};
 use super::checkpoint::{CheckpointSection, CheckpointState};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
+use super::grant::{Ground, held_key, recipient_key, recipient_keys};
 use super::keys::{Keys, chain_key, op_key, place_key};
-use super::manifest::{self, Closed, ForkProof, ManifestSection, Role};
+use super::manifest::{self, Closed, ForkProof, ManifestSection};
 use super::rights::{self, ManifestHistory, PrevCheckpoint};
 use super::state::{BaseBranches, BaseView, StateSize};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
@@ -350,8 +349,9 @@ impl ServerSpace {
 
     /// Takes packages outside a rotation (2b «Выдача пакетов вне смены
     /// ключей»), each as the manifest that opened its epoch, its recipient and
-    /// its bytes: all of them, or none on any refusal. `issuer` is the device
-    /// of the session: an owner's gives to every recipient of the current
+    /// its bytes: all of them, or none on any refusal, with the code of
+    /// [`Ground::check`]. `issuer` is the device of the session, never a field
+    /// of the request: an owner's gives to every recipient of the current
     /// manifest, any other to those of its own account. The answer has one
     /// `AcceptedPackages` for each epoch. For a pair that has a package the
     /// caller keeps the first one and the last.
@@ -360,44 +360,18 @@ impl ServerSpace {
         issuer: &Uuid,
         packages: &[([u8; 32], PackageFor, &[u8])],
     ) -> Result<Vec<AcceptedPackages>, ErrorCode> {
-        // Each with the 64 bytes of its epoch and its recipient.
-        let bytes: usize = packages.iter().map(|(_, _, p)| 64 + p.len()).sum();
-        if packages.len() > ROTATION_PACKAGE_MAX_COUNT || bytes > ROTATION_REQUEST_MAX_BYTES {
-            return Err(ErrorCode::EncodingLengthExceeded);
-        }
-        let mut epochs = Keys::default();
-        for (epoch_manifest, ..) in packages {
-            epochs.insert(epoch_manifest.to_vec(), 0);
-        }
-        if epochs.len() > PACKAGE_GRANT_EPOCH_MAX {
-            return Err(ErrorCode::EncodingLengthExceeded);
-        }
-        if self.closed {
-            return Err(ErrorCode::GenerationClosed);
-        }
-        // A manifest names no closed segment, so the issuer's is open.
-        let current = self.current().map(|(_, m)| m);
-        let (manifest, member) = current
-            .and_then(|m| Some((m, m.device(issuer)?.0)))
-            .ok_or(ErrorCode::LogAuthorNotPermitted)?;
-        let all = recipient_keys(manifest.recipients());
-        let own = recipient_keys(member.recipients());
-        let mut given = Keys::default();
+        let ground = Ground {
+            issuer,
+            closed: self.closed,
+            current: self.current().map(|(_, m)| m),
+            opened: &|hash| {
+                self.by_hash(hash)
+                    .is_some_and(|e| e.opens_epoch().is_some())
+            },
+        };
+        ground.check(packages)?;
         let mut taken: Vec<AcceptedPackages> = Vec::new();
         for (epoch_manifest, to, package) in packages {
-            let opened = self.by_hash(epoch_manifest);
-            if opened.and_then(LogEntry::opens_epoch).is_none() {
-                return Err(ErrorCode::LogReferenceUnknown);
-            }
-            if all.get(&recipient_key(to)).is_none()
-                || given.insert(held_key(epoch_manifest, to), 0).is_some()
-            {
-                return Err(ErrorCode::KeyPackageRecipientMismatch);
-            }
-            if member.role() != Role::Owner && own.get(&recipient_key(to)).is_none() {
-                return Err(ErrorCode::LogAuthorNotPermitted);
-            }
-            key_package::check_form(package)?;
             let package = (*to, package.to_vec());
             match taken
                 .iter_mut()
@@ -1203,29 +1177,6 @@ impl ServerSpace {
         }
         self.state = mark.state;
     }
-}
-
-/// The key of a recipient: its kind, then its hash.
-fn recipient_key(to: &PackageFor) -> Vec<u8> {
-    let (kind, hash) = match to {
-        PackageFor::Device(hash) => (1, hash),
-        PackageFor::Recovery(hash) => (2, hash),
-    };
-    [&[kind], &hash[..]].concat()
-}
-
-/// The key of a package the server holds: the manifest that opened its epoch,
-/// then its recipient.
-fn held_key(epoch_manifest: &[u8; 32], to: &PackageFor) -> Vec<u8> {
-    [&epoch_manifest[..], &recipient_key(to)].concat()
-}
-
-fn recipient_keys(recipients: impl Iterator<Item = PackageFor>) -> Keys {
-    let mut keys = Keys::default();
-    for to in recipients {
-        keys.insert(recipient_key(&to), 0);
-    }
-    keys
 }
 
 /// What `append` checks of a request before it reads an entry.

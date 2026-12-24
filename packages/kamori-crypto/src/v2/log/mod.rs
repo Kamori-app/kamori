@@ -8,6 +8,7 @@ pub mod checkpoint;
 pub mod client;
 mod covered;
 pub mod entry;
+mod grant;
 mod keys;
 pub mod manifest;
 pub mod p08;
