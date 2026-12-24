@@ -577,13 +577,12 @@ fn manifests_of_another_start_only_stop_the_space() {
         let w = world();
         let mut other = world();
         let mut start = manifest_section(&w.genesis.entry).unwrap().clone();
-        start.key_epoch = 2;
+        start.epoch_key_commitment = [0x5E; 32];
         let mut draft = Draft::control(
             entry::KIND_MANIFEST,
             start.prev_manifest_hash,
             Section::Manifest(start),
         );
-        draft.key_epoch = 2;
         if newer {
             draft.ext.set(0x8007, vec![1]);
         }
@@ -616,7 +615,9 @@ fn a_second_manifest_of_the_revokers_level_stops_the_space() {
         ([&z, &x, &g], STOPPED),
         ([&g, &z, &x], PENDING),
     ] {
-        let v = read(&w, None, &order);
+        let mut v = read(&w, None, &order[..2]);
+        v.reached_server_head();
+        give(&mut v, &w, order[2]);
         let stale = SpaceHealth::IntegrityError(ErrorCode::ManifestStale);
         assert_eq!(v.health(), stale);
         assert_eq!(v.write_gate(), gate);
@@ -957,10 +958,7 @@ mod honest {
     fn taken(r: &mut Random, n: usize) -> (World, Vec<Signed>) {
         let mut w = world();
         let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
-        let mut take = |s: &Signed, certs: &Certs| {
-            let one = [(&s.body[..], &s.signature[..])];
-            server.append(&one, &[], certs, &|_| Some(64))[0].is_ok()
-        };
+        let mut take = |s: &Signed, certs: &Certs| send_to(&mut server, certs, s).is_ok();
         let mut all = vec![w.genesis.clone()];
         assert!(take(&w.genesis, &w.certs));
         let mut manifest = w.genesis.clone();

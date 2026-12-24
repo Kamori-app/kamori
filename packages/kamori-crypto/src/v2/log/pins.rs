@@ -626,6 +626,7 @@ mod tests {
             manifest_seq: 1,
             prev_manifest_hash: manifest::manifest_genesis(&space(), 1, &[0; 32]),
             key_epoch: 1,
+            epoch_key_commitment: [0xEC; 32],
             module_id: "pim".into(),
             members: accounts
                 .iter()

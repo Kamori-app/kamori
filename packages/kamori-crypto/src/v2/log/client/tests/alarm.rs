@@ -11,16 +11,16 @@ use crate::v2::log::bounds::{FRONTIER_MAX, PINS_ACKNOWLEDGED_MAX};
 
 /// `a` revokes `b` at level 3; the revoked `b` answers a level below, closing
 /// `a` far above anything that will ever come, and writes on.
-struct Reply {
-    w: Ow,
-    first: Vec<Signed>,
-    late: Vec<Signed>,
+pub(super) struct Reply {
+    pub(super) w: Ow,
+    pub(super) first: Vec<Signed>,
+    pub(super) late: Vec<Signed>,
     m3: Signed,
     a4: Signed,
     b2: Signed,
 }
 
-fn reply() -> Reply {
+pub(super) fn reply() -> Reply {
     let mut w = ow();
     let g = w.g.clone();
     let (ac, bc) = (ch(&w.a, 1), ch(&w.b, 1));
@@ -37,7 +37,11 @@ fn reply() -> Reply {
         position: 100,
         entry_hash: [0x77; 32],
     };
-    let m2t = w.log.append(&w.b, 1, revoking(&g, ac, far));
+    // Of two manifests of a level the smaller hash leads: `m2` stays on the
+    // main branch.
+    let m2t = grind(&mut w.log, &w.b, 1, &revoking(&g, ac, far), |s| {
+        s.entry_ref.entry_hash > m2.entry_ref.entry_hash
+    });
     let b2 = w
         .log
         .append(&w.b, 1, opd(m2t.entry_ref.entry_hash, 0x7102, vec![]));
@@ -500,20 +504,23 @@ fn candidate_limit_boundary() {
 fn pinned_candidates_count_toward_the_limit() {
     let mut w = ow();
     let g = w.g.clone();
+    let by_b = w.log.append(&w.b, 1, nm(&g, |_| {}));
     let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
     let m3 = w.log.append(&w.a, 1, nm(&m2, |_| {}));
-    let mut pins = created();
-    // A candidate of an earlier read, not given in this one.
-    pins.manifests.push((2, [0xEE; 32]));
-    let mut v = ov(None, Some(pins));
+    let mut before = ov(None, None);
+    read(&mut before, &w, &[&g, &by_b]);
+    let mut v = ov(None, before.pins());
     v.limit_candidates(3);
+    // The pinned one is not back yet, and its place is taken all the same.
     for e in [&g, &m2, &m3] {
         gv(&mut v, &w, e);
     }
-    assert!(applied(&v, &m2) && applied(&v, &m3));
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
+    read(&mut v, &w, &[&by_b]);
+    assert!([&by_b, &m2, &m3].iter().all(|m| applied(&v, m)));
     let pins = v.pins().unwrap();
     assert_eq!(pins.manifests.len(), 3);
-    assert!(pins.manifests.contains(&(2, [0xEE; 32])));
+    assert!(pins.manifests.contains(&(2, by_b.entry_ref.entry_hash)));
     assert!(pins.manifests.contains(&(2, m2.entry_ref.entry_hash)));
     assert!(!pins.manifests.contains(&(3, m3.entry_ref.entry_hash)));
     assert!(pins.encode().is_ok());
@@ -936,6 +943,16 @@ fn pins_that_do_not_fit_close_the_write_gate() {
     v.limit_heads(1);
     read(&mut v, &w, &[&b1]);
     assert!(v.pins_frozen());
+    assert_eq!(v.write_gate(), WriteGate::PinsFull);
+    // A stop until an update does not open it.
+    let unknown = Draft::control(
+        0x83,
+        g.entry_ref.entry_hash,
+        Section::UnknownControl(vec![]),
+    );
+    let unknown = w.log.append(&w.c, 1, unknown);
+    read(&mut v, &w, &[&unknown]);
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
     assert_eq!(v.write_gate(), WriteGate::PinsFull);
 }
 

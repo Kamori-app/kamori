@@ -10,7 +10,9 @@ use kamori_crypto::v2::log::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Se
 use kamori_crypto::v2::log::manifest::{
     self, Closed, DeviceSlot, ForkProof, ManifestSection, Member, Role, Source, SourceKind,
 };
-use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, sign_body};
+use kamori_crypto::v2::log::testkit::{
+    Draft, LogBuilder, Signed, Signer, epoch_commitment, sign_body,
+};
 use kamori_crypto::v2::tlv::Tlv;
 use kamori_crypto::v2::vectors::{log_entry_json, log_state_json};
 use serde_json::{Value, json};
@@ -60,6 +62,7 @@ fn genesis_manifest() -> ManifestSection {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&id(SPACE), 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&id(SPACE), 1),
         module_id: "pim".into(),
         members: vec![
             Member {
@@ -634,11 +637,11 @@ fn negative_entry_cases(
     );
     push(
         "a module id with a capital",
-        patch(&body, at + 8 + 32 + 4 + 2, b"P"),
+        patch(&body, at + 8 + 32 + 4 + 32 + 2, b"P"),
         EncodingNonCanonical,
     );
     // The owner's member: hash, generation, then the sources list.
-    let sources_at = at + 8 + 32 + 4 + 2 + 3 + 4 + 32 + 4;
+    let sources_at = at + 8 + 32 + 4 + 32 + 2 + 3 + 4 + 32 + 4;
     let Section::Manifest(section) = &manifest_entry.entry.section else {
         unreachable!()
     };
@@ -658,7 +661,7 @@ fn negative_entry_cases(
         patch(&body, sources_at + 4 + 1, &[0x04]),
         EncodingUnknownEnum,
     );
-    let members_count_at = at + 8 + 32 + 4 + 2 + 3;
+    let members_count_at = at + 8 + 32 + 4 + 32 + 2 + 3;
     push(
         "members out of order",
         patch(&body, members_count_at + 4, &[0xC3; 32]),
@@ -797,6 +800,22 @@ fn negative_entry_cases(
         patch(&body, at + 8 + 32 + 4 + 128, &[0x02]),
         EncodingUnknownEnum,
     );
+
+    // An epoch counts from 1, in the header and in the manifest.
+    push(
+        "key_epoch 0",
+        patch(&typical.body, 133, &[0; 4]),
+        EncodingNonCanonical,
+    );
+    push(
+        "a manifest with key_epoch 0",
+        patch(
+            &manifest_entry.body,
+            section_at(&manifest_entry.entry) + 8 + 32,
+            &[0; 4],
+        ),
+        EncodingNonCanonical,
+    );
     cases
 }
 
@@ -826,6 +845,9 @@ fn hash_cases() -> Vec<Value> {
         device_id: id(0x20),
         chain_segment: 3,
     };
+    // The secret of a derived id is the first 16 bytes of its inputs.
+    let inputs = b"\x01\x02random-calendar-id";
+    let (base_secret, rest) = inputs.split_first_chunk().expect("16 bytes");
     vec![
         hash_case(
             1,
@@ -878,9 +900,9 @@ fn hash_cases() -> Vec<Value> {
                 "fn": "derived_stream_id",
                 "space_id": hex_of(space.as_bytes()),
                 "schema_id": "pim/event",
-                "inputs": hex_of(b"\x01\x02random-calendar-id"),
+                "inputs": hex_of(inputs),
             }),
-            json!({ "stream_id": hex_of(entry::derived_stream_id(&space, "pim/event", b"\x01\x02random-calendar-id").as_bytes()) }),
+            json!({ "stream_id": hex_of(entry::derived_stream_id(&space, "pim/event", base_secret, rest).as_bytes()) }),
         ),
         hash_case(
             6,
@@ -889,9 +911,9 @@ fn hash_cases() -> Vec<Value> {
                 "fn": "derived_stream_id",
                 "space_id": hex_of(id(2).as_bytes()),
                 "schema_id": "pim/event",
-                "inputs": hex_of(b"\x01\x02random-calendar-id"),
+                "inputs": hex_of(inputs),
             }),
-            json!({ "stream_id": hex_of(entry::derived_stream_id(&id(2), "pim/event", b"\x01\x02random-calendar-id").as_bytes()) }),
+            json!({ "stream_id": hex_of(entry::derived_stream_id(&id(2), "pim/event", base_secret, rest).as_bytes()) }),
         ),
         hash_case(
             7,
@@ -1074,6 +1096,26 @@ fn plaintext_cases() -> Vec<Value> {
             json!({ "error": "encoding_non_canonical" }),
         )
     };
+    // The same plaintext with `tail` after its last field.
+    let padded = |n: u32, description: &str, tail: &[u8], expect: Value| {
+        let plaintext = [bytes("pim/event"), tail.to_vec()].concat();
+        case(
+            format!("log-entry-{}", 400 + n),
+            "deterministic",
+            description,
+            json!({ "fn": "parse_plaintext", "plaintext": hex_of(&plaintext), "module_id": "pim" }),
+            expect,
+        )
+    };
+    let read = json!({ "ok": {
+        "schema_id": "pim/event",
+        "schema_version": 3,
+        "payload": "010203",
+        "in_module": true,
+    }});
+    let zeros = vec![0; 1_024 - bytes("pim/event").len()];
+    let mut other = zeros.clone();
+    *other.last_mut().expect("a tail") = 1;
     vec![
         ok(1, "a schema of the space's module", "pim/event", true),
         ok(
@@ -1085,5 +1127,13 @@ fn plaintext_cases() -> Vec<Value> {
         bad(3, "a record with a capital", "pim/Event"),
         bad(4, "a record that starts with a digit", "pim/1x"),
         bad(5, "no record", "pim/"),
+        padded(6, "nothing after the last field", &[], read.clone()),
+        padded(7, "zeros up to 1 KiB: read as without them", &zeros, read),
+        padded(
+            8,
+            "zeros up to 1 KiB, the last byte is another",
+            &other,
+            json!({ "error": "encoding_trailing_bytes" }),
+        ),
     ]
 }

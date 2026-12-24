@@ -33,15 +33,15 @@ pub(crate) fn drop_rollbacks(
 /// the manifest before it, `lost_prev`, and writes every accumulated closure
 /// `tip` lacks. `None` when there is nothing to carry.
 ///
-/// The epoch and the module are `tip`'s: an epoch change of `lost` is not
-/// carried (plan B). A device `lost` added, or opened in a new segment, gets
-/// the segment `tip.manifest_seq + 1` unless it is open there already, `tip`
-/// closes any segment of the device (the tip revoked it: `lost`'s own
-/// reopening is not carried, even with the same closure), or a closure of
-/// `accumulated` closes its segment or closes the device by a change `lost`
-/// did not know (a closure `lost` itself lacks). A closure that a later
-/// manifest of the main branch dropped after a covering checkpoint is no
-/// longer in `tip` and blocks nothing.
+/// The epoch, its key commitment and the module are `tip`'s: an epoch change
+/// of `lost` is not carried. A device `lost` added, or opened in a new
+/// segment, gets the segment `tip.manifest_seq + 1` unless it is open there
+/// already, `tip` closes any segment of the device (the tip revoked it:
+/// `lost`'s own reopening is not carried, even with the same closure), or a
+/// closure of `accumulated` closes its segment or closes the device by a
+/// change `lost` did not know (a closure `lost` itself lacks). A closure that
+/// a later manifest of the main branch dropped after a covering checkpoint is
+/// no longer in `tip` and blocks nothing.
 /// Each closure of `lost` and of `accumulated` of a segment `tip` holds open
 /// is written as it is (position, hash, kind, proof), the lower of two of
 /// one segment, and the segment leaves the devices. What does not apply to
@@ -185,6 +185,7 @@ mod tests {
             manifest_seq: seq,
             prev_manifest_hash: [seq as u8; 32],
             key_epoch: 1,
+            epoch_key_commitment: [0xEC; 32],
             module_id: "pim".into(),
             members: vec![Member {
                 account_identity_hash: ACCOUNT,
@@ -317,13 +318,17 @@ mod tests {
         let mut with_d = three();
         with_d.push(slot(4, 3));
         let mut lost = manifest(3, with_d, vec![]);
-        lost.key_epoch = lost_prev.key_epoch + 1;
-        let tip = manifest(4, three(), vec![]);
+        (lost.key_epoch, lost.epoch_key_commitment) = (2, [0xE2; 32]);
+        let mut tip = manifest(4, three(), vec![]);
         let got = rebase_manifest(&lost_prev, &lost, &TIP_HASH, &tip, &[]).expect("a change");
-        assert_eq!(got.key_epoch, tip.key_epoch);
+        assert_eq!((got.key_epoch, got.epoch_key_commitment), (1, [0xEC; 32]));
+        // The epoch and the commitment are the tip's, not those before it.
+        (tip.key_epoch, tip.epoch_key_commitment) = (2, [0xE7; 32]);
+        let got = rebase_manifest(&lost_prev, &lost, &TIP_HASH, &tip, &[]).expect("a change");
+        assert_eq!((got.key_epoch, got.epoch_key_commitment), (2, [0xE7; 32]));
         // An epoch change alone carries nothing.
         let mut lost = manifest(3, three(), vec![]);
-        lost.key_epoch = 2;
+        (lost.key_epoch, lost.epoch_key_commitment) = (2, [0xE2; 32]);
         assert_eq!(
             rebase_manifest(&lost_prev, &lost, &TIP_HASH, &tip, &[]),
             None

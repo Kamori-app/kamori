@@ -551,13 +551,14 @@ async fn a_rotation_starts_with_a_fresh_token() {
 /// build that takes longer than the whole budget still leaves all of it to the send.
 #[tokio::test]
 async fn the_rotation_clock_starts_after_the_build() {
-    // 190 "seconds" in all, 90 of them for the body and 100 to spare for a slow
-    // machine; the build alone takes 250, longer than the whole budget.
+    // 490 "seconds" in all, 90 of them for the body and 400 (4 s) to spare: a
+    // slow CI machine did not make it with 1 s. The build alone takes 550, longer
+    // than the whole budget.
     let timing = RotationTiming {
-        total: UNIT * 190,
+        total: UNIT * 490,
         ..TIMING
     };
-    let phone = Phone::start(|cloud| cloud.state().members_delay = UNIT * 250).await;
+    let phone = Phone::start(|cloud| cloud.state().members_delay = UNIT * 550).await;
     let issued = phone.invite_with(timing).await.unwrap();
     assert_eq!(issued.key_epoch, 2);
     assert_eq!(phone.cloud.rotations().len(), 1);
@@ -705,14 +706,15 @@ async fn a_stream_list_refusal_rebuilds_once() {
 /// once; nothing else does.
 #[tokio::test]
 async fn a_rotation_whose_send_never_started_says_so() {
-    // 190 "seconds" in all, 90 of them for the body and 100 to spare for a slow
-    // machine; the rebuild takes 250, so what is left after it holds no send.
+    // 490 "seconds" in all, 90 of them for the body and 400 (4 s) to spare: a
+    // slow CI machine did not make it with 1 s. The rebuild takes 550, so what is
+    // left after it holds no send.
     let timing = RotationTiming {
-        total: UNIT * 190,
+        total: UNIT * 490,
         ..TIMING
     };
     let phone = Phone::start(|cloud| {
-        cloud.state().members_delay = UNIT * 250;
+        cloud.state().members_delay = UNIT * 550;
         cloud.then([Rotate::WrittenMeanwhile]);
     })
     .await;

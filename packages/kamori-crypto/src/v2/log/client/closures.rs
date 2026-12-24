@@ -66,6 +66,14 @@ impl<'a> Closures<'a> {
         self.sections.push(section);
     }
 
+    /// Whether these are the closures of the manifests with `hashes`: all of
+    /// them, and with `only` no others.
+    #[cfg(test)]
+    pub(super) fn are_of(&self, hashes: &[[u8; 32]], only: bool) -> bool {
+        let here = |hash: &[u8; 32]| self.manifests.get(hash).is_some();
+        hashes.iter().all(here) && (!only || self.sections.len() == hashes.len())
+    }
+
     fn of(&self, chain: &ChainId) -> &[Carried<'a>] {
         let at = self.chains.get(&chain_key(chain));
         at.map_or(&[], |at| &self.by_chain[at])
@@ -93,7 +101,14 @@ impl<'a> Closures<'a> {
     /// Whether `r` lies past a closure.
     pub(super) fn cuts(&self, r: &EntryRef) -> bool {
         let of = self.of(&r.chain);
-        of.iter().any(|c| c.closed.position < r.position)
+        let cut = of.iter().any(|c| c.closed.position < r.position);
+        #[cfg(test)]
+        {
+            let mut read = self.sections.iter().flat_map(|m| &m.closed_chains);
+            let scan = read.any(|c| c.chain == r.chain && c.position < r.position);
+            assert_eq!(cut, scan);
+        }
+        cut
     }
 
     /// Every closure, or those that manifests below level `below` carry.

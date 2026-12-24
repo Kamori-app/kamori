@@ -5,17 +5,18 @@
 //! key_package = 0x02 ‖ u16(kem_suite) ‖ enc (1 120) ‖ ct (48)   = 1 171 bytes
 //! ```
 //!
-//! A package is used only after the three steps of «Приём пакета»: its hash in
-//! the signed set, opened, and its key matching `epoch_key_commitment`.
+//! A key comes only through [`accept`] (2b «Ключ эпохи принимается только
+//! так»): the view has accepted the manifest that opened the epoch, the package
+//! opens under the `info` that names it, and the key matches its commitment.
 
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::epoch;
 use super::error::ErrorCode;
 use super::kdf;
 use super::kem::{self, ENC_LEN, KemSecretKey};
 use super::kem_key::{KEM_SUITE_XWING, KemPublicKey};
+use super::log::client::VerifiedEpoch;
 use crate::labels;
 
 const VERSION: u8 = 0x02;
@@ -23,7 +24,7 @@ const VERSION: u8 = 0x02;
 const CT_LEN: usize = 48;
 pub const KEY_PACKAGE_BYTES: usize = 1 + 2 + ENC_LEN + CT_LEN;
 pub const INFO_LEN: usize = 149;
-/// The most packages one signed set names.
+/// The most packages one epoch has.
 pub const PACKAGE_SET_MAX: usize = 2048;
 
 /// The exact wire length of a package of `kem_suite`.
@@ -41,6 +42,52 @@ pub enum Kind {
     Device = 1,
     /// To the account's recovery key: `recipient_key_hash` is `account_identity_hash`.
     Recovery = 2,
+}
+
+/// Who a package is for, by the `recipient_key_hash` of its `info`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageFor {
+    /// A device: the hash of its certificate.
+    Device([u8; 32]),
+    /// The recovery key of an account: the hash of its identity.
+    Recovery([u8; 32]),
+}
+
+/// Who a package is sealed to: all of its `info` that is not of the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recipient {
+    pub kind: Kind,
+    pub account_identity_hash: [u8; 32],
+    pub identity_generation: u32,
+    /// `recipient_key_hash`: of the device certificate or of the identity.
+    pub key_hash: [u8; 32],
+}
+
+impl Recipient {
+    pub(crate) fn package_for(&self) -> PackageFor {
+        match self.kind {
+            Kind::Device => PackageFor::Device(self.key_hash),
+            Kind::Recovery => PackageFor::Recovery(self.key_hash),
+        }
+    }
+
+    /// The context of its package of the epoch that `manifest_hash` opened.
+    pub(crate) fn context(
+        &self,
+        space_id: Uuid,
+        key_epoch: u32,
+        manifest_hash: [u8; 32],
+    ) -> Context {
+        Context {
+            kind: self.kind,
+            space_id,
+            key_epoch,
+            recipient_identity_hash: self.account_identity_hash,
+            identity_generation: self.identity_generation,
+            recipient_key_hash: self.key_hash,
+            manifest_hash,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,7 +155,7 @@ pub fn seal_with_randomness(
 
 /// The form: version, suite, exact length. Any other is `key_package_malformed`,
 /// an unknown suite `unsupported_suite`.
-fn check_form(package: &[u8]) -> Result<(), ErrorCode> {
+pub(crate) fn check_form(package: &[u8]) -> Result<(), ErrorCode> {
     let header = package.get(..3).ok_or(ErrorCode::KeyPackageMalformed)?;
     if header[0] != VERSION {
         return Err(ErrorCode::KeyPackageMalformed);
@@ -121,7 +168,7 @@ fn check_form(package: &[u8]) -> Result<(), ErrorCode> {
 
 /// Opens a package: the epoch key, or `key_package_open_failed` when the
 /// context or the key is not the sealer's. Crate-private: outside the crate a
-/// key comes only through `accept`, after all three steps.
+/// key comes only through `accept`.
 pub(crate) fn open(
     ctx: &Context,
     sk: &KemSecretKey,
@@ -148,7 +195,7 @@ pub(crate) fn open(
     Ok(key)
 }
 
-/// `open` without the set and commitment checks, for the vector generator only.
+/// `open` without the checks of `accept`, for the vector generator only.
 #[cfg(feature = "vectors")]
 pub fn open_unverified(
     ctx: &Context,
@@ -163,70 +210,19 @@ pub fn hash(package: &[u8]) -> [u8; 32] {
     kdf::h(labels::HASH_KEY_PACKAGE, package)
 }
 
-/// The signed set of package hashes: 32-byte hashes in strictly ascending
-/// order, at most 2 048.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HashList {
-    bytes: Vec<u8>,
-}
-
-impl HashList {
-    pub fn parse(bytes: &[u8]) -> Result<HashList, ErrorCode> {
-        let (hashes, rest) = bytes.as_chunks::<32>();
-        if !rest.is_empty() {
-            return Err(ErrorCode::EncodingTruncated);
-        }
-        if hashes.len() > PACKAGE_SET_MAX {
-            return Err(ErrorCode::EncodingLengthExceeded);
-        }
-        if !hashes.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(ErrorCode::EncodingNonCanonical);
-        }
-        Ok(HashList {
-            bytes: bytes.to_vec(),
-        })
-    }
-
-    /// `H(labels::HASH_PACKAGE_SET, list)`.
-    pub fn set_hash(&self) -> [u8; 32] {
-        kdf::h(labels::HASH_PACKAGE_SET, &self.bytes)
-    }
-
-    pub fn contains(&self, hash: &[u8; 32]) -> bool {
-        self.bytes.as_chunks::<32>().0.contains(hash)
-    }
-}
-
-fn equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// «Приём пакета»: (1) the list is the signed one and holds this package, (2)
-/// the package opens, (3) its key matches the signed commitment. The signature
-/// over `signed_set_hash` and `epoch_key_commitment` is the caller's (document 2).
-///
-/// `key_epoch` and `space_id` are checked where document 2 parses them (an
-/// epoch counts from 1); this function takes them as given.
+/// The key of `epoch` out of a package for `to`. A server that knows every
+/// public key can seal one that opens, so the key must match what the manifest
+/// commits to (`epoch_key_commitment_mismatch`). A refusal changes nothing: of
+/// two packages the caller tries the other.
 pub fn accept(
-    ctx: &Context,
+    epoch: &VerifiedEpoch,
+    to: &Recipient,
     sk: &KemSecretKey,
     package: &[u8],
-    list: &HashList,
-    signed_set_hash: &[u8; 32],
-    epoch_key_commitment: &[u8; 32],
 ) -> Result<Zeroizing<[u8; 32]>, ErrorCode> {
-    if !equal(&list.set_hash(), signed_set_hash) {
-        return Err(ErrorCode::PackageSetHashMismatch);
-    }
-    check_form(package)?;
-    if !list.contains(&hash(package)) {
-        return Err(ErrorCode::KeyPackageNotInSet);
-    }
-    let key = open(ctx, sk, package)?;
-    if !equal(
-        &epoch::key_commitment(&key, &ctx.space_id, ctx.key_epoch),
-        epoch_key_commitment,
-    ) {
+    let context = to.context(epoch.space_id(), epoch.key_epoch(), *epoch.manifest_hash());
+    let key = open(&context, sk, package)?;
+    if !epoch.matches_key(&key) {
         return Err(ErrorCode::EpochKeyCommitmentMismatch);
     }
     Ok(key)
@@ -418,153 +414,5 @@ mod tests {
         assert_eq!(&info[81..85], &[5, 6, 7, 8]);
         assert_eq!(&info[85..117], &[0x33; 32]);
         assert_eq!(&info[117..149], &[0x44; 32]);
-    }
-
-    fn sorted_list(hashes: &[[u8; 32]]) -> HashList {
-        let mut hashes = hashes.to_vec();
-        hashes.sort();
-        HashList::parse(&hashes.concat()).unwrap()
-    }
-
-    #[test]
-    fn accept_runs_the_three_steps() {
-        let ctx = context(Kind::Device);
-        let key = [7; 32];
-        let package = seal(&ctx, &recipient().public_key(), &key).unwrap();
-        let list = sorted_list(&[hash(&package), [0; 32], [0xFF; 32]]);
-        let commitment = epoch::key_commitment(&key, &ctx.space_id, ctx.key_epoch);
-        assert_eq!(
-            *accept(
-                &ctx,
-                &recipient(),
-                &package,
-                &list,
-                &list.set_hash(),
-                &commitment
-            )
-            .unwrap(),
-            key
-        );
-    }
-
-    #[test]
-    fn accept_rejects_package_outside_list() {
-        let ctx = context(Kind::Device);
-        let package = seal(&ctx, &recipient().public_key(), &[7; 32]).unwrap();
-        let list = sorted_list(&[[0; 32], [0xFF; 32]]);
-        let commitment = epoch::key_commitment(&[7; 32], &ctx.space_id, ctx.key_epoch);
-        assert_eq!(
-            accept(
-                &ctx,
-                &recipient(),
-                &package,
-                &list,
-                &list.set_hash(),
-                &commitment
-            ),
-            Err(ErrorCode::KeyPackageNotInSet)
-        );
-    }
-
-    #[test]
-    fn accept_rejects_a_listed_package_under_another_context_or_cut() {
-        let ctx = context(Kind::Device);
-        let package = seal(&ctx, &recipient().public_key(), &[7; 32]).unwrap();
-        let commitment = epoch::key_commitment(&[7; 32], &ctx.space_id, ctx.key_epoch);
-        let list = sorted_list(&[hash(&package)]);
-        let other = Context {
-            manifest_hash: [9; 32],
-            ..ctx.clone()
-        };
-        assert_eq!(
-            accept(
-                &other,
-                &recipient(),
-                &package,
-                &list,
-                &list.set_hash(),
-                &commitment
-            ),
-            Err(ErrorCode::KeyPackageOpenFailed)
-        );
-        let cut = &package[..1170];
-        let list = sorted_list(&[hash(cut)]);
-        assert_eq!(
-            accept(
-                &ctx,
-                &recipient(),
-                cut,
-                &list,
-                &list.set_hash(),
-                &commitment
-            ),
-            Err(ErrorCode::KeyPackageMalformed)
-        );
-    }
-
-    #[test]
-    fn accept_rejects_wrong_set_hash() {
-        let ctx = context(Kind::Device);
-        let package = seal(&ctx, &recipient().public_key(), &[7; 32]).unwrap();
-        let list = sorted_list(&[hash(&package)]);
-        let commitment = epoch::key_commitment(&[7; 32], &ctx.space_id, ctx.key_epoch);
-        assert_eq!(
-            accept(&ctx, &recipient(), &package, &list, &[0; 32], &commitment),
-            Err(ErrorCode::PackageSetHashMismatch)
-        );
-    }
-
-    #[test]
-    fn accept_rejects_wrong_commitment() {
-        let ctx = context(Kind::Device);
-        let package = seal(&ctx, &recipient().public_key(), &[7; 32]).unwrap();
-        let list = sorted_list(&[hash(&package)]);
-        // The commitment of another key, and of the right key for another epoch.
-        for commitment in [
-            epoch::key_commitment(&[8; 32], &ctx.space_id, ctx.key_epoch),
-            epoch::key_commitment(&[7; 32], &ctx.space_id, ctx.key_epoch + 1),
-        ] {
-            assert_eq!(
-                accept(
-                    &ctx,
-                    &recipient(),
-                    &package,
-                    &list,
-                    &list.set_hash(),
-                    &commitment
-                ),
-                Err(ErrorCode::EpochKeyCommitmentMismatch)
-            );
-        }
-    }
-
-    #[test]
-    fn hash_list_unsorted_or_over_2048_rejected() {
-        assert_eq!(
-            HashList::parse(&[[2; 32], [1; 32]].concat()),
-            Err(ErrorCode::EncodingNonCanonical)
-        );
-        assert_eq!(
-            HashList::parse(&[[1; 32], [1; 32]].concat()),
-            Err(ErrorCode::EncodingNonCanonical)
-        );
-        assert_eq!(HashList::parse(&[0; 33]), Err(ErrorCode::EncodingTruncated));
-        let at_most: Vec<u8> = (0..2048u32)
-            .flat_map(|n| {
-                let mut h = [0; 32];
-                h[28..].copy_from_slice(&n.to_be_bytes());
-                h
-            })
-            .collect();
-        assert!(HashList::parse(&at_most).is_ok());
-        let mut over = at_most;
-        let mut h = [0; 32];
-        h[28..].copy_from_slice(&2048u32.to_be_bytes());
-        over.extend_from_slice(&h);
-        assert_eq!(
-            HashList::parse(&over),
-            Err(ErrorCode::EncodingLengthExceeded)
-        );
-        assert!(HashList::parse(&[]).is_ok());
     }
 }

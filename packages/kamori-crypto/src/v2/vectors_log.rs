@@ -52,6 +52,7 @@ fn manifest_json(m: &ManifestSection) -> Value {
         "manifest_seq": m.manifest_seq,
         "prev_manifest_hash": hex_of(&m.prev_manifest_hash),
         "key_epoch": m.key_epoch,
+        "epoch_key_commitment": hex_of(&m.epoch_key_commitment),
         "module_id": m.module_id,
         "members": m.members.iter().map(|member| json!({
             "account_identity_hash": hex_of(&member.account_identity_hash),
@@ -509,10 +510,15 @@ pub(super) fn log_entry_case(case: &Case<'_>) -> Result<bool, ErrorCode> {
             fields(Ok(vec![("op_id", uuid_of(&id))]))
         }
         "derived_stream_id" => {
+            let inputs = input.hex("inputs")?;
+            let (base_secret, rest) = inputs
+                .split_first_chunk()
+                .ok_or(ErrorCode::VectorFileMalformed)?;
             let id = entry::derived_stream_id(
                 &uuid_input(input, "space_id")?,
                 input.str("schema_id")?,
-                &input.hex("inputs")?,
+                base_secret,
+                rest,
             );
             fields(Ok(vec![("stream_id", uuid_of(&id))]))
         }

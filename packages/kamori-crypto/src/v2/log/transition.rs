@@ -190,6 +190,14 @@ impl LineIndex {
 pub struct PreviousClose<'a> {
     pub close: &'a LogEntry,
     pub certificate: &'a DeviceCertificate,
+    /// The `epoch_key_commitment` of the manifest the header of `close`
+    /// names, in the epoch of that header.
+    pub last_commitment: [u8; 32],
+}
+
+/// `next` opens the epoch after `last`: its number and another commitment.
+fn next_epoch(last: (u32, [u8; 32]), next: (u32, [u8; 32])) -> bool {
+    last.0.checked_add(1) == Some(next.0) && last.1 != next.1
 }
 
 /// The manifest of `seq 1` of a generation, checked against its own section
@@ -216,6 +224,7 @@ pub fn check_genesis_manifest(
         return Err(ErrorCode::LogChainMismatch);
     }
     if entry.key_epoch != section.key_epoch
+        || (ctx.log_generation == 1 && section.key_epoch != 1)
         || !section.closed_chains.is_empty()
         || section
             .members
@@ -235,10 +244,15 @@ pub fn check_genesis_manifest(
         // The author of the close signs (2b «Открытие следующего
         // поколения»): the same device and signing key, whatever the hash of
         // its certificate. It was an open owner of the last manifest, or the
-        // close would not stand. The epoch stays or goes up by one.
+        // close would not stand. The cloud opens the next epoch, the own
+        // store keeps the last one.
         let previous = previous.ok_or(ErrorCode::LogReferenceUnknown)?;
-        let epoch = previous.close.key_epoch;
-        if section.key_epoch != epoch && Some(section.key_epoch) != epoch.checked_add(1) {
+        let last = (previous.close.key_epoch, previous.last_commitment);
+        let follows = match ctx.profile {
+            Profile::Cloud => next_epoch(last, section.epoch()),
+            Profile::OwnStore => last == section.epoch(),
+        };
+        if !follows {
             return Err(ErrorCode::ManifestChangeNotPermitted);
         }
         let signer = ctx
@@ -274,11 +288,14 @@ pub fn check_transition(
     {
         return Err(ErrorCode::ManifestStale);
     }
-    // The epoch changes only with the key rotation of document 2b
-    // (invariant 8): until then any change is refused.
+    // Invariant 8: an epoch and its commitment change together, by one, and
+    // in the own store not at all yet. The header is still in the epoch of
+    // `prev`.
+    let rotates = next.epoch() != prev.epoch();
     if next.module_id != prev.module_id
-        || next.key_epoch != prev.key_epoch
         || entry.key_epoch != prev.key_epoch
+        || (rotates
+            && (ctx.profile == Profile::OwnStore || !next_epoch(prev.epoch(), next.epoch())))
     {
         return Err(ErrorCode::ManifestChangeNotPermitted);
     }
@@ -293,7 +310,13 @@ pub fn check_transition(
         _ => return Err(ErrorCode::LogAuthorNotPermitted),
     };
     if signer.role() != Role::Owner {
+        if rotates {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
         check_member_rights(prev, next, signer)?;
+    }
+    if !rotates && adds_account(prev, next) {
+        return Err(ErrorCode::ManifestChangeNotPermitted);
     }
     check_accounts(next, ctx)?;
     let devices = check_devices(prev, next);
@@ -332,7 +355,7 @@ pub fn is_closing_manifest(
     close_author: &ChainId,
 ) -> bool {
     if next.module_id != prev.module_id
-        || next.key_epoch != prev.key_epoch
+        || next.epoch() != prev.epoch()
         || next.members.len() != prev.members.len()
         || !prev
             .closed_chains
@@ -373,12 +396,7 @@ pub fn is_closing_manifest(
 /// The recipients of a manifest: its devices plus its members (2a
 /// «Получатели»). At most `ROTATION_PACKAGE_MAX_COUNT`.
 pub fn recipients(section: &ManifestSection) -> usize {
-    section.members.len()
-        + section
-            .members
-            .iter()
-            .map(|m| m.devices.len())
-            .sum::<usize>()
+    section.recipients().count()
 }
 
 /// The recipients fit (invariant 7, 2b «Допуск»), whoever adds one: before
@@ -388,6 +406,17 @@ pub fn check_recipients(section: &ManifestSection) -> Result<(), ErrorCode> {
         return Err(ErrorCode::SpaceRecipientLimit);
     }
     Ok(())
+}
+
+/// Whether `next` has an account `prev` has not: it comes with a new epoch
+/// only (invariant 10, 2b «Допуск»), so it never gets the key of an epoch
+/// before it by being admitted.
+fn adds_account(prev: &ManifestSection, next: &ManifestSection) -> bool {
+    next.members.iter().any(|member| {
+        let account = &member.account_identity_hash;
+        let of = |m: &Member| m.account_identity_hash.cmp(account);
+        prev.members.binary_search_by(of).is_err()
+    })
 }
 
 /// Invariant 9: a device id stays with the account it had in the line of
@@ -467,9 +496,10 @@ fn check_place(entry: &LogEntry, ctx: &TransitionContext<'_>) -> Result<(), Erro
 }
 
 /// Every device of `section` has a known certificate of its member's account
-/// that serves the space's module (Э4). A certificate replaced in the same
-/// segment since `prev` succeeds the one before (2b «Замена сертификата в
-/// составе»), and last, no new segment rolls a certificate back.
+/// and identity generation (2b «Допуск») that serves the space's module (Э4).
+/// A certificate replaced in the same segment since `prev` succeeds the one
+/// before (2b «Замена сертификата в составе»), and last, no new segment rolls
+/// a certificate back.
 fn check_devices_known(
     prev: Option<&ManifestSection>,
     section: &ManifestSection,
@@ -481,6 +511,7 @@ fn check_devices_known(
         let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
         if certificate.device_id != slot.device_id
             || certificate.account_identity_hash != member.account_identity_hash
+            || certificate.identity_generation != member.identity_generation
             || !certificate.device_modules.contains(&section.module_id)
         {
             return Err(ErrorCode::ManifestChangeNotPermitted);
@@ -671,8 +702,8 @@ fn both<'a>(
     })
 }
 
-/// The slots of `section` that `before` does not hold under the same account,
-/// with their members: all of them without `before`.
+/// The slots of `section` that `before` does not hold under the same account
+/// and identity generation, with their members: all of them without `before`.
 fn new_slots<'a>(
     before: Option<&ManifestSection>,
     section: &'a ManifestSection,
@@ -685,7 +716,10 @@ fn new_slots<'a>(
             .next_if(|o| o.account_identity_hash < *account)
             .is_some()
         {}
-        let same = old.peek().filter(|o| o.account_identity_hash == *account);
+        let same = old.peek().filter(|o| {
+            o.account_identity_hash == *account
+                && o.identity_generation == member.identity_generation
+        });
         let slots = same.map_or(&[][..], |o| &o.devices);
         if slots == member.devices {
             continue;

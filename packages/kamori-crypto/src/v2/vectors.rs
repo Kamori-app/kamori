@@ -139,6 +139,11 @@ const FILES: &[FileKind] = &[
         run_case: key_package_case,
     },
     FileKind {
+        name: "epoch-packages",
+        classes: &[Class::Deterministic],
+        run_case: |case| log_scenarios::epoch_package_case(case).map(Verdict::from),
+    },
+    FileKind {
         name: "hpke-psk",
         classes: &[Class::Deterministic, Class::FixedRandomness],
         run_case: hpke_psk_case,
@@ -1127,13 +1132,8 @@ fn package_context(input: &Input<'_>) -> Result<key_package::Context, ErrorCode>
             .and_then(Value::as_object)
             .ok_or(malformed)?,
     );
-    let kind = match ctx.0.get("kind").and_then(Value::as_u64) {
-        Some(1) => key_package::Kind::Device,
-        Some(2) => key_package::Kind::Recovery,
-        _ => return Err(malformed),
-    };
     Ok(key_package::Context {
-        kind,
+        kind: package_kind(&ctx)?,
         space_id: uuid::Uuid::from_slice(&ctx.hex("space_id")?).map_err(|_| malformed)?,
         key_epoch: ctx.counter("key_epoch")?,
         recipient_identity_hash: ctx.hex32("recipient_identity_hash")?,
@@ -1141,6 +1141,15 @@ fn package_context(input: &Input<'_>) -> Result<key_package::Context, ErrorCode>
         recipient_key_hash: ctx.hex32("recipient_key_hash")?,
         manifest_hash: ctx.hex32("manifest_hash")?,
     })
+}
+
+/// The `kind` of a package, by its number in `info`.
+fn package_kind(input: &Input<'_>) -> Result<key_package::Kind, ErrorCode> {
+    match input.0.get("kind").and_then(Value::as_u64) {
+        Some(1) => Ok(key_package::Kind::Device),
+        Some(2) => Ok(key_package::Kind::Recovery),
+        _ => Err(ErrorCode::VectorFileMalformed),
+    }
 }
 
 /// Compares an ok case's fields, or an error case's code.
@@ -1210,23 +1219,6 @@ fn key_package_case(case: &Case<'_>) -> Result<Verdict, ErrorCode> {
             key_package::open(&ctx, &sk, &input.hex("package")?)
                 .map(|key| vec![("epoch_key", hex_value(&key[..]))])
         }
-        "accept" => {
-            let ctx = package_context(input)?;
-            let sk = KemSecretKey::from_seed(&input.hex32("recipient_seed")?);
-            let list = key_package::HashList::parse(&input.hex("list")?)
-                .map_err(|_| ErrorCode::VectorFileMalformed)?;
-            key_package::accept(
-                &ctx,
-                &sk,
-                &input.hex("package")?,
-                &list,
-                &input.hex32("signed_set_hash")?,
-                &input.hex32("epoch_key_commitment")?,
-            )
-            .map(|key| vec![("epoch_key", hex_value(&key[..]))])
-        }
-        "hash_list" => key_package::HashList::parse(&input.hex("list")?)
-            .map(|list| vec![("set_hash", hex_value(&list.set_hash()))]),
         "epoch_keys" => {
             let malformed = ErrorCode::VectorFileMalformed;
             let key = input.hex32("epoch_key")?;

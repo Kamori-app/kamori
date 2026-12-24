@@ -23,6 +23,19 @@ pub trait ManifestHistory {
     /// for a manifest of level `seq`, a closure independent of it. Its own
     /// closure and those its descendants carry on are of its level or above.
     fn closed_below(&self, closed: &Closed, seq: u64) -> bool;
+    /// The level of the last manifest a checkpoint's set may hold, the one the
+    /// checkpoint names (2a «Состав точки»). `None` where the rule is not: in
+    /// the own store, and on the server, which takes a checkpoint only under
+    /// the current manifest.
+    fn last_of_set(&self) -> Option<u64> {
+        None
+    }
+    /// Whether the manifest entry `hash` is the one the checkpoint names or
+    /// one under it. In the own store one of another branch is not, though
+    /// `manifest` reads it as one of the main branch.
+    fn in_line(&self, hash: &[u8; 32]) -> bool {
+        self.manifest(hash).is_some()
+    }
 }
 
 /// `m` is of a level below `seq` and closes `closed`'s chain at its place.
@@ -282,8 +295,11 @@ pub fn check_checkpoint(
     let covered = Covered::of(prev.map_or(&[][..], |p| p.set));
     let prev = prev.map(|p| (p.entry_hash, p.section));
     check_header(entry, section, prev, manifests, entries)?;
+    // A manifest of the cloud lets go only of a closure at the head the
+    // checkpoint before has of its chain (invariants 3 and 5).
+    let closed = prev.map_or(&[][..], |(_, before)| &before.frontier);
     let added = BaseView::resolved(base, |base| {
-        covered.next(section, manifests, entries, base, &[], None)
+        covered.next(section, manifests, entries, base, closed, None)
     })?;
     Ok(covered.with(&added))
 }
@@ -460,11 +476,7 @@ fn check_below_closure(
     if head.position > closed.position {
         return Err(ErrorCode::CheckpointMismatch);
     }
-    let mut at = EntryRef {
-        chain: closed.chain,
-        position: closed.position,
-        entry_hash: closed.entry_hash,
-    };
+    let mut at = closed.anchor();
     while at.position > head.position {
         let found = entries
             .by_hash(&at.entry_hash)

@@ -235,12 +235,12 @@ fn tampered_cases_are_reported_failed() {
         ),
         ("key-package.json", "package-open-001", "/input/package"),
         ("key-package.json", "package-info-002", "/expect/ok/info"),
+        ("epoch-packages.json", "epoch-package-001", "/input/package"),
         (
-            "key-package.json",
-            "accept-001",
-            "/input/epoch_key_commitment",
+            "epoch-packages.json",
+            "epoch-package-003",
+            "/expect/ok/epoch_key",
         ),
-        ("key-package.json", "hash-list-001", "/expect/ok/set_hash"),
         (
             "key-package.json",
             "epoch-keys-001",

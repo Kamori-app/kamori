@@ -4,13 +4,14 @@
 use uuid::Uuid;
 
 use super::bounds::{MANIFEST_ACCOUNT_DEVICE_MAX, MANIFEST_CLOSED_CHAIN_MAX};
-use super::entry::{ChainId, ENTRY_REF_KEY_LEN};
+use super::entry::{ChainId, ENTRY_REF_KEY_LEN, EntryRef};
 use crate::labels;
 use crate::rotation_bounds::ROTATION_PACKAGE_MAX_COUNT;
 use crate::v2::codec::{Reader, Writer};
 use crate::v2::error::ErrorCode;
 use crate::v2::identity::is_module_id;
 use crate::v2::kdf;
+use crate::v2::key_package::PackageFor;
 
 /// The longest `module_id` (document 1, «Модули устройства»).
 const MODULE_ID_MAX_LEN: usize = 32;
@@ -85,6 +86,13 @@ impl Member {
             .max()
             .unwrap_or(Role::Reader)
     }
+
+    /// Its recovery key and its devices.
+    pub fn recipients(&self) -> impl Iterator<Item = PackageFor> + '_ {
+        let devices = self.devices.iter();
+        core::iter::once(PackageFor::Recovery(self.account_identity_hash))
+            .chain(devices.map(|slot| PackageFor::Device(slot.device_certificate_hash)))
+    }
 }
 
 /// The proof of a fork closure: two different entries at `fork_position`,
@@ -106,12 +114,26 @@ pub struct Closed {
     pub fork: Option<ForkProof>,
 }
 
+impl Closed {
+    /// The last entry of the segment that counts.
+    pub(crate) fn anchor(&self) -> EntryRef {
+        EntryRef {
+            chain: self.chain,
+            position: self.position,
+            entry_hash: self.entry_hash,
+        }
+    }
+}
+
 /// The section of a manifest entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestSection {
     pub manifest_seq: u64,
     pub prev_manifest_hash: [u8; 32],
     pub key_epoch: u32,
+    /// `epoch::key_commitment` of the key of `key_epoch`: which key a package
+    /// for this epoch must carry (2b «Ключ эпохи: отпечаток в составе»).
+    pub epoch_key_commitment: [u8; 32],
     pub module_id: String,
     pub members: Vec<Member>,
     pub closed_chains: Vec<Closed>,
@@ -120,7 +142,8 @@ pub struct ManifestSection {
 impl ManifestSection {
     /// Refuses, with a parser's code, what no section may hold.
     pub(crate) fn check(&self) -> Result<(), ErrorCode> {
-        if self.manifest_seq == 0 || !is_module_id(self.module_id.as_bytes()) {
+        if self.manifest_seq == 0 || self.key_epoch == 0 || !is_module_id(self.module_id.as_bytes())
+        {
             return Err(ErrorCode::EncodingNonCanonical);
         }
         if self.members.len() > MANIFEST_MEMBER_MAX
@@ -193,7 +216,8 @@ impl ManifestSection {
     pub(crate) fn write(&self, w: &mut Writer) {
         w.counter64(self.manifest_seq)
             .fixed(&self.prev_manifest_hash)
-            .u32(self.key_epoch)
+            .counter(self.key_epoch)
+            .fixed(&self.epoch_key_commitment)
             .bytes16(self.module_id.as_bytes())
             .keyed_list(32, &self.members, write_member)
             .keyed_list(ENTRY_REF_KEY_LEN, &self.closed_chains, write_closed);
@@ -202,7 +226,8 @@ impl ManifestSection {
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<ManifestSection, ErrorCode> {
         let manifest_seq = r.counter64()?;
         let prev_manifest_hash = read_hash(r)?;
-        let key_epoch = r.u32()?;
+        let key_epoch = r.counter()?;
+        let epoch_key_commitment = read_hash(r)?;
         let module_id = r.bytes16(MODULE_ID_MAX_LEN)?;
         if !is_module_id(module_id) {
             return Err(ErrorCode::EncodingNonCanonical);
@@ -215,12 +240,24 @@ impl ManifestSection {
             manifest_seq,
             prev_manifest_hash,
             key_epoch,
+            epoch_key_commitment,
             module_id,
             members,
             closed_chains,
         };
         section.check()?;
         Ok(section)
+    }
+
+    /// The epoch with the commitment to its key: neither changes alone.
+    pub(crate) fn epoch(&self) -> (u32, [u8; 32]) {
+        (self.key_epoch, self.epoch_key_commitment)
+    }
+
+    /// Who gets the key of the epoch: the recovery key of each member and each
+    /// device (2a «Состав участников»).
+    pub fn recipients(&self) -> impl Iterator<Item = PackageFor> + '_ {
+        self.members.iter().flat_map(Member::recipients)
     }
 
     /// The member that holds `device_id`, and its slot.
@@ -430,6 +467,7 @@ mod tests {
             manifest_seq: 2,
             prev_manifest_hash: [0x44; 32],
             key_epoch: 1,
+            epoch_key_commitment: [0xEC; 32],
             module_id: "pim".into(),
             members,
             closed_chains: closed,
@@ -453,12 +491,12 @@ mod tests {
     #[test]
     fn manifest_sizes() {
         let empty = encode(&section(vec![], vec![])).unwrap().len();
-        // The constant part with a 32-byte module: 86 bytes.
+        // The constant part with a 32-byte module: 118 bytes.
         let longest = ManifestSection {
             module_id: "m".repeat(32),
             ..section(vec![], vec![])
         };
-        assert_eq!(encode(&longest).unwrap().len(), 86);
+        assert_eq!(encode(&longest).unwrap().len(), 118);
         let one = encode(&section(vec![member(1, 0)], vec![])).unwrap().len();
         assert_eq!(one - empty, 64);
         let with_device = encode(&section(vec![member(1, 1)], vec![])).unwrap().len();
@@ -471,6 +509,27 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(fork - empty, 137);
+    }
+
+    /// The order of the fields: the commitment stands right after its epoch.
+    #[test]
+    fn the_commitment_follows_the_epoch() {
+        let s = ManifestSection {
+            key_epoch: 7,
+            ..section(vec![], vec![])
+        };
+        let mut w = Writer::new();
+        w.u64(2)
+            .fixed(&[0x44; 32])
+            .u32(7)
+            .fixed(&[0xEC; 32])
+            .bytes16(b"pim")
+            .u32(0)
+            .u32(0);
+        let bytes = w.finish();
+        assert_eq!(encode(&s), Ok(bytes.clone()));
+        assert_eq!(bytes[44..76], [0xEC; 32]);
+        assert_eq!(parse(&bytes), Ok(s));
     }
 
     #[test]
@@ -519,8 +578,8 @@ mod tests {
     #[test]
     fn manifest_rejects_bad_bytes() {
         let one = encode(&section(vec![member(1, 0)], vec![])).unwrap();
-        // The member list: count at 86 - 32 + 3 = 57 with "pim".
-        let members_at = 8 + 32 + 4 + 2 + 3;
+        // The member list: its count follows the module "pim".
+        let members_at = 8 + 32 + 4 + 32 + 2 + 3;
         let sources_at = members_at + 4 + 32 + 4;
         // Zero sources: the count says 0, the two elements become trailing.
         let mut zero = one.clone();
@@ -542,9 +601,16 @@ mod tests {
         let mut role = one.clone();
         role[first + 1] = 4;
         assert_eq!(parse(&role), Err(ErrorCode::EncodingUnknownEnum));
+        // Epoch zero, read and written.
+        let mut epoch = one.clone();
+        epoch[8 + 32..8 + 32 + 4].fill(0);
+        assert_eq!(parse(&epoch), Err(ErrorCode::EncodingNonCanonical));
+        let mut epoch = section(vec![member(1, 0)], vec![]);
+        epoch.key_epoch = 0;
+        assert_eq!(encode(&epoch), Err(ErrorCode::EncodingNonCanonical));
         // A bad module id.
         let mut module = one.clone();
-        module[8 + 32 + 4 + 2] = b'P';
+        module[8 + 32 + 4 + 32 + 2] = b'P';
         assert_eq!(parse(&module), Err(ErrorCode::EncodingNonCanonical));
         // Cuts and a trailing byte.
         for cut in 0..one.len() {
@@ -595,7 +661,7 @@ mod tests {
             Err(ErrorCode::EncodingLengthExceeded)
         );
         let mut bytes = encode(&section(vec![], many[..512].to_vec())).unwrap();
-        let count_at = 8 + 32 + 4 + 2 + 3 + 4;
+        let count_at = 8 + 32 + 4 + 32 + 2 + 3 + 4;
         bytes[count_at..count_at + 4].copy_from_slice(&513u32.to_be_bytes());
         assert_eq!(parse(&bytes), Err(ErrorCode::EncodingLengthExceeded));
         // A closure at position 0 is allowed.

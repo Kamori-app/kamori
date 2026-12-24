@@ -1,7 +1,9 @@
 //! The chain seal and the finality of a generation close in the own store
 //! (2b «Печать цепочки (`0x85`) и окончательность `generation-close`»).
 
-use super::own::{Ow, applied, ch, closed, cpd, gv, nm, ov, ow, pt, revoking, sound, two_closes};
+use super::own::{
+    Ow, applied, ch, closed, cpd, grind, gv, nm, ov, ow, pt, revoking, sound, two_closes,
+};
 use super::*;
 
 /// Devices `a`, `b` and `c` of one account: `c` writes an operation, `a`
@@ -148,7 +150,7 @@ fn a_seal_before_the_genesis_is_inert_and_acts_once_it_comes() {
     let mut s = sw();
     let sb = s.seal(Who::B);
     let sc = s.seal(Who::C);
-    // Without the genesis the seals count for nothing.
+    // Without the genesis the seals make no close final.
     let mut v = ov(None, None);
     feed(&mut v, &s.w, &entries(&[&s.g, &s.c1, &s.k, &s.x, &sb, &sc]));
     v.reached_server_head();
@@ -156,6 +158,7 @@ fn a_seal_before_the_genesis_is_inert_and_acts_once_it_comes() {
     assert_eq!(v.next_genesis(), None);
     assert_eq!(close_of(&v), Some((s.hx(), Finality::Preliminary)));
     feed(&mut v, &s.w, &[In::Next(&s.gen2)]);
+    v.reached_server_head();
     assert_eq!(close_of(&v), Some((s.hx(), Finality::Final)));
     // Whatever comes first.
     let steps = [
@@ -618,4 +621,43 @@ fn a_draft_past_the_own_seal_is_checked_as_a_closing_manifest() {
     closing.checkpoint_ref = Some(hk);
     let closing = s.w.log.sign(&s.w.b, 1, closing);
     assert_eq!(v.check_draft_manifest(&closing.entry, &s.w.certs), Ok(()));
+}
+
+/// A file of `c` has not come, so its checkpoint waits. `b` signed a larger one
+/// of its level, that of the close's own checkpoint or the next, before it read
+/// the close, and its seal stands behind that: the seal counts, and `b` is not
+/// asked for another one.
+#[test]
+fn a_seal_behind_a_checkpoint_that_lost_counts() {
+    for next_level in [false, true] {
+        let mut s = sw();
+        let (seq, over, read) = if next_level {
+            (2, Some(s.k.entry_ref.entry_hash), &s.k)
+        } else {
+            (1, None, &s.g)
+        };
+        let chains = [ch(&s.w.a, 1), ch(&s.w.b, 1), ch(&s.w.c, 1)];
+        let mut point = pt(&s.w.log, &chains, seq, over, &[&s.c1]);
+        point.frontier[0] = read.entry_ref;
+        let point = cpd(s.mh(), point, over);
+        let mut of_c = s.w.log.clone();
+        of_c.append(&s.w.c, 1, opd(s.mh(), 0x7904, vec![]));
+        let waits = of_c.append(&s.w.c, 1, point.clone());
+        let lost = grind(&mut s.w.log, &s.w.b, 1, &point, |p| {
+            p.entry_ref.entry_hash > waits.entry_ref.entry_hash
+        });
+        let sb = s.seal(Who::B);
+        let mut all = entries(&[&waits, &s.g, &s.c1, &s.k, &s.x, &lost, &sb]);
+        all.push(In::Next(&s.gen2));
+        for order in orders(&all) {
+            let mut v = ov(Some(s.w.b.device_id()), None);
+            feed(&mut v, &s.w, &order);
+            v.reached_server_head();
+            assert!(applied(&v, &s.x));
+            let outcome = v.outcome(&sb.entry_ref);
+            assert_eq!(outcome, Some(EntryOutcome::Applied));
+            assert_eq!(v.seal_target(), None);
+            assert_eq!(v.health(), SpaceHealth::Ok);
+        }
+    }
 }

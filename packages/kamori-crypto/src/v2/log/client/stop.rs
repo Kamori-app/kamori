@@ -67,19 +67,20 @@ pub struct SpaceStop {
 }
 
 /// The lowest fork of a chain that no closure closes.
-struct Fork {
-    chain: ChainId,
+pub(super) struct Fork {
+    pub(super) chain: ChainId,
     position: u64,
     /// The closure that ends it, where a manifest can carry it.
-    closure: Option<Closed>,
+    pub(super) closure: Option<Closed>,
 }
 
 /// What the rules accept, as the next manifest finds it.
-struct Ground<'a> {
+pub(super) struct Ground<'a> {
     ix: &'a Index,
     pass: &'a Pass,
     manifest_index: Keys,
-    points: Vec<usize>,
+    /// The checkpoints, in order.
+    pub(super) points: Vec<usize>,
     none: Keys,
     nothing: Covered,
     closures: Closures<'a>,
@@ -164,7 +165,7 @@ impl SpaceView {
         let in_every_run = pass.broken.iter().all(broken);
         let invalid = ix.integrity.is_some()
             || faults.contains(&ErrorCode::LogFork)
-            || self.pinned_close_lifted(ix, &pass.out).is_some()
+            || self.pinned_close_lifted(ix, pass).is_some()
             || forks.iter().any(|f| f.closure.is_none())
             || !pass.at_closures.is_empty()
             || in_every_run;
@@ -181,8 +182,9 @@ impl SpaceView {
             causes.push(StopCause::ServerBehind);
         }
         if causes.contains(&StopCause::ServerBehind) || !faults.is_empty() {
+            let let_go = self.heads_let_go(&pass.manifests);
             let heads = self.pins.iter().flat_map(|p| &p.chain_heads);
-            missing.extend(heads.filter(|h| !self.is_here(&h.entry_hash, Some(h))));
+            missing.extend(heads.filter(|h| !self.is_here(&h.entry_hash, Some(h)) && !let_go(h)));
         }
         missing.sort_by_key(|r| (r.chain, r.position, r.entry_hash));
         missing.dedup();
@@ -191,7 +193,7 @@ impl SpaceView {
 
     /// The entry `hash` is here with its signature checked, at the place `at`
     /// if that is known.
-    fn is_here(&self, hash: &[u8; 32], at: Option<&EntryRef>) -> bool {
+    pub(super) fn is_here(&self, hash: &[u8; 32], at: Option<&EntryRef>) -> bool {
         self.by_body.get(hash).is_some_and(|i| {
             let item = &self.items[i];
             matches!(item.status, Status::Verified) && at.is_none_or(|r| item.entry_ref == *r)
@@ -305,7 +307,7 @@ impl SpaceView {
         (list, hashes)
     }
 
-    fn ground<'a>(&'a self, ix: &'a Index, pass: &'a Pass) -> Ground<'a> {
+    pub(super) fn ground<'a>(&'a self, ix: &'a Index, pass: &'a Pass) -> Ground<'a> {
         let mut manifest_index = Keys::default();
         for &m in &pass.manifests {
             manifest_index.insert(self.items[m].entry_ref.entry_hash.to_vec(), m);
@@ -326,20 +328,10 @@ impl SpaceView {
         }
     }
 
-    /// The manifest the device of `slot` would sign next; none past an entry of
-    /// its chain that does not let it `go_on`, or in a closed generation.
-    fn draft<'a>(
-        &'a self,
-        on: &'a Ground<'_>,
-        slot: &DeviceSlot,
-        go_on: fn(EntryOutcome) -> bool,
-    ) -> Option<Draft<'a>> {
+    /// The run that the next manifest is judged in.
+    pub(super) fn run_on<'a>(&'a self, on: &'a Ground<'_>) -> Run<'a> {
         let (ix, pass) = (on.ix, on.pass);
-        let closed = |i: usize| matches!(self.items[i].entry.section, Section::GenerationClose);
-        if (0..self.items.len()).any(|i| closed(i) && pass.out[i] == EntryOutcome::Applied) {
-            return None;
-        }
-        let run = Run {
+        Run {
             items: &self.items,
             by_hash: &ix.by_hash,
             places: &ix.places,
@@ -357,24 +349,63 @@ impl SpaceView {
             stuck: &on.none,
             prefer: &on.none,
             close: CloseRule::Served,
-        };
-        let tip = &self.items[*pass.manifests.last()?];
-        let chain = slot.chain();
+        }
+    }
+
+    /// The first free place of `chain` and the hash before it; `Err` with the
+    /// entry that does not let the chain `go_on`.
+    pub(super) fn next_place(
+        &self,
+        on: &Ground<'_>,
+        chain: &ChainId,
+        go_on: fn(EntryOutcome) -> bool,
+    ) -> Result<(u64, [u8; 32]), usize> {
         let mut position = 1;
-        let mut prev_entry_hash = entry::chain_genesis(&self.space_id, self.log_generation, &chain);
-        while let Some(i) = ix.places.get(&place_key(&chain, position)) {
-            if !go_on(pass.out[i]) {
-                return None;
+        let mut hash = entry::chain_genesis(&self.space_id, self.log_generation, chain);
+        while let Some(i) = on.ix.places.get(&place_key(chain, position)) {
+            if !go_on(on.pass.out[i]) {
+                return Err(i);
             }
-            prev_entry_hash = self.items[i].entry_ref.entry_hash;
+            hash = self.items[i].entry_ref.entry_hash;
             position += 1;
         }
+        Ok((position, hash))
+    }
+
+    /// The pins hold a head of `chain`, the signer's, that is not here with all
+    /// that is under it: the server lost it, hides it or has not given it yet. A
+    /// manifest signed now would take its place, or stand past another entry in
+    /// it. That is a fork for every device that pinned the head, and no closure
+    /// goes below a manifest. The lost entry goes back first, in the same bytes.
+    pub(super) fn misses_the_head_of(&self, chain: &ChainId) -> bool {
+        let mut heads = self.pins.iter().flat_map(|p| &p.chain_heads);
+        heads.any(|h| h.chain == *chain && !self.chain_whole(h))
+    }
+
+    /// The manifest the device of `slot` would sign next; none past an entry of
+    /// its chain that does not let it `go_on`, or in a closed generation.
+    fn draft<'a>(
+        &'a self,
+        on: &'a Ground<'_>,
+        slot: &DeviceSlot,
+        go_on: fn(EntryOutcome) -> bool,
+    ) -> Option<Draft<'a>> {
+        if self.closes_generation(&on.pass.out) {
+            return None;
+        }
+        let run = self.run_on(on);
+        let tip = &self.items[*on.pass.manifests.last()?];
+        let chain = slot.chain();
+        let (position, prev_entry_hash) = self.next_place(on, &chain, go_on).ok()?;
         let entry = LogEntry {
             chain,
             position,
             prev_entry_hash,
             device_certificate_hash: slot.device_certificate_hash,
             op_id: Uuid::nil(),
+            // Of the epoch the last manifest opened, if it did: its own header
+            // is in the one before.
+            key_epoch: manifest_section(&tip.entry)?.key_epoch,
             manifest_hash: tip.entry_ref.entry_hash,
             seen_heads: Vec::new(),
             ..tip.entry.clone()
@@ -395,13 +426,14 @@ impl SpaceView {
         next.manifest_seq = next.manifest_seq.saturating_add(1);
         next.prev_manifest_hash = entry.manifest_hash;
         edit(&mut next);
-        entry.section = Section::Manifest(next.clone());
-        self.check_next(&draft.run, &draft.line, &entry, &[0; 32], &next, false)
+        entry.section = Section::Manifest(next);
+        let (run, line) = (&draft.run, &draft.line);
+        self.check_next(run, line, &self.certificates, &entry, &[0; 32], false)
             .is_ok()
     }
 
     /// The forks no closure closes, by chain, the lowest of each.
-    fn forks(&self, on: &Ground<'_>) -> Vec<Fork> {
+    pub(super) fn forks(&self, on: &Ground<'_>) -> Vec<Fork> {
         let mut list: Vec<Fork> = Vec::new();
         for &i in &on.pass.open_forks {
             let r = &self.items[i].entry_ref;
@@ -494,7 +526,8 @@ impl SpaceView {
 
     /// What the rules accept of this device now. While its own chain is forked
     /// and another device can close that, nothing: a manifest it signs stands
-    /// past the fork, and puts that below the history for good.
+    /// past the fork, and puts that below the history for good. Nothing either
+    /// while the last entry of that chain in the pins is not here.
     fn offers(&self, on: &Ground<'_>, forks: &[Fork]) -> Vec<StopAction> {
         let mut offers = Vec::new();
         let tip = on.pass.manifests.last();
@@ -506,7 +539,8 @@ impl SpaceView {
             return offers;
         };
         let conflicts: Vec<Closed> = forks.iter().filter_map(|f| f.closure).collect();
-        if conflicts.iter().any(|c| c.chain == slot.chain()) {
+        let chain = slot.chain();
+        if conflicts.iter().any(|c| c.chain == chain) || self.misses_the_head_of(&chain) {
             return offers;
         }
         let Some(draft) = self.draft(on, slot, taken) else {
@@ -580,7 +614,7 @@ fn not_refused(outcome: EntryOutcome) -> bool {
 
 /// The rules go on in the chain now. Past an entry that waits a manifest would
 /// wait as well, and stop every write until then.
-fn taken(outcome: EntryOutcome) -> bool {
+pub(super) fn taken(outcome: EntryOutcome) -> bool {
     matches!(
         outcome,
         EntryOutcome::Applied | EntryOutcome::BlockedCausalHistory

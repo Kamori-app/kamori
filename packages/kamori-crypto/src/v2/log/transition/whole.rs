@@ -4,9 +4,10 @@
 use super::*;
 
 /// Every device of `section` has a known certificate of its member's account
-/// that serves the space's module (Э4). A certificate replaced in the same
-/// segment since `prev` succeeds the one before (2b «Замена сертификата в
-/// составе»), and last, no new segment rolls a certificate back.
+/// and identity generation (2b «Допуск») that serves the space's module (Э4).
+/// A certificate replaced in the same segment since `prev` succeeds the one
+/// before (2b «Замена сертификата в составе»), and last, no new segment rolls
+/// a certificate back.
 pub(super) fn check_devices_known(
     prev: Option<&ManifestSection>,
     section: &ManifestSection,
@@ -18,6 +19,7 @@ pub(super) fn check_devices_known(
             let certificate = known(&slot.device_certificate_hash, ctx.certificates)?;
             if certificate.device_id != slot.device_id
                 || certificate.account_identity_hash != member.account_identity_hash
+                || certificate.identity_generation != member.identity_generation
                 || !certificate.device_modules.contains(&section.module_id)
             {
                 return Err(ErrorCode::ManifestChangeNotPermitted);

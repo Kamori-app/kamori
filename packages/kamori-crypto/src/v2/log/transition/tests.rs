@@ -8,7 +8,7 @@ use crate::v2::log::entry::{self, Section};
 use crate::v2::log::manifest::{
     self, Closed, DeviceSlot, ForkProof, Member, Role, Source, SourceKind,
 };
-use crate::v2::log::testkit::Signer;
+use crate::v2::log::testkit::{Signer, epoch_commitment, set_epoch};
 use crate::v2::tlv::Tlv;
 
 const SPACE: Uuid = Uuid::from_u128(1);
@@ -120,6 +120,7 @@ fn prev(w: &World) -> ManifestSection {
         manifest_seq: 2,
         prev_manifest_hash: [0x60; 32],
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&SPACE, 1),
         module_id: "pim".into(),
         members: vec![
             member(ACCOUNT_A, Role::Owner, vec![slot(&w.o, 1)]),
@@ -154,7 +155,8 @@ fn entry_by(signer: &Signer, prev: &ManifestSection, next: &ManifestSection) -> 
         prev_entry_hash: [0x99; 32],
         device_certificate_hash: signer.certificate_hash,
         op_id: Uuid::from_u128(0x500),
-        key_epoch: next.key_epoch,
+        // The header stays in the epoch of `prev`, whatever `next` opens.
+        key_epoch: prev.key_epoch,
         manifest_hash: PREV_HASH,
         checkpoint_ref: None,
         seen_heads: vec![],
@@ -164,6 +166,8 @@ fn entry_by(signer: &Signer, prev: &ManifestSection, next: &ManifestSection) -> 
 }
 
 struct Ctx {
+    profile: Profile,
+    prev_passed: bool,
     entries: Entries,
     frontiers: Vec<Vec<EntryRef>>,
     history: Vec<(ChainId, u64)>,
@@ -176,6 +180,8 @@ struct Ctx {
 impl Ctx {
     fn new() -> Ctx {
         Ctx {
+            profile: Profile::Cloud,
+            prev_passed: false,
             entries: Entries::default(),
             frontiers: vec![],
             history: Vec::new(),
@@ -190,7 +196,7 @@ impl Ctx {
 fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result<(), ErrorCode> {
     let frontiers: Vec<&[EntryRef]> = c.frontiers.iter().map(Vec::as_slice).collect();
     let ctx = TransitionContext {
-        profile: Profile::Cloud,
+        profile: c.profile,
         space_id: SPACE,
         log_generation: 1,
         certificates: &w.certs,
@@ -202,7 +208,7 @@ fn check(w: &World, c: &Ctx, prev: &ManifestSection, entry: &LogEntry) -> Result
         inherited: &c.inherited,
         device_accounts: &c.listed.accounts,
         last_certificates: &c.listed.certificates,
-        prev_passed: false,
+        prev_passed: c.prev_passed,
     };
     let Section::Manifest(next) = &entry.section else {
         unreachable!()
@@ -298,6 +304,7 @@ fn owner_may_add_a_member() {
     n.members
         .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 3)]));
     sort(&mut n);
+    set_epoch(&SPACE, &mut n, 2);
     assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
 }
 
@@ -540,6 +547,7 @@ fn new_segment_equals_seq() {
     n.members
         .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 4)]));
     sort(&mut n);
+    set_epoch(&SPACE, &mut n, 2);
     assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
     let mut n = next_of(&p);
     member_of(&mut n, ACCOUNT_B).sources = vec![direct(Role::Reader)];
@@ -952,9 +960,11 @@ fn recipients_at_the_limit_and_one_over() {
     let w = world();
     let p = prev(&w);
     // Members and devices together: the members alone fit in both.
-    let n = filled(next_of(&p), 2048);
+    let mut n = filled(next_of(&p), 2048);
+    set_epoch(&SPACE, &mut n, 2);
     assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
-    let n = filled(next_of(&p), 2049);
+    let mut n = filled(next_of(&p), 2049);
+    set_epoch(&SPACE, &mut n, 2);
     assert!(n.members.len() < 2048);
     assert_eq!(run(&w, &w.o, &p, &n), Err(SpaceRecipientLimit));
     // An editor adds its device: the rule is the same.
@@ -1044,15 +1054,190 @@ fn a_member_that_may_not_is_refused_before_an_unknown_certificate() {
 // What waits for document 2b.
 
 #[test]
-fn epoch_change_refused_until_2b() {
+fn an_epoch_and_its_commitment_change_together_and_by_one() {
+    let w = world();
+    let mut p = prev(&w);
+    set_epoch(&SPACE, &mut p, 3);
+    let run_with = |signer: &Signer, epoch: u32, commitment: [u8; 32]| {
+        let mut n = next_of(&p);
+        n.key_epoch = epoch;
+        n.epoch_key_commitment = commitment;
+        run(&w, signer, &p, &n)
+    };
+    let kept = p.epoch_key_commitment;
+    let new = epoch_commitment(&SPACE, 4);
+    assert_eq!(run_with(&w.o, 3, kept), Ok(()));
+    assert_eq!(run_with(&w.o, 4, new), Ok(()));
+    for (epoch, commitment) in [
+        (3, new),
+        (4, kept),
+        (5, new),
+        (5, kept),
+        (2, new),
+        (2, kept),
+        (1, new),
+        (u32::MAX, new),
+    ] {
+        assert_eq!(
+            run_with(&w.o, epoch, commitment),
+            Err(ManifestChangeNotPermitted),
+            "epoch {epoch}"
+        );
+    }
+    // No epoch follows the last number.
+    set_epoch(&SPACE, &mut p, u32::MAX);
+    let mut n = next_of(&p);
+    set_epoch(&SPACE, &mut n, 1);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+}
+
+#[test]
+fn only_an_owner_opens_an_epoch() {
     let w = world();
     let p = prev(&w);
     let mut n = next_of(&p);
-    n.key_epoch = 2;
-    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    set_epoch(&SPACE, &mut n, 2);
+    for signer in [&w.m, &w.r] {
+        assert_eq!(run(&w, signer, &p, &n), Err(ManifestChangeNotPermitted));
+        // With a change of its own it may make as well.
+        let mut own = n.clone();
+        let account = signer.certificate.account_identity_hash;
+        member_of(&mut own, account).devices.clear();
+        let closed = p.device(&signer.device_id()).unwrap().1.chain();
+        own.closed_chains = vec![plain_closure(closed, 9, [0x99; 32])];
+        assert_eq!(run(&w, signer, &p, &own), Err(ManifestChangeNotPermitted));
+        (own.key_epoch, own.epoch_key_commitment) = (1, p.epoch_key_commitment);
+        assert_eq!(run(&w, signer, &p, &own), Ok(()));
+    }
+}
+
+/// The entry that opens an epoch is still in the one before (2a).
+#[test]
+fn the_header_of_an_epoch_change_names_the_epoch_before() {
+    let w = world();
+    let p = prev(&w);
     let mut n = next_of(&p);
-    n.key_epoch = 0;
+    set_epoch(&SPACE, &mut n, 2);
+    let mut e = entry_by(&w.o, &p, &n);
+    assert_eq!(e.key_epoch, 1);
+    assert_eq!(check(&w, &Ctx::new(), &p, &e), Ok(()));
+    e.key_epoch = 2;
+    assert_eq!(
+        check(&w, &Ctx::new(), &p, &e),
+        Err(ManifestChangeNotPermitted)
+    );
+}
+
+#[test]
+fn the_own_store_keeps_its_epoch() {
+    let w = world();
+    let p = prev(&w);
+    let mut c = Ctx::new();
+    c.profile = Profile::OwnStore;
+    let n = next_of(&p);
+    assert_eq!(check(&w, &c, &p, &entry_by(&w.o, &p, &n)), Ok(()));
+    let mut n = next_of(&p);
+    set_epoch(&SPACE, &mut n, 2);
+    assert_eq!(
+        check(&w, &c, &p, &entry_by(&w.o, &p, &n)),
+        Err(ManifestChangeNotPermitted)
+    );
+    // The same change in the cloud.
+    c.profile = Profile::Cloud;
+    assert_eq!(check(&w, &c, &p, &entry_by(&w.o, &p, &n)), Ok(()));
+}
+
+/// Invariant 10: a new account comes with a new epoch only, whatever its
+/// role and devices, and in place of another one too.
+#[test]
+fn a_new_account_needs_a_new_epoch() {
+    let w = world();
+    let p = prev(&w);
+    let mut with_device = next_of(&p);
+    with_device
+        .members
+        .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 3)]));
+    let mut bare = next_of(&p);
+    bare.members.push(member(ACCOUNT_D, Role::Reader, vec![]));
+    let mut in_place = next_of(&p);
+    member_of(&mut in_place, ACCOUNT_C).devices.clear();
+    member_of(&mut in_place, ACCOUNT_C).account_identity_hash = [0xC4; 32];
+    in_place.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    for mut n in [with_device, bare, in_place] {
+        assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+        set_epoch(&SPACE, &mut n, 2);
+        assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+    }
+    // It needs no certificate to be refused.
+    let mut n = next_of(&p);
+    let mut unknown = slot(&w.d, 3);
+    unknown.device_certificate_hash = [0xAB; 32];
+    n.members
+        .push(member(ACCOUNT_D, Role::Editor, vec![unknown]));
     assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    set_epoch(&SPACE, &mut n, 2);
+    assert_eq!(run(&w, &w.o, &p, &n), Err(LogReferenceUnknown));
+}
+
+#[test]
+fn a_device_of_a_member_and_an_exclusion_need_no_new_epoch() {
+    let w = world();
+    let p = prev(&w);
+    let mut added = next_of(&p);
+    member_of(&mut added, ACCOUNT_B)
+        .devices
+        .push(slot(&w.m2, 3));
+    let mut excluded = next_of(&p);
+    excluded
+        .members
+        .retain(|m| m.account_identity_hash != ACCOUNT_C);
+    excluded.closed_chains = vec![plain_closure(chain(&w.r, 1), 4, [0x44; 32])];
+    for mut n in [added, excluded] {
+        assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+        set_epoch(&SPACE, &mut n, 2);
+        assert_eq!(run(&w, &w.o, &p, &n), Ok(()));
+    }
+}
+
+/// A member's `identity_generation` is that of the certificates of its
+/// devices (2b «Допуск»), of those the manifest before held too.
+#[test]
+fn a_member_names_the_identity_generation_of_its_certificates() {
+    let mut w = world();
+    let p = prev(&w);
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).identity_generation = 2;
+    for prev_passed in [false, true] {
+        let mut c = Ctx::new();
+        c.prev_passed = prev_passed;
+        assert_eq!(
+            check(&w, &c, &p, &entry_by(&w.o, &p, &n)),
+            Err(ManifestChangeNotPermitted)
+        );
+    }
+    // A member without devices names no certificate.
+    let mut bare = p.clone();
+    member_of(&mut bare, ACCOUNT_C).devices.clear();
+    let mut n = next_of(&bare);
+    member_of(&mut n, ACCOUNT_C).identity_generation = 2;
+    assert_eq!(run(&w, &w.o, &bare, &n), Ok(()));
+    // An added device of another generation than the member's.
+    let later = Signer::new(3, ACCOUNT_B, w.m2.device_id(), &["pim"])
+        .reissued(|c| c.identity_generation = 2);
+    w.certs
+        .0
+        .insert(later.certificate_hash, later.certificate.clone());
+    let mut n = next_of(&p);
+    member_of(&mut n, ACCOUNT_B).devices.push(slot(&later, 3));
+    assert_eq!(run(&w, &w.o, &p, &n), Err(ManifestChangeNotPermitted));
+    // In the manifest of seq 1.
+    let zero = [0; 32];
+    let mut s = genesis_section(&w, 1, &zero);
+    s.members[1].identity_generation = 2;
+    assert_eq!(
+        genesis(&w, 1, &zero, &genesis_entry(&w.o, 1, &s), None),
+        Err(ManifestChangeNotPermitted)
+    );
 }
 
 // The certificate of a device replaced by a manifest (2b «Замена сертификата
@@ -1362,16 +1547,19 @@ fn a_device_id_of_a_removed_member_cannot_join_another_account() {
     let mut back = n;
     back.members
         .push(member(ACCOUNT_D, Role::Editor, vec![slot(&w.d, 4)]));
+    set_epoch(&SPACE, &mut back, 2);
     assert_eq!(run_after(&w, &w.o, &line, &back), Ok(()));
 }
 
 // The manifest of seq 1.
 
+/// In the epoch `generation`: one more with each generation of the cloud.
 fn genesis_section(w: &World, generation: u32, anchor: &[u8; 32]) -> ManifestSection {
     ManifestSection {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&SPACE, generation, anchor),
-        key_epoch: 1,
+        key_epoch: generation,
+        epoch_key_commitment: epoch_commitment(&SPACE, generation),
         module_id: "pim".into(),
         members: vec![
             member(ACCOUNT_A, Role::Owner, vec![slot(&w.o, 1)]),
@@ -1407,9 +1595,20 @@ fn genesis(
     e: &LogEntry,
     previous: Option<&PreviousClose<'_>>,
 ) -> Result<(), ErrorCode> {
+    genesis_in(Profile::Cloud, w, generation, anchor, e, previous)
+}
+
+fn genesis_in(
+    profile: Profile,
+    w: &World,
+    generation: u32,
+    anchor: &[u8; 32],
+    e: &LogEntry,
+    previous: Option<&PreviousClose<'_>>,
+) -> Result<(), ErrorCode> {
     let c = Ctx::new();
     let ctx = TransitionContext {
-        profile: Profile::Cloud,
+        profile,
         space_id: SPACE,
         log_generation: generation,
         certificates: &w.certs,
@@ -1488,6 +1687,15 @@ fn genesis_of_generation_one() {
     );
 }
 
+/// What the genesis after `close` of `signer` is checked against.
+fn previous_by<'a>(signer: &'a Signer, close: &'a LogEntry) -> PreviousClose<'a> {
+    PreviousClose {
+        close,
+        certificate: &signer.certificate,
+        last_commitment: epoch_commitment(&SPACE, close.key_epoch),
+    }
+}
+
 /// The `generation-close` of generation 1 by `signer`, at `epoch`.
 fn close_by(signer: &Signer, epoch: u32) -> LogEntry {
     LogEntry {
@@ -1514,10 +1722,7 @@ fn genesis_of_a_later_generation_is_signed_by_an_owner_of_the_last_manifest() {
     let anchor = [0xC5; 32];
     let s = genesis_section(&w, 2, &anchor);
     let close = close_by(&w.o, 1);
-    let by_o = PreviousClose {
-        close: &close,
-        certificate: &w.o.certificate,
-    };
+    let by_o = previous_by(&w.o, &close);
     assert_eq!(
         genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&by_o)),
         Ok(())
@@ -1542,10 +1747,7 @@ fn genesis_of_a_later_generation_is_signed_by_an_owner_of_the_last_manifest() {
     );
     // Another device signed the close.
     let other = close_by(&w.m2, 1);
-    let by_m2 = PreviousClose {
-        close: &other,
-        certificate: &w.m2.certificate,
-    };
+    let by_m2 = previous_by(&w.m2, &other);
     assert_eq!(
         genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&by_m2)),
         Err(LogAuthorNotPermitted)
@@ -1567,10 +1769,7 @@ fn genesis_signer_must_be_the_same_owner_device_of_the_last_manifest() {
         .0
         .insert(thief.certificate_hash, thief.certificate.clone());
     let w = World { certs, ..w };
-    let by_o = PreviousClose {
-        close: &close,
-        certificate: &w.o.certificate,
-    };
+    let by_o = previous_by(&w.o, &close);
     let mut s = genesis_section(&w, 2, &anchor);
     s.members[0] = member(ACCOUNT_A, Role::Reader, vec![]);
     s.members
@@ -1591,6 +1790,7 @@ fn the_next_genesis_is_signed_by_the_close_author() {
     let previous = PreviousClose {
         close: &close,
         certificate: &author,
+        last_commitment: epoch_commitment(&SPACE, 1),
     };
     let s = genesis_section(&w, 2, &anchor);
     // The same device and key.
@@ -1649,28 +1849,76 @@ fn the_next_genesis_is_signed_by_the_close_author() {
     );
 }
 
-#[test]
-fn the_next_genesis_keeps_the_epoch_or_adds_one() {
+/// After a close in `epoch`: the epoch and the commitment the next genesis may
+/// carry, of those tried.
+fn next_genesis_accepts(profile: Profile, epoch: u32, tried: &[u32]) -> Vec<(u32, bool)> {
     let w = world();
     let anchor = [0xC5; 32];
-    let close = close_by(&w.o, 3);
-    let previous = PreviousClose {
-        close: &close,
-        certificate: &w.o.certificate,
-    };
-    for (epoch, want) in [
-        (3, Ok(())),
-        (4, Ok(())),
-        (2, Err(ManifestChangeNotPermitted)),
-        (5, Err(ManifestChangeNotPermitted)),
-    ] {
-        let mut s = genesis_section(&w, 2, &anchor);
-        s.key_epoch = epoch;
-        assert_eq!(
-            genesis(&w, 2, &anchor, &genesis_entry(&w.o, 2, &s), Some(&previous)),
-            want,
-            "epoch {epoch}"
-        );
+    let close = close_by(&w.o, epoch);
+    let previous = previous_by(&w.o, &close);
+    let mut accepted = Vec::new();
+    for &next in tried {
+        for kept in [false, true] {
+            let mut s = genesis_section(&w, 2, &anchor);
+            s.key_epoch = next;
+            s.epoch_key_commitment = if kept {
+                previous.last_commitment
+            } else {
+                [0xEE; 32]
+            };
+            let e = genesis_entry(&w.o, 2, &s);
+            match genesis_in(profile, &w, 2, &anchor, &e, Some(&previous)) {
+                Ok(()) => accepted.push((next, kept)),
+                Err(code) => assert_eq!(code, ManifestChangeNotPermitted, "epoch {next}"),
+            }
+        }
+    }
+    accepted
+}
+
+#[test]
+fn the_next_genesis_of_the_cloud_opens_the_next_epoch() {
+    let tried = [1, 2, 3, 4, 5, u32::MAX];
+    assert_eq!(
+        next_genesis_accepts(Profile::Cloud, 3, &tried),
+        [(4, false)]
+    );
+    // No epoch follows the last number.
+    assert_eq!(
+        next_genesis_accepts(Profile::Cloud, u32::MAX, &[1, u32::MAX]),
+        []
+    );
+}
+
+#[test]
+fn the_next_genesis_of_the_own_store_keeps_the_epoch() {
+    let tried = [1, 2, 3, 4, 5, u32::MAX];
+    assert_eq!(
+        next_genesis_accepts(Profile::OwnStore, 3, &tried),
+        [(3, true)]
+    );
+}
+
+#[test]
+fn the_first_epoch_is_one() {
+    let w = world();
+    let zero = [0; 32];
+    for profile in [Profile::Cloud, Profile::OwnStore] {
+        for epoch in [1, 2, u32::MAX] {
+            let mut s = genesis_section(&w, 1, &zero);
+            set_epoch(&SPACE, &mut s, epoch);
+            let want = if epoch == 1 {
+                Ok(())
+            } else {
+                Err(ManifestChangeNotPermitted)
+            };
+            let e = genesis_entry(&w.o, 1, &s);
+            assert_eq!(
+                genesis_in(profile, &w, 1, &zero, &e, None),
+                want,
+                "epoch {epoch}"
+            );
+        }
     }
 }
 
@@ -1923,10 +2171,13 @@ fn closing_manifest_shape() {
     let mut role = n.clone();
     member_of(&mut role, ACCOUNT_B).sources = vec![direct(Role::Reader)];
     assert!(!is_closing_manifest(&p, &role, &author));
-    // Changes the epoch.
+    // Changes the epoch, or the commitment to its key.
     let mut epoch = n.clone();
     epoch.key_epoch += 1;
     assert!(!is_closing_manifest(&p, &epoch, &author));
+    let mut commitment = n.clone();
+    commitment.epoch_key_commitment = epoch_commitment(&SPACE, 2);
+    assert!(!is_closing_manifest(&p, &commitment, &author));
     // Takes away a closure of the manifest before.
     let mut earlier = p.clone();
     earlier

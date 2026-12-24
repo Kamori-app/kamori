@@ -103,9 +103,13 @@ fn a_pinned_own_entry_a_closure_cuts_goes_back_and_goes_again() {
         assert_eq!(v.outcome(&again.entry_ref), APPLIED);
         assert_eq!(v.write_gate(), WriteGate::Open);
     }
-    // And once more, from the pins of either.
-    for pins in [v.pins(), next.pins()] {
-        let mut last = of(&k, &k.w.m, Some(pins.expect("pins")));
+    // A pinned head does not go back, in the same session either.
+    let ends = [&mut v, &mut next].map(|v| end(v).expect("pins"));
+    assert_eq!(ends[0], ends[1]);
+    assert!(ends[0].chain_heads.contains(&k.cut.entry_ref));
+    // And once more, from these pins.
+    for pins in ends {
+        let mut last = of(&k, &k.w.m, Some(pins));
         for s in [&g, &k.kept, &k.cut, &k.close, &again] {
             give(&mut last, &k.w, s);
         }

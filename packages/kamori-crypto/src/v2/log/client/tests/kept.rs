@@ -60,13 +60,14 @@ fn a_stop_keeps_what_stands_on_a_blocked_entry() {
         first.iter().for_each(|s| give(&mut v, &k.w, s));
         assert_eq!(v.health(), SpaceHealth::Ok);
         assert_eq!(of(&v, &k.blocked), EntryOutcome::BlockedCausalHistory);
-        let (before, pins) = (v.outcomes.clone(), v.pins());
+        let pins = end(&mut v);
+        let before = v.outcomes.clone();
         v.take_changes();
         give(&mut v, &k.w, last);
         assert_eq!(v.health(), health);
         assert_eq!(v.outcomes[..before.len()], before, "{health:?}");
         assert_eq!(v.take_changes(), Changes::default(), "{health:?}");
-        assert_eq!(v.pins(), pins);
+        assert_eq!(end(&mut v), pins);
         // In one call, and after a restart.
         let all: Vec<&Signed> = list.iter().copied().chain(&stop).collect();
         for pins in [None, v.pins()] {
@@ -153,8 +154,16 @@ fn one_by_one(w: &World, certs: [&Certs; 2], list: &[&Signed]) -> SpaceView {
         let applied = EntryOutcome::Applied;
         assert_eq!(*now == applied, *before == applied);
     }
+    // The pins of a device that never saw the entry without a place.
+    let mut before = view(w);
+    for s in [first[0], first[2], first[3]] {
+        give(&mut before, w, s);
+    }
+    let pins = end(&mut before);
+    let heads = &pins.as_ref().unwrap().chain_heads;
+    assert!(heads.contains(&first[3].entry_ref));
     for at in 0..first.len() {
-        for pins in [None, one.pins()] {
+        for pins in [None, pins.clone()] {
             let mut v = sv(w, Profile::Cloud, None, pins);
             give_batch(&mut v, certs[0], &parts(&first[..at]));
             give_batch(&mut v, certs[0], &parts(&first[at..]));

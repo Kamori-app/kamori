@@ -98,14 +98,14 @@ pub fn is_base_op(base: &CheckpointState, op: &OpRef) -> bool {
 /// The branches of a base, in one index: each graph stream's count of
 /// branches (key: the stream), each branch by its stream and op (key:
 /// stream ‖ op) and by its op alone (key: op). The keys differ in length.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct BaseBranches {
     anchor: [u8; 32],
     keys: Keys,
 }
 
 /// How the parents of an entry meet the branches of its stream in the base.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Over {
     /// No base branch among them.
     None,
@@ -476,7 +476,7 @@ fn state_resolved(set: &[(EntryRef, &LogEntry)], base: Option<&Resolver<'_>>) ->
 }
 
 /// What the place of one graph entry depends on.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Node {
     hash: [u8; 32],
     op: OpRef,
@@ -493,7 +493,7 @@ struct Node {
 
 /// The placed part of a graph stream, kept as nodes arrive: Kahn's set
 /// without its order, which the size does not need.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Graph {
     /// Each operation's node: the smallest hash.
     ops: Keys,
@@ -576,7 +576,7 @@ impl Graph {
 }
 
 /// One stream of `StateSize`.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct SizedStream {
     /// The chains of its entries: the heads of a version vector.
     chains: Keys,
@@ -678,7 +678,7 @@ impl SizedStream {
 /// entry costs the work of its own parents. From generation 2 on it counts
 /// with the base, as `compute_state` does: an entry also says whether its
 /// author has the owner role (`BaseView::owner_signed`).
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StateSize {
     base: Option<BaseBranches>,
     by_stream: Keys,

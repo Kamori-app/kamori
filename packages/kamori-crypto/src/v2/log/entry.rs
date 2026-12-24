@@ -169,6 +169,16 @@ impl LogEntry {
         }
     }
 
+    /// The manifest of this entry, if it opens an epoch: `seq 1` of any
+    /// generation, or one whose epoch is not that of its header (2b «Ключ
+    /// эпохи: отпечаток в составе»).
+    pub fn opens_epoch(&self) -> Option<&ManifestSection> {
+        match &self.section {
+            Section::Manifest(m) if m.manifest_seq == 1 || m.key_epoch != self.key_epoch => Some(m),
+            _ => None,
+        }
+    }
+
     /// Whether a newer writer made this entry (2b M-4): its `ext` holds a
     /// critical tag, or an ordinary entry has an `aead_suite` this version
     /// does not know. Such an entry is kept and its chain goes on; an
@@ -207,7 +217,7 @@ impl LogEntry {
             .fixed(&self.prev_entry_hash)
             .fixed(&self.device_certificate_hash)
             .uuid(&self.op_id)
-            .u32(self.key_epoch)
+            .counter(self.key_epoch)
             .fixed(&self.manifest_hash)
             .optional(self.checkpoint_ref.as_ref(), |w, hash| {
                 w.fixed(hash);
@@ -261,6 +271,7 @@ impl LogEntry {
             || self.chain.chain_segment == 0
             || self.chain.device_id.is_nil()
             || self.position == 0
+            || self.key_epoch == 0
         {
             return Err(ErrorCode::EncodingNonCanonical);
         }
@@ -321,7 +332,7 @@ impl LogEntry {
         let prev_entry_hash = read_hash(&mut r)?;
         let device_certificate_hash = read_hash(&mut r)?;
         let op_id = r.uuid()?;
-        let key_epoch = r.u32()?;
+        let key_epoch = r.counter()?;
         let manifest_hash = read_hash(&mut r)?;
         let checkpoint_ref = r.optional(read_hash)?;
         let seen_heads = r.keyed_list(SEEN_HEADS_MAX, ENTRY_REF_KEY_LEN, EntryRef::read)?;
@@ -479,7 +490,8 @@ pub fn server_accepts_kind(content_kind: u8) -> Result<(), ErrorCode> {
 }
 
 /// The plaintext of an ordinary operation (kind `0x01`, Э1):
-/// `u16(len) ‖ schema_id ‖ u16(schema_version) ‖ u32(len) ‖ payload ‖ ext`.
+/// `u16(len) ‖ schema_id ‖ u16(schema_version) ‖ u32(len) ‖ payload ‖ ext`,
+/// then zeros or nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationPlaintext {
     pub schema_id: String,
@@ -504,8 +516,9 @@ impl OperationPlaintext {
         Ok(w.finish())
     }
 
-    /// Strict parse. The schema's module is checked against the space's by
-    /// [`is_schema_id`]; this only checks the form.
+    /// Strict parse; the zeros a writer added against the exact length of an
+    /// edit are not kept. The schema's module is checked against the space's
+    /// by [`is_schema_id`]; this only checks the form.
     pub fn parse(bytes: &[u8]) -> Result<OperationPlaintext, ErrorCode> {
         let mut r = Reader::new(bytes);
         let schema_id = r.bytes16(SCHEMA_ID_MAX)?;
@@ -518,7 +531,9 @@ impl OperationPlaintext {
             payload: r.bytes32(u32::MAX as usize)?.to_vec(),
             ext: r.ext(&[])?,
         };
-        r.finish()?;
+        if r.fixed(r.remaining())?.iter().any(|&byte| byte != 0) {
+            return Err(ErrorCode::EncodingTrailingBytes);
+        }
         Ok(plaintext)
     }
 }
@@ -550,14 +565,25 @@ fn is_schema_id_form(bytes: &[u8]) -> bool {
 }
 
 /// `derived_stream_id`: the first 16 bytes of
-/// `H(HASH_DERIVED_RECORD_ID, space_id ‖ u16(len) ‖ schema_id ‖ u32(len) ‖ inputs)`.
-pub fn derived_stream_id(space_id: &Uuid, schema_id: &str, inputs: &[u8]) -> Uuid {
+/// `H(HASH_DERIVED_RECORD_ID, space_id ‖ u16(len) ‖ schema_id ‖ u32(len) ‖ inputs)`,
+/// where `inputs = base_secret ‖ rest`.
+///
+/// The server sees the id for ever, so `base_secret` is 16 random bytes made
+/// for this and kept in ciphertext only. No id or hash of an entry header may
+/// stand in for it, nor a value others know (a UID, a DAV name, an address):
+/// the server would find `rest`, say a planned time, by trying them all.
+pub fn derived_stream_id(
+    space_id: &Uuid,
+    schema_id: &str,
+    base_secret: &[u8; 16],
+    rest: &[u8],
+) -> Uuid {
     let mut w = Writer::new();
     // The caller checks `schema_id` (`is_schema_id`); a longer one than u16
     // is a programming error.
     w.fixed(space_id.as_bytes())
         .bytes16(schema_id.as_bytes())
-        .bytes32(inputs);
+        .bytes32(&[&base_secret[..], rest].concat());
     let hash = kdf::h(labels::HASH_DERIVED_RECORD_ID, &w.finish());
     Uuid::from_bytes(hash[..16].try_into().expect("16 bytes"))
 }
@@ -656,6 +682,7 @@ mod tests {
     const AT_GENERATION: usize = 17;
     const AT_SEGMENT: usize = 37;
     const AT_POSITION: usize = 45;
+    const AT_KEY_EPOCH: usize = 133;
     const AT_SEEN_HEADS_NONE: usize = 169 + 1;
 
     #[test]
@@ -760,7 +787,12 @@ mod tests {
     #[test]
     fn rejects_zero_counters() {
         let e = entry(false, 0, 0);
-        for (at, width) in [(AT_GENERATION, 4), (AT_SEGMENT, 8), (AT_POSITION, 8)] {
+        for (at, width) in [
+            (AT_GENERATION, 4),
+            (AT_SEGMENT, 8),
+            (AT_POSITION, 8),
+            (AT_KEY_EPOCH, 4),
+        ] {
             assert_eq!(
                 LogEntry::parse(&patched(&e, at, &vec![0; width])),
                 Err(ErrorCode::EncodingNonCanonical),
@@ -778,6 +810,10 @@ mod tests {
             },
             LogEntry {
                 chain: chain(2, 0),
+                ..e.clone()
+            },
+            LogEntry {
+                key_epoch: 0,
                 ..e.clone()
             },
         ] {
@@ -1133,13 +1169,56 @@ mod tests {
         );
     }
 
+    /// The writer may fill the plaintext up to a round length: zeros to the
+    /// end say nothing, any other byte there is refused.
+    #[test]
+    fn a_plaintext_ends_with_zeros_only() {
+        let plaintext = OperationPlaintext {
+            schema_id: "pim/event".into(),
+            schema_version: 2,
+            payload: vec![1, 2, 0],
+            ext: Tlv::default(),
+        };
+        let bytes = plaintext.encode().unwrap();
+        for zeros in [0, 1, 3, 1_024] {
+            let mut padded = bytes.clone();
+            padded.resize(bytes.len() + zeros, 0);
+            assert_eq!(OperationPlaintext::parse(&padded), Ok(plaintext.clone()));
+            for at in bytes.len()..padded.len() {
+                let mut other = padded.clone();
+                other[at] = 1;
+                assert_eq!(
+                    OperationPlaintext::parse(&other),
+                    Err(ErrorCode::EncodingTrailingBytes),
+                    "{at} of {zeros}"
+                );
+            }
+        }
+        // The zeros do not stand in for a field that is cut.
+        for cut in 0..bytes.len() {
+            assert!(OperationPlaintext::parse(&bytes[..cut]).is_err(), "{cut}");
+        }
+    }
+
     #[test]
     fn derived_id_binds_space() {
-        let a = derived_stream_id(&uuid(1), "pim/event", b"inputs");
-        assert_eq!(a, derived_stream_id(&uuid(1), "pim/event", b"inputs"));
-        assert_ne!(a, derived_stream_id(&uuid(2), "pim/event", b"inputs"));
-        assert_ne!(a, derived_stream_id(&uuid(1), "pim/task", b"inputs"));
-        assert_ne!(a, derived_stream_id(&uuid(1), "pim/event", b"input"));
+        let of = |space, schema, rest| derived_stream_id(&uuid(space), schema, &[7; 16], rest);
+        let a = of(1, "pim/event", &b"rest"[..]);
+        assert_eq!(a, of(1, "pim/event", b"rest"));
+        assert_ne!(a, of(2, "pim/event", b"rest"));
+        assert_ne!(a, of(1, "pim/task", b"rest"));
+        assert_ne!(a, of(1, "pim/event", b"res"));
+    }
+
+    #[test]
+    fn derived_id_needs_the_secret() {
+        let of = |secret: &[u8; 16]| derived_stream_id(&uuid(1), "pim/event", secret, b"rest");
+        let secret = [7; 16];
+        for at in 0..secret.len() {
+            let mut other = secret;
+            other[at] ^= 1;
+            assert_ne!(of(&secret), of(&other), "{at}");
+        }
     }
 
     #[test]

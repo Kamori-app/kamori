@@ -3,31 +3,38 @@
 //! accepted. No clock, storage or routes: the rate of manifests and the
 //! owner's lease are state with time and come with the server's wiring.
 //!
-//! The order is 2a's, with one exception: the chain's CAS (check 5) runs
+//! The order is 2a's, with two exceptions. The chain's CAS (check 5) runs
 //! before the rights (check 4), so that a stale position is always
-//! `log_chain_mismatch`, the answer P08 rereads the head on.
+//! `log_chain_mismatch`, the answer P08 rereads the head on. And packages
+//! beside an entry that opens no epoch are refused before its signature.
 
 use uuid::Uuid;
 
 use super::base::GenerationBase;
+use super::bounds::{
+    FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES, PACKAGE_GRANT_EPOCH_MAX,
+};
 use super::checkpoint::{CheckpointSection, CheckpointState};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key};
-use super::manifest::{self, Closed, ManifestSection};
+use super::manifest::{self, Closed, ForkProof, ManifestSection, Role};
 use super::rights::{self, ManifestHistory, PrevCheckpoint};
 use super::state::{BaseBranches, BaseView, StateSize};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
+use crate::rotation_bounds::{ROTATION_PACKAGE_MAX_COUNT, ROTATION_REQUEST_MAX_BYTES};
 use crate::v2::error::ErrorCode;
+use crate::v2::key_package::{self, PackageFor};
 use crate::v2::tlv::Tlv;
 
 /// A chain's head and the highest checkpoint its entries named.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ChainState {
     head: EntryRef,
     checkpoint_seq: u64,
 }
 
 /// An accepted checkpoint and its set.
+#[derive(Debug)]
 struct Accepted {
     entry_hash: [u8; 32],
     section: CheckpointSection,
@@ -55,17 +62,39 @@ struct Mark {
     manifests: usize,
 }
 
+/// Key packages the server took, of one epoch: the caller stores them in the
+/// same transaction. The core keeps only who has one, not the bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedPackages {
+    /// The hash of the manifest that opened the epoch.
+    pub epoch_manifest: [u8; 32],
+    /// Who gave them, which nobody signs: the author of the manifest that opens
+    /// the epoch, or outside a rotation the device of the session.
+    pub issuer: Uuid,
+    pub packages: Vec<(PackageFor, Vec<u8>)>,
+}
+
+/// What `append` answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Appended {
+    /// The entries' answers in order, up to the first refused one.
+    pub answers: Vec<Result<EntryRef, ErrorCode>>,
+    /// The packages of the epoch this very request opened.
+    pub packages: Option<AcceptedPackages>,
+}
+
 /// What an accepted `close_generation` gives.
 pub enum Closing {
     /// The generation is closed now: the space of `g + 1`, its genesis
-    /// accepted.
-    Opened(Box<ServerSpace>),
+    /// accepted, and the packages of the epoch it opens.
+    Opened(Box<ServerSpace>, AcceptedPackages),
     /// The same three entries again, after the generation was closed by
     /// them: nothing changes and no second space of `g + 1` comes back.
     Replayed,
 }
 
 /// One space of one generation on the server.
+#[derive(Debug)]
 pub struct ServerSpace {
     space_id: Uuid,
     log_generation: u32,
@@ -99,6 +128,8 @@ pub struct ServerSpace {
     /// frontiers (invariant 5, second condition).
     history_index: Keys,
     history: Vec<(ChainId, u64)>,
+    /// Who has a package of which epoch, by `held_key`.
+    held: Keys,
 }
 
 impl EntryLookup for ServerSpace {
@@ -179,7 +210,8 @@ impl ServerSpace {
     /// checkpoint (`CHECKPOINT_STATE_MAX_BYTES` in service, smaller in
     /// scenarios). `Err` from generation 2 on without a base
     /// (`log_reference_unknown`), or with a base of another anchor, space or
-    /// generation (`checkpoint_mismatch`), as `SpaceView::new`.
+    /// generation or of two manifests (`checkpoint_mismatch`), as
+    /// `SpaceView::new`.
     pub fn genesis(
         space_id: Uuid,
         log_generation: u32,
@@ -192,7 +224,8 @@ impl ServerSpace {
             Some(b)
                 if b.anchor != anchor
                     || b.close.space_id != space_id
-                    || b.close.log_generation.checked_add(1) != Some(log_generation) =>
+                    || b.close.log_generation.checked_add(1) != Some(log_generation)
+                    || !b.one_manifest() =>
             {
                 return Err(ErrorCode::CheckpointMismatch);
             }
@@ -227,6 +260,7 @@ impl ServerSpace {
             closure_lists: Vec::new(),
             history_index: Keys::default(),
             history: Vec::new(),
+            held: Keys::default(),
         })
     }
 
@@ -237,26 +271,46 @@ impl ServerSpace {
             .map(|i| self.chains[i].head)
     }
 
+    /// Whether the server took a package for `to` of the epoch the manifest
+    /// `epoch_manifest` opened: who has none is to be granted one.
+    pub fn holds(&self, epoch_manifest: &[u8; 32], to: &PackageFor) -> bool {
+        self.held.get(&held_key(epoch_manifest, to)).is_some()
+    }
+
     /// Checks and accepts a request's entries in order, as `(body,
     /// signature)`, and stops at the first refused one: the answer is
     /// shorter than the batch then. A checkpoint followed by a
     /// `generation-close` goes to [`ServerSpace::close_generation`] with the
     /// next genesis: here both get `checkpoint_mismatch`. The same bytes
-    /// again give the answer they got. `evidence` holds the signed entries a fork closure proves with;
-    /// they are checked and read, never written. `ciphertexts` gives the
-    /// length of an uploaded ciphertext by its SHA-256.
+    /// again give the answer they got. `evidence` holds the signed entries a
+    /// fork closure proves with; they are checked and read, never written.
+    /// `ciphertexts` gives the length of an uploaded ciphertext by its
+    /// SHA-256.
+    ///
+    /// `packages` come with the manifest that opens their epoch, alone in its
+    /// request: exactly one for each recipient (2b «Что проверяет сервер» 2).
+    /// Any other request with packages is refused whole with one
+    /// `key_package_recipient_mismatch`, and one over its bounds with one
+    /// `encoding_length_exceeded` before anything of it is read.
     pub fn append(
         &mut self,
         batch: &[(&[u8], &[u8])],
         evidence: &[(&[u8], &[u8])],
+        packages: &[(PackageFor, &[u8])],
         certificates: &dyn CertificateLookup,
         ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
-    ) -> Vec<Result<EntryRef, ErrorCode>> {
+    ) -> Appended {
+        if let Err(code) = check_request(batch, evidence, packages) {
+            return Appended {
+                answers: vec![Err(code)],
+                packages: None,
+            };
+        }
         let mut answers = Vec::with_capacity(batch.len());
+        let mut taken = None;
         let mut i = 0;
         while i < batch.len() {
-            let (body, signature) = batch[i];
-            let closes = body.first() == Some(&entry::KIND_CHECKPOINT)
+            let closes = batch[i].0.first() == Some(&entry::KIND_CHECKPOINT)
                 && batch
                     .get(i + 1)
                     .is_some_and(|(next, _)| next.first() == Some(&entry::KIND_GENERATION_CLOSE));
@@ -269,21 +323,98 @@ impl ServerSpace {
                 break;
             }
             let answer = self.accept(
-                body,
-                signature,
+                batch[i],
                 evidence,
+                packages,
                 certificates,
                 ciphertexts,
                 Pair::Single,
             );
-            let refused = answer.is_err();
-            answers.push(answer);
-            if refused {
-                break;
+            match answer {
+                Ok((entry_ref, opened)) => {
+                    answers.push(Ok(entry_ref));
+                    taken = taken.or(opened);
+                }
+                Err(code) => {
+                    answers.push(Err(code));
+                    break;
+                }
             }
             i += 1;
         }
-        answers
+        Appended {
+            answers,
+            packages: taken,
+        }
+    }
+
+    /// Takes packages outside a rotation (2b «Выдача пакетов вне смены
+    /// ключей»), each as the manifest that opened its epoch, its recipient and
+    /// its bytes: all of them, or none on any refusal. `issuer` is the device
+    /// of the session: an owner's gives to every recipient of the current
+    /// manifest, any other to those of its own account. The answer has one
+    /// `AcceptedPackages` for each epoch. For a pair that has a package the
+    /// caller keeps the first one and the last.
+    pub fn grant_packages(
+        &mut self,
+        issuer: &Uuid,
+        packages: &[([u8; 32], PackageFor, &[u8])],
+    ) -> Result<Vec<AcceptedPackages>, ErrorCode> {
+        // Each with the 64 bytes of its epoch and its recipient.
+        let bytes: usize = packages.iter().map(|(_, _, p)| 64 + p.len()).sum();
+        let mut epochs = Keys::default();
+        for (epoch_manifest, ..) in packages {
+            if epochs.get(epoch_manifest).is_none() {
+                epochs.insert(epoch_manifest.to_vec(), epochs.len());
+            }
+        }
+        if packages.len() > ROTATION_PACKAGE_MAX_COUNT
+            || bytes > ROTATION_REQUEST_MAX_BYTES
+            || epochs.len() > PACKAGE_GRANT_EPOCH_MAX
+        {
+            return Err(ErrorCode::EncodingLengthExceeded);
+        }
+        if self.closed {
+            return Err(ErrorCode::GenerationClosed);
+        }
+        // A manifest names no closed segment, so the issuer's is open.
+        let current = self.current().map(|(_, m)| m);
+        let (manifest, member) = current
+            .and_then(|m| Some((m, m.device(issuer)?.0)))
+            .ok_or(ErrorCode::LogAuthorNotPermitted)?;
+        let all = recipient_keys(manifest.recipients());
+        let own = recipient_keys(member.recipients());
+        let mut given = Keys::default();
+        let mut taken: Vec<AcceptedPackages> = Vec::new();
+        for (epoch_manifest, to, package) in packages {
+            let opened = self.by_hash(epoch_manifest);
+            if opened.and_then(LogEntry::opens_epoch).is_none() {
+                return Err(ErrorCode::LogReferenceUnknown);
+            }
+            if all.get(&recipient_key(to)).is_none()
+                || given.insert(held_key(epoch_manifest, to), 0).is_some()
+            {
+                return Err(ErrorCode::KeyPackageRecipientMismatch);
+            }
+            if member.role() != Role::Owner && own.get(&recipient_key(to)).is_none() {
+                return Err(ErrorCode::LogAuthorNotPermitted);
+            }
+            key_package::check_form(package)?;
+            let package = (*to, package.to_vec());
+            match taken
+                .iter_mut()
+                .find(|t| t.epoch_manifest == *epoch_manifest)
+            {
+                Some(of_epoch) => of_epoch.packages.push(package),
+                None => taken.push(AcceptedPackages {
+                    epoch_manifest: *epoch_manifest,
+                    issuer: *issuer,
+                    packages: vec![package],
+                }),
+            }
+        }
+        self.hold(&taken);
+        Ok(taken)
     }
 
     /// Closes this generation: the last checkpoint `point`, its
@@ -293,17 +424,24 @@ impl ServerSpace {
     /// accepted and the base the server put together itself; on any refusal
     /// nothing changes. `point` must be a checkpoint and `close` a
     /// `generation-close` accepted by this very request (`checkpoint_mismatch`
-    /// otherwise): old entries replayed in their places close nothing. A
-    /// closed generation answers the same three entries again with
-    /// [`Closing::Replayed`] and any other request with `generation_closed`.
+    /// otherwise): old entries replayed in their places close nothing. The
+    /// checkpoint may be one accepted before, while the manifest it names is
+    /// still the current one (`manifest_stale` otherwise). A closed generation
+    /// answers the same three entries again with [`Closing::Replayed`] and any
+    /// other request with `generation_closed`. `packages` are those of the
+    /// epoch the genesis opens, as in [`ServerSpace::append`]; they are checked
+    /// after all three entries.
     pub fn close_generation(
         &mut self,
         point: (&[u8], &[u8]),
         close: (&[u8], &[u8]),
         next_genesis: (&[u8], &[u8]),
+        packages: &[(PackageFor, &[u8])],
         certificates: &dyn CertificateLookup,
         ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
     ) -> Result<Closing, ErrorCode> {
+        let entries = [point, close, next_genesis];
+        check_bounds(entries.iter(), packages, ROTATION_REQUEST_MAX_BYTES)?;
         if point.0.first() != Some(&entry::KIND_CHECKPOINT)
             || close.0.first() != Some(&entry::KIND_GENERATION_CLOSE)
         {
@@ -313,11 +451,18 @@ impl ServerSpace {
             return self.replayed_close(point, close, next_genesis, certificates);
         }
         let mark = self.mark();
-        let next = self.close_and_open(point, close, next_genesis, certificates, ciphertexts);
+        let next = self.close_and_open(
+            point,
+            close,
+            next_genesis,
+            packages,
+            certificates,
+            ciphertexts,
+        );
         match next {
-            Ok(next) => {
+            Ok((next, packages)) => {
                 self.next_genesis = Some(entry::entry_hash(next_genesis.0));
-                Ok(Closing::Opened(Box::new(next)))
+                Ok(Closing::Opened(Box::new(next), packages))
             }
             Err(code) => {
                 self.undo(mark);
@@ -363,22 +508,17 @@ impl ServerSpace {
 
     fn close_and_open(
         &mut self,
-        (point, point_signature): (&[u8], &[u8]),
-        (close, close_signature): (&[u8], &[u8]),
+        point: (&[u8], &[u8]),
+        close: (&[u8], &[u8]),
         next_genesis: (&[u8], &[u8]),
+        packages: &[(PackageFor, &[u8])],
         certificates: &dyn CertificateLookup,
         ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
-    ) -> Result<ServerSpace, ErrorCode> {
-        let k = self.accept(
-            point,
-            point_signature,
-            &[],
-            certificates,
-            ciphertexts,
-            Pair::Single,
-        )?;
+    ) -> Result<(ServerSpace, AcceptedPackages), ErrorCode> {
+        let single = Pair::Single;
+        let (k, _) = self.accept(point, &[], &[], certificates, ciphertexts, single)?;
         let pair = Pair::Close(k.entry_hash);
-        let x = self.accept(close, close_signature, &[], certificates, ciphertexts, pair)?;
+        let (x, _) = self.accept(close, &[], &[], certificates, ciphertexts, pair)?;
         // The close is accepted by this request, not replayed.
         if !self.closed
             || !self
@@ -420,9 +560,10 @@ impl ServerSpace {
             Some(base),
             self.state_limit,
         )?;
-        match next.append(&[next_genesis], &[], certificates, ciphertexts)[..] {
-            [Ok(_)] => Ok(next),
-            [Err(code)] => Err(code),
+        let opened = next.append(&[next_genesis], &[], packages, certificates, ciphertexts);
+        match (&opened.answers[..], opened.packages) {
+            ([Ok(_)], Some(packages)) => Ok((next, packages)),
+            ([Err(code)], _) => Err(*code),
             _ => Err(ErrorCode::CheckpointMismatch),
         }
     }
@@ -449,16 +590,20 @@ impl ServerSpace {
 
     fn accept(
         &mut self,
-        body: &[u8],
-        signature: &[u8],
+        (body, signature): (&[u8], &[u8]),
         evidence: &[(&[u8], &[u8])],
+        packages: &[(PackageFor, &[u8])],
         certificates: &dyn CertificateLookup,
         ciphertexts: &dyn Fn(&[u8; 32]) -> Option<u64>,
         pair: Pair,
-    ) -> Result<EntryRef, ErrorCode> {
+    ) -> Result<(EntryRef, Option<AcceptedPackages>), ErrorCode> {
         // 1. Limits, strict parse, empty `ext`, a known suite, signature.
         let parsed = LogEntry::parse(body)?;
         server_format(&parsed)?;
+        // Packages are of the epoch this entry opens, or of none.
+        if !packages.is_empty() && parsed.opens_epoch().is_none() {
+            return Err(ErrorCode::KeyPackageRecipientMismatch);
+        }
         let certificate = certificates
             .certificate(&parsed.device_certificate_hash)
             .ok_or(ErrorCode::LogReferenceUnknown)?;
@@ -475,7 +620,7 @@ impl ServerSpace {
             }) {
                 return Err(ErrorCode::LogAfterCut);
             }
-            return Ok(*accepted);
+            return Ok((*accepted, None));
         }
         let entry_ref = entry.entry_ref(hash);
         // 2. This space, an open generation, the current key epoch.
@@ -598,6 +743,7 @@ impl ServerSpace {
         // 9 and 10.
         let mut set = None;
         let mut rebuilt = None;
+        let mut opened = None;
         match &entry.section {
             Section::Ordinary(section) => match ciphertexts(&section.ciphertext_sha256) {
                 None => return Err(ErrorCode::LogReferenceUnknown),
@@ -614,6 +760,14 @@ impl ServerSpace {
                     return Err(ErrorCode::ManifestStale);
                 }
                 rebuilt = self.check_manifest(&entry, next, evidence, certificates)?;
+                if entry.opens_epoch().is_some() {
+                    check_packages(next, packages)?;
+                    opened = Some(AcceptedPackages {
+                        epoch_manifest: hash,
+                        issuer: entry.chain.device_id,
+                        packages: packages.iter().map(|(to, p)| (*to, p.to_vec())).collect(),
+                    });
+                }
             }
             Section::Checkpoint(section) => {
                 if section.state_len > self.state_limit {
@@ -641,6 +795,13 @@ impl ServerSpace {
                 Pair::Close(point)
                     if entry.checkpoint_ref == Some(point) && entry.prev_entry_hash == point =>
                 {
+                    // Both under one manifest, the last of the generation (2b
+                    // «Закрытие»). The frontier alone does not tell: one that
+                    // closed its own chain right past a head of it came since.
+                    let named = self.by_hash(&point).map(|k| k.manifest_hash);
+                    if named != Some(entry.manifest_hash) {
+                        return Err(ErrorCode::ManifestStale);
+                    }
                     self.check_final_frontier(&entry.chain, &point)?;
                 }
                 _ => return Err(ErrorCode::CheckpointMismatch),
@@ -660,7 +821,16 @@ impl ServerSpace {
         if let Some(state) = rebuilt {
             self.state = state;
         }
-        Ok(entry_ref)
+        self.hold(opened.as_slice());
+        Ok((entry_ref, opened))
+    }
+
+    fn hold(&mut self, taken: &[AcceptedPackages]) {
+        for of_epoch in taken {
+            for (to, _) in &of_epoch.packages {
+                self.held.insert(held_key(&of_epoch.epoch_manifest, to), 0);
+            }
+        }
     }
 
     /// Check 10 for a manifest: `seq 1`, or the transition from the current
@@ -684,14 +854,11 @@ impl ServerSpace {
             .iter()
             .filter(|c| current.is_none_or(|m| m.closure(&c.chain) != Some(*c)))
             .collect();
-        // Only the evidence a new fork closure names, each verified once.
-        let named = |hash: &[u8; 32]| {
-            added.iter().any(|c| {
-                c.fork
-                    .as_ref()
-                    .is_some_and(|p| p.hash_a == *hash || p.hash_b == *hash)
-            })
-        };
+        // Only the evidence a new fork closure names, each verified once; with
+        // no such closure none of it is read.
+        let forks: Vec<ForkProof> = added.iter().filter_map(|c| c.fork).collect();
+        let named = |hash: &[u8; 32]| forks.iter().any(|p| p.hash_a == *hash || p.hash_b == *hash);
+        let evidence = if forks.is_empty() { &[] } else { evidence };
         let mut proofs = Vec::new();
         for (body, signature) in evidence {
             let hash = entry::entry_hash(body);
@@ -772,17 +939,22 @@ impl ServerSpace {
                 ),
                 None => None,
             };
-            let previous = self.base.as_ref().zip(author).map(|(base, certificate)| {
-                transition::PreviousClose {
-                    close: &base.close,
-                    certificate,
-                }
-            });
+            let previous = self
+                .base
+                .as_ref()
+                .zip(author)
+                .and_then(|(base, certificate)| {
+                    Some(transition::PreviousClose {
+                        close: &base.close,
+                        certificate,
+                        last_commitment: base.last_commitment()?,
+                    })
+                });
             transition::check_genesis_manifest(entry, next, &self.anchor, previous.as_ref(), &ctx)?;
             return Ok(None);
         };
         transition::check_transition(current, entry, next, &ctx)?;
-        if !added.iter().any(|c| c.fork.is_some()) {
+        if forks.is_empty() {
             return Ok(None);
         }
         let with = WithClosures {
@@ -844,8 +1016,9 @@ impl ServerSpace {
     /// The checkpoint `point` that a `generation-close` in `own` follows
     /// names every other chain at the server's head; its own chain it names
     /// right before itself (`check_frontier`). A chain the frontier does not
-    /// name holds only entries past a closure that a covering checkpoint
-    /// removed: none of them counts.
+    /// name is covered up to the closure that a manifest let go, and with the
+    /// manifest that closed it itself (2a «Набор точки»): nothing else past the
+    /// closure counts.
     fn check_final_frontier(&self, own: &ChainId, point: &[u8; 32]) -> Result<(), ErrorCode> {
         let i = self
             .checkpoint_index
@@ -1032,6 +1205,85 @@ impl ServerSpace {
         }
         self.state = mark.state;
     }
+}
+
+/// The key of a recipient: its kind, then its hash.
+fn recipient_key(to: &PackageFor) -> Vec<u8> {
+    let (kind, hash) = match to {
+        PackageFor::Device(hash) => (1, hash),
+        PackageFor::Recovery(hash) => (2, hash),
+    };
+    [&[kind], &hash[..]].concat()
+}
+
+/// The key of a package the server holds: the manifest that opened its epoch,
+/// then its recipient.
+fn held_key(epoch_manifest: &[u8; 32], to: &PackageFor) -> Vec<u8> {
+    [&epoch_manifest[..], &recipient_key(to)].concat()
+}
+
+fn recipient_keys(recipients: impl Iterator<Item = PackageFor>) -> Keys {
+    let mut keys = Keys::default();
+    for to in recipients {
+        keys.insert(recipient_key(&to), 0);
+    }
+    keys
+}
+
+/// What `append` checks of a request before it reads an entry.
+fn check_request(
+    batch: &[(&[u8], &[u8])],
+    evidence: &[(&[u8], &[u8])],
+    packages: &[(PackageFor, &[u8])],
+) -> Result<(), ErrorCode> {
+    if batch.len() > LOG_BATCH_MAX_ENTRIES || evidence.len() > FORK_PROOF_MAX_ENTRIES {
+        return Err(ErrorCode::EncodingLengthExceeded);
+    }
+    let max = match packages.is_empty() {
+        true => LOG_BATCH_MAX_BYTES,
+        false => ROTATION_REQUEST_MAX_BYTES,
+    };
+    check_bounds(batch.iter().chain(evidence), packages, max)?;
+    if !packages.is_empty() && batch.len() != 1 {
+        return Err(ErrorCode::KeyPackageRecipientMismatch);
+    }
+    Ok(())
+}
+
+/// A request holds at most `ROTATION_PACKAGE_MAX_COUNT` packages and
+/// `max_bytes`: its entries with their signatures, and each package with the
+/// 32 bytes of its recipient.
+fn check_bounds<'a>(
+    entries: impl Iterator<Item = &'a (&'a [u8], &'a [u8])>,
+    packages: &[(PackageFor, &[u8])],
+    max_bytes: usize,
+) -> Result<(), ErrorCode> {
+    let entries = entries.map(|(body, signature)| body.len() + signature.len());
+    let sealed = packages.iter().map(|(_, package)| 32 + package.len());
+    let bytes: usize = entries.chain(sealed).sum();
+    if packages.len() > ROTATION_PACKAGE_MAX_COUNT || bytes > max_bytes {
+        return Err(ErrorCode::EncodingLengthExceeded);
+    }
+    Ok(())
+}
+
+/// One package for each recipient of `section`, for nobody else, and each of
+/// the right form: the server does not open them.
+fn check_packages(
+    section: &ManifestSection,
+    packages: &[(PackageFor, &[u8])],
+) -> Result<(), ErrorCode> {
+    let mut left = recipient_keys(section.recipients());
+    for (to, _) in packages {
+        // A stranger, or one that has a package already.
+        left.remove(&recipient_key(to))
+            .ok_or(ErrorCode::KeyPackageRecipientMismatch)?;
+    }
+    if !left.is_empty() {
+        return Err(ErrorCode::KeyPackageRecipientMismatch);
+    }
+    let mut packages = packages.iter();
+    packages.try_for_each(|(_, package)| key_package::check_form(package))
 }
 
 /// What the server of version 2 takes of a newer writer's format (2a check

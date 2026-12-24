@@ -14,6 +14,7 @@ pub mod key_package;
 pub mod log;
 pub mod log_kind;
 pub mod master_key_wrap;
+pub mod rotation;
 pub mod server_checks;
 pub mod sig;
 pub mod space_metadata;

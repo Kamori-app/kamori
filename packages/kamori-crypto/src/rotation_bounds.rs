@@ -15,7 +15,9 @@ pub const ROTATION_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 // Stage 4 (document 1, «Пересчёт запаса C41»). The worst rotation — every
 // bound below at once — is 32 788 480 bytes and fits `ROTATION_BODY_MAX_BYTES`
-// with 765 952 bytes to spare. Nothing enforces these yet; document 2 does.
+// with 765 952 bytes to spare. The server of the v2 log enforces
+// `ROTATION_PACKAGE_MAX_COUNT` and `ROTATION_REQUEST_MAX_BYTES`; nothing
+// enforces the others yet.
 
 /// The most framing one snapshot adds beyond its ciphertext.
 pub const ROTATION_SNAPSHOT_OVERHEAD_MAX: usize = 256;

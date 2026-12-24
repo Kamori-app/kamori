@@ -47,8 +47,8 @@ pub fn ephemeral_key(epoch_key: &[u8; 32], space_id: &Uuid, key_epoch: u32) -> Z
     )
 }
 
-/// `epoch_key_commitment`: public, signed in `rotation-commitment` and
-/// `package-grant`; it proves which epoch key a package must carry.
+/// `epoch_key_commitment`: public, a field of every manifest, so under its
+/// signature; it proves which epoch key a package must carry.
 pub fn key_commitment(epoch_key: &[u8; 32], space_id: &Uuid, key_epoch: u32) -> [u8; 32] {
     *derive(
         epoch_key,

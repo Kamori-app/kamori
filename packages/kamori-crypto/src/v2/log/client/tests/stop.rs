@@ -15,7 +15,7 @@ fn close_fork(at: &Signed) -> [StopAction; 2] {
 }
 
 /// The view of `own` after `list`, before the server's head.
-fn of(w: &World, own: &Signer, pins: Option<Pins>, list: &[&Signed]) -> SpaceView {
+pub(super) fn of(w: &World, own: &Signer, pins: Option<Pins>, list: &[&Signed]) -> SpaceView {
     let own = OwnIdentity {
         device_id: own.device_id(),
         account_identity_hash: own.certificate.account_identity_hash,
@@ -36,7 +36,7 @@ fn of(w: &World, own: &Signer, pins: Option<Pins>, list: &[&Signed]) -> SpaceVie
 }
 
 /// The same at the server's head.
-fn at_head(w: &World, own: &Signer, list: &[&Signed]) -> SpaceView {
+pub(super) fn at_head(w: &World, own: &Signer, list: &[&Signed]) -> SpaceView {
     let mut v = of(w, own, None, list);
     v.reached_server_head();
     v
@@ -46,18 +46,18 @@ fn told(v: &SpaceView) -> SpaceStop {
     v.stop().expect("a stop")
 }
 
-fn causes(v: &SpaceView) -> Vec<&'static str> {
+pub(super) fn causes(v: &SpaceView) -> Vec<&'static str> {
     told(v).causes.iter().map(StopCause::as_str).collect()
 }
 
-fn unknown_kind(w: &World) -> Draft {
+pub(super) fn unknown_kind(w: &World) -> Draft {
     let mh = w.genesis.entry_ref.entry_hash;
     Draft::control(0x83, mh, Section::UnknownControl(vec![]))
 }
 
 /// The world with other members of its genesis; `more` devices have
 /// certificates too.
-fn remade(mut w: World, more: &[&Signer], edit: impl FnOnce(&mut Vec<Member>)) -> World {
+pub(super) fn remade(mut w: World, more: &[&Signer], edit: impl FnOnce(&mut Vec<Member>)) -> World {
     let mut section = manifest_section(&w.genesis.entry).unwrap().clone();
     edit(&mut section.members);
     w.log = LogBuilder::new(SPACE, 1);
@@ -70,12 +70,12 @@ fn remade(mut w: World, more: &[&Signer], edit: impl FnOnce(&mut Vec<Member>)) -
 }
 
 /// A second device of the account of `of`, whose chain comes last.
-fn second_device(account: &Signer) -> Signer {
+pub(super) fn second_device(account: &Signer) -> Signer {
     let account = account.certificate.account_identity_hash;
     Signer::new(7, account, Uuid::from_u128(0x60), &["pim"])
 }
 
-fn slot_of(s: &Signer) -> DeviceSlot {
+pub(super) fn slot_of(s: &Signer) -> DeviceSlot {
     DeviceSlot {
         device_id: s.device_id(),
         chain_segment: 1,
@@ -355,6 +355,25 @@ fn the_rules_accept_what_is_offered() {
     let next = mending(&w, &removed, 1, &f);
     let next = w.log.append(&w.o, 1, next);
     give(&mut v, &w, &next);
+    assert_eq!(v.stop(), None);
+}
+
+/// The next manifest is in the epoch the last one opened, not in the one its
+/// header names.
+#[test]
+fn an_epoch_change_takes_nothing_from_the_offers() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let f = forked(&w, |w| &w.m, 0xE62);
+    let rotation = next_manifest(&w, &g, |m| set_epoch(&SPACE, m, 2));
+    let rotation = w.log.append(&w.p, 1, rotation);
+    let v = at_head(&w, &w.o, &[&g, &f[0], &f[1], &rotation]);
+    let [reopen, out] = close_fork(&f[0]);
+    assert_eq!(told(&v).offers, [REMOVE, reopen, out]);
+    let mended = mending(&w, &rotation, 1, &f);
+    let mended = w.log.append(&w.o, 1, mended);
+    let mut v = at_head(&w, &w.o, &[&g, &f[0], &f[1], &rotation]);
+    give(&mut v, &w, &mended);
     assert_eq!(v.stop(), None);
 }
 
@@ -955,8 +974,9 @@ fn only_a_manifest_past_a_fork_is_an_error_of_its_own() {
     assert_eq!(causes(&v), [CONFLICT, INVALID]);
 }
 
-/// The last pinned manifest is here and is cut, since the one it stands on is
-/// gone: the server is behind, before its head too.
+/// The last pinned manifest is here and the rules cut it, since the one it
+/// stands on is gone: the server is behind, before its head too, and nothing
+/// but the genesis acts.
 #[test]
 fn a_pinned_manifest_that_is_cut_tells_the_server_is_behind() {
     let (mut w, q) = world_with_q();
@@ -969,10 +989,15 @@ fn a_pinned_manifest_that_is_cut_tells_the_server_is_behind() {
     before.reached_server_head();
     let rival = next_manifest(&w, &g, |m| closes(m, start_of(&w.p)));
     let rival = w.log.append(&q, 1, rival);
-    let mut v = of(&w, &w.m, before.pins(), &[&g, &rival, &third]);
+    let list = [&g, &rival, &third];
     let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
-    assert_eq!(v.outcome(&third.entry_ref), cut);
+    let new = of(&w, &w.m, None, &list);
+    assert_eq!(new.outcome(&third.entry_ref), cut);
+    let mut v = of(&w, &w.m, before.pins(), &list);
     for _ in 0..2 {
+        for s in &list[1..] {
+            assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Waiting));
+        }
         assert_eq!(v.write_gate(), WriteGate::ManifestPending);
         assert_eq!(causes(&v)[0], "server_behind");
         assert_eq!(told(&v).missing, [second.entry_ref]);

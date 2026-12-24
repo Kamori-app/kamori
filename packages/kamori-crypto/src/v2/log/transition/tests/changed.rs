@@ -20,8 +20,8 @@ impl Random {
 const ACCOUNTS: [[u8; 32]; 4] = [ACCOUNT_A, ACCOUNT_B, ACCOUNT_C, ACCOUNT_D];
 
 /// Six devices, each with the certificates it may be named with: two of its
-/// own account in succession, one of another account, one of other modules;
-/// the last one of all is unknown.
+/// own account in succession, one of another account, one of other modules,
+/// one of the next identity generation; the last one of all is unknown.
 fn certificates() -> (Vec<Vec<[u8; 32]>>, Certs) {
     let mut certs = BTreeMap::new();
     let mut hashes = Vec::new();
@@ -31,7 +31,8 @@ fn certificates() -> (Vec<Vec<[u8; 32]>>, Certs) {
         let later = own.reissued(|c| c.cert_generation = 2);
         let foreign = Signer::new(d as u8 + 1, ACCOUNTS[(d + 1) % 4], id, &["pim"]);
         let notes = own.reissued(|c| c.device_modules = vec!["notes".into()]);
-        let all = [&own, &own, &later, &foreign, &notes];
+        let renewed = own.reissued(|c| c.identity_generation = 2);
+        let all = [&own, &own, &later, &foreign, &notes, &renewed];
         for s in all {
             certs.insert(s.certificate_hash, s.certificate.clone());
         }
@@ -64,7 +65,7 @@ fn change(r: &mut Random, certs: &[Vec<[u8; 32]>], before: &ManifestSection) -> 
             let slot = DeviceSlot {
                 device_id: id,
                 chain_segment: segment,
-                device_certificate_hash: certs[d][if r.one_in(3) { r.below(6) } else { 0 }],
+                device_certificate_hash: certs[d][if r.one_in(3) { r.below(7) } else { 0 }],
             };
             match next
                 .members
@@ -98,6 +99,10 @@ fn change(r: &mut Random, certs: &[Vec<[u8; 32]>], before: &ManifestSection) -> 
     }
     if !next.members.is_empty() && r.one_in(12) {
         next.members.remove(r.below(next.members.len()));
+    }
+    if !next.members.is_empty() && r.one_in(8) {
+        let m = r.below(next.members.len());
+        next.members[m].identity_generation = 1 + r.below(2) as u32;
     }
     next.members.sort_by_key(|m| m.account_identity_hash);
     for m in &mut next.members {

@@ -15,7 +15,7 @@ use kamori_crypto::v2::log::manifest::{
     self, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind,
 };
 use kamori_crypto::v2::log::state::compute_state;
-use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer};
+use kamori_crypto::v2::log::testkit::{Draft, LogBuilder, Signed, Signer, epoch_commitment};
 use kamori_crypto::v2::log::transition::{CertificateLookup, Profile};
 use uuid::Uuid;
 
@@ -61,6 +61,7 @@ fn main() {
         manifest_seq: 1,
         prev_manifest_hash: manifest::manifest_genesis(&space, 1, &[0; 32]),
         key_epoch: 1,
+        epoch_key_commitment: epoch_commitment(&space, 1),
         module_id: "pim".into(),
         members: vec![Member {
             account_identity_hash: ACCOUNT,

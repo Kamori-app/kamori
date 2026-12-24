@@ -4,7 +4,7 @@
 use uuid::Uuid;
 
 use super::bounds::{CHECKPOINT_STATE_MAX_BYTES, FRONTIER_MAX};
-use super::entry::{ENTRY_REF_KEY_LEN, EntryRef, OpRef};
+use super::entry::{ChainId, ENTRY_REF_KEY_LEN, EntryRef, OpRef};
 use super::manifest::ascending;
 use crate::labels;
 use crate::v2::codec::{self, Reader, Writer};
@@ -52,6 +52,13 @@ impl CheckpointSection {
             return Err(ErrorCode::EncodingUnknownEnum);
         }
         Ok(())
+    }
+
+    /// Whether the frontier has a head of `chain`.
+    pub(crate) fn names(&self, chain: &ChainId) -> bool {
+        self.frontier
+            .binary_search_by_key(chain, |head| head.chain)
+            .is_ok()
     }
 
     pub(crate) fn write(&self, w: &mut Writer) {

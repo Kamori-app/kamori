@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::bounds::CHECKPOINT_STATE_MAX_BYTES;
 use super::checkpoint::{self, CheckpointSection};
-use super::entry::{self, ChainId, EntryRef, LogEntry, Section};
+use super::entry::{self, EntryRef, LogEntry, Section};
 use super::keys::{Keys, chain_key, index_key, place_key, uuid_key};
 use super::rights::{ManifestHistory, check_entry_rights, self_closing};
 use super::state::{Resolver, stream_of, stream_state};
@@ -28,6 +28,8 @@ pub(crate) struct Covered {
     hashes: Keys,
     /// What entries of the set name outside of it: all past a closure.
     outside: Keys,
+    /// Of that, the manifests not of the checkpoint's line.
+    beside: Vec<[u8; 32]>,
     /// The state: each stream's part, by its id.
     streams: Keys,
     parts: Vec<Part>,
@@ -56,10 +58,14 @@ pub(crate) struct Addition {
     before: Option<Covered>,
     refs: Vec<EntryRef>,
     hashes: Keys,
+    /// The highest `manifest_seq` of a manifest up to the frontier; zero
+    /// without one.
+    last_manifest: u64,
     /// The positions of the new set that were read: all, or what is new.
     whole: bool,
     admitted: Vec<(usize, bool)>,
     outside: Vec<[u8; 32]>,
+    beside: Vec<[u8; 32]>,
     /// The streams that changed.
     parts: Vec<Part>,
     doubled: bool,
@@ -129,8 +135,11 @@ impl Covered {
     /// The set and the state of the checkpoint `section` after this one: the
     /// set from its frontier, causally closed, and the state from the
     /// admissible ordinary entries of the set (rules 1–3), compared with what
-    /// is signed. `closed`: the chains that closures not in force at the
-    /// checkpoint before close; the rights of their entries are read again.
+    /// is signed. `closed`: the anchors, one of a chain, of the closures not in
+    /// force at the checkpoint before, and of those let go since that it may
+    /// not cover. The rights of the entries in these chains are read again; and
+    /// a chain the frontier does not name, whose closure was let go, is covered
+    /// up to the anchor (2a «Набор точки»).
     /// Any other answer a longer list of manifests leaves as it was: a closure
     /// is never lifted, and the first one in an entry's way stays the first.
     /// `held`: a comparison of the state that held before is not made again.
@@ -140,7 +149,7 @@ impl Covered {
         manifests: &dyn ManifestHistory,
         entries: &dyn EntryLookup,
         base: Option<&Resolver<'_>>,
-        closed: &[ChainId],
+        closed: &[EntryRef],
         held: Option<[u8; 32]>,
     ) -> Result<Addition, ErrorCode> {
         if self.doubled {
@@ -154,13 +163,25 @@ impl Covered {
             whole: self.unread,
             ..Addition::default()
         };
-        self.reach(&mut added, &section.frontier, entries)?;
-        self.add_self_closing(&mut added, &section.frontier, manifests, entries)?;
-        // What the set named as past a closure has come into it.
+        let let_go = closed.iter().filter(|c| !section.names(&c.chain));
+        let heads: Vec<EntryRef> = section.frontier.iter().chain(let_go).copied().collect();
+        self.reach(&mut added, &heads, entries)?;
+        // The checkpoint names the last manifest of its set (2a «Состав
+        // точки»); the set before was checked so with its own.
+        if manifests
+            .last_of_set()
+            .is_some_and(|last| added.last_manifest > last)
+        {
+            return Err(ErrorCode::ManifestStale);
+        }
+        self.add_self_closing(&mut added, &heads, manifests, entries)?;
+        // What the set named as past a closure has come into it, or into the
+        // line.
         added.whole |= added
             .refs
             .iter()
-            .any(|r| self.outside.get(&r.entry_hash).is_some());
+            .any(|r| self.outside.get(&r.entry_hash).is_some())
+            || self.beside.iter().any(|hash| manifests.in_line(hash));
         let first = if added.whole { 0 } else { self.set.len() };
         let mut order = Keys::default();
         for j in first..self.set.len() + added.refs.len() {
@@ -188,6 +209,7 @@ impl Covered {
         }
         if added.whole {
             self.outside = Keys::default();
+            self.beside = Vec::new();
             self.streams = Keys::default();
             self.parts = Vec::new();
         }
@@ -199,6 +221,11 @@ impl Covered {
         }
         for hash in added.outside {
             self.outside.insert(hash.to_vec(), 0);
+        }
+        for hash in added.beside {
+            if !self.beside.contains(&hash) {
+                self.beside.push(hash);
+            }
         }
         for part in added.parts {
             let key = uuid_key(&part.stream_id);
@@ -246,17 +273,17 @@ impl Covered {
         added.refs.push(r);
     }
 
-    /// The entries up to `frontier` that the set has not, as
+    /// The entries up to `heads` that the set has not, as
     /// [`checkpoint_set`](super::rights::checkpoint_set) finds them. The
-    /// chains of a frontier are distinct, so no head meets what another
+    /// chains of the heads are distinct, so no head meets what another
     /// added.
     fn reach(
         &self,
         added: &mut Addition,
-        frontier: &[EntryRef],
+        heads: &[EntryRef],
         entries: &dyn EntryLookup,
     ) -> Result<(), ErrorCode> {
-        for head in frontier {
+        for head in heads {
             let mut at = *head;
             while at.position > 0 {
                 if let Some(i) = self.places.get(&place_key(&at.chain, at.position)) {
@@ -272,6 +299,10 @@ impl Covered {
                     return Err(ErrorCode::LogChainMismatch);
                 }
                 self.add(added, at);
+                // A newer writer's manifest too: its level is known.
+                if let Section::Manifest(m) = &found.section {
+                    added.last_manifest = added.last_manifest.max(m.manifest_seq);
+                }
                 if at.position == 1
                     && found.prev_entry_hash
                         != entry::chain_genesis(&found.space_id, found.log_generation, &found.chain)
@@ -288,17 +319,18 @@ impl Covered {
         Ok(())
     }
 
-    /// A frontier that covers a closure at `c` covers the self-closing manifest
-    /// entry right after it too (2a «Закрытие»): it joins the set, so that the
-    /// entries naming that manifest are causally closed.
+    /// A head at a closure covers the self-closing manifest entry right after
+    /// it too, when that is of the checkpoint's line (2a «Набор точки»): it
+    /// joins the set, so that the entries naming that manifest are causally
+    /// closed.
     fn add_self_closing(
         &self,
         added: &mut Addition,
-        frontier: &[EntryRef],
+        heads: &[EntryRef],
         manifests: &dyn ManifestHistory,
         entries: &dyn EntryLookup,
     ) -> Result<(), ErrorCode> {
-        for head in frontier {
+        for head in heads {
             for closed in manifests.closures(&head.chain) {
                 if closed.position != head.position || closed.entry_hash != head.entry_hash {
                     continue;
@@ -310,7 +342,8 @@ impl Covered {
                     continue;
                 }
                 let r = next.entry_ref(entry::entry_hash(&next.encode()?));
-                if self.holds(added, &r.entry_hash) == Some(r) {
+                if !manifests.in_line(&r.entry_hash) || self.holds(added, &r.entry_hash) == Some(r)
+                {
                     continue;
                 }
                 // An older checkpoint went on past the closure, along the
@@ -326,7 +359,8 @@ impl Covered {
     /// the set (`checkpoint_not_closed`), else not known at all
     /// (`log_reference_unknown`). Only the manifest of `seq 1` names a genesis
     /// value instead of an entry. A reference to an entry past a closure is not
-    /// required (2a «Контрольная точка»).
+    /// required (2a «Контрольная точка»); the manifest that closed its segment
+    /// there is such an entry only when it is not of the checkpoint's line.
     fn check_closed(
         &self,
         added: &mut Addition,
@@ -334,14 +368,14 @@ impl Covered {
         manifests: &dyn ManifestHistory,
         entries: &dyn EntryLookup,
     ) -> Result<(), ErrorCode> {
-        let past_closure = |e: &LogEntry| {
-            manifests
-                .closures(&e.chain)
-                .iter()
-                .any(|c| c.position < e.position && !self_closing(e, c, entries, manifests))
+        let past_closure = |e: &LogEntry, hash: &[u8; 32]| {
+            manifests.closures(&e.chain).iter().any(|c| {
+                c.position < e.position
+                    && !(self_closing(e, c, entries, manifests) && manifests.in_line(hash))
+            })
         };
         let refers = |hash: &[u8; 32]| match entries.by_hash(hash) {
-            Some(e) if past_closure(e) => Ok(()),
+            Some(e) if past_closure(e, hash) => Ok(()),
             Some(_) => Err(ErrorCode::CheckpointNotClosed),
             None => Err(ErrorCode::LogReferenceUnknown),
         };
@@ -372,21 +406,27 @@ impl Covered {
                 outside.push(head.entry_hash);
             }
         }
+        let beside = outside.iter().filter(|hash| {
+            let named = entries.by_hash(hash);
+            named.is_some_and(|e| matches!(e.section, Section::Manifest(_)))
+                && !manifests.in_line(hash)
+        });
+        added.beside = beside.copied().collect();
         added.outside = outside;
         Ok(())
     }
 
     /// Which of the entries `read` the state counts; one that waits makes the
     /// whole state wait, so the state never depends on what is missing. Gives
-    /// the entries of the set before, in the chains `closed`, that it counts no
-    /// more.
+    /// the entries of the set before, in the chains of `closed`, that it counts
+    /// no more.
     fn admit(
         &self,
         added: &mut Addition,
         read: &[(usize, &LogEntry)],
         manifests: &dyn ManifestHistory,
         entries: &dyn EntryLookup,
-        closed: &[ChainId],
+        closed: &[EntryRef],
     ) -> Result<Vec<usize>, ErrorCode> {
         let admits = |e: &LogEntry| match check_entry_rights(e, manifests, entries) {
             Ok(()) => Ok(true),
@@ -401,8 +441,8 @@ impl Covered {
         if added.whole {
             return Ok(lost);
         }
-        for chain in closed {
-            for j in self.places.under(&chain_key(chain)) {
+        for anchor in closed {
+            for j in self.places.under(&chain_key(&anchor.chain)) {
                 if self.admitted[j] && !admits(self.entry(added, j, entries)?)? {
                     lost.push(j);
                 }

@@ -22,6 +22,8 @@ use kamori_crypto::v2::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "gen_vectors_parts/epoch_packages.rs"]
+mod epoch_packages;
 #[path = "gen_vectors_parts/log_rules.rs"]
 mod log_rules;
 #[path = "gen_vectors_parts/log_scenarios.rs"]
@@ -1113,6 +1115,7 @@ fn main() {
         write("device-certificate", s.device_certificate_cases()),
         write("certificate-succession", s.certificate_succession_cases()),
         write("key-package", key_package_cases()),
+        write("epoch-packages", epoch_packages::epoch_package_cases()),
         write("hpke-psk", hpke_psk_cases()),
         write("master-key-wrap", master_key_wrap_cases()),
         write("invite-secret", invite_secret_cases()),
@@ -2711,146 +2714,6 @@ fn key_package_cases() -> Vec<Value> {
         json!({ "fn": "open", "context": json, "recipient_seed": hex::encode(stranger), "package": hex::encode(package) }),
         json!({ "error": "key_package_open_failed" }),
     ));
-    // Acceptance: the three steps.
-    let mut hashes = vec![
-        key_package::hash(&package),
-        key_package::hash(&packages[1].2),
-        fixed32(80, 0),
-    ];
-    hashes.sort();
-    let list = key_package::HashList::parse(&hashes.concat()).expect("list");
-    let without = {
-        let mut h = [key_package::hash(&packages[1].2), fixed32(80, 0)];
-        h.sort();
-        key_package::HashList::parse(&h.concat()).expect("list")
-    };
-    let commitment = epoch::key_commitment(&epoch_key, &ctx.space_id, ctx.key_epoch);
-    let accept_case = |id: &str,
-                       description: &str,
-                       list: &key_package::HashList,
-                       list_bytes: &[u8],
-                       set_hash: [u8; 32],
-                       commitment: [u8; 32],
-                       error: Option<&str>| {
-        let result = key_package::accept(&ctx, &sk, &package, list, &set_hash, &commitment);
-        let expect = match (error, result) {
-            (None, Ok(key)) => json!({ "ok": { "epoch_key": hex::encode(&key[..]) } }),
-            (Some(code), Err(actual)) if actual.as_str() == code => json!({ "error": code }),
-            (_, other) => panic!("{id}: {other:?}"),
-        };
-        case(
-            id.into(),
-            "deterministic",
-            description,
-            json!({ "fn": "accept", "context": json, "recipient_seed": hex::encode(seed), "package": hex::encode(package),
-                    "list": hex::encode(list_bytes), "signed_set_hash": hex::encode(set_hash), "epoch_key_commitment": hex::encode(commitment) }),
-            expect,
-        )
-    };
-    cases.push(accept_case(
-        "accept-001",
-        "in the signed set, opens, matches the commitment",
-        &list,
-        &hashes.concat(),
-        list.set_hash(),
-        commitment,
-        None,
-    ));
-    let without_bytes = {
-        let mut h = [key_package::hash(&packages[1].2), fixed32(80, 0)];
-        h.sort();
-        h.concat()
-    };
-    cases.push(accept_case(
-        "accept-neg-001",
-        "the package's hash is not in the list",
-        &without,
-        &without_bytes,
-        without.set_hash(),
-        commitment,
-        Some("key_package_not_in_set"),
-    ));
-    cases.push(accept_case(
-        "accept-neg-002",
-        "the list's hash is not the signed one",
-        &list,
-        &hashes.concat(),
-        fixed32(81, 0),
-        commitment,
-        Some("package_set_hash_mismatch"),
-    ));
-    let other_epoch = epoch::key_commitment(&epoch_key, &ctx.space_id, ctx.key_epoch + 1);
-    cases.push(accept_case(
-        "accept-neg-003",
-        "the commitment of another epoch",
-        &list,
-        &hashes.concat(),
-        list.set_hash(),
-        other_epoch,
-        Some("epoch_key_commitment_mismatch"),
-    ));
-    let other_key = epoch::key_commitment(&fixed32(82, 0), &ctx.space_id, ctx.key_epoch);
-    cases.push(accept_case(
-        "accept-neg-004",
-        "the commitment of another key",
-        &list,
-        &hashes.concat(),
-        list.set_hash(),
-        other_key,
-        Some("epoch_key_commitment_mismatch"),
-    ));
-    // Hash lists.
-    cases.push(case(
-        "hash-list-001".into(),
-        "deterministic",
-        "three hashes in ascending order",
-        json!({ "fn": "hash_list", "list": hex::encode(hashes.concat()) }),
-        json!({ "ok": { "set_hash": hex::encode(list.set_hash()) } }),
-    ));
-    let mut unsorted = hashes.clone();
-    unsorted.swap(0, 1);
-    let max: Vec<u8> = (0..2049u32)
-        .flat_map(|n| {
-            let mut h = [0; 32];
-            h[28..].copy_from_slice(&n.to_be_bytes());
-            h
-        })
-        .collect();
-    for (n, (description, bytes, error)) in [
-        (
-            "hashes not in ascending order",
-            unsorted.concat(),
-            "encoding_non_canonical",
-        ),
-        (
-            "a repeated hash",
-            [hashes[0], hashes[0]].concat(),
-            "encoding_non_canonical",
-        ),
-        (
-            "a length that is not a multiple of 32",
-            hashes.concat()[..95].to_vec(),
-            "encoding_truncated",
-        ),
-        ("2 049 hashes", max, "encoding_length_exceeded"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(
-            key_package::HashList::parse(&bytes)
-                .err()
-                .map(|c| c.as_str()),
-            Some(error)
-        );
-        cases.push(case(
-            format!("hash-list-neg-{:03}", n + 1),
-            "deterministic",
-            description,
-            json!({ "fn": "hash_list", "list": hex::encode(bytes) }),
-            json!({ "error": error }),
-        ));
-    }
     // Epoch keys.
     let stream = Uuid::from_u128(0x0193_f3a1_7c00_7000_8000_0000_0000_0020);
     cases.push(case("epoch-keys-001".into(), "deterministic", "stream, metadata and ephemeral keys and the commitment of one epoch key",
@@ -2859,7 +2722,7 @@ fn key_package_cases() -> Vec<Value> {
             "stream_key": hex::encode(&epoch::stream_key(&epoch_key, &ctx.space_id, &stream, ctx.key_epoch)[..]),
             "metadata_key": hex::encode(&epoch::metadata_key(&epoch_key, &ctx.space_id, ctx.key_epoch)[..]),
             "ephemeral_key": hex::encode(&epoch::ephemeral_key(&epoch_key, &ctx.space_id, ctx.key_epoch)[..]),
-            "key_commitment": hex::encode(commitment),
+            "key_commitment": hex::encode(epoch::key_commitment(&epoch_key, &ctx.space_id, ctx.key_epoch)),
         } })));
     cases
 }
