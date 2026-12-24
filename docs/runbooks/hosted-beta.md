@@ -197,6 +197,42 @@ be removed. Operator sessions live only in browser memory for 15 minutes; every
 mutation requires a fresh passkey assertion, TOTP, reason, and exact
 confirmation.
 
+### When an operator sign-in alert fires
+
+`/metrics` counts refused sign-ins and reauthentications without names or
+addresses. Refusals without a right passkey raise no alert: nobody signs in or
+learns anything that way.
+
+- `KamoriOperatorPasskeyWithoutCode` (critical): a right passkey came with a
+  refused code at least 5 times in 15 minutes, or 20 times in a day. Either an
+  operator mistypes or repeats codes or their authenticator's clock is wrong, or
+  somebody has the passkey.
+  1. Find `operator_code_refused` in the console's audit log: it names the
+     operator, the id of the passkey, the IP address and the user agent. Ask the
+     operator over another channel. If nobody can sign in, read the log as root
+     on the PostgreSQL primary (break-glass key):
+
+     ```bash
+     runuser -u postgres -- psql --dbname=kamori --command \
+       "SELECT log.created_at, admin.username, log.target_id AS passkey, log.ip_address, log.user_agent
+        FROM admin_audit_log log JOIN admin_users admin ON admin.id = log.actor_admin_user_id
+        WHERE log.event_kind = 'operator_code_refused' ORDER BY log.created_at DESC LIMIT 20"
+     ```
+  2. If it was not the operator, sign in with their other passkey and remove the
+     one the log names. This also ends all their sessions. Five wrong codes
+     block only the passkey they came with, for 15 minutes.
+  3. If the stolen passkey is the only one, suspend the operator as root on the
+     PostgreSQL primary. It must print `UPDATE 1`; sign-in and open sessions
+     then stop working at once:
+
+     ```bash
+     runuser -u postgres -- psql --dbname=kamori --command \
+       "UPDATE admin_users SET status = 'suspended' WHERE username = '<username>'"
+     ```
+
+     Then enroll a new operator with `admin-bootstrap` (section 4). It needs
+     another name: the suspended one is refused.
+
 ## 5. Release gates
 
 - PostgreSQL WAL archiving and scheduled encrypted backups are configured.

@@ -119,11 +119,17 @@ Core routes:
 - `DELETE /ownership-transfers/{transfer_id}`
 
 Operator routes use a separate identity/session namespace under `/admin-api`:
-- bootstrap enrollment, security-key + TOTP login, reauthentication, and logout;
+- bootstrap enrollment, security-key + TOTP login, reauthentication, and logout.
+  The passkey is checked before the code. Without a valid passkey every refusal
+  is the same, and a login starts for any name: one that is no operator's gets
+  decoy passkeys. A code works once; a passkey, or an enrollment token, has five
+  attempts at a code in 15 minutes, then 429 (`docs/CAVEATS.md`, C64);
 - aggregate dashboard and job heartbeats;
 - versioned runtime quota/registration settings;
 - account suspension and the operator audit: the server only adds entries, and
-  after 90 days erases the IP address and user agent of each;
+  after 90 days erases the IP address and user agent of each. The only failed
+  login in it is `operator_code_refused`, a right passkey with a refused code,
+  at most ten a day per operator;
 - enrollment of additional directly attested roaming security keys.
 
 The operator API has no content, key-recovery, or impersonation route.
@@ -738,6 +744,13 @@ then promote the same digests to app-2. CI/CD performs no availability probe.
   offline-first synchronization down while never removing password/TOTP/passkey
   guessing protection.
 - `/metrics` exposes aggregate process counters only, has no user/content labels, and requires a separate bearer secret.
+- `kamori_operator_sign_in_failures_total` in `/metrics` counts refused operator
+  logins and reauthentications by `step`, its only label and the only one in
+  `/metrics`: `name` (no active operator with this name, or not with this
+  passkey), `passkey` (not proven, or the attempt was spent) and `code` (the
+  passkey was right; the code was wrong, already used or blocked). A login under
+  an unknown name counts as `name` when it starts and as `passkey` when it ends.
+  `KamoriOperatorPasskeyWithoutCode` alerts on `code`; see the [runbook](../../docs/runbooks/hosted-beta.md#when-an-operator-sign-in-alert-fires).
 - Invite codes are owner-created, rotation-bound, exact-retry idempotent,
   transactionally redeemed, and usable only while valid.
 - A key rotation (`rotate-key`, `/revoke`) checks snapshot signatures before

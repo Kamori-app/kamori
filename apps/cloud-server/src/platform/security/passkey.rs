@@ -5,8 +5,10 @@ use crate::platform::state_store::{StateStore, StateStoreError};
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::Sha512;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -291,7 +293,13 @@ impl PasskeyService {
             )
             .await
             .map_err(map_store_error)?;
-        let options = serde_json::to_vec(&request_options.public_key)?;
+        let mut options = request_options.public_key;
+        // Only some providers make the library keep the transports. A decoy
+        // passkey has none, so they would tell that the operator exists.
+        for passkey in &mut options.allow_credentials {
+            passkey.transports = None;
+        }
+        let options = serde_json::to_vec(&options)?;
         Ok(PasskeyChallenge {
             challenge: extract_challenge_from_json(&options)?,
             public_key_credential_request_options: options,
@@ -336,6 +344,63 @@ pub fn encode_passkey(passkey: &Passkey) -> Result<Vec<u8>> {
 /// Deserializes a passkey from bytes.
 pub fn decode_passkey(bytes: &[u8]) -> Result<Passkey> {
     serde_json::from_slice(bytes).map_err(|e| anyhow!("deserialize passkey: {e}"))
+}
+
+/// The public key of every decoy passkey. Nobody has its private key: x is the
+/// SHA-256 of `kamori decoy operator passkey 1`, not a multiple anyone computed.
+const DECOY_PUBLIC_KEY: (&str, &str) = (
+    "KByHso0WgUZ0Li1S9iLs6YVDp0gz74W3JaRRC67zDQA",
+    "5niJNHmx7nKnW0iROIdDyZIvtkTSnPCr3cNa70CyP-Q",
+);
+
+/// Lengths of the passkey ids that common authenticators make.
+const DECOY_ID_BYTES: [usize; 5] = [16, 20, 32, 48, 64];
+
+/// Passkeys to offer for a name that is no operator's, so that the start of a
+/// sign-in does not tell which names are. They follow from the name and
+/// `secret`: a second request gets the same ones, and only the server can tell
+/// them from real ones.
+pub fn decoy_passkeys(secret: &[u8; 32], username: &str) -> Result<Vec<Passkey>> {
+    let derive = |index: u8| -> [u8; 64] {
+        let mut mac =
+            Hmac::<Sha512>::new_from_slice(secret).expect("HMAC takes a key of any length");
+        mac.update(b"kamori.admin.decoy-passkey.v1\0");
+        mac.update(&[index]);
+        mac.update(username.as_bytes());
+        mac.finalize().into_bytes().into()
+    };
+    let form = derive(0);
+    (1..=1 + form[0] % 2)
+        .map(|index| {
+            let [length, uuid, synced] = [0, 1, 2].map(|at| form[usize::from(index) * 3 + at]);
+            let mut id = derive(index).to_vec();
+            id.truncate(DECOY_ID_BYTES[usize::from(length) % DECOY_ID_BYTES.len()]);
+            // Some password managers use a random UUID, others 16 random bytes.
+            if id.len() == 16 && uuid % 2 == 0 {
+                id[6] = id[6] & 0x0f | 0x40;
+                id[8] = id[8] & 0x3f | 0x80;
+            }
+            let synced = synced % 2 == 0;
+            let (x, y) = DECOY_PUBLIC_KEY;
+            serde_json::from_value(json!({ "cred": {
+                "cred_id": URL_SAFE_NO_PAD.encode(id),
+                "cred": {
+                    "type_": "ES256",
+                    "key": { "EC_EC2": { "curve": "SECP256R1", "x": x, "y": y } },
+                },
+                "counter": 0,
+                "transports": null,
+                "user_verified": true,
+                "backup_eligible": synced,
+                "backup_state": synced,
+                "registration_policy": "required",
+                "extensions": {},
+                "attestation": { "data": "None", "metadata": "None" },
+                "attestation_format": "none",
+            }}))
+            .map_err(|e| anyhow!("build decoy passkey: {e}"))
+        })
+        .collect()
 }
 
 /// Extracts challenge bytes from serialized options.
@@ -487,6 +552,47 @@ mod tests {
             options.pointer("/authenticatorSelection/requireResidentKey"),
             Some(&Value::Bool(true))
         );
+    }
+
+    #[test]
+    fn decoy_passkeys_depend_on_the_name_and_the_secret_and_vary_in_form() {
+        let ids = |secret: u8, name: &str| -> Vec<Vec<u8>> {
+            decoy_passkeys(&[secret; 32], name)
+                .expect("decoy passkeys")
+                .iter()
+                .map(|passkey| passkey.cred_id().clone())
+                .collect()
+        };
+        assert_eq!(ids(7, "alice"), ids(7, "alice"));
+        assert_ne!(ids(7, "alice"), ids(8, "alice"));
+
+        let names: Vec<_> = (0..200)
+            .map(|name| ids(7, &format!("operator-{name}")))
+            .collect();
+        let forms: std::collections::BTreeSet<_> = names
+            .iter()
+            .flat_map(|ids| ids.iter().map(|id| (ids.len(), id.len())))
+            .collect();
+        let every_form = [1, 2].map(|keys| DECOY_ID_BYTES.map(|bytes| (keys, bytes)));
+        assert_eq!(forms, every_form.into_iter().flatten().collect());
+        let ids: std::collections::BTreeSet<_> = names.iter().flatten().collect();
+        assert_eq!(ids.len(), names.iter().map(Vec::len).sum::<usize>());
+    }
+
+    #[test]
+    fn nobody_has_the_private_key_of_a_decoy_passkey() {
+        use openssl::{bn::BigNum, ec::EcGroup, ec::EcKey, nid::Nid};
+        use sha2::{Digest, Sha256};
+
+        let [x, y] = [DECOY_PUBLIC_KEY.0, DECOY_PUBLIC_KEY.1]
+            .map(|coordinate| URL_SAFE_NO_PAD.decode(coordinate).expect("coordinate"));
+        assert_eq!(
+            x,
+            Sha256::digest(b"kamori decoy operator passkey 1").to_vec()
+        );
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let [x, y] = [x, y].map(|coordinate| BigNum::from_slice(&coordinate).unwrap());
+        EcKey::from_public_key_affine_coordinates(&group, &x, &y).expect("a point of the curve");
     }
 
     #[test]

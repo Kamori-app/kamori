@@ -39,8 +39,15 @@ passkeys to be renamed; names are unique per operator and every rename is
 audited. The final passkey cannot be removed because doing so would lock the
 operator out.
 
+The server checks the passkey first and names a refused code only after it.
+Without a valid passkey the answer is always the same, also for a username that
+does not exist: the browser is then asked for a passkey nobody has, and the
+console suggests checking the username. Five wrong codes block the passkey for
+15 minutes; another passkey of the operator still works.
+
 Every mutation requires another passkey assertion, current TOTP, a reason,
-and exact typed confirmation. Operator session and reauthentication tokens are
+and exact typed confirmation. A code works once, so a change right after the
+sign-in or another change needs the next one. Operator session and reauthentication tokens are
 memory-only. TOTP seeds are encrypted at rest with the independent
 `KAMORI_ADMIN_TOTP_KEK`; losing that deployment secret locks operator TOTP
 authentication.
@@ -48,4 +55,8 @@ authentication.
 The audit log shows the last 200 events to every operator. An enrollment, a
 sign-in and a reauthentication have the IP address and the user agent, a change
 made in the console has the IP address. Both are erased 90 days after the event; the entry
-stays. Failed sign-ins are not logged.
+stays. The only failure in the log is `operator_code_refused`: the passkey was
+right and the code was not, so unless the operator mistyped it, the passkey may
+be stolen. It has the id of the passkey, the IP address and the user agent, and
+an operator gets at most ten such entries a day. Other failed sign-ins are only counted in the
+server's `/metrics`.

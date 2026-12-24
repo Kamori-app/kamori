@@ -193,7 +193,13 @@ async fn metrics_endpoint_has_no_dynamic_labels() {
             "missing {name}: {metrics}"
         );
     }
-    assert!(!metrics.contains('{'), "metrics carry labels: {metrics}");
+    // The only label is the step of a refused operator sign-in, one of three.
+    let labelled: Vec<_> = metrics.lines().filter(|line| line.contains('{')).collect();
+    assert_eq!(
+        labelled,
+        ["name", "passkey", "code"]
+            .map(|step| format!("kamori_operator_sign_in_failures_total{{step=\"{step}\"}} 0"))
+    );
 }
 
 #[tokio::test]
