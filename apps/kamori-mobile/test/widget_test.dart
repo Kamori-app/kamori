@@ -62,6 +62,21 @@ class _UnreadableCacheBridge extends MockRustBridgeApi {
   }
 }
 
+class _BlockedCodesBridge extends MockRustBridgeApi {
+  @override
+  Future<LoginResult> passwordLogin({
+    required String cloudBaseUrl,
+    required String username,
+    required String password,
+    String? totpCode,
+  }) async =>
+      throw 'HTTP status client error (423 Locked) for url '
+          '($cloudBaseUrl/auth/signin/totp)';
+
+  @override
+  Future<SessionLease> acquireSessionLease() async => _NoLease();
+}
+
 void main() {
   testWidgets('renders login screen on startup', (WidgetTester tester) async {
     await tester.pumpWidget(
@@ -78,6 +93,38 @@ void main() {
       find.textContaining(
         'Registration is available in the Kamori web app',
       ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a blocked code is explained, and a backup code can be typed',
+      (WidgetTester tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          rustBridgeProvider.overrideWith((ref) => _BlockedCodesBridge()),
+        ],
+        child: const KamoriMobileApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final code =
+        find.widgetWithText(TextField, 'TOTP or backup code (optional)');
+    expect(
+      tester.widget<TextField>(code).keyboardType,
+      isNot(TextInputType.number),
+    );
+
+    await tester.enterText(find.byType(TextField).at(0), 'alice');
+    await tester.enterText(find.byType(TextField).at(1), 'secret');
+    await tester.enterText(code, '123456');
+    await tester.tap(find.text('Sign in'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Too many wrong codes. Wait up to an hour, or enter a backup '
+          'code. If it was not you, someone knows your password: change it in '
+          'the web app.'),
       findsOneWidget,
     );
   });

@@ -64,6 +64,9 @@ pub trait StateStore: Send + Sync {
     /// Deletes a value by key.
     async fn delete(&self, key: &str) -> Result<(), StateStoreError>;
 
+    /// How long an existing key still lives.
+    async fn time_left(&self, key: &str) -> Result<Option<Duration>, StateStoreError>;
+
     /// Atomically removes and returns a value when it exists and is unexpired.
     async fn take(&self, key: &str) -> Result<Option<Vec<u8>>, StateStoreError>;
 
@@ -282,6 +285,14 @@ impl StateStore for ValkeyStore {
         self.run::<()>(&command).await
     }
 
+    async fn time_left(&self, key: &str) -> Result<Option<Duration>, StateStoreError> {
+        let mut command = redis::cmd("PTTL");
+        command.arg(self.key(key));
+        // Negative without a key or without an expiry.
+        let left = self.run::<i64>(&command).await?;
+        Ok(u64::try_from(left).ok().map(Duration::from_millis))
+    }
+
     async fn take(&self, key: &str) -> Result<Option<Vec<u8>>, StateStoreError> {
         let mut command = redis::cmd("GETDEL");
         command.arg(self.key(key));
@@ -431,6 +442,14 @@ impl StateStore for InMemoryStore {
         let mut guard = self.inner.write().await;
         guard.remove(key);
         Ok(())
+    }
+
+    async fn time_left(&self, key: &str) -> Result<Option<Duration>, StateStoreError> {
+        let guard = self.inner.read().await;
+        Ok(guard.get(key).and_then(|entry| {
+            let left = entry.expires_at.checked_duration_since(Instant::now())?;
+            (!left.is_zero()).then_some(left)
+        }))
     }
 
     async fn take(&self, key: &str) -> Result<Option<Vec<u8>>, StateStoreError> {
@@ -759,6 +778,25 @@ mod tests {
             .unwrap_or_else(|| panic!("CLIENT LIST has no tot-cmds field: {listing}"))
             .parse()
             .expect("tot-cmds is a number")
+    }
+
+    #[tokio::test]
+    async fn both_stores_tell_how_long_a_key_still_lives() {
+        let stores: [Box<dyn StateStore>; 2] = [
+            Box::new(crate::platform::test_support::test_valkey_store()),
+            Box::new(InMemoryStore::new(Duration::from_secs(1))),
+        ];
+        for store in stores {
+            assert_eq!(store.time_left("count").await.unwrap(), None);
+            for _ in 0..2 {
+                store
+                    .increment("count", Duration::from_secs(60))
+                    .await
+                    .unwrap();
+            }
+            let left = store.time_left("count").await.unwrap().unwrap();
+            assert!((55..=60).contains(&left.as_secs()), "{left:?}");
+        }
     }
 
     #[tokio::test]

@@ -161,6 +161,8 @@ pub struct AdminAuditEntry {
     pub target_id: Option<String>,
     pub reason: Option<String>,
     pub details: Value,
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
     pub created_at_unix_ms: i64,
 }
 

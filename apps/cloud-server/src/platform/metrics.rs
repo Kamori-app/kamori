@@ -49,6 +49,41 @@ impl HttpMetrics {
     }
 }
 
+/// Why an operator sign-in or reauthentication was refused.
+#[derive(Clone, Copy, Debug)]
+pub enum OperatorSignInStep {
+    /// No active operator has the name, or not with this passkey.
+    Name,
+    /// The passkey was not proven, or the attempt was spent or unknown.
+    Passkey,
+    /// The passkey was right, but its code was wrong, already used or blocked.
+    Code,
+}
+
+/// Refused operator sign-ins by step, and nothing about who or from where.
+#[derive(Default)]
+pub struct OperatorSignInMetrics {
+    failures: [AtomicU64; 3],
+}
+
+impl OperatorSignInMetrics {
+    pub(crate) fn record_failure(&self, step: OperatorSignInStep) {
+        self.failures[step as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counters in Prometheus text format.
+    pub fn render(&self) -> String {
+        let mut output = "# TYPE kamori_operator_sign_in_failures_total counter\n".to_owned();
+        for (step, count) in ["name", "passkey", "code"].iter().zip(&self.failures) {
+            output.push_str(&format!(
+                "kamori_operator_sign_in_failures_total{{step=\"{step}\"}} {}\n",
+                count.load(Ordering::Relaxed)
+            ));
+        }
+        output
+    }
+}
+
 /// Records one HTTP request without route, user, IP, or content labels.
 pub async fn record_http(
     State(metrics): State<Arc<HttpMetrics>>,
@@ -81,5 +116,22 @@ mod tests {
         let rendered = HttpMetrics::default().render();
         assert!(rendered.contains("kamori_http_requests_total 0"));
         assert!(!rendered.contains('{'));
+    }
+
+    #[test]
+    fn operator_sign_in_failures_have_one_series_per_step() {
+        let metrics = OperatorSignInMetrics::default();
+        metrics.record_failure(OperatorSignInStep::Passkey);
+        metrics.record_failure(OperatorSignInStep::Code);
+        metrics.record_failure(OperatorSignInStep::Code);
+        assert_eq!(
+            metrics.render(),
+            concat!(
+                "# TYPE kamori_operator_sign_in_failures_total counter\n",
+                "kamori_operator_sign_in_failures_total{step=\"name\"} 0\n",
+                "kamori_operator_sign_in_failures_total{step=\"passkey\"} 1\n",
+                "kamori_operator_sign_in_failures_total{step=\"code\"} 2\n",
+            )
+        );
     }
 }

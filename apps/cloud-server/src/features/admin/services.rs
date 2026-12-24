@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
-use time::{Duration, OffsetDateTime};
+use sha2::{Digest, Sha256};
+use time::Duration;
 use uuid::Uuid;
-use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
+use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::{
     features::{
@@ -23,17 +24,32 @@ use crate::{
             repositories::{self, AdminIdentity},
         },
         auth::transport::client_metadata_from_headers,
-        common::{ApiError, bad_request, conflict, internal_error, unauthenticated, unauthorized},
+        common::{
+            ApiError, ErrorResponse, MsgPack, bad_request, conflict, internal_error,
+            unauthenticated, unauthorized,
+        },
     },
     platform::{
+        metrics::OperatorSignInStep,
         secret_box::decrypt_admin_totp,
-        security::auth::{TotpConfig, parse_bearer, verify_totp},
+        security::{
+            auth::parse_bearer,
+            code_check::{self, CodeAttempts, CodeCheck},
+            passkey::decoy_passkeys,
+        },
         state::AppState,
     },
 };
 
 const ADMIN_SESSION_MINUTES: i64 = 15;
 const ADMIN_REAUTH_MINUTES: i64 = 5;
+/// A code is one of a million and three are valid at a time. Five attempts in 15
+/// minutes leave a stolen passkey one chance in 700 a day.
+const CODE_ATTEMPTS: u64 = 5;
+const CODE_ATTEMPTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// The console shows the last 200 entries of the log. Whoever has a passkey must
+/// not be able to push the others out with refused codes.
+const REFUSED_CODES_LOGGED_PER_DAY: u64 = 10;
 const ADMIN_PASSKEY_ENROLLMENT_PREFIX: &str = "admin:passkey-enrollment:";
 
 fn passkey_registration_failure(flow_id: Uuid, error: anyhow::Error) -> ApiError {
@@ -45,28 +61,78 @@ fn passkey_registration_failure(flow_id: Uuid, error: anyhow::Error) -> ApiError
     unauthenticated("passkey registration failed; start a new enrollment attempt")
 }
 
-fn verify_admin_totp(
+/// The answer to a sign-in or reauthentication without a valid passkey, whatever
+/// was wrong with it: nothing else about the attempt is said, neither about the
+/// code nor about the operator.
+fn sign_in_refused(state: &AppState, step: OperatorSignInStep) -> ApiError {
+    state.operator_sign_in_metrics.record_failure(step);
+    unauthenticated(
+        "operator authentication failed; check the username and the passkey, then try again",
+    )
+}
+
+/// Checks a code for the holder of `credential`, a passkey id or an enrollment
+/// token that was already verified, whose attempts are counted; with `once`, no
+/// later check takes the same code of this operator.
+async fn check_code(
     state: &AppState,
     identity: &AdminIdentity,
+    credential: &[u8],
     code: &str,
-) -> Result<(), ApiError> {
+    once: bool,
+) -> Result<CodeCheck, ApiError> {
+    let attempts = CodeAttempts {
+        key: format!(
+            "admin:code-attempts:{}",
+            hex::encode(Sha256::digest(credential))
+        ),
+        limit: CODE_ATTEMPTS,
+        window: CODE_ATTEMPTS_WINDOW,
+    };
     let secret = decrypt_admin_totp(
         &state.config.admin_totp_kek,
         &identity.username,
         &identity.totp_secret_ciphertext,
     )
     .map_err(internal_error)?;
-    let valid = verify_totp(
+    let used_codes = once.then(|| format!("admin:code-used:{}", identity.id));
+    code_check::check_code(
+        state.state_store.as_ref(),
+        &attempts,
         &secret,
-        code.trim(),
-        OffsetDateTime::now_utc(),
-        TotpConfig::default(),
+        code,
+        used_codes.as_deref(),
     )
-    .map_err(|_| unauthenticated("invalid operator second factor"))?;
-    if !valid {
-        return Err(unauthenticated("invalid operator second factor"));
+    .await
+    .map_err(internal_error)
+}
+
+fn code_blocked() -> ApiError {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        MsgPack(ErrorResponse::new(
+            "rate_limited",
+            "too many wrong codes; wait 15 minutes and try again",
+        )),
+    )
+}
+
+/// Checks the code of an enrollment. Its token was checked before the code, as
+/// the passkey is in a sign-in, so only the holder of the token learns this. The
+/// start and the end of an enrollment take the same code; the token works once.
+async fn verify_enrollment_code(
+    state: &AppState,
+    identity: &AdminIdentity,
+    bootstrap_token: &str,
+    code: &str,
+) -> Result<(), ApiError> {
+    match check_code(state, identity, bootstrap_token.as_bytes(), code, false).await? {
+        CodeCheck::Accepted => Ok(()),
+        CodeCheck::Wrong | CodeCheck::Used => {
+            Err(unauthenticated("invalid operator second factor"))
+        }
+        CodeCheck::Blocked { .. } => Err(code_blocked()),
     }
-    Ok(())
 }
 
 fn token_from_headers(headers: &HeaderMap) -> Result<&str, ApiError> {
@@ -125,7 +191,13 @@ pub(crate) async fn bootstrap_start(
             .await
             .map_err(internal_error)?
             .ok_or_else(|| unauthenticated("invalid or expired operator bootstrap"))?;
-    verify_admin_totp(state, &identity, &payload.totp_code)?;
+    verify_enrollment_code(
+        state,
+        &identity,
+        &payload.bootstrap_token,
+        &payload.totp_code,
+    )
+    .await?;
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys
@@ -140,6 +212,7 @@ pub(crate) async fn bootstrap_start(
 
 pub(crate) async fn bootstrap_finish(
     state: &AppState,
+    headers: &HeaderMap,
     payload: AdminSecurityKeyRegistrationFinishRequest,
 ) -> Result<AdminMutationResponse, ApiError> {
     let username = validate_operator_username(&payload.username)?;
@@ -148,7 +221,13 @@ pub(crate) async fn bootstrap_finish(
             .await
             .map_err(internal_error)?
             .ok_or_else(|| unauthenticated("invalid or expired operator bootstrap"))?;
-    verify_admin_totp(state, &identity, &payload.totp_code)?;
+    verify_enrollment_code(
+        state,
+        &identity,
+        &payload.bootstrap_token,
+        &payload.totp_code,
+    )
+    .await?;
     let credential: RegisterPublicKeyCredential = serde_json::from_slice(&payload.credential)
         .map_err(|_| bad_request("invalid credential"))?;
     let passkey = state
@@ -156,11 +235,14 @@ pub(crate) async fn bootstrap_finish(
         .finish_operator_passkey_registration(payload.flow_id, identity.id, credential)
         .await
         .map_err(|error| passkey_registration_failure(payload.flow_id, error))?;
+    let client = client_metadata_from_headers(headers);
     let changed = repositories::activate_with_security_key(
         &state.pool,
         identity.id,
         &payload.bootstrap_token,
         &passkey,
+        client.user_agent.as_deref(),
+        client.ip_address.as_deref(),
     )
     .await
     .map_err(internal_error)?;
@@ -170,17 +252,14 @@ pub(crate) async fn bootstrap_finish(
     Ok(AdminMutationResponse { changed })
 }
 
-async fn auth_start_for_identity(
+async fn auth_start(
     state: &AppState,
-    identity: &AdminIdentity,
+    passkeys: &[Passkey],
 ) -> Result<AdminAuthStartResponse, ApiError> {
-    if identity.security_keys.is_empty() {
-        return Err(unauthenticated("operator passkey is not enrolled"));
-    }
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys
-        .start_operator_passkey_authentication(flow_id, &identity.security_keys)
+        .start_operator_passkey_authentication(flow_id, passkeys)
         .await
         .map_err(internal_error)?;
     Ok(AdminAuthStartResponse {
@@ -189,39 +268,109 @@ async fn auth_start_for_identity(
     })
 }
 
+/// Starts a sign-in for any name: one that is no operator's gets decoy passkeys
+/// and is refused at the end like a wrong passkey.
 pub(crate) async fn login_start(
     state: &AppState,
     payload: AdminAuthStartRequest,
 ) -> Result<AdminAuthStartResponse, ApiError> {
     let username = validate_operator_username(&payload.username)?;
-    let identity = repositories::load_active_identity(&state.pool, username)
+    let passkeys = repositories::load_active_identity(&state.pool, username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
-    auth_start_for_identity(state, &identity).await
+        .map(|identity| identity.security_keys)
+        .filter(|passkeys| !passkeys.is_empty());
+    let passkeys = match passkeys {
+        Some(passkeys) => passkeys,
+        None => {
+            state
+                .operator_sign_in_metrics
+                .record_failure(OperatorSignInStep::Name);
+            decoy_passkeys(&state.config.admin_totp_kek, username).map_err(internal_error)?
+        }
+    };
+    auth_start(state, &passkeys).await
 }
 
+/// Logs a code that was refused after a right passkey, with the address: the
+/// passkey may be stolen. No other failure is logged, because anyone can cause
+/// those without end.
+async fn log_refused_code(
+    state: &AppState,
+    headers: &HeaderMap,
+    admin_id: Uuid,
+    key_id: Uuid,
+) -> Result<(), ApiError> {
+    let logged = state
+        .state_store
+        .increment(
+            &format!("admin:refused-codes-logged:{admin_id}"),
+            std::time::Duration::from_secs(24 * 60 * 60),
+        )
+        .await
+        .map_err(internal_error)?;
+    if logged > REFUSED_CODES_LOGGED_PER_DAY {
+        return Ok(());
+    }
+    let client = client_metadata_from_headers(headers);
+    repositories::log_refused_code(
+        &state.pool,
+        admin_id,
+        key_id,
+        client.user_agent.as_deref(),
+        client.ip_address.as_deref(),
+    )
+    .await
+    .map_err(internal_error)
+}
+
+/// Checks the passkey, then the code. Until the passkey is proven, the server
+/// does not look at the code or look the operator up, so neither the answer nor
+/// its time depends on them.
 async fn finish_passkey_and_totp(
     state: &AppState,
+    headers: &HeaderMap,
     payload: &AdminAuthFinishRequest,
 ) -> Result<AdminIdentity, ApiError> {
-    let username = validate_operator_username(&payload.username)?;
-    let identity = repositories::load_active_identity(&state.pool, username)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
-    verify_admin_totp(state, &identity, &payload.totp_code)?;
     let credential: PublicKeyCredential = serde_json::from_slice(&payload.credential)
-        .map_err(|_| bad_request("invalid credential"))?;
+        .map_err(|_| sign_in_refused(state, OperatorSignInStep::Passkey))?;
     let result = state
         .admin_passkeys
         .finish_operator_passkey_authentication(payload.flow_id, credential)
         .await
-        .map_err(|_| unauthenticated("operator passkey verification failed"))?;
-    repositories::persist_security_key_result(&state.pool, identity.id, &result)
+        .map_err(|_| sign_in_refused(state, OperatorSignInStep::Passkey))?;
+    // The attempt may have started under another operator's name.
+    let identity = repositories::load_active_identity(&state.pool, payload.username.trim())
+        .await
+        .map_err(internal_error)?
+        .filter(|identity| {
+            identity
+                .security_keys
+                .iter()
+                .any(|passkey| passkey.cred_id() == result.cred_id())
+        })
+        .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Name))?;
+    // The passkey was used, whatever the code: a copy of it must not be able to
+    // repeat this signature counter.
+    let key_id = repositories::persist_security_key_result(&state.pool, identity.id, &result)
         .await
         .map_err(internal_error)?;
-    Ok(identity)
+    let refusal =
+        match check_code(state, &identity, result.cred_id(), &payload.totp_code, true).await? {
+            CodeCheck::Accepted => return Ok(identity),
+            CodeCheck::Wrong => unauthenticated(
+                "the passkey was accepted, but the code was not; try again with the current code",
+            ),
+            CodeCheck::Used => unauthenticated(
+                "the passkey was accepted, but this code was already used; wait for the next one",
+            ),
+            CodeCheck::Blocked { .. } => code_blocked(),
+        };
+    state
+        .operator_sign_in_metrics
+        .record_failure(OperatorSignInStep::Code);
+    log_refused_code(state, headers, identity.id, key_id).await?;
+    Err(refusal)
 }
 
 fn token_response(token: repositories::IssuedAdminToken) -> AdminAuthFinishResponse {
@@ -236,7 +385,7 @@ pub(crate) async fn login_finish(
     headers: &HeaderMap,
     payload: AdminAuthFinishRequest,
 ) -> Result<AdminAuthFinishResponse, ApiError> {
-    let identity = finish_passkey_and_totp(state, &payload).await?;
+    let identity = finish_passkey_and_totp(state, headers, &payload).await?;
     let client = client_metadata_from_headers(headers);
     let token = repositories::issue_token(
         &state.pool,
@@ -259,8 +408,8 @@ pub(crate) async fn reauth_start(
     let identity = repositories::load_active_identity(&state.pool, &session.username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
-    auth_start_for_identity(state, &identity).await
+        .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Name))?;
+    auth_start(state, &identity.security_keys).await
 }
 
 pub(crate) async fn reauth_finish(
@@ -272,7 +421,7 @@ pub(crate) async fn reauth_finish(
     if session.username != payload.username.trim() {
         return Err(unauthenticated("operator identity mismatch"));
     }
-    let identity = finish_passkey_and_totp(state, &payload).await?;
+    let identity = finish_passkey_and_totp(state, headers, &payload).await?;
     let client = client_metadata_from_headers(headers);
     let token = repositories::issue_token(
         &state.pool,
@@ -306,7 +455,7 @@ pub(crate) async fn add_security_key_start(
     let identity = repositories::load_active_identity(&state.pool, &actor.username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
+        .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Name))?;
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys
@@ -846,6 +995,12 @@ mod tests {
             error.1.0.message,
             "passkey registration failed; start a new enrollment attempt"
         );
+    }
+
+    #[test]
+    fn operator_codes_are_blocked_as_long_as_promised() {
+        let promise = format!("wait {} minutes", CODE_ATTEMPTS_WINDOW.as_secs() / 60);
+        assert!(code_blocked().1.0.message.contains(&promise));
     }
 
     #[test]

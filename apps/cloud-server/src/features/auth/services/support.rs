@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use url::Url;
 
 use crate::{
-    features::common::{ApiError, bad_request, internal_error, unauthenticated},
+    features::common::{ApiError, bad_request, internal_error},
     platform::security::auth::{TotpConfig, TotpError},
 };
 
@@ -57,13 +57,6 @@ pub(crate) fn totp_issuer_from_config(config: &crate::platform::config::Config) 
 pub(crate) fn map_totp_setup_error(error: TotpError) -> ApiError {
     match error {
         TotpError::InvalidBase32 => bad_request("invalid manual entry key"),
-        TotpError::InvalidCode => bad_request("invalid totp code format"),
-    }
-}
-
-pub(crate) fn map_totp_disable_error(error: TotpError) -> ApiError {
-    match error {
-        TotpError::InvalidBase32 => unauthenticated("invalid totp code"),
         TotpError::InvalidCode => bad_request("invalid totp code format"),
     }
 }

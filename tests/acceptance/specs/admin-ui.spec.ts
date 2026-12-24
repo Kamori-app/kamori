@@ -14,6 +14,7 @@ test.afterEach(async ({}, info) => {
 type Call = { path: string; method: string; body: any; authorization?: string; accept?: string; contentType?: string };
 async function consoleUi(page: Page) {
   const calls: Call[] = [];
+  const auditEntries: Record<string, unknown>[] = [];
   recordedCalls = calls;
   let rejectTotp = false;
   let rejectMutation = false;
@@ -48,7 +49,7 @@ async function consoleUi(page: Page) {
     } else if (path === "/admin-api/auth/reauth/finish") response = { token: "one-use-reauth", expires_at_unix_ms: 2000000000000 };
     else if (path === "/admin-api/dashboard") response = { active_accounts: 3, suspended_accounts: 0, total_blob_storage_bytes: 42, pending_blobs: 0, pending_object_deletions: 0, registration_enabled: settingValue, beta_account_limit: 100, latest_migration: "test", jobs: [], security_keys: [{ id: "key-1", name: "Operator key", created_at_unix_ms: 1, last_used_at_unix_ms: null }] };
     else if (path === "/admin-api/settings" && request.method() === "GET") response = { settings: [{ key: "registration_enabled", value: settingValue, version, updated_at_unix_ms: null, overridden: true }] };
-    else if (path === "/admin-api/audit") response = { entries: [] };
+    else if (path === "/admin-api/audit") response = { entries: auditEntries };
     else if (path === "/admin-api/settings") {
       if (holdMutation) await new Promise<void>(resolve => { releaseMutation = resolve; });
       if (rejectMutation) { status = 409; response = { message: "Setting version conflict", request_id: "synthetic-409" }; }
@@ -57,7 +58,7 @@ async function consoleUi(page: Page) {
     await route.fulfill({ status, contentType: "application/msgpack", body: Buffer.from(encode(response)) });
   });
   await page.goto(host.origin);
-  return { calls, rejectTotp: (value: boolean) => { rejectTotp = value; }, rejectMutation: (value: boolean) => { rejectMutation = value; }, holdMutation: () => { holdMutation = true; }, releaseMutation: () => releaseMutation() };
+  return { calls, auditEntries, rejectTotp: (value: boolean) => { rejectTotp = value; }, rejectMutation: (value: boolean) => { rejectMutation = value; }, holdMutation: () => { holdMutation = true; }, releaseMutation: () => releaseMutation() };
 }
 async function signIn(page: Page) {
   await page.getByLabel("Operator username").fill(" operator ");
@@ -71,7 +72,7 @@ test("operator authentication waits for the authenticator and recovers from canc
   const http = await consoleUi(page);
   await page.evaluate(() => { (window as any).authenticatorMode = "cancel"; });
   await signIn(page);
-  await expect(page.getByText(/Sign-in failed: The passkey request was cancelled/)).toBeVisible();
+  await expect(page.getByText(/Sign-in failed: The passkey request was cancelled.* If no passkey was offered, check the operator username\./)).toBeVisible();
   expect(http.calls.map(c => c.path)).toEqual(["/admin-api/auth/start"]);
   await expect(page.getByRole("heading", { name: "Runtime controls" })).toHaveCount(0);
   await page.evaluate(() => { (window as any).authenticatorMode = "hold"; });
@@ -109,6 +110,19 @@ test("setting mutation requires confirmation and a fresh ceremony, exposes pendi
   expect(writes(http.calls)).toEqual([]);
   expect(http.calls.filter(c => c.path.includes("/reauth/"))).toEqual([]);
   await page.getByLabel("Typed setting confirmation").fill("SET registration_enabled");
+  // A code works once: no mistake the console can see may spend it.
+  await page.getByLabel("registration_enabled", { exact: true }).fill("maybe");
+  await apply.click();
+  await expect(page.getByText(/Setting update failed: Use true or false/)).toBeVisible();
+  await page.getByLabel("registration_enabled", { exact: true }).fill("false");
+  await page.getByLabel("Reason (10–500 characters)").fill("short");
+  await apply.click();
+  await expect(page.getByText(/Setting update failed: Give a reason/)).toBeVisible();
+  await page.getByLabel("Reason (10–500 characters)").fill("Close registration for maintenance");
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(page.getByText(/Passkey removal failed: .*REMOVE PASSKEY key-1/)).toBeVisible();
+  expect(http.calls.filter(c => c.path.includes("/reauth/"))).toEqual([]);
+  await expect(page.getByLabel("Fresh TOTP for next action")).toHaveValue("654321");
   await page.getByLabel("Fresh TOTP for next action").fill("");
   await apply.click();
   await expect(page.getByText(/Current operator TOTP is required/)).toBeVisible();
@@ -146,4 +160,16 @@ test("setting mutation requires confirmation and a fresh ceremony, exposes pendi
   await expect(page.getByLabel("Typed setting confirmation")).toHaveValue("");
   await expect(page.getByLabel("Reason (10–500 characters)")).toHaveValue("");
   expect(http.calls.filter(c => c.path === "/admin-api/auth/reauth/finish").map(c => c.body.totp_code)).toEqual(["654321", "987654"]);
+});
+
+test("the audit log shows where a sign-in came from, and nothing once the address is erased", async ({ page }) => {
+  const http = await consoleUi(page);
+  const entry = { actor_username: "operator", target_kind: "admin_user", target_id: "operator-1", reason: null, details: {}, created_at_unix_ms: 1 };
+  http.auditEntries.push(
+    { ...entry, id: "1", event_kind: "operator_login", ip_address: "203.0.113.7", user_agent: "Browser/1.0 (<b>test</b>)" },
+    { ...entry, id: "2", event_kind: "operator_reauthenticated", ip_address: null, user_agent: null },
+  );
+  await signIn(page);
+  await expect(page.getByRole("article").filter({ hasText: "operator_login" }).locator("span")).toHaveText([/ · operator$/, "203.0.113.7 · Browser/1.0 (<b>test</b>)"]);
+  await expect(page.getByRole("article").filter({ hasText: "operator_reauthenticated" }).locator("span")).toHaveText([/ · operator$/]);
 });

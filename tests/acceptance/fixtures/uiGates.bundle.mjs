@@ -18,6 +18,10 @@ const bundle = await Bun.build({
       }));
     }
     build.onResolve({ filter: /^@tauri-apps\/api\// }, ({ path }) => ({ path: requireApp.resolve(path) }));
+    // The code step is tested without a server that could answer the password proof.
+    if (kind === "twoFactor") build.onResolve({ filter: /^#lib\/opaqueClient\.ts$/ }, () => ({
+      path: resolve(fixtures, "twoFactorOpaqueUi.js"),
+    }));
     build.onResolve({ filter: /^(?:\$lib|#lib)\// }, ({ path }) => {
       let resolved = resolve(lib, path.slice(5));
       if (!extname(resolved)) resolved += ".ts";
@@ -27,6 +31,7 @@ const bundle = await Bun.build({
     build.onResolve({ filter: /^\$app\// }, ({ path }) => ({ path, namespace: "shell" }));
     build.onLoad({ filter: /.*/, namespace: "shell" }, ({ path }) => ({
       contents: ["$app/environment", "$app/env"].includes(path) ? "export const browser = true;" :
+        path === "$app/navigation" ? "export const replaceState = () => {};" :
         path === "$app/state" ? "export const page = {url: new URL(location.href)};" :
         'import { readable } from "svelte/store"; export const page = readable({url: new URL(location.href)});',
       loader: "js", resolveDir: resolve(lib, ".."),

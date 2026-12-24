@@ -187,6 +187,11 @@ class _FakeRustBridgeApi implements RustBridgeApi {
 
   int passwordLoginCalls = 0;
 
+  /// The codes sent with the sign-ins, and the refusals of the next ones.
+  final List<String?> passwordLoginCodes = [];
+  final List<String> passwordLoginRefusals = [];
+  bool refuseOnlyCodes = true;
+
   @override
   Future<LoginResult> passwordLogin({
     required String cloudBaseUrl,
@@ -195,6 +200,11 @@ class _FakeRustBridgeApi implements RustBridgeApi {
     String? totpCode,
   }) async {
     passwordLoginCalls += 1;
+    passwordLoginCodes.add(totpCode);
+    if (passwordLoginRefusals.isNotEmpty &&
+        (totpCode != null || !refuseOnlyCodes)) {
+      throw passwordLoginRefusals.removeAt(0);
+    }
     return passwordLoginResult;
   }
 
@@ -1037,6 +1047,73 @@ void main() {
     }
     expect(runtime.snapshot, isNull);
     expect(container.read(bridgeControllerProvider).isAuthenticated, isFalse);
+  });
+
+  group('a refused two-factor code', () {
+    // The text of the core: reqwest's error for the status, with the address.
+    String refusal(String status, {String step = 'totp'}) =>
+        'HTTP status client error ($status) for url '
+        '(https://api.kamori.oddbench.org/auth/signin/$step)';
+
+    late _FakeRustBridgeApi bridge;
+    late ProviderContainer container;
+
+    setUp(() {
+      bridge = _FakeRustBridgeApi();
+      container = createContainer(bridge: bridge);
+      addTearDown(container.dispose);
+    });
+
+    Future<String?> signIn({String code = '123456'}) async {
+      await container.read(bridgeControllerProvider.notifier).loginWithPassword(
+          username: 'alice', password: 'secret', totpCode: code);
+      return container.read(bridgeControllerProvider).error;
+    }
+
+    test('names its reason in both steps of the sign-in', () async {
+      for (final step in ['totp', 'finish']) {
+        for (final (status, key) in [
+          ('403 Forbidden', 'signInCodeWrong'),
+          ('409 Conflict', 'signInCodeUsed'),
+          ('423 Locked', 'signInCodesBlocked'),
+        ]) {
+          bridge.passwordLoginRefusals.add(refusal(status, step: step));
+          expect(await signIn(), key, reason: '$status of $step');
+        }
+      }
+      expect(bridge.passwordLoginCalls, 6);
+    });
+
+    test('that came after its password step ended goes to a new one', () async {
+      bridge.passwordLoginResult = const LoginResult(
+        username: null,
+        accessToken: null,
+        totpContinuationToken: 'continuation',
+        totpVerified: false,
+      );
+      bridge.passwordLoginRefusals
+          .addAll([refusal('401 Unauthorized'), refusal('409 Conflict')]);
+
+      expect(await signIn(), 'signInCodeUsed');
+      expect(bridge.passwordLoginCodes, ['123456', null, '123456']);
+    });
+
+    test('is told from a refused password and from other addresses', () async {
+      final password = refusal('401 Unauthorized', step: 'finish');
+      bridge.passwordLoginRefusals.add(password);
+      expect(await signIn(), 'Login failed: $password');
+      expect(bridge.passwordLoginCalls, 1);
+
+      final other = refusal('409 Conflict').replaceAll('signin', 'signup');
+      bridge.passwordLoginRefusals.add(other);
+      expect(await signIn(), 'Login failed: $other');
+
+      // Nobody typed a code: a proxy, say, refused the password.
+      bridge.refuseOnlyCodes = false;
+      final proxy = refusal('403 Forbidden', step: 'finish');
+      bridge.passwordLoginRefusals.add(proxy);
+      expect(await signIn(code: ''), 'Login failed: $proxy');
+    });
   });
 
   group('saved edits', () {
@@ -2147,6 +2224,9 @@ void main() {
         'earlierSessionNotEnded',
         'staleNativeLibrary',
         'logoutNotConfirmed',
+        'signInCodeWrong',
+        'signInCodeUsed',
+        'signInCodesBlocked',
         'spaceLimitReached',
         'inviteQuotaExceeded',
         'inviteTooLarge',
