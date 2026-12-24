@@ -144,7 +144,8 @@ impl SpaceView {
         }
         // What a newer version has to read waits for that alone.
         let waiting = self.waiting_for_manifests(ix, pass);
-        if waiting.iter().any(|&i| !pass.held[i]) {
+        let proofs = self.proofs_of_manifests(ix, pass);
+        if waiting.iter().any(|&i| !pass.held[i]) || !proofs.is_empty() {
             causes.push(StopCause::AccessChangePending);
         }
         let conflicts = forks.iter().filter(|f| f.closure.is_some());
@@ -217,6 +218,15 @@ impl SpaceView {
             let (refs, hashes) = self.not_here(item, &given, waits);
             list.extend(refs);
             by_hash.extend(hashes.into_iter().map(|hash| (hash, item.entry_ref)));
+        }
+        // Of a proof the log has not: a manifest itself, or the one it names.
+        for item in self.proofs_of_manifests(ix, pass) {
+            let named = item.entry.manifest_hash;
+            if self.is_here(&named, None) {
+                list.push(item.entry_ref);
+            } else {
+                by_hash.push((named, item.entry_ref));
+            }
         }
         let mut placed = Keys::default();
         for r in &list {

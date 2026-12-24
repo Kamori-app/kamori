@@ -2447,8 +2447,9 @@ impl SpaceView {
         let ix = self.index(&trusted);
         let mut full = self.settle(&ix, None);
         let health = self.health_of(&ix, &full);
-        let waits_for_manifest =
-            self.profile == Profile::Cloud && !self.waiting_for_manifests(&ix, &full).is_empty();
+        let waits_for_manifest = self.profile == Profile::Cloud
+            && (!self.waiting_for_manifests(&ix, &full).is_empty()
+                || !self.proofs_of_manifests(&ix, &full).is_empty());
         let admitted: Vec<bool> = full
             .out
             .iter()
@@ -2667,6 +2668,32 @@ impl SpaceView {
         });
         list.extend(told);
         list
+    }
+
+    /// The same of the entries that prove a fork: one under a manifest that is
+    /// not in the log, and a manifest that is not there itself, unless a closure
+    /// cuts it or the log has another entry at its place, for the side of a fork
+    /// waits for nothing. Those of the log speak for themselves.
+    fn proofs_of_manifests(&self, ix: &Index, pass: &Pass) -> Vec<&Item> {
+        let ground = LazyCell::new(|| self.ground(ix, pass));
+        let proofs = self.evidence.iter().filter(|item| {
+            let entry = &item.entry;
+            matches!(item.status, Status::Verified)
+                && (entry.space_id, entry.log_generation) == (self.space_id, self.log_generation)
+                && !self.is_here(&item.entry_ref.entry_hash, None)
+                && !self.is_seq_one(entry)
+        });
+        let is_free = |entry: &LogEntry| {
+            let place = place_key(&entry.chain, entry.position);
+            ix.places.get(&place).is_none()
+        };
+        let tells = |entry: &LogEntry| {
+            !self.is_here(&entry.manifest_hash, None)
+                || entry.content_kind == entry::KIND_MANIFEST
+                    && is_free(entry)
+                    && !self.run_on(&ground).cut(entry)
+        };
+        proofs.filter(|item| tells(&item.entry)).collect()
     }
 
     /// The last manifest the pins hold, when it is not among those the rules
