@@ -594,6 +594,108 @@ fn a_closed_generation_takes_no_draft() {
     assert_eq!(v.check_draft_close(&closing(&w, &g, &w.p)), closed);
 }
 
+/// A stop holds the close back, and the rules accept it all the same.
+#[test]
+fn a_close_held_back_by_a_stop_ends_the_generation() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let f = forked(&w, |w| &w.p, 0xF31);
+    let (op, point, close, _) = closed_first_generation(&mut w);
+    let v = at_head(&w, &w.o, &[&g, &f[0], &f[1], &op, &point, &close]);
+    assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+    assert_eq!(v.outcome(&close.entry_ref), Some(EntryOutcome::Waiting));
+    let mut removal = without(&w, &g, &w.r);
+    removal.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let closed = Err(ErrorCode::GenerationClosed);
+    assert_eq!(check(&v, &w, &w.o, removal), closed);
+}
+
+#[test]
+fn a_close_names_the_certificate_of_the_slot() {
+    let w = world();
+    let g = w.genesis.clone();
+    let mut log = w.log.clone();
+    let point = under(
+        &g,
+        entry::KIND_CHECKPOINT,
+        Section::Checkpoint(point_over(&w, 1, None, &[])),
+    );
+    let point = log.append(&w.o, 1, point);
+    let mut x = log.sign(&w.o, 1, close_of(&g, &point)).entry;
+    let v = at_head(&w, &w.o, &[&g]);
+    assert_eq!(v.check_draft_close(&x), Ok(()));
+    x.device_certificate_hash = [9; 32];
+    assert_eq!(
+        v.check_draft_close(&x),
+        Err(ErrorCode::LogAuthorNotPermitted)
+    );
+}
+
+/// What the server compares of a close by itself: the space, the generation
+/// and that it stands on a checkpoint.
+#[test]
+fn a_close_is_of_this_generation_and_names_a_checkpoint() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let close = closing(&w, &g, &w.o);
+    let v = at_head(&w, &w.o, &[&g]);
+    assert_eq!(v.check_draft_close(&close), Ok(()));
+    let mut other_space = close.clone();
+    other_space.space_id = Uuid::from_u128(2);
+    let mut other_generation = close.clone();
+    other_generation.log_generation = 2;
+    let mut no_point = close.clone();
+    no_point.checkpoint_ref = None;
+    let elsewhere = Err(ErrorCode::LogChainMismatch);
+    assert_eq!(v.check_draft_close(&other_space), elsewhere);
+    assert_eq!(v.check_draft_close(&other_generation), elsewhere);
+    let regressed = Err(ErrorCode::LogReferenceRegressed);
+    assert_eq!(v.check_draft_close(&no_point), regressed);
+    // The place comes before the end of the generation, as on the server.
+    let (op, point, end, _) = closed_first_generation(&mut w);
+    let v = at_head(&w, &w.o, &[&g, &op, &point, &end]);
+    assert_eq!(v.check_draft_close(&other_space), elsewhere);
+    let closed = Err(ErrorCode::GenerationClosed);
+    assert_eq!(v.check_draft_close(&close), closed);
+}
+
+/// A closure sent an own entry back to the queue: its op_id is free again.
+#[test]
+fn the_op_id_of_a_cut_entry_is_free() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let cut = w
+        .log
+        .append(&w.o, 1, opd(g.entry_ref.entry_hash, 0xD1, vec![]));
+    let closing = next_manifest(&w, &g, |m| closes(m, g.entry_ref));
+    let closing = w.log.append(&w.p, 1, closing);
+    let v = at_head(&w, &w.o, &[&g, &cut, &closing]);
+    assert_eq!(
+        v.outcome(&cut.entry_ref),
+        Some(EntryOutcome::ReturnedToQueue)
+    );
+    let mut draft = without(&w, &closing, &w.r);
+    draft.op_id = Some(Uuid::from_u128(0xD1));
+    let draft = w.log.sign(&w.o, 2, draft);
+    assert_eq!(v.check_draft_manifest(&draft.entry, &w.certs), Ok(()));
+}
+
+/// Generation 2 starts from an operation of `m`: another entry of that device
+/// may not take its op_id, one of another device may.
+#[test]
+fn the_op_id_of_an_operation_of_the_base_is_taken() {
+    let mut w = world();
+    let (v, log, genesis, _) = cloud_generation_2(&mut w, &[0xD2]);
+    let answer = |by: &Signer, op: u128| {
+        let mut draft = next_manifest(&w, &genesis, |_| {});
+        draft.op_id = Some(Uuid::from_u128(op));
+        v.check_draft_manifest(&log.clone().sign(by, 1, draft).entry, &w.certs)
+    };
+    assert_eq!(answer(&w.m, 0xD2), Err(ErrorCode::LogOpIdConflict));
+    assert_eq!(answer(&w.m, 0xD3), Ok(()));
+    assert_eq!(answer(&w.o, 0xD2), Ok(()));
+}
+
 // The own store.
 
 /// A device of the only account left an entry this version does not know, and

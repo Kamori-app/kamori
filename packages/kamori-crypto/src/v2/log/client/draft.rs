@@ -8,7 +8,10 @@ use super::*;
 impl SpaceView {
     /// [`SpaceView::check_draft_manifest`] in the cloud: the checks of the
     /// server, on top of the last manifest and the last checkpoint the rules
-    /// accept, applied or held back by a stop.
+    /// accept, applied or held back by a stop. Two of them only the server
+    /// makes: that a closure stands at the head of its chain (`cut_stale`),
+    /// and that `ext` is empty (`encoding_non_canonical`; this client writes
+    /// none).
     pub(super) fn check_cloud_draft(
         &self,
         ix: &Index,
@@ -81,8 +84,9 @@ impl SpaceView {
     /// and its gate open or [`WriteGate::PinsFull`]. How a stopped device
     /// closes one is not decided yet (2a «Запись при остановке»), so there it is
     /// `log_kind_not_accepted`; while a manifest waits, `manifest_stale`. The
-    /// checkpoint it stands on is not signed yet either: the server checks the
-    /// two together.
+    /// checkpoint it stands on is not signed yet either, so only that one is
+    /// named is checked here: which one, and the place in the chain right
+    /// after it, are the server's to compare.
     pub fn check_draft_close(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
         let open = match self.write_gate() {
             WriteGate::GenesisUntrusted => return Err(ErrorCode::LogReferenceUnknown),
@@ -92,6 +96,9 @@ impl SpaceView {
         };
         if !open || !matches!(entry.section, Section::GenerationClose) {
             return Err(ErrorCode::LogKindNotAccepted);
+        }
+        if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
+            return Err(ErrorCode::LogChainMismatch);
         }
         if self.closes_generation(&self.outcomes) {
             return Err(ErrorCode::GenerationClosed);
@@ -105,11 +112,13 @@ impl SpaceView {
                 if member.role() == Role::Owner
                     && slot.chain() == entry.chain
                     && slot.device_certificate_hash == entry.device_certificate_hash
-                    && manifest.key_epoch == entry.key_epoch =>
-            {
-                Ok(())
-            }
-            _ => Err(ErrorCode::LogAuthorNotPermitted),
+                    && manifest.key_epoch == entry.key_epoch => {}
+            _ => return Err(ErrorCode::LogAuthorNotPermitted),
+        }
+        // As for any entry that goes below the checkpoint its chain named.
+        match entry.checkpoint_ref {
+            Some(_) => Ok(()),
+            None => Err(ErrorCode::LogReferenceRegressed),
         }
     }
 }
