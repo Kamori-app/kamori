@@ -4,7 +4,9 @@
 use super::*;
 use crate::v2::kem::KemSecretKey;
 use crate::v2::key_package::{Kind, Recipient, accept};
-use crate::v2::log::client::{EntryOutcome, SpaceHealth, SpaceView, VerifiedEpoch};
+use crate::v2::log::client::{
+    EntryOutcome, OwnIdentity, SpaceHealth, SpaceView, VerifiedEpoch, WriteGate,
+};
 use crate::v2::log::entry::{ChainId, Section};
 use crate::v2::log::manifest::{self, Closed, DeviceSlot, Member, Role, Source, SourceKind};
 use crate::v2::log::p08::{Attempt, LostReply, needs_repack, resolve_lost_reply};
@@ -56,6 +58,10 @@ fn member(account: &Account, role: Role, devices: Vec<DeviceSlot>) -> Member {
 }
 
 fn world() -> World {
+    world_of(SPACE)
+}
+
+fn world_of(space: Uuid) -> World {
     let [a, b, c] = [0x21, 0x22, 0x23].map(Account::new);
     let device = |seed, of: &Account, id| Signer::new(seed, of.hash, Uuid::from_u128(id), &["pim"]);
     let (a1, a2) = (device(1, &a, 0x10), device(2, &a, 0x11));
@@ -70,17 +76,17 @@ fn world() -> World {
         devices: [&a1, &a2, &b1, &c1].map(|s| s.certificate.clone()).into(),
         accounts: [&a, &b, &c].map(|x| x.identity.clone()).into(),
     };
-    let new = NewEpoch::generate(SPACE, 1);
+    let new = NewEpoch::generate(space, 1);
     let section = ManifestSection {
         manifest_seq: 1,
-        prev_manifest_hash: manifest::manifest_genesis(&SPACE, 1, &[0; 32]),
+        prev_manifest_hash: manifest::manifest_genesis(&space, 1, &[0; 32]),
         key_epoch: 1,
         epoch_key_commitment: new.commitment(),
         module_id: "pim".into(),
         members,
         closed_chains: vec![],
     };
-    let mut log = LogBuilder::new(SPACE, 1);
+    let mut log = LogBuilder::new(space, 1);
     let before = section.prev_manifest_hash;
     let draft = Draft::control(entry::KIND_MANIFEST, before, Section::Manifest(section));
     let genesis = log.append(&a1, 1, draft);
@@ -148,10 +154,15 @@ fn take_out(w: &World, next: &mut ManifestSection, signer: &Signer) {
 }
 
 fn view(w: &World, list: &[&Signed]) -> SpaceView {
+    view_by(w, None, list)
+}
+
+fn view_by(w: &World, own: Option<OwnIdentity>, list: &[&Signed]) -> SpaceView {
     let g = &w.genesis;
     let pins = Pins::created(Profile::Cloud, &g.entry, g.entry_ref.entry_hash, &w.a.hash);
     let pins = Some(pins.unwrap());
-    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, pins).unwrap();
+    let space = g.entry.space_id;
+    let mut v = SpaceView::new(Profile::Cloud, space, 1, [0; 32], None, own, pins).unwrap();
     list.iter().for_each(|s| give(&mut v, w, s));
     v
 }

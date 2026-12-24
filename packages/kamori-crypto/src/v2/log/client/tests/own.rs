@@ -3474,7 +3474,7 @@ fn a_closed_loser_does_not_rebase() {
 
 /// `c` writes twice, `a` sees both, `b` revokes `c` after its first entry by
 /// a manifest that loses the race to `a`'s.
-fn inherited_world() -> (Ow, Vec<Signed>, Closed) {
+pub(super) fn inherited_world() -> (Ow, Vec<Signed>, Closed) {
     let mut w = ow();
     let g = w.g.clone();
     let gh = g.entry_ref.entry_hash;

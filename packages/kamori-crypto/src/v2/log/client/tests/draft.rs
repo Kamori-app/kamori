@@ -395,7 +395,7 @@ fn no_draft_while_a_manifest_waits() {
 // The space is stopped: only what gives nobody a right.
 
 /// Each kind of stop over the genesis alone, with what makes it.
-fn stops() -> [(World, Vec<Signed>); 3] {
+pub(super) fn stops() -> [(World, Vec<Signed>); 3] {
     let mut held = wide(world());
     let [seen, _] = withheld(&mut held);
     let conflict = wide(world());

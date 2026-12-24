@@ -13,9 +13,10 @@
 //! use kamori_crypto::v2::key_package::accept;
 //! ```
 //!
-//! It goes out only through [`NewEpoch::seal`](super::rotation::NewEpoch::seal)
-//! and [`seal_epoch`](super::rotation::seal_epoch), which look the recipient up
-//! in a manifest; nobody else seals one:
+//! It goes out only through [`NewEpoch::seal`](super::rotation::NewEpoch::seal),
+//! to those the manifest that opens the epoch names, and through
+//! [`SpaceView::seal_epoch`](super::log::client::SpaceView::seal_epoch), to
+//! those in the space now; nobody else seals one:
 //!
 //! ```compile_fail,E0603
 //! use kamori_crypto::v2::key_package::seal;
