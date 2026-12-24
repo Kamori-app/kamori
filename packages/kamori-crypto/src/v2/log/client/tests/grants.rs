@@ -275,7 +275,8 @@ fn a_waiting_manifest_of_a_removed_device_does_not_count() {
     let revenge = nm(&before, |next| without(&w, next, &w.b));
     let revenge = w.log.append(&w.c, 1, revenge);
     let mut v = ov(Some(w.a.device_id()), None);
-    [&g, &revenge].map(|s| gv(&mut v, &w, s));
+    gv(&mut v, &w, &g);
+    gv(&mut v, &w, &revenge);
     v.reached_server_head();
     assert_eq!(both(&v, &w, &w.b), STALE);
     gv(&mut v, &w, &removal);
