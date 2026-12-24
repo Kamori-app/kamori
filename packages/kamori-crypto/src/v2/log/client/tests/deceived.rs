@@ -764,6 +764,33 @@ fn a_pinned_entry_of_a_chain_that_closed_itself_is_missed() {
     }
 }
 
+/// Of its own chain alone: the entry of another one that the same manifest closes
+/// is let go, as by any other closure.
+#[test]
+fn a_manifest_that_closes_its_own_chain_lets_go_of_another_ones_entry() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let one = w.log.append(&w.m, 1, edit(&g, 0x974));
+    let gone = w.log.clone().append(&w.m, 1, edit(&g, 0x975));
+    let leaving = next_manifest(&w, &g, |m| {
+        closes(m, one.entry_ref);
+        closes(m, start_of(&w.p));
+        m.members[3].devices.clear();
+    });
+    let leaving = w.log.append(&w.p, 1, leaving);
+    let mut v = view(&w);
+    [&g, &one, &gone].iter().for_each(|s| give(&mut v, &w, s));
+    let pins = end(&mut v);
+    let mut v = sv(&w, Profile::Cloud, None, pins);
+    [&g, &one, &leaving]
+        .iter()
+        .for_each(|s| give(&mut v, &w, s));
+    v.reached_server_head();
+    let at_head = (v.health(), v.write_gate());
+    assert_eq!(at_head, (SpaceHealth::Ok, WriteGate::Open));
+    assert_eq!(v.outcome(&leaving.entry_ref), APPLIED);
+}
+
 /// Nor does a closure let go of a pinned manifest or checkpoint: the pins hold
 /// the last of each by itself.
 #[test]
