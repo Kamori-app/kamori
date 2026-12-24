@@ -5771,6 +5771,7 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_sealed_device_cannot_lift_close());
     cases.extend(own_store_close_past_a_waiting_checkpoint());
     cases.extend(own_store_late_checkpoint_lifts_no_close());
+    cases.extend(own_store_author_cannot_lift_its_close());
     cases.extend(own_store_next_genesis_of_another_account_ignored());
     cases.extend(own_store_f6_rebase_device_addition());
     cases.extend(own_store_f6_empty_difference());
@@ -6641,6 +6642,39 @@ fn own_store_late_checkpoint_lifts_no_close() -> Vec<Value> {
         "reordered_streams": [id(STREAM).to_string()],
     }));
     s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+/// `a` closes the generation once more above its close, with a smaller hash, and
+/// the genesis of the next generation that comes first is of that one.
+fn own_store_author_cannot_lift_its_close() -> Vec<Value> {
+    let mut o = own_closed(0xAA8);
+    let g = o.g();
+    let heads = heads_of(&o.w, &own_chains(&o.w, &o.b, &o.c));
+    let over = Some(o.k.entry_ref.entry_hash);
+    let set = [&o.genesis, &o.c1];
+    let k2 = point_by(&mut o.w.log, &o.w.o, 2, over, g, heads, &set);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, g, Section::GenerationClose);
+    d.checkpoint_ref = Some(k2.entry_ref.entry_hash);
+    let x2 = grind_by(&mut o.w.log, &o.w.o, &d, 0x1_0000, |s| below(s, &o.x));
+    let second = next_genesis_of(&o.w, &x2, &o.w.o, 1, 0xAAA);
+    let sb = seal_by(&mut o.w.log, &o.b, g, &o.x);
+    let sc = seal_by(&mut o.w.log, &o.c, g, &o.x);
+    let mut s = o.scenario(
+        "own_store_author_cannot_lift_its_close",
+        "the author of the close writes above it the next checkpoint and a close with a smaller hash: that one does not act, with no genesis of the next generation here or with either, and the first close is final by the seals",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&k2, AFTER_CUT, NOT_SENT);
+    s.entry(&x2, "rejected:checkpoint_mismatch", NOT_SENT);
+    s.entry(&sb, APPLIED, NOT_SENT);
+    s.entry(&sc, APPLIED, NOT_SENT);
+    s.next_genesis(&second, NOT_SENT, 1);
+    s.next_genesis(&o.next, NOT_SENT, 2);
+    s.next_genesis = Some(o.next.entry_ref.entry_hash);
+    s.close_final = true;
     s.cases("ok")
 }
 
