@@ -2554,10 +2554,7 @@ impl SpaceView {
             let pass = if self.unread && unread {
                 self.settle(&ix, Some(&genesis))
             } else {
-                self.settle(
-                    &ix,
-                    Some(&self.kept_at_a_stop(&ix, &full, &frozen, genesis)),
-                )
+                self.settle(&ix, Some(&self.kept_at_a_stop(&full, &frozen, genesis)))
             };
             self.frozen = Some(frozen);
             pass
@@ -2595,16 +2592,16 @@ impl SpaceView {
 
     /// The only entries that may apply in a stopped space of the cloud, by hash:
     /// the `genesis`, what was taken before the stop (`frozen`), and what the
-    /// pins cover, for a restart does not make that new (2a «Обнаружение
+    /// pins vouch for, which a restart does not make new (2a «Обнаружение
     /// сокрытия»). `full` is what the rules say of all that is here.
     ///
     /// A stop until an update pins what it holds back too, and the pins do not
     /// tell the two apart: there only what came before the stop applies.
-    fn kept_at_a_stop(&self, ix: &Index, full: &Pass, frozen: &Keys, genesis: Keys) -> Keys {
+    fn kept_at_a_stop(&self, full: &Pass, frozen: &Keys, genesis: Keys) -> Keys {
         let mut kept = if full.stopped {
             genesis
         } else {
-            self.pinned_cover(ix)
+            self.pinned_chains()
         };
         for (item, taken) in self.items.iter().zip(&full.taken) {
             // The pinned manifest came after the stop: what was here before
@@ -2998,12 +2995,14 @@ impl SpaceView {
         set
     }
 
-    /// The verified entries the view's pinned heads cover, by hash: each
-    /// head that is here and the entries under it in its chain, as far as
-    /// they are here. Read before any place is given.
+    /// The verified entries the view's pins vouch for, by hash: each pinned
+    /// head that is here and the entries under it in its chain, as far as they
+    /// are here; in the cloud the line of the last pinned manifest too. Read
+    /// before any place is given.
     fn pinned_chains(&self) -> Keys {
         let mut set = Keys::default();
-        for head in self.pins.iter().flat_map(|p| &p.chain_heads) {
+        let heads = self.pins.iter().flat_map(|p| &p.chain_heads).copied();
+        for head in heads.chain(self.held_by_the_pinned_manifest()) {
             let (mut at, mut position) = (head.entry_hash, head.position);
             while let Some(i) = self.by_body.get(&at) {
                 let item = &self.items[i];
@@ -3019,6 +3018,36 @@ impl SpaceView {
             }
         }
         set
+    }
+
+    /// The cloud: the last pinned manifest and those under it, as far as they
+    /// are here, and the entries their closures name. The pins hold no head of
+    /// a chain that manifest names no more; the closure under it holds the
+    /// chain (2b «Закрепления»).
+    fn held_by_the_pinned_manifest(&self) -> Vec<EntryRef> {
+        let mut line = Vec::new();
+        let pins = self.pins.iter().filter(|_| self.profile == Profile::Cloud);
+        let last = pins.flat_map(|p| &p.manifests).max_by_key(|(seq, _)| *seq);
+        let mut next = last.map(|(_, hash)| *hash);
+        let mut above: &[Closed] = &[];
+        while let Some(i) = next.and_then(|hash| self.by_body.get(&hash)) {
+            let item = &self.items[i];
+            let section = manifest_section(&item.entry);
+            let Some(section) = section.filter(|_| matches!(item.status, Status::Verified)) else {
+                break;
+            };
+            line.push(item.entry_ref);
+            for c in &section.closed_chains {
+                // Most are those of the manifest above it.
+                let told = above.binary_search_by_key(&c.chain, |a| a.chain);
+                if !told.is_ok_and(|k| above[k] == *c) {
+                    line.push(c.anchor());
+                }
+            }
+            above = &section.closed_chains;
+            next = Some(section.prev_manifest_hash);
+        }
+        line
     }
 
     /// Where the chain of manifests each verified entry names leads (2b
@@ -3105,7 +3134,8 @@ impl SpaceView {
     /// `seq 1`»).
     fn index(&self, trusted: &[u8; 32]) -> Index {
         let lineages = self.lineages(trusted);
-        let pinned = self.pinned_chains();
+        // Asked only where two entries claim one place.
+        let pinned = LazyCell::new(|| self.pinned_chains());
         let mut ix = Index {
             out: vec![EntryOutcome::Waiting; self.items.len()],
             by_hash: Keys::default(),
@@ -3176,7 +3206,7 @@ impl SpaceView {
                     // whatever the order of arrival, the place goes to the
                     // entry the pinned heads cover, else to a manifest, else
                     // to the smaller hash (2b «Развилка на месте состава»);
-                    // in the cloud to the entry the pinned heads cover too,
+                    // in the cloud to the entry the pins vouch for too,
                     // else the first one that could take it keeps it: one that
                     // was applied there is not overwritten (2a «Развилка»),
                     // though another was given before it.

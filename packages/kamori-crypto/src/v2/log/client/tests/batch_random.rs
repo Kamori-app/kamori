@@ -1027,7 +1027,7 @@ fn keeps_what_was_applied(v: &SpaceView, was: &(Vec<EntryOutcome>, bool), what: 
     let comes = |i: usize| applied(v.outcomes.get(i));
     let changed = |i: &usize| comes(*i) != applied(was.get(*i));
     let changed: Vec<usize> = (0..v.items.len()).filter(changed).collect();
-    let pinned = v.pinned_cover(&v.index(&v.pins.as_ref().unwrap().trusted_genesis));
+    let pinned = v.pinned_chains();
     let is_pinned = |i: usize| pinned.get(&place(i).entry_hash).is_some();
     let frozen = v.frozen.as_ref().unwrap();
     let taken = |i: usize| frozen.get(&place(i).entry_hash).is_some();

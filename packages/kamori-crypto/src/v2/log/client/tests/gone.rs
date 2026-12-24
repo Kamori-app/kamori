@@ -35,6 +35,21 @@ fn round(h: &mut Honest, r: &mut Random) {
     assert!(h.let_go(r, who));
 }
 
+/// Another entry of `m` at the place of its entry `s`.
+fn rival_of(h: &Honest, s: &Signed) -> Signed {
+    let mut beside = LogBuilder::new(SPACE, 1);
+    beside.advance(&EntryRef {
+        position: s.entry.position - 1,
+        entry_hash: s.entry.prev_entry_hash,
+        ..s.entry_ref
+    });
+    let mut other = Draft::ordinary(s.entry.manifest_hash, STREAM, vec![]);
+    other.op_id = Some(Uuid::from_u128(0x9_0000));
+    other.checkpoint_ref = s.entry.checkpoint_ref;
+    let other = other.in_epoch(s.entry.key_epoch);
+    beside.append(&h.w.m, s.entry_ref.chain.chain_segment, other)
+}
+
 fn is_open(v: &SpaceView) -> bool {
     (v.health(), v.write_gate()) == (SpaceHealth::Ok, WriteGate::Open)
 }
@@ -129,17 +144,7 @@ fn the_pinned_manifest_holds_every_entry_of_a_chain_let_go() {
     for s in &gone {
         let chain = s.entry_ref.chain;
         assert!(heads.iter().all(|e| e.chain != chain));
-        let mut beside = LogBuilder::new(SPACE, 1);
-        beside.advance(&EntryRef {
-            position: s.entry.position - 1,
-            entry_hash: s.entry.prev_entry_hash,
-            ..s.entry_ref
-        });
-        let mut other = Draft::ordinary(s.entry.manifest_hash, STREAM, vec![]);
-        other.op_id = Some(Uuid::from_u128(0x9_0000));
-        other.checkpoint_ref = s.entry.checkpoint_ref;
-        let other = other.in_epoch(s.entry.key_epoch);
-        let other = beside.append(&h.w.m, chain.chain_segment, other);
+        let other = rival_of(&h, s);
         let at = h.all.iter().position(|x| hash(x) == hash(s)).unwrap();
         let mut hidden = h.all.clone();
         hidden.remove(at);
@@ -159,6 +164,47 @@ fn the_pinned_manifest_holds_every_entry_of_a_chain_let_go() {
             }
         }
         assert!(is_open(&read(&h, pins.clone(), &h.all)));
+    }
+}
+
+/// A server that stops the space first, with a fork of a chain let go or of one
+/// that goes on, hides from a device that starts again nothing of what it had
+/// applied: the pinned manifest vouches for the chains let go.
+#[test]
+fn a_restart_beside_a_stop_shows_the_chains_let_go() {
+    let r = &mut Random::new(0x94);
+    let mut h = Honest::new("stopped".into());
+    for _ in 0..3 {
+        round(&mut h, r);
+    }
+    h.write(r, M);
+    let v = read(&h, None, &h.all);
+    let pins = v.pins();
+    let applied =
+        |v: &SpaceView, s: &Signed| v.outcome(&s.entry_ref) == Some(EntryOutcome::Applied);
+    assert!(h.all.iter().all(|s| applied(&v, s)));
+    let of_m = |s: &&Signed| s.entry_ref.chain.device_id == h.w.m.device_id();
+    let of_m: Vec<&Signed> = h.all.iter().filter(of_m).collect();
+    for s in [of_m[0], of_m[of_m.len() - 1]] {
+        let rival = rival_of(&h, s);
+        let first = [&[rival.clone()][..], &h.all].concat();
+        let back: Vec<Signed> = first.iter().rev().cloned().collect();
+        let mut beside: Vec<Signed> = h.all.iter().rev().cloned().collect();
+        beside.insert(0, rival.clone());
+        for list in [first, back, beside] {
+            for head_first in [false, true] {
+                let mut v = h.view(pins.clone());
+                if head_first {
+                    v.reached_server_head();
+                }
+                list.iter().for_each(|s| give(&mut v, &h.w, s));
+                v.reached_server_head();
+                assert_eq!(v.health(), SpaceHealth::IntegrityError(ErrorCode::LogFork));
+                assert!(h.all.iter().all(|s| applied(&v, s)));
+                assert!(!applied(&v, &rival));
+                assert_eq!(v.pins(), pins);
+            }
+        }
     }
 }
 
