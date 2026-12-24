@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential};
@@ -23,12 +24,15 @@ use crate::{
             repositories::{self, AdminIdentity},
         },
         auth::transport::client_metadata_from_headers,
-        common::{ApiError, bad_request, conflict, internal_error, unauthenticated, unauthorized},
+        common::{
+            ApiError, ErrorResponse, MsgPack, bad_request, conflict, internal_error,
+            unauthenticated, unauthorized,
+        },
     },
     platform::{
         secret_box::decrypt_admin_totp,
         security::{
-            auth::{TotpConfig, parse_bearer, verify_totp},
+            auth::{TotpConfig, matching_totp_step, parse_bearer},
             passkey::decoy_passkeys,
         },
         state::AppState,
@@ -37,6 +41,12 @@ use crate::{
 
 const ADMIN_SESSION_MINUTES: i64 = 15;
 const ADMIN_REAUTH_MINUTES: i64 = 5;
+/// A code is one of a million and three are valid at a time. Five attempts in 15
+/// minutes leave a stolen passkey one chance in 700 a day.
+const CODE_ATTEMPTS: u64 = 5;
+const CODE_ATTEMPTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Longer than the 90 seconds during which the server takes a code.
+const USED_CODE_MEMORY: std::time::Duration = std::time::Duration::from_secs(120);
 const ADMIN_PASSKEY_ENROLLMENT_PREFIX: &str = "admin:passkey-enrollment:";
 
 fn passkey_registration_failure(flow_id: Uuid, error: anyhow::Error) -> ApiError {
@@ -57,37 +67,95 @@ fn sign_in_refused() -> ApiError {
     )
 }
 
-fn admin_totp_is_valid(
+enum CodeCheck {
+    Accepted,
+    Wrong,
+    /// Right, but an earlier sign-in took it.
+    Used,
+    /// Too many refused codes came with this passkey or enrollment token; the
+    /// code was not looked at.
+    Blocked,
+}
+
+/// Checks a code for the holder of `credential`, a passkey id or an enrollment
+/// token that was already verified; with `once`, no later check takes the same
+/// code. The attempt is counted before the check, so parallel requests get no
+/// more of them, and whatever address they come from. Only an accepted code
+/// starts the count over.
+async fn check_code(
     state: &AppState,
     identity: &AdminIdentity,
+    credential: &[u8],
     code: &str,
-) -> Result<bool, ApiError> {
+    once: bool,
+) -> Result<CodeCheck, ApiError> {
+    let store = &state.state_store;
+    let attempts = format!(
+        "admin:code-attempts:{}",
+        hex::encode(Sha256::digest(credential))
+    );
+    let count = store
+        .increment(&attempts, CODE_ATTEMPTS_WINDOW)
+        .await
+        .map_err(internal_error)?;
+    if count > CODE_ATTEMPTS {
+        return Ok(CodeCheck::Blocked);
+    }
     let secret = decrypt_admin_totp(
         &state.config.admin_totp_kek,
         &identity.username,
         &identity.totp_secret_ciphertext,
     )
     .map_err(internal_error)?;
-    Ok(verify_totp(
+    let step = matching_totp_step(
         &secret,
         code.trim(),
         OffsetDateTime::now_utc(),
         TotpConfig::default(),
+    );
+    let Ok(Some(step)) = step else {
+        return Ok(CodeCheck::Wrong);
+    };
+    if once {
+        let used = format!("admin:code-used:{}:{step}", identity.id);
+        let first_use = store
+            .put_if_absent(&used, &[1], USED_CODE_MEMORY)
+            .await
+            .map_err(internal_error)?;
+        if !first_use {
+            return Ok(CodeCheck::Used);
+        }
+    }
+    store.delete(&attempts).await.map_err(internal_error)?;
+    Ok(CodeCheck::Accepted)
+}
+
+fn code_blocked() -> ApiError {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        MsgPack(ErrorResponse::new(
+            "rate_limited",
+            "too many wrong codes; wait 15 minutes and try again",
+        )),
     )
-    .unwrap_or(false))
 }
 
 /// Checks the code of an enrollment. Its token was checked before the code, as
-/// the passkey is in a sign-in, so only the holder of the token learns this.
-fn verify_enrollment_code(
+/// the passkey is in a sign-in, so only the holder of the token learns this. The
+/// start and the end of an enrollment take the same code; the token works once.
+async fn verify_enrollment_code(
     state: &AppState,
     identity: &AdminIdentity,
+    bootstrap_token: &str,
     code: &str,
 ) -> Result<(), ApiError> {
-    if !admin_totp_is_valid(state, identity, code)? {
-        return Err(unauthenticated("invalid operator second factor"));
+    match check_code(state, identity, bootstrap_token.as_bytes(), code, false).await? {
+        CodeCheck::Accepted => Ok(()),
+        CodeCheck::Wrong | CodeCheck::Used => {
+            Err(unauthenticated("invalid operator second factor"))
+        }
+        CodeCheck::Blocked => Err(code_blocked()),
     }
-    Ok(())
 }
 
 fn token_from_headers(headers: &HeaderMap) -> Result<&str, ApiError> {
@@ -146,7 +214,13 @@ pub(crate) async fn bootstrap_start(
             .await
             .map_err(internal_error)?
             .ok_or_else(|| unauthenticated("invalid or expired operator bootstrap"))?;
-    verify_enrollment_code(state, &identity, &payload.totp_code)?;
+    verify_enrollment_code(
+        state,
+        &identity,
+        &payload.bootstrap_token,
+        &payload.totp_code,
+    )
+    .await?;
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys
@@ -170,7 +244,13 @@ pub(crate) async fn bootstrap_finish(
             .await
             .map_err(internal_error)?
             .ok_or_else(|| unauthenticated("invalid or expired operator bootstrap"))?;
-    verify_enrollment_code(state, &identity, &payload.totp_code)?;
+    verify_enrollment_code(
+        state,
+        &identity,
+        &payload.bootstrap_token,
+        &payload.totp_code,
+    )
+    .await?;
     let credential: RegisterPublicKeyCredential = serde_json::from_slice(&payload.credential)
         .map_err(|_| bad_request("invalid credential"))?;
     let passkey = state
@@ -260,12 +340,16 @@ async fn finish_passkey_and_totp(
     repositories::persist_security_key_result(&state.pool, identity.id, &result)
         .await
         .map_err(internal_error)?;
-    if !admin_totp_is_valid(state, &identity, &payload.totp_code)? {
-        return Err(unauthenticated(
+    match check_code(state, &identity, result.cred_id(), &payload.totp_code, true).await? {
+        CodeCheck::Accepted => Ok(identity),
+        CodeCheck::Wrong => Err(unauthenticated(
             "the passkey was accepted, but the code was not; try again with the current code",
-        ));
+        )),
+        CodeCheck::Used => Err(unauthenticated(
+            "the passkey was accepted, but this code was already used; wait for the next one",
+        )),
+        CodeCheck::Blocked => Err(code_blocked()),
     }
-    Ok(identity)
 }
 
 fn token_response(token: repositories::IssuedAdminToken) -> AdminAuthFinishResponse {

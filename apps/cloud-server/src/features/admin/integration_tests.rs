@@ -181,7 +181,11 @@ async fn an_operator_sign_in_logs_the_address_the_proxies_saw() {
     let app = build_router(state.clone()).unwrap();
     let username = format!("operator-{}", Uuid::new_v4().simple());
     let secret = generate_totp_manual_entry_key();
-    let code = || generate_totp_for_test(&secret, OffsetDateTime::now_utc());
+    // The server takes each code for one sign-in, and the next one already.
+    let code = |later: i64| {
+        let at = OffsetDateTime::now_utc() + Duration::seconds(30 * later);
+        generate_totp_for_test(&secret, at)
+    };
     let sealed = encrypt_admin_totp(&state.config.admin_totp_kek, &username, &secret).unwrap();
     let bootstrap = create_bootstrap(&pool, &username, &sealed).await.unwrap();
     let passkey = SoftwareAuthenticator::new(
@@ -205,7 +209,7 @@ async fn an_operator_sign_in_logs_the_address_the_proxies_saw() {
         &AdminSecurityKeyRegistrationStartRequest {
             username: username.clone(),
             bootstrap_token: bootstrap.token.clone(),
-            totp_code: code(),
+            totp_code: code(0),
         },
     )
     .await;
@@ -216,7 +220,7 @@ async fn an_operator_sign_in_logs_the_address_the_proxies_saw() {
         &AdminSecurityKeyRegistrationFinishRequest {
             username: username.clone(),
             bootstrap_token: bootstrap.token,
-            totp_code: code(),
+            totp_code: code(0),
             flow_id: started.flow_id,
             credential: passkey
                 .registration(&challenge(&started.public_key_credential_creation_options)),
@@ -224,27 +228,28 @@ async fn an_operator_sign_in_logs_the_address_the_proxies_saw() {
     )
     .await;
     assert!(enrolled.changed);
-    let finish = |started: AdminAuthStartResponse, counter: u32| AdminAuthFinishRequest {
-        username: username.clone(),
-        flow_id: started.flow_id,
-        credential: passkey.assertion(
-            &challenge(&started.public_key_credential_request_options),
-            counter,
-        ),
-        totp_code: code(),
-    };
+    let finish =
+        |started: AdminAuthStartResponse, counter: u32, totp_code| AdminAuthFinishRequest {
+            username: username.clone(),
+            flow_id: started.flow_id,
+            credential: passkey.assertion(
+                &challenge(&started.public_key_credential_request_options),
+                counter,
+            ),
+            totp_code,
+        };
     let start = AdminAuthStartRequest {
         username: username.clone(),
     };
     let started = post(&app, "/admin-api/auth/start", &headers, &start).await;
-    let request = finish(started, 1);
+    let request = finish(started, 1, code(0));
     let session: AdminAuthFinishResponse =
         post(&app, "/admin-api/auth/finish", &headers, &request).await;
     let bearer = format!("Bearer {}", session.token);
     let mut signed_in = headers.to_vec();
     signed_in.push(("authorization", &bearer));
     let started = post(&app, "/admin-api/auth/reauth/start", &signed_in, &json!({})).await;
-    let request = finish(started, 2);
+    let request = finish(started, 2, code(1));
     let _: AdminAuthFinishResponse =
         post(&app, "/admin-api/auth/reauth/finish", &signed_in, &request).await;
 

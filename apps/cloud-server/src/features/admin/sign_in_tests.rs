@@ -20,7 +20,7 @@ use super::{
         AdminSecurityKeyRegistrationResponse, AdminSecurityKeyRegistrationStartRequest,
     },
     integration_tests::{challenge, post, send, test_pool},
-    repositories::create_bootstrap,
+    repositories::{add_security_key, create_bootstrap},
 };
 use crate::{
     app::router::build_router,
@@ -158,6 +158,25 @@ impl Console {
         .await;
         assert!(enrolled.changed);
         operator
+    }
+
+    /// Gives the operator another passkey.
+    async fn add_passkey(&self, operator: &Operator) -> SoftwareAuthenticator {
+        let passkey = self.passkey(operator.id);
+        let flow_id = Uuid::new_v4();
+        let service = &self.state.admin_passkeys;
+        let started = service
+            .start_operator_passkey_registration(flow_id, operator.id, &operator.username, &[])
+            .await
+            .unwrap();
+        let credential = serde_json::from_slice(&passkey.registration(&started.challenge)).unwrap();
+        let key = service
+            .finish_operator_passkey_registration(flow_id, operator.id, credential)
+            .await
+            .unwrap();
+        let added = add_security_key(&self.pool, operator.id, "Backup", &key, "For a test", None);
+        assert!(added.await.unwrap());
+        passkey
     }
 
     async fn start(&self, username: &str) -> AdminAuthStartResponse {
@@ -419,4 +438,138 @@ async fn a_wrong_code_after_the_passkey_is_named_and_spends_the_attempt() {
         .await
         .unwrap();
     assert_eq!(console.passkey_use(&operator).await, (6, true, true));
+}
+
+/// The codes are 6 digits, so whoever has a stolen passkey could guess one from
+/// many addresses. Five wrong codes block that passkey, not the operator's other
+/// one. Nobody can block a passkey they do not have.
+#[tokio::test]
+async fn wrong_codes_block_the_passkey_they_came_with() {
+    let console = Console::new().await;
+    let mut operator = console.enroll().await;
+    let backup = console.add_passkey(&operator).await;
+    let mut forger = console.passkey(operator.id);
+    forger.credential_id = operator.passkey.credential_id.clone();
+    for _ in 0..6 {
+        let started = console.start(&operator.username).await;
+        let request = answer(
+            &started,
+            &operator.username,
+            &forger,
+            1,
+            operator.wrong_code(),
+        );
+        console.finish(LOGIN, &[], &request).await.unwrap_err();
+    }
+
+    // A right code starts the count over.
+    for counter in 1..=4 {
+        let refusal = console
+            .sign_in(&operator, counter, operator.wrong_code())
+            .await;
+        assert_eq!(refusal.unwrap_err().status, StatusCode::UNAUTHORIZED);
+    }
+    console
+        .sign_in(&operator, 5, operator.code(0))
+        .await
+        .unwrap();
+
+    // A code that was already used counts as a wrong one.
+    for (counter, code) in (6..).zip([
+        operator.wrong_code(),
+        operator.wrong_code(),
+        operator.wrong_code(),
+        operator.wrong_code(),
+        operator.code(0),
+    ]) {
+        let refusal = console.sign_in(&operator, counter, code).await;
+        assert_eq!(refusal.unwrap_err().status, StatusCode::UNAUTHORIZED);
+    }
+    let blocked = console
+        .sign_in(&operator, 11, operator.code(1))
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.message.contains("15 minutes"), "{blocked:?}");
+    operator.passkey = backup;
+    console
+        .sign_in(&operator, 1, operator.code(1))
+        .await
+        .unwrap();
+}
+
+/// A code seen over the operator's shoulder is worth nothing once it was used,
+/// neither for a sign-in nor for a reauthentication.
+#[tokio::test]
+async fn a_code_works_once() {
+    let console = Console::new().await;
+    let operator = console.enroll().await;
+    let code = operator.code(0);
+    // Two attempts at the same moment: one of them wins.
+    let started = [
+        console.start(&operator.username).await,
+        console.start(&operator.username).await,
+    ];
+    let requests = [(&started[0], 1), (&started[1], 2)].map(|(started, counter)| {
+        answer(
+            started,
+            &operator.username,
+            &operator.passkey,
+            counter,
+            code.clone(),
+        )
+    });
+    let (first, second) = tokio::join!(
+        console.finish(LOGIN, &[], &requests[0]),
+        console.finish(LOGIN, &[], &requests[1]),
+    );
+    let (session, refusal) = match (first, second) {
+        (Ok(session), Err(refusal)) | (Err(refusal), Ok(session)) => (session, refusal),
+        other => panic!("one of two sign-ins must win: {other:?}"),
+    };
+    assert_eq!(refusal.status, StatusCode::UNAUTHORIZED);
+    assert!(refusal.message.contains("already used"), "{refusal:?}");
+
+    let bearer = format!("Bearer {}", session.token);
+    let headers = [("authorization", bearer.as_str())];
+    for (counter, code, accepted) in [(3, code, false), (4, operator.code(1), true)] {
+        let path = format!("{REAUTH}/start");
+        let started = post(&console.app, &path, &headers, &json!({})).await;
+        let request = answer(
+            &started,
+            &operator.username,
+            &operator.passkey,
+            counter,
+            code,
+        );
+        let finished = console.finish(REAUTH, &headers, &request).await;
+        assert_eq!(finished.is_ok(), accepted, "{finished:?}");
+    }
+}
+
+/// The enrollment token is checked before the code, so only its holder can try
+/// codes, and five wrong ones block the token.
+#[tokio::test]
+async fn wrong_codes_block_the_enrollment_token_they_came_with() {
+    let console = Console::new().await;
+    let (operator, token) = console.invite().await;
+    let start = async |bootstrap_token: &str, totp_code: String| {
+        let request = AdminSecurityKeyRegistrationStartRequest {
+            username: operator.username.clone(),
+            bootstrap_token: bootstrap_token.to_owned(),
+            totp_code,
+        };
+        let path = "/admin-api/bootstrap/start";
+        send(&console.app, path, &[], &request).await.status()
+    };
+    for _ in 0..6 {
+        let status = start("kamori_bootstrap_guess", operator.wrong_code()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    for _ in 0..5 {
+        let status = start(&token, operator.wrong_code()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let status = start(&token, operator.code(0)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
