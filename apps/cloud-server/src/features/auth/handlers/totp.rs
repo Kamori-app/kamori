@@ -1,6 +1,6 @@
 //! HTTP handlers for TOTP and account-recovery-code endpoints.
 
-use axum::{extract::State, http::HeaderMap, response::Response};
+use axum::{extract::State, http::HeaderMap};
 
 use crate::{
     features::auth::dto::{
@@ -9,7 +9,7 @@ use crate::{
         TotpSetupStartRequest, TotpSetupStartResponse, TotpStatusRequest, TotpStatusResponse,
     },
     features::auth::services as auth_services,
-    features::common::{ApiError, MsgPack, with_retry_after},
+    features::common::{ApiError, MsgPack},
     platform::state::AppState,
 };
 
@@ -45,11 +45,10 @@ pub async fn totp_disable(
     State(state): State<AppState>,
     headers: HeaderMap,
     MsgPack(payload): MsgPack<TotpDisableRequest>,
-) -> Result<MsgPack<TotpDisableResponse>, Response> {
-    auth_services::totp_disable(&state, &headers, payload)
-        .await
-        .map(MsgPack)
-        .map_err(with_retry_after)
+) -> Result<MsgPack<TotpDisableResponse>, ApiError> {
+    Ok(MsgPack(
+        auth_services::totp_disable(&state, &headers, payload).await?,
+    ))
 }
 
 pub async fn account_recovery_codes_regenerate(

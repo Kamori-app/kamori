@@ -35,7 +35,6 @@ struct TotpSetupState {
     manual_entry_key: String,
 }
 
-use super::second_factor::{self, CodePlace};
 use super::support::{
     build_totp_otpauth_uri, generate_account_recovery_code_batch, generate_totp_manual_entry_key,
     map_totp_setup_error, normalize_totp_manual_entry_key, totp_issuer_from_config,
@@ -192,6 +191,9 @@ pub(crate) async fn totp_setup_finish(
     })
 }
 
+/// Turns TOTP off. The proof stands for the password and a second factor, given in this
+/// session at most five minutes ago: a code of the authenticator, or a backup code of
+/// someone who has lost it. A proof made while TOTP was off ends when it is turned on.
 pub(crate) async fn totp_disable(
     state: &AppState,
     headers: &HeaderMap,
@@ -207,25 +209,12 @@ pub(crate) async fn totp_disable(
     )
     .await?;
     let user_id = principal.user_id;
-    let existing_secret = get_user_totp_ciphertext_by_id(&state.pool, user_id).await?;
-
-    let Some(ciphertext) = existing_secret else {
+    if get_user_totp_ciphertext_by_id(&state.pool, user_id)
+        .await?
+        .is_none()
+    {
         return Ok(TotpDisableResponse { enabled: false });
-    };
-    let code = payload
-        .code
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| bad_request("code is required"))?;
-    // Not a backup code: only the authenticator turns itself off.
-    if !second_factor::is_totp_code(code) {
-        return Err(bad_request("invalid totp code format"));
     }
-    // The web app sends the code of the reauthentication again, so it may be a used one:
-    // the proof of that reauthentication, taken above, works once.
-    let (account, place) = ((user_id, binding.generation), CodePlace::OpenSession);
-    second_factor::verify_totp_code(state, account, place, &ciphertext, code, false).await?;
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     binding.lock(&mut tx).await?;

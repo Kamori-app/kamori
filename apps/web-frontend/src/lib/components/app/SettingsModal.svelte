@@ -451,27 +451,13 @@
     };
 
     const disableTotp = async () => {
-        const code = securityCurrentTotp.trim();
-        if (!code) {
-            setNotice(localized("Enter current TOTP code to disable.", "Введите текущий TOTP-код для отключения."));
-            return;
-        }
-        // The reauthentication would take a backup code, and spend it in vain.
-        if (!/^\d{6}$/.test(code)) {
-            setNotice(localized(
-                "To turn TOTP off, enter the 6-digit code of the authenticator. A backup code does not work here.",
-                "Чтобы отключить TOTP, введите 6-значный код из аутентификатора: резервный код здесь не подходит.",
-            ));
-            return;
-        }
-
         setBusyAction("totp-disable");
         try {
             const reauthToken = await createSecurityReauth();
             const response = await withAccessRetry((accessToken) =>
                 cloudApi.totpDisable(
                     $appState.cloudBaseUrl,
-                    { reauth_token: reauthToken, code },
+                    reauthToken,
                     accessToken,
                 ),
             );
@@ -2182,8 +2168,8 @@
                     >
                         <p class="text-xs text-slate/80">
                             {localized(
-                                "Use the current password and authenticator code above to disable TOTP.",
-                                "Чтобы отключить TOTP, введите выше текущий пароль и код из аутентификатора.",
+                                "To disable TOTP, enter the current password above and a code: from the authenticator, or a backup code if you have lost it.",
+                                "Чтобы отключить TOTP, введите выше текущий пароль и код: из аутентификатора или резервный, если аутентификатора больше нет.",
                             )}
                         </p>
                         <Button

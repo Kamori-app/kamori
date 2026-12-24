@@ -186,12 +186,11 @@ impl Person {
         send(app, "/auth/reauth/finish", &request, &self.session).await
     }
 
-    async fn disable_totp(&self, app: &TestApp, reauthenticated: &Answer, code: &str) -> Answer {
+    async fn disable_totp(&self, app: &TestApp, reauthenticated: &Answer) -> Answer {
         reauthenticated.ok();
         let proof: ReauthFinishResponse = decode_msgpack(&reauthenticated.body);
         let request = TotpDisableRequest {
             reauth_token: proof.reauth_token,
-            code: Some(code.to_string()),
         };
         send(app, "/auth/totp/disable", &request, &self.session).await
     }
@@ -208,7 +207,6 @@ async fn ten_wrong_codes_block_the_codes_of_the_account_for_an_hour() {
     let app = setup_test_app().await;
     let (person, other) = (Person::new(&app).await, Person::new(&app).await);
     let wrong = person.wrong_code();
-    let proof = person.reauth(&app, &person.backup_codes[0]).await;
     // One count for both ways to sign in, another for whatever an open session asks.
     for _ in 0..5 {
         person.sign_in(&app, &wrong).await.refused(WRONG);
@@ -226,7 +224,6 @@ async fn ten_wrong_codes_block_the_codes_of_the_account_for_an_hour() {
         person.sign_in(&app, &right).await,
         person.code_step(&app, &continuation, &right).await,
         person.reauth(&app, &right).await,
-        person.disable_totp(&app, &proof, &right).await,
     ] {
         answer.refused(BLOCKED);
         let wait = answer.retry_after.expect("Retry-After");
@@ -285,23 +282,13 @@ async fn a_backup_code_passes_while_the_codes_are_blocked() {
     let app = setup_test_app().await;
     let person = Person::new(&app).await;
     person.block(&app).await;
-    let [first, second, third, ..] = person.backup_codes.as_slice() else {
+    let [first, second, ..] = person.backup_codes.as_slice() else {
         panic!("backup codes");
     };
     person.sign_in(&app, first).await.ok();
     person.sign_in(&app, first).await.refused(WRONG);
     let continuation = person.password_step(&app).await;
     person.code_step(&app, &continuation, second).await.ok();
-    // A backup code opens the settings, and still nobody gets to guess codes there.
-    for _ in 0..10 {
-        let wrong = person.wrong_code();
-        person.reauth(&app, &wrong).await.refused(WRONG);
-    }
-    let reauthenticated = person.reauth(&app, third).await;
-    let answer = person
-        .disable_totp(&app, &reauthenticated, &person.code(0))
-        .await;
-    answer.refused(BLOCKED);
     person.sign_in(&app, &person.code(0)).await.refused(BLOCKED);
     app.shutdown().await;
 }
@@ -451,16 +438,24 @@ async fn a_code_signs_in_or_reauthenticates_once() {
     app.shutdown().await;
 }
 
-/// The settings page of the web app sends one code to both.
+/// Whoever has lost the authenticator has a backup code instead.
 #[tokio::test]
-async fn one_code_reauthenticates_and_turns_totp_off() {
+async fn a_code_or_a_backup_code_turns_totp_off() {
     let app = setup_test_app().await;
-    let person = Person::new(&app).await;
-    let code = person.code(0);
-    let reauthenticated = person.reauth(&app, &code).await;
-    let answer = person.disable_totp(&app, &reauthenticated, &code).await;
-    answer.ok();
-    signin_user(&app, &person.username, PASSWORD, SigninTransport::Body).await;
+    for lost in [false, true] {
+        let person = Person::new(&app).await;
+        let code = if lost {
+            person.backup_codes[0].clone()
+        } else {
+            person.code(0)
+        };
+        let reauthenticated = person.reauth(&app, &code).await;
+        let answer = person.disable_totp(&app, &reauthenticated).await;
+        answer.ok();
+        signin_user(&app, &person.username, PASSWORD, SigninTransport::Body).await;
+        let again = person.disable_totp(&app, &reauthenticated).await;
+        again.refused((StatusCode::UNAUTHORIZED, "unauthenticated"));
+    }
     app.shutdown().await;
 }
 

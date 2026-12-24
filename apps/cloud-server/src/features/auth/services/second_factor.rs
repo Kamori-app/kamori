@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use uuid::Uuid;
 
 use crate::{
     features::{
@@ -85,7 +84,7 @@ fn codes_blocked(wait: Duration) -> ApiError {
     (StatusCode::LOCKED, MsgPack(response))
 }
 
-pub(super) fn is_totp_code(code: &str) -> bool {
+fn is_totp_code(code: &str) -> bool {
     code.len() == TotpConfig::default().digits as usize
         && code.bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -93,7 +92,9 @@ pub(super) fn is_totp_code(code: &str) -> bool {
 /// Takes a TOTP code or a backup code, each once. A backup code also works while the
 /// codes are blocked: the owner must get in when someone else uses the attempts up. Its
 /// 80 random bits need no longer limit than those per minute on the password steps and on
-/// the code step.
+/// the code step. A new password, a recovery and a new TOTP secret raise the
+/// `auth_generation` of the account and so start the count of attempts over: whoever used
+/// them up no longer gets this far.
 pub(super) async fn verify(
     state: &AppState,
     user: &UserRow,
@@ -104,53 +105,39 @@ pub(super) async fn verify(
         .totp_secret_ciphertext
         .as_deref()
         .ok_or_else(|| unauthenticated("two-factor authentication is not enabled"))?;
-    if is_totp_code(code) {
-        let account = (user.id, user.auth_generation);
-        return verify_totp_code(state, account, place, ciphertext, code, true).await;
+    if !is_totp_code(code) {
+        let accepted = match normalize_recovery_code(code) {
+            Ok(canonical) => {
+                let hash = hash_account_recovery_code(&canonical);
+                consume_totp_backup_code(&state.pool, user.id, &hash).await?
+            }
+            Err(_) => false,
+        };
+        return if accepted { Ok(()) } else { Err(code_wrong()) };
     }
-    let accepted = match normalize_recovery_code(code) {
-        Ok(canonical) => {
-            let hash = hash_account_recovery_code(&canonical);
-            consume_totp_backup_code(&state.pool, user.id, &hash).await?
-        }
-        Err(_) => false,
-    };
-    if accepted { Ok(()) } else { Err(code_wrong()) }
-}
-
-/// Takes a TOTP code. A new password, a recovery and a new TOTP secret raise the
-/// `auth_generation` of the account and so start the count of attempts over: whoever
-/// used them up no longer gets this far. With `once`, no later check takes the same code
-/// of this account.
-pub(super) async fn verify_totp_code(
-    state: &AppState,
-    (user_id, auth_generation): (Uuid, i64),
-    place: CodePlace,
-    totp_secret_ciphertext: &[u8],
-    code: &str,
-    once: bool,
-) -> Result<(), ApiError> {
     let attempts = CodeAttempts {
         key: format!(
-            "auth:code-attempts:{}:{user_id}:{auth_generation}",
-            place.key()
+            "auth:code-attempts:{}:{}:{}",
+            place.key(),
+            user.id,
+            user.auth_generation
         ),
         limit: CODE_ATTEMPTS,
         window: CODE_ATTEMPTS_WINDOW,
     };
     let secret = decrypt_user_totp(
         &state.config.auth_totp_kek,
-        &user_id.to_string(),
-        totp_secret_ciphertext,
+        &user.id.to_string(),
+        ciphertext,
     )
     .map_err(internal_error)?;
-    let used_codes = once.then(|| format!("auth:code-used:{user_id}"));
+    let used_codes = format!("auth:code-used:{}", user.id);
     let checked = code_check::check_code(
         state.state_store.as_ref(),
         &attempts,
         &secret,
         code,
-        used_codes.as_deref(),
+        Some(&used_codes),
     )
     .await
     .map_err(internal_error)?;

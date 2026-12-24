@@ -47,7 +47,7 @@ async function server(page: Page) {
       case "/auth/reauth/start": return answer({ opaque_flow_id: "f", opaque_server_message: new Uint8Array([2]), totp_required: true });
       case "/auth/reauth/finish": return answerCode({ reauth_token: "proof" });
       case "/auth/totp/status": return answer({ available: true, enabled: true, recovery_codes_remaining: 8 });
-      case "/auth/totp/disable": return answerCode({ enabled: false });
+      case "/auth/totp/disable": return answer({ enabled: false });
       case "/auth/sessions": return answer({ sessions: [{ refresh_token_id: session, user_agent: "Synthetic browser", ip_address: null, is_current: false, created_at_unix_ms: 1, last_used_at_unix_ms: 1 }] });
       default: return answer({ passkeys: [], devices: [], spaces: [], workspaces: [], transfers: [], offers: [], can_delete: true, revoked: true });
     }
@@ -116,27 +116,23 @@ test("a code that was taken is not sent again with the password", async ({ page 
   expect(passwords.map(call => call.body.totp_code ?? null)).toEqual([null, null]);
 });
 
-test("turning TOTP off sends one code to both of its steps, and never a backup code", async ({ page }) => {
+test("TOTP is turned off with one code, and a backup code will do", async ({ page }) => {
   const { calls, refuse } = await server(page);
   await open(page, "settings", "ru", "security");
   await page.getByRole("button", { name: "TOTP Включено" }).click();
   await page.getByPlaceholder("Текущий пароль для защищённых изменений").fill("synthetic password");
   const disable = page.getByRole("button", { name: "Отключить TOTP" });
-  await code(page).fill("ABCD-EFGH-IJKL-MNOP");
-  await disable.click();
-  await expect(notice(page)).toContainText("резервный код здесь не подходит");
-  expect(calls).toEqual([]);
-
   refuse(refusals.blocked);
   await code(page).fill("123456");
   await disable.click();
   await expect(notice(page)).toHaveText("Не удалось отключить TOTP: Слишком много неверных кодов. Попробуйте через 30 мин. или введите резервный код. Если коды вводили не вы, кто-то знает ваш пароль: смените его.");
 
+  await code(page).fill("ABCD-EFGH-IJKL-MNOP");
   await disable.click();
   await expect(notice(page)).toHaveText("TOTP отключён.");
   expect(calls.slice(-2)).toEqual([
-    { path: "/auth/reauth/finish", body: expect.objectContaining({ totp_code: "123456" }) },
-    { path: "/auth/totp/disable", body: { reauth_token: "proof", code: "123456" } },
+    { path: "/auth/reauth/finish", body: expect.objectContaining({ totp_code: "ABCD-EFGH-IJKL-MNOP" }) },
+    { path: "/auth/totp/disable", body: { reauth_token: "proof" } },
   ]);
 });
 
