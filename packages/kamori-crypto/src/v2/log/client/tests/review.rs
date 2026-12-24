@@ -2,7 +2,10 @@
 //! next own genesis, the second attempt of a generation and a stop of the own
 //! store.
 
-use super::own::{Ow, applied, ch, closed, cpd, grind, gv, ov, ow, pt, sound, two_closes};
+use super::batch::{give_batch, parts};
+use super::own::{
+    Ow, applied, ch, closed, cpd, grind, gv, nm, ov, ow, pt, revoking, sound, two_closes,
+};
 use super::*;
 
 fn feed(v: &mut SpaceView, w: &Ow, list: &[&Signed]) {
@@ -83,6 +86,210 @@ fn a_sealed_device_cannot_lift_the_close_with_a_rival_close() {
             assert_eq!(v.next_genesis(), Some(gen_a.entry_ref.entry_hash));
         }
     }
+}
+
+/// `a` closed the generation, everyone sealed that, and `a` signs a close with a
+/// smaller hash behind it, at the same level or on top of its checkpoint. 2b:
+/// the author's chain needs no seal, the close is its last entry.
+#[test]
+fn the_author_of_a_final_close_cannot_lift_it_with_another() {
+    for on_top in [false, true] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+        let k = w
+            .log
+            .append(&w.a, 1, cpd(mh, pt(&w.log, &chains, 1, None, &[]), None));
+        let hk = k.entry_ref.entry_hash;
+        let x = w.log.append(&w.a, 1, closed(mh, &k));
+        let hx = x.entry_ref.entry_hash;
+        let gen_a = next_genesis_of(&g, &x, &w.a, 0x7a02);
+        let (seq, prev) = if on_top { (2, Some(hk)) } else { (1, None) };
+        let point = cpd(mh, pt(&w.log, &chains, seq, prev, &[]), prev);
+        let sb = w.log.append(&w.b, 1, Draft::seal(mh, &x));
+        let sc = w.log.append(&w.c, 1, Draft::seal(mh, &x));
+        let mut v = ov(None, None);
+        feed(&mut v, &w, &[&g, &k, &x, &sb, &sc]);
+        next(&mut v, &w, &gen_a);
+        v.reached_server_head();
+        assert_eq!(close_of(&v), Some((hx, Finality::Final)));
+        let final_pins = v.pins();
+        let k2 = w.log.append(&w.a, 1, point);
+        let x2 = grind(&mut w.log, &w.a, 1, &closed(mh, &k2), |e| {
+            e.entry_ref.entry_hash < hx
+        });
+        let gen_2 = next_genesis_of(&g, &x2, &w.a, 0x7a03);
+        for pins in [None, final_pins] {
+            for rev in [false, true] {
+                let mut list = [&g, &k, &x, &sb, &sc, &k2, &x2];
+                if rev {
+                    list.reverse();
+                }
+                let mut v = ov(None, pins.clone());
+                let geneses = if rev {
+                    [&gen_2, &gen_a]
+                } else {
+                    [&gen_a, &gen_2]
+                };
+                next(&mut v, &w, geneses[0]);
+                feed(&mut v, &w, &list);
+                next(&mut v, &w, geneses[1]);
+                v.reached_server_head();
+                let tag = format!("on top {on_top}, pinned {}, rev {rev}", pins.is_some());
+                assert_eq!(close_of(&v), Some((hx, Finality::Final)), "{tag}");
+                assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
+                assert!(applied(&v, &x) && !applied(&v, &x2), "{tag}");
+                assert_eq!(v.next_genesis(), Some(gen_a.entry_ref.entry_hash), "{tag}");
+            }
+        }
+    }
+}
+
+/// `a` closed twice, the second time with a smaller hash, and opened the next
+/// generation from that; the others sealed it. The first close holds without a
+/// genesis too: were it asked for, one that comes late would lift a final close.
+#[test]
+fn a_late_genesis_lifts_no_close_above_its_own() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+    let point = pt(&w.log, &chains, 1, None, &[]);
+    let k = w.log.append(&w.a, 1, cpd(mh, point, None));
+    let hk = Some(k.entry_ref.entry_hash);
+    let x = w.log.append(&w.a, 1, closed(mh, &k));
+    let hx = x.entry_ref.entry_hash;
+    let point = pt(&w.log, &chains, 2, hk, &[]);
+    let k2 = w.log.append(&w.a, 1, cpd(mh, point, hk));
+    let x2 = grind(&mut w.log, &w.a, 1, &closed(mh, &k2), |e| {
+        e.entry_ref.entry_hash < hx
+    });
+    let sb = w.log.append(&w.b, 1, Draft::seal(mh, &x2));
+    let sc = w.log.append(&w.c, 1, Draft::seal(mh, &x2));
+    let second = next_genesis_of(&g, &x2, &w.a, 0x7a11);
+    let first = next_genesis_of(&g, &x, &w.a, 0x7a12);
+    let mut v = ov(None, None);
+    feed(&mut v, &w, &[&g, &k, &x, &k2, &x2, &sb, &sc]);
+    for (genesis, opened) in [(&second, None), (&first, Some(&first))] {
+        next(&mut v, &w, genesis);
+        v.reached_server_head();
+        assert!(applied(&v, &x) && !applied(&v, &x2));
+        assert_eq!(close_of(&v), Some((hx, Finality::Preliminary)));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        let opened = opened.map(|s| s.entry_ref.entry_hash);
+        assert_eq!(v.next_genesis(), opened);
+    }
+}
+
+/// The close of `a` is lifted as it may be: a manifest of `b` that admits a
+/// device wins the level of the one its checkpoint names, or `c` takes `a` out
+/// and lets it back. `a` closes again, and that close acts, whatever its hash
+/// and with a genesis of each.
+#[test]
+fn an_author_closes_again_once_its_close_is_lifted() {
+    let slot = |s: &Signer, chain_segment| DeviceSlot {
+        device_id: s.device_id(),
+        chain_segment,
+        device_certificate_hash: s.certificate_hash,
+    };
+    for (back, smaller) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut w = ow();
+        let d = Signer::new(7, [0xA1; 32], Uuid::from_u128(0x40), &["pim"]);
+        w.certs.0.push(d.certificate.clone());
+        let g = w.g.clone();
+        let mut chains = vec![ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+        let m = w.log.append(&w.a, 1, nm(&g, |_| {}));
+        let hm = m.entry_ref.entry_hash;
+        let point = cpd(hm, pt(&w.log, &chains, 1, None, &[]), None);
+        let k = w.log.append(&w.a, 1, point);
+        let x = w.log.append(&w.a, 1, closed(hm, &k));
+        let hx = x.entry_ref.entry_hash;
+        let mut all = vec![g.clone(), m.clone(), k, x.clone()];
+        let segment = if back {
+            let out = revoking(&m, chains[0], m.entry_ref);
+            let out = w.log.append(&w.c, 1, out);
+            let lets = nm(&out, |s| s.members[0].devices.insert(0, slot(&w.a, 4)));
+            all.extend([out, w.log.append(&w.c, 1, lets)]);
+            chains.push(ch(&w.a, 4));
+            4
+        } else {
+            let admits = nm(&g, |s| s.members[0].devices.push(slot(&d, 2)));
+            all.push(grind(&mut w.log, &w.b, 1, &admits, |s| {
+                s.entry_ref.entry_hash < hm
+            }));
+            chains.push(ch(&d, 2));
+            1
+        };
+        let tip = all.last().unwrap().clone();
+        let ht = tip.entry_ref.entry_hash;
+        let mut point = pt(&w.log, &chains, 1, None, &[]);
+        if back {
+            point.frontier[0] = m.entry_ref;
+        }
+        let k2 = w.log.append(&w.a, segment, cpd(ht, point, None));
+        let x2 = grind(&mut w.log, &w.a, segment, &closed(ht, &k2), |s| {
+            (s.entry_ref.entry_hash < hx) == smaller
+        });
+        let hx2 = x2.entry_ref.entry_hash;
+        all.extend([k2, x2.clone()]);
+        // A genesis names every device in its first segment.
+        let mut first = tip.clone();
+        let Section::Manifest(section) = &mut first.entry.section else {
+            unreachable!()
+        };
+        section.manifest_seq = 1;
+        section.closed_chains.clear();
+        for device in &mut section.members[0].devices {
+            device.chain_segment = 1;
+        }
+        let geneses = [
+            next_genesis_of(&g, &x, &w.a, 0x7a21),
+            next_genesis_of(&first, &x2, &w.a, 0x7a22),
+        ];
+        let tag = format!("back {back}, smaller {smaller}");
+        for rot in 0..2 * all.len() {
+            let mut list: Vec<&Signed> = all.iter().collect();
+            list.rotate_left(rot % all.len());
+            let mut v = ov(None, None);
+            next(&mut v, &w, &geneses[rot % 2]);
+            feed(&mut v, &w, &list);
+            v.reached_server_head();
+            next(&mut v, &w, &geneses[1 - rot % 2]);
+            v.reached_server_head();
+            assert_eq!(close_of(&v), Some((hx2, Finality::Preliminary)), "{tag}");
+            assert!(applied(&v, &x2) && !applied(&v, &x), "{tag}");
+            assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
+            assert_eq!(v.next_genesis(), Some(geneses[1].entry_ref.entry_hash));
+        }
+    }
+}
+
+/// Every close of a chain bars those above it, if it holds itself. Each is
+/// tried once for that: else each one more would double the time.
+#[test]
+fn many_closes_of_one_chain_take_no_longer_than_their_number() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+    let mut all = vec![g.clone()];
+    let mut v = ov(None, None);
+    for n in 0..20 {
+        let point = pt(&w.log, &chains, 1, None, &[]);
+        let k = w.log.append(&w.a, 1, cpd(mh, point, None));
+        // The last ones come first by their hashes.
+        let x = grind(&mut w.log, &w.a, 1, &closed(mh, &k), |e| {
+            e.entry_ref.entry_hash[0] / 12 == 19 - n
+        });
+        let genesis = next_genesis_of(&g, &x, &w.a, 0x7a40 + u128::from(n));
+        next(&mut v, &w, &genesis);
+        all.extend([k, x]);
+    }
+    let list: Vec<&Signed> = all.iter().collect();
+    give_batch(&mut v, &w.certs, &parts(&list));
+    v.reached_server_head();
+    assert!(applied(&v, &all[2]));
 }
 
 /// `c` sealed the larger close (the only one it had read, its genesis

@@ -3198,13 +3198,17 @@ impl SpaceView {
         }
         let levels = self.own_levels(ix, allowed, &Seals::default());
         let mut waiting: Option<Pass> = None;
-        for k in self.sealing_closes(ix) {
+        let closes = self.sealing_closes(ix);
+        let mut closes: Vec<(usize, Option<bool>)> =
+            closes.into_iter().map(|k| (k, None)).collect();
+        for n in 0..closes.len() {
+            let k = closes[n].0;
             let (mut trial, sealed) = self.trial(ix, allowed, &levels, k, true);
             match trial.out[k] {
-                // A close above its author's seal of another close that
-                // holds does not act (2b «Печать цепочки»: a device that
-                // sealed cannot lift the close).
-                EntryOutcome::Applied if self.barred(ix, allowed, &levels, k) => {}
+                // A close above another one that holds, of its author or
+                // sealed by it, does not act (2b «Печать цепочки»: a device
+                // that closed or sealed cannot lift the close).
+                EntryOutcome::Applied if self.barred(ix, allowed, &levels, &mut closes, k) => {}
                 EntryOutcome::Applied => {
                     trial.sealed = sealed.then_some(k);
                     return trial;
@@ -3265,22 +3269,43 @@ impl SpaceView {
         (pass, true)
     }
 
-    /// The close `k` stands in its author's chain above that chain's seal
-    /// of another close that holds: one that applies in its own trial and
-    /// is not barred itself. A seal names its close by hash and the barred
-    /// close stands above the seal, so this ends.
-    fn barred(&self, ix: &Index, allowed: Option<&Keys>, levels: &Levels, k: usize) -> bool {
+    /// The close `k` stands in its author's chain above another close that
+    /// holds, its author's own or one that the chain sealed (2b «Соперничающее
+    /// закрытие за печатью»). One holds that applies in its own trial and is not
+    /// barred itself. The author's own needs no seal, for it is the last entry of
+    /// its chain, nor the genesis of `g + 1`: one that comes late would lift the
+    /// close above, which others sealed meanwhile. What bars a close is below it
+    /// by the hashes, so this ends; `closes` keeps the answer for each.
+    fn barred(
+        &self,
+        ix: &Index,
+        allowed: Option<&Keys>,
+        levels: &Levels,
+        closes: &mut [(usize, Option<bool>)],
+        k: usize,
+    ) -> bool {
         let close = &self.items[k].entry_ref;
-        self.sealing_closes(ix).into_iter().any(|other| {
-            other != k
-                && self
-                    .acting_seals(ix, other)
-                    .at
-                    .iter()
-                    .any(|(c, p)| *c == close.chain && *p < close.position)
-                && self.trial(ix, allowed, levels, other, true).0.out[other]
-                    == EntryOutcome::Applied
-                && !self.barred(ix, allowed, levels, other)
+        let mut below: Vec<(u64, usize)> = (0..closes.len())
+            .filter_map(|n| {
+                let other = &self.items[closes[n].0].entry_ref;
+                let mut places = self.acting_seals(ix, closes[n].0).at;
+                places.push((other.chain, other.position));
+                let places = places.iter().filter(|(c, _)| *c == close.chain);
+                let lowest = places.map(|(_, p)| *p).min()?;
+                (lowest < close.position).then_some((lowest, n))
+            })
+            .collect();
+        // The lowest first: what bars the others is known by then.
+        below.sort_unstable();
+        below.into_iter().any(|(_, n)| {
+            let (other, known) = closes[n];
+            let holds = known.unwrap_or_else(|| {
+                let applies = self.trial(ix, allowed, levels, other, true).0.out[other]
+                    == EntryOutcome::Applied;
+                applies && !self.barred(ix, allowed, levels, closes, other)
+            });
+            closes[n].1 = Some(holds);
+            holds
         })
     }
 
