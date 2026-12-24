@@ -279,21 +279,14 @@ impl World {
         signed
     }
 
-    /// The heads of every chain, a closed one at its closure.
+    /// The heads of the chains the manifest names, a closed one at its closure.
     fn frontier(&self) -> Vec<EntryRef> {
-        let current = self.space.current().map(|(_, m)| m.clone());
+        let (_, m) = self.space.current().expect("a manifest");
         [&self.o, &self.o2, &self.m, &self.r]
             .iter()
-            .map(|s| {
-                let c = chain(s);
-                match current.as_ref().and_then(|m| m.closure(&c)) {
-                    Some(closed) => EntryRef {
-                        chain: c,
-                        position: closed.position,
-                        entry_hash: closed.entry_hash,
-                    },
-                    None => self.log.head(&c),
-                }
+            .filter_map(|s| match m.closure(&chain(s)) {
+                Some(closed) => Some(closed.anchor()),
+                None => m.device(&s.device_id()).map(|_| self.log.head(&chain(s))),
             })
             .collect()
     }
@@ -1289,6 +1282,51 @@ fn a_self_closing_entry_is_covered_with_its_segment() {
     let close = w.close_after(&point);
     let genesis = w.next_genesis(&close, Who::O);
     assert!(w.close_generation(&point, &close, &genesis).is_ok());
+}
+
+/// The checkpoint before is older than the manifest by which the device closed
+/// its segment, and the frontier after it does not name the chain any more: the
+/// set holds that manifest all the same.
+#[test]
+fn a_closure_let_go_leaves_the_closing_manifest_in_the_set() {
+    let mut w = world();
+    let last = w.write(Who::M);
+    let first = w.point(1, None);
+    assert_eq!(w.send(&first), Ok(first.entry_ref));
+    let k1 = first.entry_ref.entry_hash;
+    let mut next = w.genesis.clone();
+    next.manifest_seq = 2;
+    next.prev_manifest_hash = w.mh;
+    next.members[1].devices.clear();
+    next.closed_chains = vec![Closed {
+        chain: chain(&w.m),
+        position: last.entry_ref.position,
+        entry_hash: last.entry_ref.entry_hash,
+        fork: None,
+    }];
+    let section = Section::Manifest(next.clone());
+    let mut draft = Draft::control(entry::KIND_MANIFEST, w.mh, section);
+    draft.checkpoint_ref = Some(k1);
+    let closing = w.sign(Who::M, draft);
+    assert_eq!(w.send(&closing), Ok(closing.entry_ref));
+    w.mh = closing.entry_ref.entry_hash;
+    next.manifest_seq = 3;
+    next.prev_manifest_hash = w.mh;
+    next.closed_chains.clear();
+    let mut draft = Draft::control(entry::KIND_MANIFEST, w.mh, Section::Manifest(next));
+    draft.checkpoint_ref = Some(k1);
+    let lets_go = w.sign(Who::O, draft);
+    assert_eq!(w.send(&lets_go), Ok(lets_go.entry_ref));
+    w.mh = lets_go.entry_ref.entry_hash;
+
+    let before = w.space.checkpoints[0].set.clone();
+    assert!(!before.contains(&closing.entry_ref));
+    let second = w.point(2, Some((k1, &before)));
+    assert_eq!(w.send(&second), Ok(second.entry_ref));
+    let mut set = before;
+    set.extend([first.entry_ref, closing.entry_ref, lets_go.entry_ref]);
+    set.sort_by_key(|r| (r.chain, r.position));
+    assert_eq!(w.space.checkpoints[1].set, set);
 }
 
 #[test]

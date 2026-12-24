@@ -2322,6 +2322,118 @@ fn checkpoint_after_closure_removed() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// `m` leaves by its own manifest right past the last checkpoint, and the next
+/// manifest removes that closure; with `back` it admits `m` again, which writes
+/// in its new segment. The next checkpoint and the close of the generation.
+fn checkpoint_after_self_closure_removed(back: bool) -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let p1 = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &m1]);
+    let over = Some(p1.entry_ref.entry_hash);
+    let mut draft = after(&w, &genesis, |next| {
+        next.members[1].devices.clear();
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &m1.entry_ref)];
+    });
+    draft.checkpoint_ref = over;
+    let second = w.log.append(&w.m, 1, draft);
+    let mut draft = after(&w, &second, |next| {
+        next.closed_chains.clear();
+        if back {
+            next.members[1].devices = vec![slot(&w.m, 3)];
+        }
+    });
+    draft.checkpoint_ref = over;
+    let third = w.log.append(&w.o, 1, draft);
+    let mh3 = third.entry_ref.entry_hash;
+    let mut open = vec![chain(&w.o, 1), chain(&w.p, 1), chain(&w.r, 1)];
+    let mut set = vec![&genesis, &m1, &p1, &second, &third];
+    let m2;
+    if back {
+        m2 = w
+            .log
+            .append(&w.m, 3, in_stream(mh3, STREAM + 1, 0xA70, vec![]));
+        open.push(chain(&w.m, 3));
+        set.push(&m2);
+    }
+    let frontier = heads_of(&w, &open);
+    let p2 = point_by_o(&mut w, 2, over, mh3, frontier, &set);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh3, Section::GenerationClose);
+    d.checkpoint_ref = Some(p2.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let next = next_genesis_edited(&w, &close, &w.o, 2, 0xA71, |next| {
+        if !back {
+            next.members[1].devices.clear();
+        }
+    });
+    let (name, description) = if back {
+        (
+            "checkpoint_after_self_closure_removed_by_a_return",
+            "a device leaves by its own manifest right past the last checkpoint, and the manifest that admits it again removes the closure: the next checkpoint covers the old segment with that manifest, though its frontier names only the new one, and the generation closes",
+        )
+    } else {
+        (
+            "checkpoint_after_self_closure_removed",
+            "a device leaves by its own manifest right past the last checkpoint, and the next manifest removes the closure: the next checkpoint covers the segment with that manifest, though its frontier does not name it, and the generation closes",
+        )
+    };
+    let mut s = Scenario::new(name, description, &w);
+    for x in set {
+        s.entry(x, APPLIED, ACCEPTED);
+    }
+    s.entry_in(&p2, APPLIED, ACCEPTED, 1);
+    s.entry_in(&close, APPLIED, ACCEPTED, 1);
+    s.next_genesis(&next, ACCEPTED, 1);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.states.insert("1".into(), state_hash(&p1));
+    s.states.insert("2".into(), state_hash(&p2));
+    s.cases("ok")
+}
+
+fn checkpoint_below_a_self_closure() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let start = w.log.head(&chain(&w.m, 1));
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let draft = after(&w, &genesis, |next| {
+        next.members[1].devices.clear();
+        next.closed_chains = vec![plain_closure(chain(&w.m, 1), &m1.entry_ref)];
+    });
+    let second = w.log.append(&w.m, 1, draft);
+    let third = w.log.append(&w.o, 1, after(&w, &second, |_| {}));
+    let mut frontier = heads_of(&w, &genesis_chains(&w));
+    for head in frontier.iter_mut() {
+        if head.chain == start.chain {
+            *head = start;
+        }
+    }
+    let mh3 = third.entry_ref.entry_hash;
+    let point = point_by_o(&mut w, 1, None, mh3, frontier, &[&genesis, &third]);
+    let mut s = Scenario::new(
+        "checkpoint_below_a_self_closure",
+        "a frontier below the place a device closed its own segment at covers no manifest of that segment, and the next manifest names it: not causally closed",
+        &w,
+    );
+    s.order_sensitive = true;
+    for x in [&genesis, &m1, &second, &third] {
+        s.entry(x, APPLIED, ACCEPTED);
+    }
+    s.entry(
+        &point,
+        "rejected:checkpoint_not_closed",
+        "checkpoint_not_closed",
+    );
+    s.pins_from = Some(vec![genesis, m1, second, third]);
+    s.cases("integrity_error:checkpoint_not_closed")
+}
+
 fn fork_below_checkpoint_frontier() -> Vec<Value> {
     let mut w = World::new();
     let genesis = w.genesis();
@@ -3448,6 +3560,9 @@ fn point_scenario_cases() -> Vec<Value> {
     let mut cases = Vec::new();
     cases.extend(checkpoint_state_full());
     cases.extend(checkpoint_after_closure_removed());
+    cases.extend(checkpoint_after_self_closure_removed(false));
+    cases.extend(checkpoint_after_self_closure_removed(true));
+    cases.extend(checkpoint_below_a_self_closure());
     cases.extend(fork_below_checkpoint_frontier());
     cases.extend(mismatching_checkpoint_cloud());
     cases.extend(checkpoint_not_owner());
@@ -3888,6 +4003,176 @@ fn own_store_checkpoint_above_branch_closure() -> Vec<Value> {
         "reordered_streams": [id(STREAM).to_string()],
     }));
     s.pins_from = Some(vec![genesis, c1, close]);
+    s.cases("ok")
+}
+
+/// The manifest after `prev` that takes out the last device of the store,
+/// whose segment ends at `at`.
+fn without_last(w: &World, prev: &Signed, at: &EntryRef) -> Draft {
+    after(w, prev, |next| {
+        next.members[0].devices.pop();
+        next.closed_chains = vec![plain_closure(at.chain, at)];
+    })
+}
+
+fn own_store_checkpoint_after_self_closure_removed() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xA80));
+    let frontier = heads_of(&w, &own_chains(&w, &b, &c));
+    let p1 = point_by(&mut w.log, &w.o, 1, None, g, frontier, &[&genesis, &c1]);
+    let over = Some(p1.entry_ref.entry_hash);
+    let mut d = without_last(&w, &genesis, &c1.entry_ref);
+    d.checkpoint_ref = over;
+    let second = w.log.append(&c, 1, d);
+    let mut d = after(&w, &second, |next| next.closed_chains.clear());
+    d.checkpoint_ref = over;
+    let third = w.log.append(&w.o, 1, d);
+    let mh3 = third.entry_ref.entry_hash;
+    let frontier = heads_of(&w, &own_chains(&w, &b, &c)[..2]);
+    let set = [&genesis, &c1, &p1, &second, &third];
+    let p2 = point_by(&mut w.log, &w.o, 2, over, mh3, frontier, &set);
+    let mut d = Draft::control(entry::KIND_GENERATION_CLOSE, mh3, Section::GenerationClose);
+    d.checkpoint_ref = Some(p2.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let mut s = own_scenario(
+        "own_store_checkpoint_after_self_closure_removed",
+        "a device leaves by its own manifest right past a checkpoint, which stays used, and another device removes the closure: the next checkpoint covers the segment with that manifest, and the generation closes",
+        &w,
+        &[&b, &c],
+    );
+    for x in [&genesis, &c1, &p1, &second, &third, &p2, &close] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.states.insert("1".into(), state_hash(&p1));
+    s.states.insert("2".into(), state_hash(&p2));
+    s.cases("ok")
+}
+
+fn own_store_self_closure_beside_a_checkpoint() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let start = heads_of(&w, &own_chains(&w, &b, &c));
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xA81));
+    let b1 = w.log.append(&b, 1, op_draft(g, 0xA82));
+    // `c` leaves by itself and names what the checkpoint of `a` has not.
+    let mut d = without_last(&w, &genesis, &c1.entry_ref);
+    d.seen_heads = vec![b1.entry_ref];
+    let late = w.log.append(&c, 1, d);
+    let d = without_last(&w, &genesis, &c1.entry_ref);
+    let second = grind_by(&mut w.log, &w.o, &d, 0x1_0000, |s| below(s, &late));
+    let mut frontier = start;
+    for head in frontier.iter_mut() {
+        if head.chain == c1.entry_ref.chain {
+            *head = c1.entry_ref;
+        } else if head.chain == chain(&w.o, 1) {
+            *head = second.entry_ref;
+        }
+    }
+    let mh2 = second.entry_ref.entry_hash;
+    let set = [&genesis, &c1, &second];
+    let point = point_by(&mut w.log, &w.o, 1, None, mh2, frontier, &set);
+    let mut s = own_scenario(
+        "own_store_self_closure_beside_a_checkpoint",
+        "a revoked device leaves by its own manifest at the very place of its revocation, on a branch that is not the main one, and names an entry the checkpoint of the main branch does not cover: that manifest is not of the checkpoint's set, and the checkpoint stays used",
+        &w,
+        &[&b, &c],
+    );
+    for x in [&genesis, &c1, &b1, &second, &point, &late] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+/// `c` moves to its next segment on a branch that loses; with `again` it writes
+/// there and moves once more. `b` writes under the last of these manifests, and
+/// `a`, whose branch wins, closes the generation.
+fn own_store_close_keeps_a_losing_branch(again: bool) -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let c1 = w
+        .log
+        .append(&c, 1, op_draft(genesis.entry_ref.entry_hash, 0xA90));
+    let second = after(&w, &genesis, |_| {});
+    let loses = w.log.append(&b, 1, second.clone());
+    let d = after(&w, &loses, |next| move_device(next, 2, &c1.entry_ref));
+    let mut moved = w.log.append(&c, 1, d);
+    let mut beside = vec![(moved.clone(), APPLIED)];
+    if again {
+        // In a segment the main branch never opened.
+        let c2 = in_stream(moved.entry_ref.entry_hash, STREAM + 2, 0xA91, vec![]);
+        let c2 = w.log.append(&c, 3, c2);
+        let d = after(&w, &moved, |next| move_device(next, 2, &c2.entry_ref));
+        moved = w.log.append(&c, 3, d);
+        beside.push((c2, "rejected:log_author_not_permitted"));
+        beside.push((moved.clone(), APPLIED));
+    }
+    let b1 = in_stream(moved.entry_ref.entry_hash, STREAM + 1, 0xA92, vec![]);
+    let b1 = w.log.append(&b, 1, b1);
+    let wins = grind_by(&mut w.log, &w.o, &second, 0x1_0000, |s| below(s, &loses));
+    let d = without_last(&w, &wins, &c1.entry_ref);
+    let third = w.log.append(&w.o, 1, d);
+    let mh3 = third.entry_ref.entry_hash;
+    let mut heads = heads_of(&w, &own_chains(&w, &b, &c)[..2]);
+    heads.push(c1.entry_ref);
+    let point = point_by(&mut w.log, &w.o, 1, None, mh3, heads, &[&c1, &b1]);
+    let close = close_over(&mut w.log, &w.o, mh3, &point);
+    let (name, description) = if again {
+        (
+            "own_store_close_keeps_a_manifest_past_a_lost_segment",
+            "a device moves to its next segment twice on a branch that loses, and writes between: no checkpoint of the main branch reaches the second of these manifests, but an entry of the last checkpoint names it, so the close leaves both",
+        )
+    } else {
+        (
+            "own_store_close_keeps_a_self_closure_of_a_losing_branch",
+            "a device moves to its next segment on a branch that loses, and another writes under that manifest: the last checkpoint of the main branch covers the entry and not the manifest, and the close leaves both",
+        )
+    };
+    let mut s = own_scenario(name, description, &w, &[&b, &c]);
+    for x in [&genesis, &c1, &wins, &third, &loses] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    for (x, outcome) in &beside {
+        s.entry(x, outcome, NOT_SENT);
+    }
+    for x in [&b1, &point, &close] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+fn own_store_close_keeps_its_branch_past_a_closure() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let start = w.log.head(&chain(&c, 1));
+    let d = after(&w, &genesis, |_| {});
+    let of_c = w.log.append(&c, 1, d);
+    // `a` takes `c` out below that manifest, at its level, and loses it.
+    let d = without_last(&w, &genesis, &start);
+    let out = grind_by(&mut w.log, &w.o, &d, 0x1_0000, |s| below(&of_c, s));
+    let b1 = op_draft(of_c.entry_ref.entry_hash, 0xA93);
+    let b1 = w.log.append(&b, 1, b1);
+    let d = without_last(&w, &of_c, &start);
+    let third = w.log.append(&w.o, 1, d);
+    let mh3 = third.entry_ref.entry_hash;
+    let mut heads = heads_of(&w, &own_chains(&w, &b, &c)[..2]);
+    heads.push(start);
+    let point = point_by(&mut w.log, &w.o, 1, None, mh3, heads, &[&b1]);
+    let close = close_over(&mut w.log, &w.o, mh3, &point);
+    let mut s = own_scenario(
+        "own_store_close_keeps_its_branch_past_a_closure",
+        "two manifests of one level: one takes out the signer of the other below that one's place, and loses. The main branch goes over a manifest that no frontier reaches, and the close of the generation leaves it, with what stands under it",
+        &w,
+        &[&b, &c],
+    );
+    for x in [&genesis, &of_c, &out, &b1, &third, &point, &close] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.states.insert("1".into(), state_hash(&point));
     s.cases("ok")
 }
 
@@ -5171,6 +5456,11 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_invalid_manifest_discarded());
     cases.extend(own_store_checkpoint_fork_smaller_hash());
     cases.extend(own_store_checkpoint_above_branch_closure());
+    cases.extend(own_store_checkpoint_after_self_closure_removed());
+    cases.extend(own_store_self_closure_beside_a_checkpoint());
+    cases.extend(own_store_close_keeps_a_losing_branch(false));
+    cases.extend(own_store_close_keeps_a_losing_branch(true));
+    cases.extend(own_store_close_keeps_its_branch_past_a_closure());
     cases.extend(own_store_single_owner_account());
     cases.extend(own_store_generation_close());
     cases.extend(own_store_next_generation_two_geneses());

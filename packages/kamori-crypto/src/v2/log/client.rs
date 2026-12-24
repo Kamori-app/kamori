@@ -33,7 +33,7 @@ mod draft;
 mod epochs;
 mod line;
 mod stop;
-use closures::Closures;
+use closures::{Closures, new_closures};
 pub use epochs::VerifiedEpoch;
 use line::{Grown, Held, Highest, Line};
 pub use stop::{SpaceStop, StopAction, StopCause};
@@ -249,7 +249,11 @@ impl Run<'_> {
             };
             rights::check_entry_rights(entry, &view, self)
         } else {
-            rights::check_entry_rights(entry, &Main { run: self }, self)
+            let view = Main {
+                run: self,
+                line: self.main,
+            };
+            rights::check_entry_rights(entry, &view, self)
         }
     }
 
@@ -313,11 +317,37 @@ impl Run<'_> {
     fn closures_below(&self, chain: &ChainId, seq: u64) -> Vec<&Closed> {
         self.closures.at(chain, Some(seq))
     }
+
+    /// The manifest `hash` and those under it, by level.
+    fn branch(&self, hash: &[u8; 32]) -> Vec<usize> {
+        let mut branch: Vec<usize> = Vec::new();
+        let mut at = *hash;
+        while branch.len() < self.manifests.len()
+            && let Some(m) = self.manifest_index.get(&at)
+        {
+            branch.push(m);
+            match manifest_section(&self.items[m].entry) {
+                Some(section) => at = section.prev_manifest_hash,
+                None => break,
+            }
+        }
+        branch.reverse();
+        branch
+    }
+
+    /// Whether the entry `hash` is one of `line`.
+    fn stands_in(&self, line: &[usize], hash: &[u8; 32]) -> bool {
+        line.iter()
+            .any(|&i| self.items[i].entry_ref.entry_hash == *hash)
+    }
 }
 
 /// The manifests of a run as entries name them (`Run::named`).
 struct Main<'r, 'a> {
     run: &'r Run<'a>,
+    /// For a checkpoint, the branch of the manifest it names, by level up to
+    /// that one: what its signer knew, whichever branch ends up the main one.
+    line: &'r [usize],
 }
 
 impl ManifestHistory for Main<'_, '_> {
@@ -329,6 +359,9 @@ impl ManifestHistory for Main<'_, '_> {
     }
     fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
         self.run.closed_below(closed, seq)
+    }
+    fn in_line(&self, hash: &[u8; 32]) -> bool {
+        self.run.stands_in(self.line, hash)
     }
 }
 
@@ -426,6 +459,9 @@ impl ManifestHistory for Branch<'_, '_> {
             .iter()
             .filter_map(|&i| manifest_section(&self.run.items[i].entry))
             .any(|m| rights::carries_below(m, closed, seq))
+    }
+    fn in_line(&self, hash: &[u8; 32]) -> bool {
+        self.run.stands_in(self.manifests, hash)
     }
 }
 
@@ -3650,10 +3686,12 @@ impl SpaceView {
                 prefer,
                 close: order.close,
             };
+            let under_it = self.manifests_under(&kept, [point, at], &manifest_index);
             for (i, item) in self.items.iter().enumerate() {
                 if i == at
                     || i == point
                     || kept.get(&item.entry_ref.entry_hash).is_some()
+                    || under_it[i]
                     || self.stands_past_the_frontier(ix, at, candidates, i)
                 {
                     continue;
@@ -3809,11 +3847,17 @@ impl SpaceView {
         // «Закрытие»). The server may have taken one before, in the cloud: it
         // broke `cut_stale`, or lost the manifest for a while.
         if let Some(own) = self.own_device {
+            // In the own store every candidate counts: a manifest that the
+            // generation close cut still opened the device its segment.
+            let given = match self.profile {
+                Profile::Cloud => &manifests[..],
+                Profile::OwnStore => candidates,
+            };
             // Each segment's own certificate, as an accepted manifest names
             // it: an entry of another account under the same device id is not
             // the own device's.
             let mut slots: Vec<&DeviceSlot> = Vec::new();
-            for m in self.sections(&manifests) {
+            for m in self.sections(given) {
                 if let Some((_, slot)) = m.device(&own)
                     && !slots.contains(&slot)
                 {
@@ -3828,13 +3872,16 @@ impl SpaceView {
                 if item.entry.chain.device_id != own || !slots.iter().any(certified) {
                     continue;
                 }
-                // Admitted only by a manifest off the main branch: back to the
-                // queue, to go again in the segment the main branch opens.
+                // Admitted only by a manifest off the main branch; or behind
+                // such an entry in its chain; or refused while a manifest that
+                // the generation close cut held the level: back to the queue,
+                // to go again in the segment the main branch opens.
                 if self.profile == Profile::OwnStore
                     && out[i] == EntryOutcome::Rejected(ErrorCode::LogAuthorNotPermitted)
-                    && manifest_index
+                    && ix
+                        .by_hash
                         .get(&item.entry.manifest_hash)
-                        .is_some_and(|m| !main.contains(&m))
+                        .is_some_and(|m| given.contains(&m))
                 {
                     out[i] = EntryOutcome::ReturnedToQueue;
                     continue;
@@ -3924,7 +3971,10 @@ impl SpaceView {
             prefer,
             close: order.close,
         };
-        let main_view = Main { run: &run };
+        let main_view = Main {
+            run: &run,
+            line: &main,
+        };
         let owner = |e: &LogEntry| rights::owner_signed(&main_view, e);
         let base = self.resolver(&owner);
         let mut orders = Vec::new();
@@ -4075,6 +4125,34 @@ impl SpaceView {
             }
             _ => false,
         }
+    }
+
+    /// By item, in the own store: the manifests that the generation's last
+    /// checkpoint and its close, `ends`, and the entries of the set `kept` stand
+    /// on (`manifest_hash`; a seen head is not one), and those under them. One
+    /// of them may stand past a closure, where no frontier reaches it: on
+    /// another branch, or on the checkpoint's own when the closure is of
+    /// another; and the close may name a newer one than the checkpoint. The
+    /// close leaves the set as it was, and itself, so it leaves these too (2a
+    /// «generation-close»).
+    fn manifests_under(&self, kept: &Keys, ends: [usize; 2], manifests: &Keys) -> Vec<bool> {
+        let mut found = vec![false; self.items.len()];
+        if self.profile != Profile::OwnStore {
+            return found;
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            if !ends.contains(&i) && kept.get(&item.entry_ref.entry_hash).is_none() {
+                continue;
+            }
+            let mut named = &item.entry.manifest_hash;
+            while let Some(m) = manifests.get(named)
+                && !found[m]
+            {
+                found[m] = true;
+                named = &self.items[m].entry.manifest_hash;
+            }
+        }
+        found
     }
 
     /// By item: the newer writer's manifest under a manifest, itself or the
@@ -4481,39 +4559,52 @@ impl SpaceView {
         point_section(&self.items[*named].entry)
     }
 
-    /// The chains that the manifests of the cloud's line `manifests` above level
-    /// `from` and up to `to` close and those before them do not.
-    fn newly_closed(&self, manifests: &[usize], from: u64, to: u64) -> Vec<ChainId> {
-        let closures = |k: usize| {
-            manifest_section(&self.items[manifests[k]].entry).map_or(&[][..], |m| &m.closed_chains)
-        };
-        let mut chains = Vec::new();
-        for k in from as usize..to as usize {
-            // Most are those of the manifest before it.
-            let before = k.checked_sub(1).map_or(&[][..], closures);
-            for c in closures(k) {
-                let inherited = before.binary_search_by_key(&c.chain, |b| b.chain);
-                if !inherited.is_ok_and(|b| before[b] == *c) && !chains.contains(&c.chain) {
-                    chains.push(c.chain);
-                }
-            }
-        }
-        chains
+    /// The closures of the manifest `i`, an item.
+    fn closures_in(&self, i: usize) -> &[Closed] {
+        manifest_section(&self.items[i].entry).map_or(&[], |m| &m.closed_chains)
     }
 
-    /// What a checkpoint adds to the set before it is what the whole set gives.
+    /// The anchors of the closures that the manifests of the cloud's line
+    /// `manifests` above level `from` and up to `to` carry and those before them
+    /// do not, one of a chain: a segment closes once.
+    fn newly_closed(&self, manifests: &[usize], from: u64, to: u64) -> Vec<EntryRef> {
+        let mut found = Vec::new();
+        for k in from as usize..to as usize {
+            // Most are those of the manifest before it.
+            let before = k.checked_sub(1).map(|b| self.closures_in(manifests[b]));
+            let new = new_closures(before.unwrap_or_default(), self.closures_in(manifests[k]));
+            found.extend(new.map(Closed::anchor));
+        }
+        found
+    }
+
+    /// The anchors of the closures that the manifests of `line` after the first
+    /// `from` let go: the one before still carries them.
+    fn let_go(&self, line: &[usize], from: usize) -> Vec<EntryRef> {
+        let mut found = Vec::new();
+        for pair in line.windows(2).skip(from.saturating_sub(1)) {
+            let gone = new_closures(self.closures_in(pair[1]), self.closures_in(pair[0]));
+            found.extend(gone.map(Closed::anchor));
+        }
+        found
+    }
+
+    /// What a checkpoint adds to the set before it is what the whole set gives,
+    /// with all that the manifests of its line `line` let go.
     #[cfg(test)]
     fn same_as_whole(
         &self,
-        covered: &Covered,
+        run: &Run<'_>,
+        line: &[usize],
         section: &CheckpointSection,
         manifests: &dyn ManifestHistory,
-        run: &Run<'_>,
         owner: &dyn Fn(&LogEntry) -> bool,
         next: &Result<Addition, ErrorCode>,
     ) {
-        let base = self.base_view(owner);
-        let whole = rights::whole::next_set(&covered.set(), section, manifests, run, base.as_ref());
+        let (covered, base) = (run.covered, self.base_view(owner));
+        let set = covered.set();
+        let gone = self.let_go(line, 0);
+        let whole = rights::whole::next_set(&set, section, &gone, manifests, run, base.as_ref());
         let next = next.as_ref().map(|added| covered.with(added));
         assert_eq!(next, whole.as_ref().cloned());
     }
@@ -4540,8 +4631,9 @@ impl SpaceView {
         });
         // The cloud's manifests are one line from seq 1.
         let upto = |hash: &[u8; 32]| run.manifest(hash).map_or(0, |m| m.manifest_seq);
-        let before = run.points.last();
-        let before = before.map_or(0, |&p| upto(&self.items[p].entry.manifest_hash));
+        let last = run.points.last();
+        let last = last.map(|&p| &self.items[p].entry.manifest_hash);
+        let before = last.map_or(0, upto);
         let now = upto(&entry.manifest_hash);
         // Not below the manifest of the checkpoint before (the server takes
         // a checkpoint only on the current manifest).
@@ -4549,12 +4641,22 @@ impl SpaceView {
             return self.served(ErrorCode::ManifestStale);
         }
         // The own store reads the manifests as its entries do, every branch's
-        // closures included: they are the same for every checkpoint.
+        // closures included: they are the same for every checkpoint. What was
+        // let go since the one before it reads in the checkpoint's branch; in
+        // the cloud that one covers it, or it was closed since (invariant 3).
         let view = UpTo { run, seq: now };
-        let main = Main { run };
+        let branch = match self.profile {
+            Profile::Cloud => Vec::new(),
+            Profile::OwnStore => run.branch(&entry.manifest_hash),
+        };
+        let main = Main { run, line: &branch };
         let (manifests, closed): (&dyn ManifestHistory, _) = match self.profile {
             Profile::Cloud => (&view, self.newly_closed(run.manifests, before, now)),
-            Profile::OwnStore => (&main, Vec::new()),
+            Profile::OwnStore => {
+                let last = last.map(|hash| run.branch(hash)).unwrap_or_default();
+                let same = last.iter().zip(&branch).take_while(|(a, b)| a == b);
+                (&main, self.let_go(&branch, same.count()))
+            }
         };
         let checked = rights::check_header(entry, section, prev, manifests, run).and_then(|()| {
             // The role of a carry's author as the check reads the manifests:
@@ -4566,7 +4668,13 @@ impl SpaceView {
                 .covered
                 .next(section, manifests, run, base.as_ref(), &closed, held);
             #[cfg(test)]
-            self.same_as_whole(run.covered, section, manifests, run, &owner, &next);
+            {
+                let line = match self.profile {
+                    Profile::Cloud => &run.manifests[..now as usize],
+                    Profile::OwnStore => &branch[..],
+                };
+                self.same_as_whole(run, line, section, manifests, &owner, &next);
+            }
             next
         });
         match checked {
@@ -5039,19 +5147,7 @@ impl SpaceView {
             return Err(ErrorCode::ManifestChangeNotPermitted);
         }
         // Its branch: the manifests before it, by level.
-        let mut lineage: Vec<usize> = Vec::new();
-        let mut at = entry.manifest_hash;
-        while let Some(m) = run.manifest_index.get(&at) {
-            if lineage.contains(&m) {
-                break;
-            }
-            lineage.push(m);
-            match manifest_section(&self.items[m].entry) {
-                Some(section) => at = section.prev_manifest_hash,
-                None => break,
-            }
-        }
-        lineage.reverse();
+        let lineage = run.branch(&entry.manifest_hash);
         // Invariant 3 by the branch's own checkpoints: any valid one that
         // covers the closure is enough, whichever checkpoint ends up used.
         let mut covered: Vec<EntryRef> = Vec::new();
@@ -5062,11 +5158,7 @@ impl SpaceView {
                 .filter(|c| next.closure(&c.chain).is_none())
                 .collect();
             self.covered(run, &lineage, &dropped)?;
-            covered.extend(dropped.iter().map(|c| EntryRef {
-                chain: c.chain,
-                position: c.position,
-                entry_hash: c.entry_hash,
-            }));
+            covered.extend(dropped.iter().map(|c| c.anchor()));
         }
         // Invariant 5 by what the signer knew: the checkpoints its entry
         // names and those it signed. A checkpoint it never saw does not bind
@@ -5333,8 +5425,23 @@ impl SpaceView {
         rights::check_header(entry, section, prev, &view, run)?;
         let owner = |e: &LogEntry| rights::owner_signed(&view, e);
         let base = self.resolver(&owner);
-        let added = covered.next(section, &view, run, base.as_ref(), &[], None)?;
-        Ok(covered.with(&added))
+        // What was let go up to the manifest of the checkpoint before is in its
+        // set, which was judged in this branch too.
+        let before = prev.and_then(|(hash, _)| {
+            let named = &self.items[run.by_hash.get(&hash)?].entry.manifest_hash;
+            view.manifests
+                .iter()
+                .position(|&m| self.items[m].entry_ref.entry_hash == *named)
+        });
+        let gone = self.let_go(view.manifests, before.map_or(0, |k| k + 1));
+        let next = covered.next(section, &view, run, base.as_ref(), &gone, None);
+        #[cfg(test)]
+        {
+            let covered = &covered;
+            let run = Run { covered, ..*run };
+            self.same_as_whole(&run, view.manifests, section, &view, &owner, &next);
+        }
+        Ok(covered.with(&next?))
     }
 
     /// For each blocked entry, whether it only waits: some parent of it, or

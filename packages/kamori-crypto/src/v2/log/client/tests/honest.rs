@@ -14,13 +14,15 @@ use crate::v2::log::server::Closing;
 const LOGS: u64 = 100;
 
 /// The cloud's space and its server.
-struct Honest {
-    w: World,
-    server: ServerSpace,
-    all: Vec<Signed>,
+pub(super) struct Honest {
+    /// The log, for a failure to name.
+    name: String,
+    pub w: World,
+    pub server: ServerSpace,
+    pub all: Vec<Signed>,
     /// The manifests the server took, and the checkpoints with their states.
-    manifests: Vec<Signed>,
-    points: Vec<(Signed, Vec<u8>)>,
+    pub manifests: Vec<Signed>,
+    pub points: Vec<(Signed, Vec<u8>)>,
     seen: Seen,
 }
 
@@ -36,30 +38,35 @@ struct Seen {
     points: usize,
     manifests: usize,
     epochs: usize,
-    /// Manifests that let go of a closure the last checkpoint covers.
+    /// Manifests that let go of a closure the last checkpoint covers, and of
+    /// one a device made of its own chain.
     dropped: usize,
+    left: usize,
+    /// Devices taken out that came back.
+    back: usize,
 }
 
 /// What closes the generation, the state of the checkpoint and the genesis of
 /// the next one.
-struct End {
+pub(super) struct End {
     point: Signed,
     close: Signed,
     state: Vec<u8>,
     next: Signed,
 }
 
-fn hash(s: &Signed) -> [u8; 32] {
+pub(super) fn hash(s: &Signed) -> [u8; 32] {
     s.entry_ref.entry_hash
 }
 
 impl Honest {
-    fn new() -> Honest {
+    pub fn new(name: String) -> Honest {
         let w = world();
         let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
         let g = w.genesis.clone();
         assert_eq!(send_to(&mut server, &w.certs, &g), Ok(g.entry_ref));
         Honest {
+            name,
             w,
             server,
             all: vec![g.clone()],
@@ -69,15 +76,15 @@ impl Honest {
         }
     }
 
-    fn signer(&self, who: usize) -> &Signer {
+    pub fn signer(&self, who: usize) -> &Signer {
         [&self.w.o, &self.w.p, &self.w.m, &self.w.r][who]
     }
 
-    fn manifest(&self) -> &Signed {
+    pub fn manifest(&self) -> &Signed {
         self.manifests.last().unwrap()
     }
 
-    fn section(&self) -> &ManifestSection {
+    pub fn section(&self) -> &ManifestSection {
         manifest_section(&self.manifest().entry).unwrap()
     }
 
@@ -88,8 +95,17 @@ impl Honest {
         slot.map(|slot| slot.chain_segment)
     }
 
+    /// The head of the chain `who` writes to.
+    pub fn head(&self, who: usize) -> Option<EntryRef> {
+        let chain = ChainId {
+            device_id: self.signer(who).device_id(),
+            chain_segment: self.segment(who)?,
+        };
+        Some(self.w.log.head(&chain))
+    }
+
     /// Sends `draft` of `who` to the server; what it refuses is not written.
-    fn send(&mut self, who: usize, draft: Draft) -> Option<Signed> {
+    pub fn send(&mut self, who: usize, draft: Draft) -> Option<Signed> {
         let segment = self.segment(who)?;
         let mut log = self.w.log.clone();
         let s = log.append(self.signer(who), segment, draft);
@@ -198,34 +214,74 @@ impl Honest {
         (draft, state)
     }
 
-    fn point(&mut self, r: &mut Random, who: usize) {
-        let (draft, state) = self.checkpoint(r, who, false);
-        if let Some(p) = self.send(who, draft) {
-            self.points.push((p, state));
-            self.seen.points += 1;
-        }
+    /// The [`Honest::checkpoint`] of `who`, sent; whether it was taken.
+    pub fn point(&mut self, r: &mut Random, who: usize, whole: bool) -> bool {
+        let (draft, state) = self.checkpoint(r, who, whole);
+        let Some(p) = self.send(who, draft) else {
+            return false;
+        };
+        self.points.push((p, state));
+        self.seen.points += 1;
+        true
+    }
+
+    /// The next manifest, by `who`, sent; whether it was taken.
+    pub fn next(&mut self, who: usize, edit: impl FnOnce(&mut ManifestSection)) -> bool {
+        let mut draft = next_manifest(&self.w, self.manifest(), edit);
+        draft.checkpoint_ref = self.points.last().map(|(p, _)| hash(p));
+        let Some(s) = self.send(who, draft) else {
+            return false;
+        };
+        self.manifests.push(s);
+        self.seen.manifests += 1;
+        true
+    }
+
+    /// `whom`, out of the space, comes back in a new segment, by `who`.
+    pub fn back(&mut self, who: usize, whom: usize) -> bool {
+        let role = [Role::Owner, Role::Owner, Role::Editor, Role::Reader][whom];
+        let signer = self.signer(whom);
+        let account = signer.certificate.account_identity_hash;
+        let mut again = member(account, role, signer);
+        let back = self.next(who, |m| {
+            again.devices[0].chain_segment = m.manifest_seq;
+            let of = |m: &Member| m.account_identity_hash.cmp(&account);
+            match m.members.binary_search_by(of) {
+                Ok(at) => m.members[at] = again,
+                // The key of an epoch before is not for a new account.
+                Err(at) => {
+                    m.members.insert(at, again);
+                    set_epoch(&SPACE, m, m.key_epoch + 1);
+                }
+            }
+        });
+        self.seen.back += usize::from(back);
+        back
+    }
+
+    /// Whether the device of the chain `closed` closed it itself.
+    fn left(&self, closed: &Closed) -> bool {
+        let mut manifests = self.manifests.iter().map(|m| m.entry_ref);
+        manifests.any(|m| m.chain == closed.chain && m.position == closed.position + 1)
     }
 
     /// The next manifest, by `who`: closes the chain of `whom` and takes it out
-    /// or opens its next segment, or renews its certificate.
+    /// or opens its next segment, or renews its certificate; one that is out
+    /// comes back.
     fn change(&mut self, r: &mut Random, who: usize, whom: usize) {
-        let Some(segment) = self.segment(whom) else {
+        let Some(end) = self.head(whom) else {
+            self.back(who, whom);
             return;
         };
-        let device = self.signer(whom).device_id();
-        let chain = ChainId {
-            device_id: device,
-            chain_segment: segment,
-        };
-        let end = self.w.log.head(&chain);
+        let (chain, device) = (end.chain, end.chain.device_id);
         let (closes_it, stays) = (!r.one_in(5), !r.one_in(3));
         let renewed = (!closes_it || r.one_in(4)).then(|| self.signer(whom).reissued(|_| {}));
         if let Some(next) = &renewed {
             self.w.certs.0.push(next.certificate.clone());
         }
         let (rotates, drops) = (r.one_in(4), r.one_in(3));
-        let mut dropped = false;
-        let mut draft = next_manifest(&self.w, self.manifest(), |m| {
+        let mut dropped = None;
+        let taken = self.next(who, |m| {
             if closes_it {
                 closes(m, end);
             }
@@ -240,24 +296,22 @@ impl Honest {
                     .devices
                     .retain(|s| stays || !closes_it || s.device_id != device);
             }
-            m.members.retain(|m| !m.devices.is_empty());
+            // The first two are owners: no other takes an account out.
+            m.members.retain(|m| who > 1 || !m.devices.is_empty());
             // One the last checkpoint covers may go (2a «Закрытие»).
             if drops && let Some(at) = m.closed_chains.iter().position(|c| c.chain != chain) {
-                m.closed_chains.remove(at);
-                dropped = true;
+                dropped = Some(m.closed_chains.remove(at));
             }
             if rotates {
                 set_epoch(&SPACE, m, m.key_epoch + 1);
             }
         });
-        draft.checkpoint_ref = self.points.last().map(|(p, _)| hash(p));
-        let Some(s) = self.send(who, draft) else {
+        if !taken {
             return;
-        };
-        self.manifests.push(s);
-        self.seen.manifests += 1;
+        }
         self.seen.epochs += usize::from(rotates);
-        self.seen.dropped += usize::from(dropped);
+        self.seen.dropped += usize::from(dropped.is_some());
+        self.seen.left += usize::from(dropped.is_some_and(|closed| self.left(&closed)));
         if let Some(next) = renewed {
             *[&mut self.w.o, &mut self.w.p, &mut self.w.m, &mut self.w.r][whom] = next;
         }
@@ -267,7 +321,9 @@ impl Honest {
         let who = r.below(4);
         match r.below(10) {
             // The first two are owners.
-            0 | 1 => self.point(r, who % 2),
+            0 | 1 => {
+                self.point(r, who % 2, false);
+            }
             2..=5 => self.write(r, who),
             _ => {
                 let whom = if r.one_in(2) { who } else { r.below(4) };
@@ -278,19 +334,17 @@ impl Honest {
 
     /// Closes the generation, as the author of the last checkpoint if it can,
     /// with that very one; refused, with a new one.
-    fn close(&mut self, r: &mut Random) -> Option<End> {
+    pub fn close(&mut self, r: &mut Random) -> Option<End> {
         let owners = if r.one_in(2) { [0, 1] } else { [1, 0] };
         for (again, who) in [true, false]
             .into_iter()
             .flat_map(|a| owners.map(|w| (a, w)))
         {
-            let Some(segment) = self.segment(who) else {
+            let device = self.section().device(&self.signer(who).device_id());
+            let Some((_, slot)) = device.filter(|(m, _)| m.role() == Role::Owner) else {
                 continue;
             };
-            let chain = ChainId {
-                device_id: self.signer(who).device_id(),
-                chain_segment: segment,
-            };
+            let (chain, segment) = (slot.chain(), slot.chain_segment);
             let mut log = self.w.log.clone();
             let (point, state) = if again {
                 let head = self.w.log.head(&chain);
@@ -334,7 +388,10 @@ impl Honest {
                 Ok(Closing::Opened(..)) => {}
                 Ok(Closing::Replayed) => unreachable!("closed once"),
                 Err(code) => {
-                    let moved = again && point.entry.manifest_hash != hash(self.manifest());
+                    // A new checkpoint over every head holds, whatever the
+                    // server took before: never `checkpoint_not_closed`.
+                    assert!(again, "{}: {code}", self.name);
+                    let moved = point.entry.manifest_hash != hash(self.manifest());
                     self.seen.stale += usize::from(moved && code == ErrorCode::ManifestStale);
                     continue;
                 }
@@ -365,27 +422,40 @@ fn given(v: &mut SpaceView, h: &Honest, end: &Option<End>) {
 
 fn run(seed: u64, all: &mut Seen) {
     let r = &mut Random::new(seed);
-    let mut h = Honest::new();
+    let mut h = Honest::new(format!("log {seed}"));
     for _ in 0..4 + r.below(14) {
         h.step(r);
     }
     // Often a checkpoint comes last, or a device leaves right after it.
     if r.one_in(2) {
         let who = r.below(2);
-        h.point(r, who);
+        h.point(r, who, false);
         if r.one_in(2) {
             let who = r.below(4);
             h.change(r, who, who);
         }
     }
     let end = h.close(r);
+    stops_no_device(&h, &end, r);
+    let seen = &h.seen;
+    all.refused += seen.refused;
+    all.closed += seen.closed;
+    all.earlier += seen.earlier;
+    all.stale += seen.stale;
+    all.points += seen.points;
+    all.manifests += seen.manifests;
+    all.epochs += seen.epochs;
+    all.dropped += seen.dropped;
+    all.left += seen.left;
+    all.back += seen.back;
+}
+
+/// The devices read the log `h`, closed by `end`, each in its own way.
+pub(super) fn stops_no_device(h: &Honest, end: &Option<End>, r: &mut Random) {
+    let name = &h.name;
     let ok = |v: &SpaceView, what: &str| {
         let health = (v.health(), v.write_gate());
-        assert_eq!(
-            health,
-            (SpaceHealth::Ok, WriteGate::Open),
-            "log {seed}: {what}"
-        );
+        assert_eq!(health, (SpaceHealth::Ok, WriteGate::Open), "{name}: {what}");
     };
 
     // In the server's order, by calls of any size, each up to its head; the
@@ -417,10 +487,10 @@ fn run(seed: u64, all: &mut Seen) {
     }
     let pins = pins.filter(|_| r.one_in(2));
     let mut v = sv(&h.w, Profile::Cloud, None, pins);
-    given(&mut v, &h, &end);
+    given(&mut v, h, end);
     for s in order {
         give(&mut v, &h.w, s);
-        assert_eq!(v.health(), SpaceHealth::Ok, "log {seed}: in any order");
+        assert_eq!(v.health(), SpaceHealth::Ok, "{name}: in any order");
     }
     v.reached_server_head();
     ok(&v, "all of it, in any order");
@@ -430,12 +500,12 @@ fn run(seed: u64, all: &mut Seen) {
             outcome,
             Some(EntryOutcome::Applied | EntryOutcome::BlockedCausalHistory)
         );
-        assert!(fine, "log {seed}: {outcome:?}");
+        assert!(fine, "{name}: {outcome:?}");
     }
 
     // A device with the pins of this generation and only the base goes on.
-    if let Some(end) = &end {
-        assert_eq!(v.next_genesis(), Some(hash(&end.next)), "log {seed}");
+    if let Some(end) = end {
+        assert_eq!(v.next_genesis(), Some(hash(&end.next)), "{name}");
         let named = &end.point.entry.manifest_hash;
         let named = h.manifests.iter().find(|m| hash(m) == *named).unwrap();
         let base = GenerationBase::verify(
@@ -457,15 +527,6 @@ fn run(seed: u64, all: &mut Seen) {
         next.reached_server_head();
         ok(&next, "the next generation");
     }
-    let seen = &h.seen;
-    all.refused += seen.refused;
-    all.closed += seen.closed;
-    all.earlier += seen.earlier;
-    all.stale += seen.stale;
-    all.points += seen.points;
-    all.manifests += seen.manifests;
-    all.epochs += seen.epochs;
-    all.dropped += seen.dropped;
 }
 
 #[test]
@@ -483,7 +544,8 @@ fn a_log_an_honest_server_took_stops_no_device() {
     if logs < LOGS {
         return;
     }
-    assert!(seen.closed as u64 * 2 > logs, "{seen:?}");
+    assert_eq!(seen.closed as u64, logs, "{seen:?}");
     assert!(seen.earlier > 0 && seen.stale > 0, "{seen:?}");
-    assert!(seen.epochs > 0 && seen.dropped > 0, "{seen:?}");
+    assert!(seen.epochs > 0 && seen.back > 0, "{seen:?}");
+    assert!(seen.dropped > seen.left && seen.left > 0, "{seen:?}");
 }

@@ -4,16 +4,16 @@
 use super::*;
 use crate::v2::kdf;
 
-/// A frontier that covers a closure at `c` covers the self-closing manifest
-/// entry right after it too (2a «Закрытие»): it joins the set, so that the
-/// entries naming that manifest are causally closed.
+/// A head at a closure covers the self-closing manifest entry right after it
+/// too, when that is of the checkpoint's line (2a «Набор точки»): it joins the
+/// set, so that the entries naming that manifest are causally closed.
 fn add_self_closing(
     set: &mut Vec<EntryRef>,
-    frontier: &[EntryRef],
+    heads: &[EntryRef],
     manifests: &dyn ManifestHistory,
     entries: &dyn EntryLookup,
 ) -> Result<(), ErrorCode> {
-    for head in frontier {
+    for head in heads {
         for closed in manifests.closures(&head.chain) {
             if closed.position != head.position || closed.entry_hash != head.entry_hash {
                 continue;
@@ -26,7 +26,7 @@ fn add_self_closing(
             }
             let r = next.entry_ref(entry::entry_hash(&next.encode()?));
             let key = place_key(&r.chain, r.position);
-            if set.contains(&r) {
+            if set.contains(&r) || !manifests.in_line(&r.entry_hash) {
                 continue;
             }
             let at = set
@@ -43,7 +43,8 @@ fn add_self_closing(
 /// the set (`checkpoint_not_closed`), else not known at all
 /// (`log_reference_unknown`). Only the manifest of `seq 1` names a genesis
 /// value instead of an entry. A reference to an entry past a closure is not
-/// required (2a «Контрольная точка»).
+/// required (2a «Контрольная точка»); the manifest that closed its segment
+/// there is such an entry only when it is not of the checkpoint's line.
 fn check_causal_closure(
     set: &[EntryRef],
     named: &[&LogEntry],
@@ -54,15 +55,15 @@ fn check_causal_closure(
     for (i, r) in set.iter().enumerate() {
         in_set.insert(r.entry_hash.to_vec(), i);
     }
-    let past_closure = |e: &LogEntry| {
-        manifests
-            .closures(&e.chain)
-            .iter()
-            .any(|c| c.position < e.position && !self_closing(e, c, entries, manifests))
+    let past_closure = |e: &LogEntry, hash: &[u8; 32]| {
+        manifests.closures(&e.chain).iter().any(|c| {
+            c.position < e.position
+                && !(self_closing(e, c, entries, manifests) && manifests.in_line(hash))
+        })
     };
     let refers = |hash: &[u8; 32]| match in_set.get(hash) {
         Some(_) => Ok(()),
-        None if entries.by_hash(hash).is_some_and(past_closure) => Ok(()),
+        None if entries.by_hash(hash).is_some_and(|e| past_closure(e, hash)) => Ok(()),
         None if entries.by_hash(hash).is_some() => Err(ErrorCode::CheckpointNotClosed),
         None => Err(ErrorCode::LogReferenceUnknown),
     };
@@ -96,15 +97,20 @@ fn check_causal_closure(
 }
 
 /// The set and the state of a checkpoint with `frontier` after one with the set
-/// `prev_set`.
+/// `prev_set`. `closed`: the anchors of the closures the manifests of its line
+/// carried; one of a chain the frontier does not name was let go.
 pub(crate) fn next_state(
     prev_set: &[EntryRef],
     frontier: &[EntryRef],
+    closed: &[EntryRef],
     manifests: &dyn ManifestHistory,
     entries: &dyn EntryLookup,
     base: Option<&BaseView<'_>>,
 ) -> Result<(Vec<EntryRef>, Vec<u8>), ErrorCode> {
-    let mut set = checkpoint_set(prev_set, frontier, entries)?;
+    let mut heads = frontier.to_vec();
+    let named = |c: &&EntryRef| frontier.iter().any(|head| head.chain == c.chain);
+    heads.extend(closed.iter().filter(|c| !named(c)));
+    let mut set = checkpoint_set(prev_set, &heads, entries)?;
     // The checkpoint names the last manifest of its set (2a «Состав точки»).
     if let Some(last) = manifests.last_of_set() {
         let mut held = set.iter().filter_map(|r| entries.by_hash(&r.entry_hash));
@@ -112,7 +118,7 @@ pub(crate) fn next_state(
             return Err(ErrorCode::ManifestStale);
         }
     }
-    add_self_closing(&mut set, frontier, manifests, entries)?;
+    add_self_closing(&mut set, &heads, manifests, entries)?;
     let named: Vec<&LogEntry> = set
         .iter()
         .map(|r| entries.by_hash(&r.entry_hash))
@@ -127,11 +133,13 @@ pub(crate) fn next_state(
 pub(crate) fn next_set(
     prev_set: &[EntryRef],
     section: &CheckpointSection,
+    closed: &[EntryRef],
     manifests: &dyn ManifestHistory,
     entries: &dyn EntryLookup,
     base: Option<&BaseView<'_>>,
 ) -> Result<Vec<EntryRef>, ErrorCode> {
-    let (set, state) = next_state(prev_set, &section.frontier, manifests, entries, base)?;
+    let frontier = &section.frontier;
+    let (set, state) = next_state(prev_set, frontier, closed, manifests, entries, base)?;
     if state.len() as u64 != section.state_len || kdf::sha256(&state) != section.state_sha256 {
         return Err(ErrorCode::CheckpointMismatch);
     }

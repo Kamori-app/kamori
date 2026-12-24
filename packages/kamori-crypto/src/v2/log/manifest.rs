@@ -4,7 +4,7 @@
 use uuid::Uuid;
 
 use super::bounds::{MANIFEST_ACCOUNT_DEVICE_MAX, MANIFEST_CLOSED_CHAIN_MAX};
-use super::entry::{ChainId, ENTRY_REF_KEY_LEN};
+use super::entry::{ChainId, ENTRY_REF_KEY_LEN, EntryRef};
 use crate::labels;
 use crate::rotation_bounds::ROTATION_PACKAGE_MAX_COUNT;
 use crate::v2::codec::{Reader, Writer};
@@ -112,6 +112,17 @@ pub struct Closed {
     pub position: u64,
     pub entry_hash: [u8; 32],
     pub fork: Option<ForkProof>,
+}
+
+impl Closed {
+    /// The last entry of the segment that counts.
+    pub(crate) fn anchor(&self) -> EntryRef {
+        EntryRef {
+            chain: self.chain,
+            position: self.position,
+            entry_hash: self.entry_hash,
+        }
+    }
 }
 
 /// The section of a manifest entry.

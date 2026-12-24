@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::v2::log::checkpoint::{Branch, CheckpointState, REPLACES_PREFIX_NONE};
 use crate::v2::log::checkpoint::{StreamState, StreamView};
-use crate::v2::log::entry::{OpRef, OrdinarySection};
+use crate::v2::log::entry::{ChainId, OpRef, OrdinarySection};
 use crate::v2::log::manifest::{Closed, DeviceSlot, ManifestSection, Member};
 use crate::v2::log::manifest::{Role, Source, SourceKind};
 use crate::v2::log::rights::{carries_below, owner_signed, whole};
@@ -43,6 +43,8 @@ struct World {
     places: BTreeMap<(ChainId, u64), [u8; 32]>,
     manifests: Vec<([u8; 32], ManifestSection)>,
     shown: usize,
+    /// One of them that is of another branch.
+    beside: Option<[u8; 32]>,
 }
 
 impl EntryLookup for World {
@@ -69,6 +71,9 @@ impl ManifestHistory for World {
     fn closed_below(&self, closed: &Closed, seq: u64) -> bool {
         let mut shown = self.manifests[..self.shown].iter();
         shown.any(|(_, m)| carries_below(m, closed, seq))
+    }
+    fn in_line(&self, hash: &[u8; 32]) -> bool {
+        self.manifest(hash).is_some() && self.beside != Some(*hash)
     }
 }
 
@@ -370,9 +375,16 @@ impl Both {
             owner_signed: &owner,
         });
         let view = view.as_ref();
+        let mut closed: Vec<EntryRef> = Vec::new();
+        for k in self.read..w.shown {
+            let before = k.checked_sub(1).map(|b| &w.manifests[b].1);
+            let new = w.manifests[k].1.closed_chains.iter();
+            let new = new.filter(|c| before.and_then(|b| b.closure(&c.chain)) != Some(c));
+            closed.extend(new.map(Closed::anchor));
+        }
         // The section a frontier signs with the state the whole set gives.
         let signed = |frontier: &[EntryRef]| {
-            let state = whole::next_state(&self.set, frontier, w, w, view);
+            let state = whole::next_state(&self.set, frontier, &closed, w, w, view);
             let state = state.map_or_else(|_| Vec::new(), |(_, state)| state);
             CheckpointSection {
                 checkpoint_seq: 1,
@@ -399,14 +411,7 @@ impl Both {
                 _ => {}
             }
         }
-        let mut closed = Vec::new();
-        for k in self.read..w.shown {
-            let before = k.checked_sub(1).map(|b| &w.manifests[b].1);
-            let new = w.manifests[k].1.closed_chains.iter();
-            let new = new.filter(|c| before.and_then(|b| b.closure(&c.chain)) != Some(c));
-            closed.extend(new.map(|c| c.chain));
-        }
-        let whole = whole::next_set(&self.set, &section, w, w, view);
+        let whole = whole::next_set(&self.set, &section, &closed, w, w, view);
         let next = |section: &CheckpointSection, held| {
             BaseView::resolved(view, |base| {
                 self.covered.next(section, w, w, base, &closed, held)
@@ -435,6 +440,8 @@ struct Seen {
     lost: usize,
     /// The set was read anew: an entry named as past a closure came into it.
     came_in: usize,
+    /// Entries of a chain the frontier does not name: a closure let it go.
+    let_go: usize,
     held: usize,
 }
 
@@ -458,11 +465,14 @@ fn line_of_checkpoints(seed: u64, seen: &mut Seen) {
             }
         }
         let other_state = r.one_in(12);
+        let named: Vec<ChainId> = frontier.iter().map(|head| head.chain).collect();
         let Ok(added) = both.check(&w, frontier, base.as_ref(), other_state) else {
             seen.refused += 1;
             continue;
         };
         seen.taken += 1;
+        let let_go = added.refs.iter().filter(|r| !named.contains(&r.chain));
+        seen.let_go += let_go.count();
         if added.whole {
             seen.came_in += 1;
         } else {
@@ -481,7 +491,7 @@ fn each_checkpoint_adds_what_the_whole_set_gives() {
     for seed in 0..2_000 {
         line_of_checkpoints(seed, &mut seen);
     }
-    let each = [seen.lost, seen.came_in, seen.held];
+    let each = [seen.lost, seen.came_in, seen.let_go, seen.held];
     assert!(
         seen.taken > 2_000 && each.iter().all(|n| *n > 0),
         "{seen:?}"
@@ -536,6 +546,88 @@ fn both_sides_of_a_fork_stay_for_one_checkpoint() {
     assert!(both.covered.hashes().get(&other.entry_hash).is_none());
 }
 
+/// The first of the chain 0 is the genesis; the chain 2 ends with a manifest
+/// that closes it right before itself, and the entry of the chain 1 names that
+/// manifest. Gives them all, the manifest shown.
+fn leaving() -> (World, [EntryRef; 4]) {
+    let mut w = start(Role::Reader);
+    let (genesis, c) = (w.list[0], chain(2));
+    let mut last = blank(c, w.after(c, None), 1);
+    last.manifest_hash = genesis.entry_hash;
+    let last = w.add(last);
+    let mut m = w.manifests[0].1.clone();
+    m.manifest_seq = 2;
+    m.prev_manifest_hash = genesis.entry_hash;
+    m.members[2].devices.clear();
+    m.closed_chains = vec![Closed {
+        chain: c,
+        position: last.position,
+        entry_hash: last.entry_hash,
+        fork: None,
+    }];
+    let mut closing = blank(c, w.after(c, Some(last)), 2);
+    closing.content_kind = entry::KIND_MANIFEST;
+    closing.manifest_hash = genesis.entry_hash;
+    closing.section = Section::Manifest(m.clone());
+    let closing = w.add(closing);
+    w.manifests.push((closing.entry_hash, m));
+    let mut under = blank(chain(1), w.after(chain(1), None), 3);
+    under.manifest_hash = closing.entry_hash;
+    let under = w.add(under);
+    w.shown = 2;
+    (w, [genesis, last, closing, under])
+}
+
+/// The chain that a frontier does not name is covered up to its closure, with
+/// the manifest that closed it; the frontier that names it at the closure gives
+/// the same set, and one that names it below has no such manifest.
+#[test]
+fn a_chain_let_go_is_covered_with_the_manifest_that_closed_it() {
+    let (w, [genesis, last, closing, under]) = leaving();
+    let below = EntryRef {
+        chain: last.chain,
+        position: 0,
+        entry_hash: w.after(last.chain, None).1,
+    };
+    for frontier in [vec![genesis, under], vec![genesis, under, last]] {
+        let mut both = Both::default();
+        both.check(&w, frontier, None, false).unwrap();
+        assert_eq!(both.set, [genesis, under, last, closing]);
+    }
+    let refused = Both::default().check(&w, vec![genesis, under, below], None, false);
+    assert_eq!(refused.err(), Some(ErrorCode::CheckpointNotClosed));
+}
+
+/// A manifest of another branch is as any entry past its closure: not of the
+/// set, and not asked for, until it is of the checkpoint's own line.
+#[test]
+fn a_manifest_beside_the_line_is_not_asked_for() {
+    let (mut w, [genesis, last, closing, under]) = leaving();
+    w.beside = Some(closing.entry_hash);
+    let below = EntryRef {
+        chain: last.chain,
+        position: 0,
+        entry_hash: w.after(last.chain, None).1,
+    };
+    let low = vec![genesis, under, below];
+    let mut both = Both::default();
+    let added = both.check(&w, low.clone(), None, false).unwrap();
+    both.covered.take(added);
+    assert_eq!(both.set, [genesis, under]);
+    let mut other = Both::default();
+    other
+        .check(&w, vec![genesis, under, last], None, false)
+        .unwrap();
+    assert_eq!(other.set, [genesis, under, last]);
+    // The set before is read again with the line it came into.
+    w.beside = None;
+    let refused = both.check(&w, low, None, false);
+    assert_eq!(refused.err(), Some(ErrorCode::CheckpointNotClosed));
+    both.check(&w, vec![genesis, under, last], None, false)
+        .unwrap();
+    assert_eq!(both.set, [genesis, under, last, closing]);
+}
+
 /// The same streams change in the same way over two states: what held over one
 /// says nothing of the other.
 #[test]
@@ -553,7 +645,7 @@ fn a_comparison_that_held_says_nothing_of_another_state_before() {
     let (one, two, next) = (write(1), write(2), write(3));
     w.shown = 1;
     let section = |frontier: Vec<EntryRef>, before: &[EntryRef]| {
-        let state = whole::next_state(before, &frontier, &w, &w, None);
+        let state = whole::next_state(before, &frontier, &[], &w, &w, None);
         let state = state.unwrap().1;
         CheckpointSection {
             checkpoint_seq: 1,
@@ -625,7 +717,7 @@ fn a_comparison_that_held_says_nothing_after_a_cut() {
 
     w.shown = 1;
     let section = |frontier: Vec<EntryRef>, before: &[EntryRef]| {
-        let state = whole::next_state(before, &frontier, &w, &w, None);
+        let state = whole::next_state(before, &frontier, &[], &w, &w, None);
         let state = state.unwrap().1;
         CheckpointSection {
             checkpoint_seq: 1,

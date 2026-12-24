@@ -1016,8 +1016,9 @@ impl ServerSpace {
     /// The checkpoint `point` that a `generation-close` in `own` follows
     /// names every other chain at the server's head; its own chain it names
     /// right before itself (`check_frontier`). A chain the frontier does not
-    /// name holds only entries past a closure that a covering checkpoint
-    /// removed: none of them counts.
+    /// name is covered up to the closure that a manifest let go, and with the
+    /// manifest that closed it itself (2a «Набор точки»): nothing else past the
+    /// closure counts.
     fn check_final_frontier(&self, own: &ChainId, point: &[u8; 32]) -> Result<(), ErrorCode> {
         let i = self
             .checkpoint_index
