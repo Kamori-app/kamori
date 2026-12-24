@@ -246,6 +246,17 @@ impl Console {
         })
     }
 
+    /// The refused codes in the operators' log: the address and user agent.
+    async fn logged_refusals(&self, operator: &Operator) -> Vec<(Option<String>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT ip_address, user_agent FROM admin_audit_log WHERE event_kind = 'operator_code_refused' AND actor_admin_user_id = $1 AND target_id = $1::text",
+        )
+        .bind(operator.id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
     /// The stored signature counter, and whether the passkey was used and the
     /// operator signed in.
     async fn passkey_use(&self, operator: &Operator) -> (u64, bool, bool) {
@@ -660,4 +671,46 @@ async fn refusals_are_counted_by_step() {
             .unwrap_err();
     }
     assert_eq!(console.failures().await, [2, 1, 6]);
+}
+
+/// The one failure the operators' log has is a refused code after a right
+/// passkey. A stranger adds nothing to it, and whoever has the passkey adds ten
+/// entries a day at most, so they cannot push the rest out of the console.
+#[tokio::test]
+async fn only_a_refused_code_after_the_passkey_is_logged() {
+    let mut console = Console::new().await;
+    console.state.config.trusted_proxy_cidrs = vec!["172.30.0.2/32".parse().unwrap()];
+    console.app = build_router(console.state.clone()).unwrap();
+    let operator = console.enroll().await;
+    let from = [
+        ("x-forwarded-for", "203.0.113.7"),
+        ("user-agent", "Browser/1.0"),
+    ];
+    let entry = (
+        Some("203.0.113.7".to_owned()),
+        Some("Browser/1.0".to_owned()),
+    );
+
+    let mut forger = console.passkey(operator.id);
+    forger.credential_id = operator.passkey.credential_id.clone();
+    for code in [operator.code(0), operator.wrong_code()] {
+        let started = console.start(&operator.username).await;
+        let request = answer(&started, &operator.username, &forger, 1, code);
+        console.finish(LOGIN, &from, &request).await.unwrap_err();
+    }
+    assert_eq!(console.logged_refusals(&operator).await, []);
+
+    for counter in 1..=12 {
+        let started = console.start(&operator.username).await;
+        let code = operator.wrong_code();
+        let request = answer(
+            &started,
+            &operator.username,
+            &operator.passkey,
+            counter,
+            code,
+        );
+        console.finish(LOGIN, &from, &request).await.unwrap_err();
+    }
+    assert_eq!(console.logged_refusals(&operator).await, vec![entry; 10]);
 }

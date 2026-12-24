@@ -547,6 +547,30 @@ pub(crate) async fn issue_token(
     Ok(IssuedAdminToken { token, expires_at })
 }
 
+/// Records that a right passkey of the operator came with a refused code.
+pub(crate) async fn log_refused_code(
+    pool: &PgPool,
+    admin_id: Uuid,
+    user_agent: Option<&str>,
+    ip_address: Option<&str>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO admin_audit_log (
+            id, actor_admin_user_id, event_kind, target_kind, target_id, ip_address, user_agent
+        ) VALUES ($1, $2, 'operator_code_refused', 'admin_user', $3, $4, $5)
+        "#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(admin_id)
+    .bind(admin_id.to_string())
+    .bind(ip_address)
+    .bind(user_agent)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn revoke_session_token(pool: &PgPool, token: &str) -> anyhow::Result<bool> {
     let result = sqlx::query(
         "UPDATE admin_sessions SET revoked_at = now() WHERE token_hash = $1 AND session_kind = 'session' AND revoked_at IS NULL",

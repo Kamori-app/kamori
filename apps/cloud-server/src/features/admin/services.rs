@@ -48,6 +48,9 @@ const CODE_ATTEMPTS: u64 = 5;
 const CODE_ATTEMPTS_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// Longer than the 90 seconds during which the server takes a code.
 const USED_CODE_MEMORY: std::time::Duration = std::time::Duration::from_secs(120);
+/// The console shows the last 200 entries of the log. Whoever has a passkey must
+/// not be able to push the others out with refused codes.
+const REFUSED_CODES_LOGGED_PER_DAY: u64 = 10;
 const ADMIN_PASSKEY_ENROLLMENT_PREFIX: &str = "admin:passkey-enrollment:";
 
 fn passkey_registration_failure(flow_id: Uuid, error: anyhow::Error) -> ApiError {
@@ -317,11 +320,42 @@ pub(crate) async fn login_start(
     auth_start(state, &passkeys).await
 }
 
+/// Logs a code that was refused after a right passkey, with the address: the
+/// passkey may be stolen. No other failure is logged, because anyone can cause
+/// those without end.
+async fn log_refused_code(
+    state: &AppState,
+    headers: &HeaderMap,
+    admin_id: Uuid,
+) -> Result<(), ApiError> {
+    let logged = state
+        .state_store
+        .increment(
+            &format!("admin:refused-codes-logged:{admin_id}"),
+            std::time::Duration::from_secs(24 * 60 * 60),
+        )
+        .await
+        .map_err(internal_error)?;
+    if logged > REFUSED_CODES_LOGGED_PER_DAY {
+        return Ok(());
+    }
+    let client = client_metadata_from_headers(headers);
+    repositories::log_refused_code(
+        &state.pool,
+        admin_id,
+        client.user_agent.as_deref(),
+        client.ip_address.as_deref(),
+    )
+    .await
+    .map_err(internal_error)
+}
+
 /// Checks the passkey, then the code. Until the passkey is proven, the server
 /// does not look at the code or look the operator up, so neither the answer nor
 /// its time depends on them.
 async fn finish_passkey_and_totp(
     state: &AppState,
+    headers: &HeaderMap,
     payload: &AdminAuthFinishRequest,
 ) -> Result<AdminIdentity, ApiError> {
     let credential: PublicKeyCredential = serde_json::from_slice(&payload.credential)
@@ -361,6 +395,7 @@ async fn finish_passkey_and_totp(
     state
         .operator_sign_in_metrics
         .record_failure(OperatorSignInStep::Code);
+    log_refused_code(state, headers, identity.id).await?;
     Err(refusal)
 }
 
@@ -376,7 +411,7 @@ pub(crate) async fn login_finish(
     headers: &HeaderMap,
     payload: AdminAuthFinishRequest,
 ) -> Result<AdminAuthFinishResponse, ApiError> {
-    let identity = finish_passkey_and_totp(state, &payload).await?;
+    let identity = finish_passkey_and_totp(state, headers, &payload).await?;
     let client = client_metadata_from_headers(headers);
     let token = repositories::issue_token(
         &state.pool,
@@ -412,7 +447,7 @@ pub(crate) async fn reauth_finish(
     if session.username != payload.username.trim() {
         return Err(unauthenticated("operator identity mismatch"));
     }
-    let identity = finish_passkey_and_totp(state, &payload).await?;
+    let identity = finish_passkey_and_totp(state, headers, &payload).await?;
     let client = client_metadata_from_headers(headers);
     let token = repositories::issue_token(
         &state.pool,
