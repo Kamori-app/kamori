@@ -15,6 +15,8 @@ use crate::v2::log::testkit::{Account, Directory, Draft, LogBuilder, Signed, Sig
 use crate::v2::log::transition::Profile;
 
 mod grants;
+#[cfg(feature = "log-server")]
+mod way;
 
 const SPACE: Uuid = Uuid::from_u128(1);
 const STREAM: Uuid = Uuid::from_u128(0x50);

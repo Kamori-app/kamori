@@ -8,7 +8,7 @@ use ErrorCode::*;
 const NOT_NAMED: Option<ErrorCode> = Some(KeyPackageRecipientMismatch);
 
 /// The view of the device `by`, at the server's head.
-fn at_head(w: &World, by: &Signer, list: &[&Signed]) -> SpaceView {
+pub(super) fn at_head(w: &World, by: &Signer, list: &[&Signed]) -> SpaceView {
     let mut v = view_by(w, Some(identity(by)), list);
     v.reached_server_head();
     v
@@ -21,7 +21,7 @@ fn identity(signer: &Signer) -> OwnIdentity {
     }
 }
 
-fn of_device(signer: &Signer) -> PackageFor {
+pub(super) fn of_device(signer: &Signer) -> PackageFor {
     PackageFor::Device(signer.certificate_hash)
 }
 
@@ -33,7 +33,7 @@ fn first_to(v: &SpaceView, w: &World, to: &[PackageFor]) -> Result<usize, ErrorC
 }
 
 /// The manifest after `prev` in which `b` adds its device `new`.
-fn adds(w: &mut World, prev: &Signed, new: &Signer) -> Signed {
+pub(super) fn adds(w: &mut World, prev: &Signed, new: &Signer) -> Signed {
     let b = w.b.hash;
     let draft = after(prev, |next| {
         let segment = next.manifest_seq;
