@@ -2710,10 +2710,11 @@ impl SpaceView {
     }
 
     /// The last manifest the pins hold, when it is not among those the rules
-    /// accept (2a «Запись при остановке», (в)): of the earlier session, or of
-    /// the last sound state.
+    /// accept (2a «Запись при остановке», (в)): of the earlier session, of the
+    /// last whole read, which pins what a stop holds back too, or of the last
+    /// sound state.
     fn lost_manifest(&self) -> Option<[u8; 32]> {
-        let pins = self.pins.iter().chain(&self.last_good);
+        let pins = self.pins.iter().chain(&self.kept).chain(&self.last_good);
         self.lost_of(pins, &self.admitted)
     }
 

@@ -445,6 +445,37 @@ fn a_space_stopped_until_an_update_pins_what_it_holds_back() {
     assert!(known.iter().all(|s| next.outcome(&s.entry_ref) == APPLIED));
 }
 
+/// The removal that a stop holds back is pinned at the head. When its rival
+/// comes after that, which the rules alone would go on with, the device signs
+/// nothing on top of that one, in the same session as in the next.
+#[test]
+fn a_rival_of_what_a_stop_pinned_is_no_ground_to_write_on() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let unknown = Draft::control(0x83, hash(&g), Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.m, 1, unknown);
+    let rival = next_manifest(&w, &g, |_| {});
+    let rival = w.log.clone().append(&w.o, 1, rival);
+    let removal = without(&w, &g, &w.r);
+    let removal = w.log.append(&w.p, 1, removal);
+    let own = Some(w.p.device_id());
+    let mut v = sv(&w, Profile::Cloud, own, None);
+    let honest = [&g, &unknown, &removal];
+    honest.iter().for_each(|s| give(&mut v, &w, s));
+    let pins = end(&mut v);
+    assert_eq!(pins.as_ref().unwrap().manifests[1], (2, hash(&removal)));
+    let mut next = sv(&w, Profile::Cloud, own, pins.clone());
+    honest.iter().for_each(|s| give(&mut next, &w, s));
+    for v in [&mut v, &mut next] {
+        give(v, &w, &rival);
+        let stale = SpaceHealth::IntegrityError(ErrorCode::ManifestStale);
+        assert_eq!(v.health(), stale);
+        assert_eq!(v.write_gate(), WriteGate::ManifestPending);
+        assert_eq!(v.current_manifest(), None);
+        assert_eq!(end(v), pins);
+    }
+}
+
 /// What was applied before the stop stays applied and pinned, also when a
 /// removal that waits behind it cuts that.
 #[test]

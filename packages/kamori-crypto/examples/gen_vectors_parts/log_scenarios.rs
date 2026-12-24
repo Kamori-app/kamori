@@ -3622,6 +3622,36 @@ fn a_removal_behind_an_unknown_kind() -> Vec<Value> {
     cases
 }
 
+fn a_rival_of_what_a_stop_pinned() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let unknown = Draft::control(0x83, g, Section::UnknownControl(vec![]));
+    let unknown = w.log.append(&w.m, 1, unknown);
+    let removal = after(&w, &genesis, |next| {
+        next.members.remove(2);
+        let end = w.log.head(&chain(&w.r, 1));
+        next.closed_chains = vec![plain_closure(end.chain, &end)];
+    });
+    let removal = w.log.append(&w.p, 1, removal);
+    let rival = after(&w, &genesis, |_| {});
+    let rival = w.log.append(&w.o, 1, rival);
+    let mut s = Scenario::new(
+        "a_rival_of_what_a_stop_pinned",
+        "a stop holds a removal back, and it is pinned at the head; then the server gives another manifest of its level, which the rules alone would go on with: the pinned one is not among the accepted, so the device signs nothing, not a removal either",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&unknown, WAITING, "log_control_kind_unknown");
+    s.entry(&removal, WAITING, ACCEPTED);
+    s.reached_server_head();
+    s.entry(&rival, WAITING, "manifest_stale");
+    s.pins_from = Some(vec![genesis, removal]);
+    s.write = Some("manifest_pending");
+    s.cases("integrity_error:manifest_stale")
+}
+
 fn unknown_certificate_waits_then_withheld() -> Vec<Value> {
     let mut w = World::new();
     let genesis = w.genesis();
@@ -3724,6 +3754,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(a_closure_below_a_pinned_head());
     cases.extend(pins_move_only_at_the_server_head());
     cases.extend(a_removal_behind_an_unknown_kind());
+    cases.extend(a_rival_of_what_a_stop_pinned());
     cases.extend(unknown_certificate_waits_then_withheld());
     cases.extend(cloud_second_genesis_is_integrity_error());
     cases.extend(cloud_genesis_of_another_anchor_is_integrity_error());
