@@ -86,6 +86,13 @@ impl Member {
             .max()
             .unwrap_or(Role::Reader)
     }
+
+    /// Its recovery key and its devices.
+    pub fn recipients(&self) -> impl Iterator<Item = PackageFor> + '_ {
+        let devices = self.devices.iter();
+        core::iter::once(PackageFor::Recovery(self.account_identity_hash))
+            .chain(devices.map(|slot| PackageFor::Device(slot.device_certificate_hash)))
+    }
 }
 
 /// The proof of a fork closure: two different entries at `fork_position`,
@@ -239,11 +246,7 @@ impl ManifestSection {
     /// Who gets the key of the epoch: the recovery key of each member and each
     /// device (2a «Состав участников»).
     pub fn recipients(&self) -> impl Iterator<Item = PackageFor> + '_ {
-        self.members.iter().flat_map(|member| {
-            let devices = member.devices.iter();
-            core::iter::once(PackageFor::Recovery(member.account_identity_hash))
-                .chain(devices.map(|slot| PackageFor::Device(slot.device_certificate_hash)))
-        })
+        self.members.iter().flat_map(Member::recipients)
     }
 
     /// The member that holds `device_id`, and its slot.

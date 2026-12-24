@@ -4,17 +4,11 @@
 
 use super::*;
 use crate::rotation_bounds::{ROTATION_PACKAGE_MAX_COUNT, ROTATION_REQUEST_MAX_BYTES};
-use crate::v2::key_package::KEY_PACKAGE_BYTES;
 use crate::v2::log::bounds::{LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES};
 
 type Packages = Vec<(PackageFor, Vec<u8>)>;
 /// A change of a set, given a recipient that is not in it.
 type Edit = fn(&mut Packages, PackageFor);
-
-/// All the server keeps.
-fn whole(space: &ServerSpace) -> String {
-    format!("{space:?}")
-}
 
 fn refused(code: ErrorCode) -> Appended {
     Appended {
@@ -89,53 +83,12 @@ fn bad_sets(s: &Signed) -> Vec<(&'static str, Packages, ErrorCode)> {
 }
 
 impl World {
-    /// The current manifest with the next `seq` and `edit`, by `who`.
-    fn manifest(&mut self, who: Who, edit: impl FnOnce(&mut ManifestSection)) -> Signed {
-        let mut next = self.space.current().expect("a manifest").1.clone();
-        let epoch = next.key_epoch;
-        next.manifest_seq += 1;
-        next.prev_manifest_hash = self.mh;
-        edit(&mut next);
-        let draft = Draft::control(entry::KIND_MANIFEST, self.mh, Section::Manifest(next));
-        self.sign(who, draft.in_epoch(epoch))
-    }
-
-    /// `manifest` that opens the next epoch.
-    fn rotation(&mut self, who: Who, edit: impl FnOnce(&mut ManifestSection)) -> Signed {
-        self.manifest(who, |m| {
-            set_epoch(&SPACE, m, m.key_epoch + 1);
-            edit(m);
-        })
-    }
-
     /// The answer to one request, which does not move the builder.
     fn request(&mut self, batch: &[&Signed], packages: &Packages) -> Appended {
         let batch: Vec<_> = batch.iter().map(|s| pair_of(s)).collect();
         let sent = carried(packages);
         self.space
             .append(&batch, &[], &sent, &self.certs, &|_| Some(64))
-    }
-
-    /// `rotation` of `who`, accepted.
-    fn rotate(&mut self, who: Who, edit: impl FnOnce(&mut ManifestSection)) -> Signed {
-        let rotation = self.rotation(who, edit);
-        assert_eq!(self.send(&rotation), Ok(rotation.entry_ref));
-        self.mh = rotation.entry_ref.entry_hash;
-        rotation
-    }
-}
-
-/// Takes member `k` out of `m`, its segments closed where `heads` has them.
-fn takes_out(m: &mut ManifestSection, k: usize, heads: &[EntryRef]) {
-    for slot in m.members.remove(k).devices {
-        let head = heads.iter().find(|h| h.chain == slot.chain());
-        let head = head.expect("a head");
-        m.closed_chains.push(Closed {
-            chain: head.chain,
-            position: head.position,
-            entry_hash: head.entry_hash,
-            fork: None,
-        });
     }
 }
 
@@ -411,20 +364,6 @@ fn a_removed_device_gets_no_package() {
     packages.reverse();
     let got = w.request(&[&rotation], &packages);
     assert_eq!(got.answers, [Ok(rotation.entry_ref)]);
-}
-
-/// Adds `n` accounts without devices.
-fn admit(m: &mut ManifestSection, n: usize) {
-    for i in 0..n as u16 {
-        let mut account = [0xF0; 32];
-        account[1..3].copy_from_slice(&i.to_be_bytes());
-        m.members.push(Member {
-            account_identity_hash: account,
-            identity_generation: 1,
-            sources: vec![direct(Role::Reader)],
-            devices: vec![],
-        });
-    }
 }
 
 #[test]

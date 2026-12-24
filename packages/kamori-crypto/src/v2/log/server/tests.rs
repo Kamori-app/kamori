@@ -4,6 +4,7 @@ use super::*;
 use crate::v2::error::ErrorCode::*;
 use crate::v2::identity::DeviceCertificate;
 use crate::v2::kdf;
+use crate::v2::key_package::KEY_PACKAGE_BYTES;
 use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
 use crate::v2::log::checkpoint::{self, REPLACES_PREFIX_NONE, REPLACES_PREFIX_SET};
 use crate::v2::log::manifest::{DeviceSlot, ForkProof, Member, Role, Source, SourceKind};
@@ -352,6 +353,66 @@ impl World {
         assert_eq!(self.send(&signed), Ok(signed.entry_ref));
         self.mh = signed.entry_ref.entry_hash;
         signed
+    }
+
+    /// The current manifest with the next `seq` and `edit`, by `who`.
+    fn manifest(&mut self, who: Who, edit: impl FnOnce(&mut ManifestSection)) -> Signed {
+        let mut next = self.space.current().expect("a manifest").1.clone();
+        let epoch = next.key_epoch;
+        next.manifest_seq += 1;
+        next.prev_manifest_hash = self.mh;
+        edit(&mut next);
+        let draft = Draft::control(entry::KIND_MANIFEST, self.mh, Section::Manifest(next));
+        self.sign(who, draft.in_epoch(epoch))
+    }
+
+    /// `manifest` that opens the next epoch.
+    fn rotation(&mut self, who: Who, edit: impl FnOnce(&mut ManifestSection)) -> Signed {
+        self.manifest(who, |m| {
+            set_epoch(&SPACE, m, m.key_epoch + 1);
+            edit(m);
+        })
+    }
+
+    /// `rotation` of `who`, accepted.
+    fn rotate(&mut self, who: Who, edit: impl FnOnce(&mut ManifestSection)) -> Signed {
+        let rotation = self.rotation(who, edit);
+        assert_eq!(self.send(&rotation), Ok(rotation.entry_ref));
+        self.mh = rotation.entry_ref.entry_hash;
+        rotation
+    }
+}
+
+/// All the server keeps.
+fn whole(space: &ServerSpace) -> String {
+    format!("{space:?}")
+}
+
+/// Takes member `k` out of `m`, its segments closed where `heads` has them.
+fn takes_out(m: &mut ManifestSection, k: usize, heads: &[EntryRef]) {
+    for slot in m.members.remove(k).devices {
+        let head = heads.iter().find(|h| h.chain == slot.chain());
+        let head = head.expect("a head");
+        m.closed_chains.push(Closed {
+            chain: head.chain,
+            position: head.position,
+            entry_hash: head.entry_hash,
+            fork: None,
+        });
+    }
+}
+
+/// Adds `n` accounts without devices.
+fn admit(m: &mut ManifestSection, n: usize) {
+    for i in 0..n as u16 {
+        let mut account = [0xF0; 32];
+        account[1..3].copy_from_slice(&i.to_be_bytes());
+        m.members.push(Member {
+            account_identity_hash: account,
+            identity_generation: 1,
+            sources: vec![direct(Role::Reader)],
+            devices: vec![],
+        });
     }
 }
 
@@ -1781,4 +1842,5 @@ fn a_base_of_another_anchor_opens_no_space() {
     );
 }
 
+mod grants;
 mod packages;

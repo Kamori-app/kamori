@@ -10,11 +10,11 @@
 use uuid::Uuid;
 
 use super::base::GenerationBase;
-use super::bounds::{LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES};
+use super::bounds::{LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES, PACKAGE_GRANT_EPOCH_MAX};
 use super::checkpoint::{CheckpointSection, CheckpointState};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::keys::{Keys, chain_key, op_key, place_key};
-use super::manifest::{self, Closed, ManifestSection};
+use super::manifest::{self, Closed, ManifestSection, Role};
 use super::rights::{self, ManifestHistory, PrevCheckpoint};
 use super::state::{BaseBranches, BaseView, StateSize};
 use super::transition::{self, CertificateLookup, EntryLookup, Profile, TransitionContext};
@@ -342,6 +342,75 @@ impl ServerSpace {
             answers,
             packages: taken,
         }
+    }
+
+    /// Takes packages outside a rotation (2b «Выдача пакетов вне смены
+    /// ключей»), each as the manifest that opened its epoch, its recipient and
+    /// its bytes: all of them, or none on any refusal. `issuer` is the device
+    /// of the session: an owner's gives to every recipient of the current
+    /// manifest, any other to those of its own account. The answer has one
+    /// `AcceptedPackages` for each epoch. For a pair that has a package the
+    /// caller keeps the first one and the last.
+    pub fn grant_packages(
+        &mut self,
+        issuer: &Uuid,
+        packages: &[([u8; 32], PackageFor, &[u8])],
+    ) -> Result<Vec<AcceptedPackages>, ErrorCode> {
+        // Each with the 64 bytes of its epoch and its recipient.
+        let bytes: usize = packages.iter().map(|(_, _, p)| 64 + p.len()).sum();
+        let mut epochs = Keys::default();
+        for (epoch_manifest, ..) in packages {
+            if epochs.get(epoch_manifest).is_none() {
+                epochs.insert(epoch_manifest.to_vec(), epochs.len());
+            }
+        }
+        if packages.len() > ROTATION_PACKAGE_MAX_COUNT
+            || bytes > ROTATION_REQUEST_MAX_BYTES
+            || epochs.len() > PACKAGE_GRANT_EPOCH_MAX
+        {
+            return Err(ErrorCode::EncodingLengthExceeded);
+        }
+        if self.closed {
+            return Err(ErrorCode::GenerationClosed);
+        }
+        // A manifest names no closed segment, so the issuer's is open.
+        let current = self.current().map(|(_, m)| m);
+        let (manifest, member) = current
+            .and_then(|m| Some((m, m.device(issuer)?.0)))
+            .ok_or(ErrorCode::LogAuthorNotPermitted)?;
+        let all = recipient_keys(manifest.recipients());
+        let own = recipient_keys(member.recipients());
+        let mut given = Keys::default();
+        let mut taken: Vec<AcceptedPackages> = Vec::new();
+        for (epoch_manifest, to, package) in packages {
+            let opened = self.by_hash(epoch_manifest);
+            if opened.and_then(LogEntry::opens_epoch).is_none() {
+                return Err(ErrorCode::LogReferenceUnknown);
+            }
+            if all.get(&recipient_key(to)).is_none()
+                || given.insert(held_key(epoch_manifest, to), 0).is_some()
+            {
+                return Err(ErrorCode::KeyPackageRecipientMismatch);
+            }
+            if member.role() != Role::Owner && own.get(&recipient_key(to)).is_none() {
+                return Err(ErrorCode::LogAuthorNotPermitted);
+            }
+            key_package::check_form(package)?;
+            let package = (*to, package.to_vec());
+            match taken
+                .iter_mut()
+                .find(|t| t.epoch_manifest == *epoch_manifest)
+            {
+                Some(of_epoch) => of_epoch.packages.push(package),
+                None => taken.push(AcceptedPackages {
+                    epoch_manifest: *epoch_manifest,
+                    issuer: *issuer,
+                    packages: vec![package],
+                }),
+            }
+        }
+        self.hold(&taken);
+        Ok(taken)
     }
 
     /// Closes this generation: the last checkpoint `point`, its
@@ -748,10 +817,16 @@ impl ServerSpace {
         if let Some(state) = rebuilt {
             self.state = state;
         }
-        for (to, _) in opened.iter().flat_map(|taken| &taken.packages) {
-            self.held.insert(held_key(&hash, to), 0);
-        }
+        self.hold(opened.as_slice());
         Ok((entry_ref, opened))
+    }
+
+    fn hold(&mut self, taken: &[AcceptedPackages]) {
+        for of_epoch in taken {
+            for (to, _) in &of_epoch.packages {
+                self.held.insert(held_key(&of_epoch.epoch_manifest, to), 0);
+            }
+        }
     }
 
     /// Check 10 for a manifest: `seq 1`, or the transition from the current
@@ -1130,14 +1205,27 @@ impl ServerSpace {
     }
 }
 
-/// The key of a package the server holds: the manifest that opened its epoch,
-/// then its recipient.
-fn held_key(epoch_manifest: &[u8; 32], to: &PackageFor) -> Vec<u8> {
+/// The key of a recipient: its kind, then its hash.
+fn recipient_key(to: &PackageFor) -> Vec<u8> {
     let (kind, hash) = match to {
         PackageFor::Device(hash) => (1, hash),
         PackageFor::Recovery(hash) => (2, hash),
     };
-    [&epoch_manifest[..], &[kind], hash].concat()
+    [&[kind], &hash[..]].concat()
+}
+
+/// The key of a package the server holds: the manifest that opened its epoch,
+/// then its recipient.
+fn held_key(epoch_manifest: &[u8; 32], to: &PackageFor) -> Vec<u8> {
+    [&epoch_manifest[..], &recipient_key(to)].concat()
+}
+
+fn recipient_keys(recipients: impl Iterator<Item = PackageFor>) -> Keys {
+    let mut keys = Keys::default();
+    for to in recipients {
+        keys.insert(recipient_key(&to), 0);
+    }
+    keys
 }
 
 /// What `append` checks of a request before it reads an entry.
@@ -1183,14 +1271,10 @@ fn check_packages(
     section: &ManifestSection,
     packages: &[(PackageFor, &[u8])],
 ) -> Result<(), ErrorCode> {
-    let key = |to: &PackageFor| held_key(&[0; 32], to);
-    let mut left = Keys::default();
-    for to in section.recipients() {
-        left.insert(key(&to), 0);
-    }
+    let mut left = recipient_keys(section.recipients());
     for (to, _) in packages {
         // A stranger, or one that has a package already.
-        left.remove(&key(to))
+        left.remove(&recipient_key(to))
             .ok_or(ErrorCode::KeyPackageRecipientMismatch)?;
     }
     if !left.is_empty() {
