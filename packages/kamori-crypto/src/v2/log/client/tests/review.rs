@@ -23,6 +23,14 @@ fn close_of(v: &SpaceView) -> Option<([u8; 32], Finality)> {
     v.pins().unwrap().generation_close
 }
 
+fn slot(s: &Signer, chain_segment: u64) -> DeviceSlot {
+    DeviceSlot {
+        device_id: s.device_id(),
+        chain_segment,
+        device_certificate_hash: s.certificate_hash,
+    }
+}
+
 /// `b` seals the close `x` of `a`, then writes above its
 /// own acting seal a checkpoint and a close of its own with a smaller hash,
 /// and the genesis of its own generation 2. 2b: «запись той же цепочки выше
@@ -182,17 +190,51 @@ fn a_late_genesis_lifts_no_close_above_its_own() {
     }
 }
 
+/// `b` sealed the close of `a` before its genesis was there, which no honest
+/// device does, closed the generation above the seal with a smaller hash, and all
+/// sealed that. The seal bars it from the start: were the genesis asked for, one
+/// that comes late would lift a final close.
+#[test]
+fn a_late_genesis_lifts_no_close_above_a_seal() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+    let point = pt(&w.log, &chains, 1, None, &[]);
+    let k = w.log.append(&w.a, 1, cpd(mh, point, None));
+    let hk = Some(k.entry_ref.entry_hash);
+    let x = w.log.append(&w.a, 1, closed(mh, &k));
+    let hx = x.entry_ref.entry_hash;
+    let early = w.log.append(&w.b, 1, Draft::seal(mh, &x));
+    let mut point = pt(&w.log, &chains, 2, hk, &[]);
+    point.frontier[0] = k.entry_ref;
+    let k2 = w.log.append(&w.b, 1, cpd(mh, point, hk));
+    let x2 = grind(&mut w.log, &w.b, 1, &closed(mh, &k2), |e| {
+        e.entry_ref.entry_hash < hx
+    });
+    let sa = w.log.append(&w.a, 1, Draft::seal(mh, &x2));
+    let sc = w.log.append(&w.c, 1, Draft::seal(mh, &x2));
+    let second = next_genesis_of(&g, &x2, &w.b, 0x7a11);
+    let first = next_genesis_of(&g, &x, &w.a, 0x7a12);
+    let mut v = ov(None, None);
+    feed(&mut v, &w, &[&g, &k, &x, &early, &k2, &x2, &sa, &sc]);
+    for (genesis, opened) in [(&second, None), (&first, Some(&first))] {
+        next(&mut v, &w, genesis);
+        v.reached_server_head();
+        assert!(applied(&v, &x) && !applied(&v, &x2));
+        assert_eq!(close_of(&v), Some((hx, Finality::Preliminary)));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        let opened = opened.map(|s| s.entry_ref.entry_hash);
+        assert_eq!(v.next_genesis(), opened);
+    }
+}
+
 /// The close of `a` is lifted as it may be: a manifest of `b` that admits a
 /// device wins the level of the one its checkpoint names, or `c` takes `a` out
 /// and lets it back. `a` closes again, and that close acts, whatever its hash
 /// and with a genesis of each.
 #[test]
 fn an_author_closes_again_once_its_close_is_lifted() {
-    let slot = |s: &Signer, chain_segment| DeviceSlot {
-        device_id: s.device_id(),
-        chain_segment,
-        device_certificate_hash: s.certificate_hash,
-    };
     for (back, smaller) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut w = ow();
         let d = Signer::new(7, [0xA1; 32], Uuid::from_u128(0x40), &["pim"]);
@@ -608,46 +650,83 @@ fn a_closure_of_a_candidate_off_the_main_branch_exempts_and_cuts() {
     }
 }
 
-/// `b` sealed `x`;
-/// `c`, which did not, lifts `x` by closing its author; the seal means
-/// nothing now, and `b` closes the generation itself above its seal.
+/// `b` sealed the close of `a`, and that is lifted: `c` closes the chain of `a`
+/// at its checkpoint, or admits a device by a manifest that wins the level of
+/// the one the checkpoint names; or `b` closes that chain itself, for its seal
+/// cuts nothing without the genesis. The seal bars nothing then: `b` closes the
+/// generation, and that close acts, whatever its hash.
 #[test]
 fn a_seal_of_a_lifted_close_does_not_bar_its_device() {
-    let mut w = ow();
-    let g = w.g.clone();
-    let mh = g.entry_ref.entry_hash;
-    let c1 = w.log.append(&w.c, 1, opd(mh, 0x7a21, vec![]));
-    let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
-    let s = pt(&w.log, &chains, 1, None, &[&c1]);
-    let k = w.log.append(&w.a, 1, cpd(mh, s, None));
-    let hk = k.entry_ref.entry_hash;
-    let x = w.log.append(&w.a, 1, closed(mh, &k));
-    let gen_a = next_genesis_of(&g, &x, &w.a, 0x7a22);
-    let sb = w.log.append(&w.b, 1, Draft::seal(mh, &x));
-    let mut d = super::own::revoking(&g, ch(&w.a, 1), k.entry_ref);
-    d.checkpoint_ref = Some(hk);
-    let ma = w.log.append(&w.c, 1, d);
-    let hm = ma.entry_ref.entry_hash;
-    let mut st = pt(&w.log, &[ch(&w.b, 1), ch(&w.c, 1)], 2, Some(hk), &[&c1]);
-    st.frontier.push(k.entry_ref);
-    st.frontier
-        .sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
-    let k2 = w.log.append(&w.b, 1, cpd(hm, st, Some(hk)));
-    let x2 = w.log.append(&w.b, 1, closed(hm, &k2));
-    let all = [&g, &c1, &k, &x, &sb, &ma, &k2, &x2];
-    for rot in 0..all.len() {
-        let mut list = all.to_vec();
-        list.rotate_left(rot);
-        let mut v = ov(None, None);
-        next(&mut v, &w, &gen_a);
-        feed(&mut v, &w, &list);
-        v.reached_server_head();
-        let got: Vec<_> = all.iter().map(|e| v.outcome(&e.entry_ref)).collect();
-        assert_eq!(v.health(), SpaceHealth::Ok, "rotation {rot}: {got:?}");
-        assert!(
-            applied(&v, &x2) && !applied(&v, &x),
-            "rotation {rot}: {got:?}"
-        );
+    for (way, smaller) in (0..6).map(|n| (["closed", "level", "itself"][n / 2], n % 2 == 0)) {
+        let mut w = ow();
+        let d = Signer::new(7, [0xA1; 32], Uuid::from_u128(0x40), &["pim"]);
+        w.certs.0.push(d.certificate.clone());
+        let g = w.g.clone();
+        let mut chains = vec![ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+        let m = w.log.append(&w.a, 1, nm(&g, |_| {}));
+        let hm = m.entry_ref.entry_hash;
+        let point = cpd(hm, pt(&w.log, &chains, 1, None, &[]), None);
+        let k = w.log.append(&w.a, 1, point);
+        let x = w.log.append(&w.a, 1, closed(hm, &k));
+        let hx = x.entry_ref.entry_hash;
+        let seal = w.log.append(&w.b, 1, Draft::seal(hm, &x));
+        let hk = k.entry_ref.entry_hash;
+        let mut out = revoking(&m, chains[0], k.entry_ref);
+        out.checkpoint_ref = Some(hk);
+        // The checkpoint of `a` stands where only its chain ends.
+        let (tip, over) = match way {
+            "closed" => (w.log.append(&w.c, 1, out), Some(hk)),
+            "itself" => (w.log.append(&w.b, 1, out), Some(hk)),
+            _ => {
+                let admits = nm(&g, |s| s.members[0].devices.push(slot(&d, 2)));
+                chains.push(ch(&d, 2));
+                let wins = |s: &Signed| s.entry_ref.entry_hash < hm;
+                (grind(&mut w.log, &w.c, 1, &admits, wins), None)
+            }
+        };
+        let ht = tip.entry_ref.entry_hash;
+        let mut point = pt(&w.log, &chains, 1 + u64::from(over.is_some()), over, &[]);
+        if over.is_some() {
+            point.frontier[0] = k.entry_ref;
+        }
+        let k2 = w.log.append(&w.b, 1, cpd(ht, point, over));
+        let x2 = grind(&mut w.log, &w.b, 1, &closed(ht, &k2), |s| {
+            (s.entry_ref.entry_hash < hx) == smaller
+        });
+        let hx2 = x2.entry_ref.entry_hash;
+        let genesis = next_genesis_of(&g, &x, &w.a, 0x7a31);
+        let all = [&g, &m, &k, &x, &seal, &tip, &k2, &x2];
+        // With the genesis the seal of `b` would cut its own manifest.
+        let whens: &[&str] = match way {
+            "itself" => &["never"],
+            _ => &["never", "first", "last"],
+        };
+        for when in whens {
+            let tag = format!("{way}, smaller {smaller}, the genesis {when}");
+            let mut v = ov(Some(w.b.device_id()), None);
+            if *when == "first" {
+                next(&mut v, &w, &genesis);
+            }
+            feed(&mut v, &w, &all[..6]);
+            v.reached_server_head();
+            assert_eq!(v.check_draft_close(&x2.entry), Ok(()), "{tag}");
+            for rot in 0..all.len() {
+                let mut list = all;
+                list.rotate_left(rot);
+                let mut v = ov(None, None);
+                if *when == "first" {
+                    next(&mut v, &w, &genesis);
+                }
+                feed(&mut v, &w, &list);
+                if *when == "last" {
+                    next(&mut v, &w, &genesis);
+                }
+                v.reached_server_head();
+                assert!(applied(&v, &x2) && !applied(&v, &x), "{tag}");
+                assert_eq!(close_of(&v), Some((hx2, Finality::Preliminary)), "{tag}");
+                assert_eq!(v.health(), SpaceHealth::Ok, "{tag}");
+            }
+        }
     }
 }
 

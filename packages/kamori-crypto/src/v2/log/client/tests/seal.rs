@@ -150,7 +150,7 @@ fn a_seal_before_the_genesis_is_inert_and_acts_once_it_comes() {
     let mut s = sw();
     let sb = s.seal(Who::B);
     let sc = s.seal(Who::C);
-    // Without the genesis the seals count for nothing.
+    // Without the genesis the seals make no close final.
     let mut v = ov(None, None);
     feed(&mut v, &s.w, &entries(&[&s.g, &s.c1, &s.k, &s.x, &sb, &sc]));
     v.reached_server_head();

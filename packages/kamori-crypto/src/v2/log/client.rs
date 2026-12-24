@@ -3271,11 +3271,12 @@ impl SpaceView {
 
     /// The close `k` stands in its author's chain above another close that
     /// holds, its author's own or one that the chain sealed (2b «Соперничающее
-    /// закрытие за печатью»). One holds that applies in its own trial and is not
-    /// barred itself. The author's own needs no seal, for it is the last entry of
-    /// its chain, nor the genesis of `g + 1`: one that comes late would lift the
-    /// close above, which others sealed meanwhile. What bars a close is below it
-    /// by the hashes, so this ends; `closes` keeps the answer for each.
+    /// закрытие»). One holds that applies in its own trial and is not barred
+    /// itself. The author's own needs no seal, for it is the last entry of its
+    /// chain. Neither needs the genesis of `g + 1`: one that comes late would lift
+    /// the close above, which others sealed meanwhile. The chain of a close names
+    /// all that is under it, so no two bar each other and this ends; `closes`
+    /// keeps the answer for each.
     fn barred(
         &self,
         ix: &Index,
@@ -3288,7 +3289,7 @@ impl SpaceView {
         let mut below: Vec<(u64, usize)> = (0..closes.len())
             .filter_map(|n| {
                 let other = &self.items[closes[n].0].entry_ref;
-                let mut places = self.acting_seals(ix, closes[n].0).at;
+                let mut places = self.seals_at(ix, closes[n].0);
                 places.push((other.chain, other.position));
                 let places = places.iter().filter(|(c, _)| *c == close.chain);
                 let lowest = places.map(|(_, p)| *p).min()?;
@@ -3309,17 +3310,24 @@ impl SpaceView {
         })
     }
 
-    /// The seals that act in the trial of the close `k` (an item): when the
-    /// genesis of `g + 1` it anchors is here, every verified seal at its
-    /// place that names `k` with `k`'s checkpoint. A seal acts only while
-    /// its close does, so only in that close's trial (2b «Печать цепочки»).
+    /// The seals that act in the trial of the close `k` (an item): all of its
+    /// seals, when the genesis of `g + 1` it anchors is here. A seal acts only
+    /// while its close does, so only in that close's trial (2b «Печать цепочки»).
     fn acting_seals(&self, ix: &Index, k: usize) -> Seals {
-        let close = &self.items[k];
         if self.genesis_of(k).is_none() {
             return Seals::default();
         }
-        let at = self
-            .items
+        Seals {
+            at: self.seals_at(ix, k),
+            author: Some(self.items[k].entry.chain),
+        }
+    }
+
+    /// The places of the seals of the close `k` (an item): every verified seal
+    /// at its place that names `k` with `k`'s checkpoint.
+    fn seals_at(&self, ix: &Index, k: usize) -> Vec<(ChainId, u64)> {
+        let close = &self.items[k];
+        self.items
             .iter()
             .enumerate()
             .filter(|(i, item)| {
@@ -3329,11 +3337,7 @@ impl SpaceView {
                     && matches!(&item.entry.section, Section::ChainSeal(x) if *x == close.entry_ref)
             })
             .map(|(_, item)| (item.entry_ref.chain, item.entry_ref.position))
-            .collect();
-        Seals {
-            at,
-            author: Some(close.entry.chain),
-        }
+            .collect()
     }
 
     /// The seals that acted over the whole set, for the levels read
