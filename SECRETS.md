@@ -561,7 +561,9 @@ the second command's hidden prompt. Do not pipe the commands together.
 - **Value:** independent standard-Base64 output from `openssl rand -base64 32`.
 - **Purpose:** encrypts administrator TOTP seeds at rest in PostgreSQL. It is
   not a TOTP seed and cannot generate an operator's current one-time code by
-  itself without the encrypted database value.
+  itself without the encrypted database value. The decoy passkeys offered for
+  usernames that are no operator's are derived from it as well; whoever has it
+  can tell which usernames are.
 - **Dependencies:** admin login and reauthentication depend on it. Losing it
   makes existing encrypted operator TOTP seeds unreadable.
 - **Rotation:** requires an explicit decrypt-and-reencrypt migration; never
