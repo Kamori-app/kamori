@@ -8,6 +8,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Request, StatusCode},
 };
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
@@ -596,10 +597,12 @@ async fn wrong_codes_block_the_enrollment_token_they_came_with() {
         let status = start("kamori_bootstrap_guess", operator.wrong_code()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    for _ in 0..5 {
-        let status = start(&token, operator.wrong_code()).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-    }
+    // At once they get no more attempts than one after another.
+    let wrong = join_all((0..8).map(|_| start(&token, operator.wrong_code()))).await;
+    let tried = wrong
+        .iter()
+        .filter(|status| **status == StatusCode::UNAUTHORIZED);
+    assert_eq!(tried.count(), 5, "{wrong:?}");
     let status = start(&token, operator.code(0)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
