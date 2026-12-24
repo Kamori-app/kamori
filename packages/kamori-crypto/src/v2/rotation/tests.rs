@@ -12,6 +12,8 @@ use crate::v2::log::pins::Pins;
 use crate::v2::log::testkit::{Account, Directory, Draft, LogBuilder, Signed, Signer};
 use crate::v2::log::transition::Profile;
 
+mod grants;
+
 const SPACE: Uuid = Uuid::from_u128(1);
 const STREAM: Uuid = Uuid::from_u128(0x50);
 
