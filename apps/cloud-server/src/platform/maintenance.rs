@@ -208,12 +208,14 @@ const CLEANUP_LOCK: i64 = 44_200_621;
 const CLEANUP_BATCH: i64 = 1000;
 const CLEANUP_MAX_BATCHES: u32 = 10;
 
-/// What one cleanup pass deleted, by table.
+/// What one cleanup pass deleted or erased, by table.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CleanupReport {
     /// Another node holds the cleanup lock; nothing was done.
     pub skipped: bool,
     pub refresh_tokens: u64,
+    /// Ended sessions whose IP address and user agent were erased.
+    pub ended_session_addresses: u64,
     pub admin_sessions: u64,
     pub invites: u64,
     pub signup_completions: u64,
@@ -221,12 +223,16 @@ pub struct CleanupReport {
     pub egress_quarter_hour_buckets: u64,
     pub egress_month_buckets: u64,
     pub security_events: u64,
+    /// Entries of the operators' log whose IP address and user agent were erased.
+    pub operator_log_addresses: u64,
+    /// Devices of deleted accounts that no remaining operation names.
+    pub deleted_account_devices: u64,
     /// Tables whose pass stopped early on a lock conflict (the cleanup lost
     /// to a concurrent writer and leaves the rest to the next pass).
     pub stopped: Vec<&'static str>,
-    /// Delete statements run in this pass.
+    /// Statements run in this pass.
     pub batches: u32,
-    /// Most rows one delete statement removed (never above 1000).
+    /// Most rows one statement deleted or erased (never above 1000).
     pub largest_batch: u64,
 }
 
@@ -246,6 +252,19 @@ const REFRESH_TOKENS: &str = r#"
         ORDER BY t.expires_at
         LIMIT $1
         FOR UPDATE OF t SKIP LOCKED)"#;
+/// The session list shows the IP address and user agent of live sessions only;
+/// renewing or revoking a session erases them itself. This erases them from
+/// expired sessions, and from sessions ended by a server that left them.
+const ENDED_SESSION_ADDRESSES: &str = r#"
+    UPDATE refresh_tokens
+    SET user_agent = NULL, ip_address = NULL
+    WHERE id IN (
+        SELECT id FROM refresh_tokens
+        WHERE LEAST(revoked_at, expires_at) <= now()
+          AND (user_agent IS NOT NULL OR ip_address IS NOT NULL)
+        ORDER BY LEAST(revoked_at, expires_at)
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
 const ADMIN_SESSIONS: &str = r#"
     DELETE FROM admin_sessions
     WHERE id IN (
@@ -308,8 +327,36 @@ const SECURITY_EVENTS: &str = r#"
         ORDER BY created_at
         LIMIT $1
         FOR UPDATE SKIP LOCKED)"#;
+/// The operators' log keeps its entries: only the IP address and the user agent
+/// go, after the same 90 days as security events (C44). No other code changes
+/// or deletes an entry.
+const OPERATOR_LOG_ADDRESSES: &str = r#"
+    UPDATE admin_audit_log
+    SET ip_address = NULL, user_agent = NULL
+    WHERE id IN (
+        SELECT id FROM admin_audit_log
+        WHERE created_at < now() - interval '90 days'
+          AND (ip_address IS NOT NULL OR user_agent IS NOT NULL)
+        ORDER BY created_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+/// Deleting an account keeps the devices whose operations stay in other
+/// people's spaces, because their keys verify them (`delete_user`). When such
+/// a space is purged, the devices nothing names any more go as well. A deleted
+/// account's devices are all revoked, so no operation of theirs can arrive.
+const DELETED_ACCOUNT_DEVICES: &str = r#"
+    DELETE FROM devices
+    WHERE id IN (
+        SELECT d.id FROM devices d
+        JOIN users u ON u.id = d.user_id
+        WHERE u.deleted_at IS NOT NULL
+          AND d.status = 'revoked'
+          AND NOT EXISTS (
+              SELECT 1 FROM operation_log o WHERE o.author_device_id = d.id)
+        LIMIT $1
+        FOR UPDATE OF d SKIP LOCKED)"#;
 
-/// Deletes one table's expired rows in batches of 1000, at most 10 batches.
+/// Runs one cleanup statement in batches of 1000 rows, at most 10 batches.
 ///
 /// Each batch is its own transaction with a short lock timeout, well below
 /// `deadlock_timeout`: the foreign-key cascade of `replaced_by_token_id` can
@@ -331,7 +378,7 @@ async fn clean_table(
         sqlx::query("SET LOCAL lock_timeout = '100ms'")
             .execute(&mut *tx)
             .await?;
-        let deleted = match sqlx::query(statement)
+        let cleaned = match sqlx::query(statement)
             .bind(CLEANUP_BATCH)
             .execute(&mut *tx)
             .await
@@ -346,9 +393,9 @@ async fn clean_table(
         };
         tx.commit().await?;
         report.batches += 1;
-        report.largest_batch = report.largest_batch.max(deleted);
-        total += deleted;
-        if deleted < CLEANUP_BATCH as u64 {
+        report.largest_batch = report.largest_batch.max(cleaned);
+        total += cleaned;
+        if cleaned < CLEANUP_BATCH as u64 {
             break;
         }
     }
@@ -384,6 +431,13 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
     let result = async {
         report.refresh_tokens =
             clean_table(state, "refresh_tokens", REFRESH_TOKENS, &mut report).await?;
+        report.ended_session_addresses = clean_table(
+            state,
+            "ended_session_addresses",
+            ENDED_SESSION_ADDRESSES,
+            &mut report,
+        )
+        .await?;
         report.admin_sessions =
             clean_table(state, "admin_sessions", ADMIN_SESSIONS, &mut report).await?;
         report.invites = clean_table(state, "invites", INVITES, &mut report).await?;
@@ -412,6 +466,20 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
         .await?;
         report.security_events =
             clean_table(state, "security_events", SECURITY_EVENTS, &mut report).await?;
+        report.operator_log_addresses = clean_table(
+            state,
+            "operator_log_addresses",
+            OPERATOR_LOG_ADDRESSES,
+            &mut report,
+        )
+        .await?;
+        report.deleted_account_devices = clean_table(
+            state,
+            "deleted_account_devices",
+            DELETED_ACCOUNT_DEVICES,
+            &mut report,
+        )
+        .await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;

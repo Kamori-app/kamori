@@ -1,6 +1,6 @@
 //! OPAQUE reauthentication handlers for destructive actions.
 
-use axum::{extract::State, http::HeaderMap};
+use axum::{extract::State, http::HeaderMap, response::Response};
 
 use crate::{
     features::{
@@ -10,7 +10,7 @@ use crate::{
             },
             services,
         },
-        common::{ApiError, MsgPack},
+        common::{ApiError, MsgPack, with_retry_after},
     },
     platform::state::AppState,
 };
@@ -29,8 +29,9 @@ pub async fn finish(
     State(state): State<AppState>,
     headers: HeaderMap,
     MsgPack(payload): MsgPack<ReauthFinishRequest>,
-) -> Result<MsgPack<ReauthFinishResponse>, ApiError> {
-    Ok(MsgPack(
-        services::reauth_finish(&state, &headers, payload).await?,
-    ))
+) -> Result<MsgPack<ReauthFinishResponse>, Response> {
+    services::reauth_finish(&state, &headers, payload)
+        .await
+        .map(MsgPack)
+        .map_err(with_retry_after)
 }

@@ -56,8 +56,6 @@ pub struct TotpSetupFinishResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TotpDisableRequest {
     pub reauth_token: String,
-    /// Current TOTP code (required when TOTP is enabled).
-    pub code: Option<String>,
 }
 
 /// TOTP disable response.

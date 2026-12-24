@@ -2264,3 +2264,5 @@ async fn refresh_works_while_valkey_is_down() {
 }
 
 mod logout_chain;
+mod session_addresses;
+mod two_factor_codes;

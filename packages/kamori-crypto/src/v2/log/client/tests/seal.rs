@@ -247,6 +247,28 @@ fn a_device_that_will_not_seal_is_closed_above_anothers_seal() {
     }
 }
 
+/// A cut is no refusal of the chain: a manifest the seal cuts takes nothing
+/// from the closing manifest above it.
+#[test]
+fn a_manifest_cut_by_a_seal_does_not_hold_a_closing_one_above_it() {
+    let mut s = sw();
+    let sb = s.seal(Who::B);
+    let mut other = nm(&s.g, |_| {});
+    other.checkpoint_ref = Some(s.k.entry_ref.entry_hash);
+    let other = s.w.log.append(&s.w.b, 1, other);
+    let mc = s.b_closes(ch(&s.w.c, 1), s.c1.entry_ref);
+    let mut all = entries(&[&s.g, &s.c1, &s.k, &s.x, &sb, &other, &mc]);
+    all.push(In::Next(&s.gen2));
+    for order in orders(&all) {
+        let mut v = ov(None, None);
+        feed(&mut v, &s.w, &order);
+        v.reached_server_head();
+        let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
+        assert_eq!(v.outcome(&other.entry_ref), cut);
+        assert!(applied(&v, &mc) && pinned_manifest(&v, &mc));
+    }
+}
+
 #[test]
 fn a_closing_manifest_closes_a_device_whose_seal_comes_later() {
     let mut s = sw();

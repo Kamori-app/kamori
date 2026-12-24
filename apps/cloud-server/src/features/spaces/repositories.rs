@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::dto::{
@@ -195,6 +195,23 @@ pub(crate) async fn create_space(
     }))
 }
 
+/// Begins storing a key package of `user_id`. The account lock orders it with
+/// account deletion, recovery and device revocation, which delete packages: a
+/// package on its way is deleted with the others or refused. The space is not
+/// locked, so storing a package again does not wait for a rotation or an append.
+async fn begin_key_package(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> anyhow::Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    crate::features::auth::repositories::lock_account_security_mutation(&mut tx, user_id)
+        .await
+        .map_err(|(_, error)| anyhow::anyhow!(error.0.message))?;
+    Ok(tx)
+}
+
+/// Stores the caller's recovery package of the current epoch. Returns false
+/// if the caller is not an active member or the epoch is another one.
 pub(crate) async fn put_recovery_key_package(
     pool: &PgPool,
     user_id: Uuid,
@@ -202,6 +219,7 @@ pub(crate) async fn put_recovery_key_package(
     key_epoch: u32,
     encrypted_key_package: &[u8],
 ) -> anyhow::Result<bool> {
+    let mut tx = begin_key_package(pool, user_id).await?;
     let result = sqlx::query(
         r#"
         INSERT INTO security_space_recovery_keys (
@@ -223,8 +241,9 @@ pub(crate) async fn put_recovery_key_package(
     .bind(user_id)
     .bind(i32::try_from(key_epoch)?)
     .bind(encrypted_key_package)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() == 1)
 }
 
@@ -584,6 +603,7 @@ pub(crate) async fn put_device_key_package(
     space_id: Uuid,
     package: &DeviceKeyPackage,
 ) -> anyhow::Result<bool> {
+    let mut tx = begin_key_package(pool, user_id).await?;
     let result = sqlx::query(
         r#"
         INSERT INTO security_space_device_keys (
@@ -605,8 +625,9 @@ pub(crate) async fn put_device_key_package(
     .bind(package.device_id)
     .bind(i32::try_from(package.key_epoch)?)
     .bind(&package.encrypted_key_package)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() == 1)
 }
 

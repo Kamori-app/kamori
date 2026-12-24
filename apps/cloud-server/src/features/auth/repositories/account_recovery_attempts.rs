@@ -154,7 +154,7 @@ pub(crate) async fn apply_account_recovery_reset(
     }
 
     sqlx::query(
-        "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $2) WHERE user_id = $1",
+        "UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, $2), user_agent = NULL, ip_address = NULL WHERE user_id = $1",
     )
     .bind(reset.user_id)
     .bind(now)

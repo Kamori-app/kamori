@@ -6,19 +6,76 @@ Status: MVP user contract
 
 ## The promise
 
-Kamori encrypts calendar events, tasks, contacts, and attachments on your
-device before they are uploaded. The hosted service stores ciphertext and the
-signed operation envelopes needed to synchronize it. A server that follows the
-protocol does not receive the content keys required to read that material.
-Protection from a malicious server is not complete yet; see
+Kamori encrypts calendar events, tasks, and contacts on your device before they
+are uploaded. Kamori has no separate attachments yet. A photo or file that a DAV
+application embeds in a contact or an event is encrypted with it. The hosted
+service stores ciphertext and the signed operation envelopes needed to
+synchronize it. A server that follows the protocol does not receive the content
+keys required to read that material. Protection from a malicious server is not
+complete yet; see
 [the current limitation](#current-limitation-who-keys-are-encrypted-for).
 
-This is end-to-end encryption, not anonymity. The service must still know that
-an account exists, which opaque spaces and devices belong to it, when encrypted
-operations arrive, their padded size, and how much storage or traffic is used.
-Network providers can also see that a device connects to Kamori. Titles,
-descriptions, contact fields, DAV resource types, and plaintext attachment
-names are not intentionally exposed to the service.
+## What the service sees
+
+This is end-to-end encryption, not anonymity. Titles, descriptions, contact
+fields, and the names of spaces, devices, and passkeys are encrypted, and so is
+the kind of each item (event, task, or contact). The service does see and store:
+
+- **Your account:** the username, when it was created, how much storage and
+  traffic it uses, your telemetry and marketing choices and their changes, and,
+  if an operator suspended it, the reason. For signing in it keeps the OPAQUE
+  record, the public keys of passkeys, and the TOTP secret, which the server
+  must be able to read to check a code. It also keeps the encrypted account key
+  and hashes that check the recovery kit and backup codes.
+- **Your devices:** a random id, public keys, the platform (web, desktop,
+  Android, or iOS), and when each was added, last signed in, and removed.
+- **Your sessions:** the IP address and the user agent (what the browser or app
+  says about itself) of the last sign-in or renewal of each active session.
+  While an app is syncing, its session is renewed about every five minutes;
+  each renewal erases the previous address, and the last one is erased when the
+  session ends or expires. A record without an address stays for every renewal:
+  it names your device and shows when it was online. It is deleted after 120
+  days. Security events, such as a reused session token, can hold an IP address
+  and a user agent and are deleted after 90 days.
+- **Who shares with whom:** the members of each space, their roles, when they
+  joined and left, who changed the space's keys and when, and offers to transfer
+  ownership. For an invite: who created it, the role, the expiry, and who
+  redeemed it; it is deleted 30 days after it expires.
+- **Every edit:** its space, the id of the item, the device that made it, when
+  and in what order it arrived, its exact size, and whether it is an edit or a
+  snapshot. The service can therefore count the items of a space and see how
+  often each one changes. The size can hint at the kind of edit; Kamori does
+  not hide the size yet.
+- **The id of a DAV item:** when an item is first saved through the desktop DAV
+  bridge, its id is computed from the id of the space and the file name that the
+  calendar or contacts application gave it. The name is not sent in the clear,
+  but anyone who has the server's records and guesses the name can confirm that
+  the space holds or once held this item. The name is usually the item's UID. A
+  random UID cannot be guessed, but the UID of an event from an invitation or a
+  published calendar is known to other people. An item created on the web or on
+  the phone gets a random id. Kamori also writes that id into the item as its
+  UID, and a UID can leave Kamori: for example, a desktop calendar connected
+  through the bridge may send it in an invitation. Anyone who received the UID
+  can, with the server's records, confirm that item too.
+
+Encrypted operations stay until their space is deleted and has spent 30 days in
+the trash. Deleting an item does not remove its earlier encrypted versions.
+
+Deleting your account removes the username, the sign-in data, the sessions, and
+your own spaces at once. What stays is tied to a random account id: the dates
+the account was created and deleted, and offers to transfer ownership. Monthly
+download totals stay for up to 13 months, and records of single downloads for up
+to 35 days. In other people's spaces, your encrypted operations and the records
+of your membership and key changes stay too. The devices that made those
+operations stay with them (their ids, public keys, platforms, and dates),
+because the other members need the keys to verify the operations; a device is
+deleted once the last of its operations is gone. Your other devices are deleted
+at once. If an operator suspended the account, the operators' log keeps the
+reason. Encrypted database backups keep deleted records longer.
+
+Network providers can also see that a device connects to Kamori. The hosted
+service is designed for servers rented from Hetzner in the EU, so Hetzner could
+technically see what the service sees.
 
 ## Passwords, devices, and keys
 
@@ -127,9 +184,10 @@ Clients cannot yet check on their own that these keys belong to the devices and
 people you expect.
 
 Someone who only copies the server's database or stored files still gets
-ciphertext. A malicious or taken-over server could do more: name its own key as
-a recipient and read the data that key unlocks. Clients also cannot yet prove
-that the server has shown them the complete history.
+ciphertext and the records listed in [What the service
+sees](#what-the-service-sees). A malicious or taken-over server could do more:
+name its own key as a recipient and read the data that key unlocks. Clients also
+cannot yet prove that the server has shown them the complete history.
 
 A new protocol that closes this gap is planned. Until it ships, do not rely on
 Kamori to protect content from an attacker who controls the server.

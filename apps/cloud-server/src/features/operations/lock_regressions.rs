@@ -9,7 +9,7 @@ use crate::features::{
         dto::{DeviceKeyPackage, MemberRecoveryKeyPackage},
         repositories::{
             MemberRotation, RevokeMemberResult, list_members, list_space_devices,
-            revoke_member_and_rotate,
+            put_device_key_package, put_recovery_key_package, revoke_member_and_rotate,
         },
     },
 };
@@ -1291,6 +1291,42 @@ async fn former_member_read_does_not_wait_for_a_locked_space() {
     assert_eq!(read.unwrap().err(), Some(SpaceRefusal::MembershipEnded));
     rejoin.expect("redeeming must not wait for a former member's read");
     assert!(after.unwrap().is_ok(), "the member reads again once rejoined");
+}
+
+/// The desktop and the phone store their recovery packages again at every
+/// catalog update; those must not queue behind a rotation and hold the pool.
+#[tokio::test]
+async fn a_repeated_key_package_does_not_wait_for_a_locked_space() {
+    let pool = test_pool().await;
+    let owner = Uuid::new_v4();
+    let (workspace, envelope) = operation_fixture(&pool, owner).await;
+    let space = envelope.space_id;
+    let package = DeviceKeyPackage {
+        device_id: envelope.author_device_id,
+        key_epoch: 1,
+        encrypted_key_package: vec![1],
+    };
+    let store = async |pool: &PgPool| {
+        anyhow::Ok(
+            put_recovery_key_package(pool, owner, space, 1, &[2; 64]).await?
+                && put_device_key_package(pool, owner, space, &package).await?,
+        )
+    };
+    assert!(store(&pool).await.unwrap());
+    let sender = reader_pool().await;
+
+    let (locker, lock) = lock_space(space, owner).await;
+    let repeated = tokio::time::timeout(UNLOCKED_ANSWER, store(&sender)).await;
+    lock.rollback().await.unwrap();
+    locker.close().await;
+    sender.close().await;
+    remove_fixture(&pool, workspace, owner).await;
+
+    assert!(
+        repeated
+            .expect("a repeated package must not wait for a locked space")
+            .unwrap()
+    );
 }
 
 #[tokio::test]

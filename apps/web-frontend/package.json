@@ -13,7 +13,7 @@
     "lint": "bun run check",
     "test:unit": "bun test src/lib",
     "test": "bun run check && bun run test:unit && bun run test:ui",
-    "test:ui": "cd ../../tests/acceptance && env -u NO_COLOR KAMORI_UI_GATE=web node node_modules/@playwright/test/cli.js test --config ui-gates.config.ts pim-recurrence.spec.ts"
+    "test:ui": "cd ../../tests/acceptance && env -u NO_COLOR KAMORI_UI_GATE=web node node_modules/@playwright/test/cli.js test --config ui-gates.config.ts pim-recurrence.spec.ts two-factor-ui.spec.ts"
   },
   "dependencies": {
     "@fontsource-variable/ibm-plex-sans": "^5.3.1",
@@ -22,7 +22,7 @@
     "@noble/ciphers": "^2.5.0",
     "@sveltejs/kit": "^3.5.3",
     "rrule": "^2.8.1",
-    "svelte": "^5.61.1"
+    "svelte": "^5.62.0"
   },
   "devDependencies": {
     "@sveltejs/adapter-node": "^6.0.7",

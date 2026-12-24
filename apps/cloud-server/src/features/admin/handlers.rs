@@ -29,9 +29,12 @@ pub async fn bootstrap_start(
 
 pub async fn bootstrap_finish(
     State(state): State<AppState>,
+    headers: HeaderMap,
     MsgPack(payload): MsgPack<AdminSecurityKeyRegistrationFinishRequest>,
 ) -> Result<MsgPack<AdminMutationResponse>, ApiError> {
-    Ok(MsgPack(services::bootstrap_finish(&state, payload).await?))
+    Ok(MsgPack(
+        services::bootstrap_finish(&state, &headers, payload).await?,
+    ))
 }
 
 pub async fn login_start(

@@ -8,7 +8,7 @@ use std::{fs, path::PathBuf};
 
 use kamori_crypto::v2::log::entry;
 use kamori_crypto::v2::log::pins::Pins;
-use kamori_crypto::v2::vectors::{run_client_steps, run_server_steps};
+use kamori_crypto::v2::vectors::{run_client_calls, run_client_steps, run_server_steps};
 use serde_json::{Map, Value, json};
 
 /// A case: its id, input and expected `ok`.
@@ -96,6 +96,56 @@ fn client_permutations() {
                 assert_eq!(got["rebase"], want["rebase"], "{what}");
                 assert_eq!(got["next_genesis"], want["next_genesis"], "{what}");
                 assert_eq!(got["write"], want["write"], "{what}");
+            }
+        }
+    }
+}
+
+/// `order` cut into calls at random; in every second round up to three entry
+/// steps are missing and the events come at random places.
+fn calls(input: &Map<String, Value>, order: &[usize], seed: u64) -> Vec<Vec<usize>> {
+    let steps = input["steps"].as_array().expect("steps");
+    let picks = shuffled(64, seed);
+    let mut picks = picks.iter().cycle().copied();
+    let mut below = |n: usize| picks.next().expect("a pick") % n;
+    let mut order = order.to_vec();
+    if seed % 2 == 1 {
+        let is_event = |k: &usize| steps[*k].get("event").is_some();
+        let events: Vec<usize> = order.iter().copied().filter(is_event).collect();
+        order.retain(|k| !is_event(k));
+        for _ in 0..below(4).min(order.len()) {
+            order.remove(below(order.len()));
+        }
+        for event in events {
+            order.insert(below(order.len() + 1), event);
+        }
+    }
+    let mut calls = Vec::new();
+    let mut rest = &order[..];
+    let longest = [3, 8, order.len().max(1)][below(3)];
+    while !rest.is_empty() {
+        let (call, after) = rest.split_at((1 + below(longest)).min(rest.len()));
+        calls.push(call.to_vec());
+        rest = after;
+    }
+    calls
+}
+
+#[test]
+fn a_batch_equals_the_entries_one_by_one() {
+    for (n, (id, input, _)) in scenarios().into_iter().enumerate() {
+        let Some(name) = id.strip_suffix("/client") else {
+            continue;
+        };
+        for (k, order) in orders(&input, n as u64).into_iter().enumerate() {
+            let calls = calls(&input, &order, (n * 16 + k) as u64);
+            let one = run_client_calls(&input, &calls, false).expect("a scenario");
+            let got = run_client_calls(&input, &calls, true).expect("a scenario");
+            for (at, (got, one)) in got.iter().zip(&one).enumerate() {
+                let what = format!("{name}, order {k}, call {at} of {calls:?}");
+                for (field, want) in one.as_object().expect("a state") {
+                    assert_eq!(got[field], *want, "{what}: {field}");
+                }
             }
         }
     }
@@ -237,6 +287,7 @@ fn client_accepts_what_server_accepts() {
         let order: Vec<usize> = (0..kept.len()).collect();
         let got = run_client_steps(&accepted, &order).expect("a scenario");
         assert_eq!(got["final"]["health"], json!("ok"), "{name}");
+        assert_eq!(got["final"]["write"], json!("open"), "{name}");
         // Only a fork closure the server took cuts entries it took.
         let fork_closed = (0..kept.len()).any(|k| closes_a_fork(&accepted, k));
         for (hash, outcome) in got["final"]["outcomes"].as_object().expect("outcomes") {
