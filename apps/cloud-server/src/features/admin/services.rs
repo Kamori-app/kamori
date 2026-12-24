@@ -6,7 +6,7 @@ use axum::http::HeaderMap;
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
-use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
+use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::{
     features::{
@@ -27,7 +27,10 @@ use crate::{
     },
     platform::{
         secret_box::decrypt_admin_totp,
-        security::auth::{TotpConfig, parse_bearer, verify_totp},
+        security::{
+            auth::{TotpConfig, parse_bearer, verify_totp},
+            passkey::decoy_passkeys,
+        },
         state::AppState,
     },
 };
@@ -45,25 +48,43 @@ fn passkey_registration_failure(flow_id: Uuid, error: anyhow::Error) -> ApiError
     unauthenticated("passkey registration failed; start a new enrollment attempt")
 }
 
-fn verify_admin_totp(
+/// The answer to a sign-in or reauthentication without a valid passkey, whatever
+/// was wrong with it: nothing else about the attempt is said, neither about the
+/// code nor about the operator.
+fn sign_in_refused() -> ApiError {
+    unauthenticated(
+        "operator authentication failed; check the username and the passkey, then try again",
+    )
+}
+
+fn admin_totp_is_valid(
     state: &AppState,
     identity: &AdminIdentity,
     code: &str,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let secret = decrypt_admin_totp(
         &state.config.admin_totp_kek,
         &identity.username,
         &identity.totp_secret_ciphertext,
     )
     .map_err(internal_error)?;
-    let valid = verify_totp(
+    Ok(verify_totp(
         &secret,
         code.trim(),
         OffsetDateTime::now_utc(),
         TotpConfig::default(),
     )
-    .map_err(|_| unauthenticated("invalid operator second factor"))?;
-    if !valid {
+    .unwrap_or(false))
+}
+
+/// Checks the code of an enrollment. Its token was checked before the code, as
+/// the passkey is in a sign-in, so only the holder of the token learns this.
+fn verify_enrollment_code(
+    state: &AppState,
+    identity: &AdminIdentity,
+    code: &str,
+) -> Result<(), ApiError> {
+    if !admin_totp_is_valid(state, identity, code)? {
         return Err(unauthenticated("invalid operator second factor"));
     }
     Ok(())
@@ -125,7 +146,7 @@ pub(crate) async fn bootstrap_start(
             .await
             .map_err(internal_error)?
             .ok_or_else(|| unauthenticated("invalid or expired operator bootstrap"))?;
-    verify_admin_totp(state, &identity, &payload.totp_code)?;
+    verify_enrollment_code(state, &identity, &payload.totp_code)?;
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys
@@ -149,7 +170,7 @@ pub(crate) async fn bootstrap_finish(
             .await
             .map_err(internal_error)?
             .ok_or_else(|| unauthenticated("invalid or expired operator bootstrap"))?;
-    verify_admin_totp(state, &identity, &payload.totp_code)?;
+    verify_enrollment_code(state, &identity, &payload.totp_code)?;
     let credential: RegisterPublicKeyCredential = serde_json::from_slice(&payload.credential)
         .map_err(|_| bad_request("invalid credential"))?;
     let passkey = state
@@ -174,17 +195,14 @@ pub(crate) async fn bootstrap_finish(
     Ok(AdminMutationResponse { changed })
 }
 
-async fn auth_start_for_identity(
+async fn auth_start(
     state: &AppState,
-    identity: &AdminIdentity,
+    passkeys: &[Passkey],
 ) -> Result<AdminAuthStartResponse, ApiError> {
-    if identity.security_keys.is_empty() {
-        return Err(unauthenticated("operator passkey is not enrolled"));
-    }
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys
-        .start_operator_passkey_authentication(flow_id, &identity.security_keys)
+        .start_operator_passkey_authentication(flow_id, passkeys)
         .await
         .map_err(internal_error)?;
     Ok(AdminAuthStartResponse {
@@ -193,38 +211,60 @@ async fn auth_start_for_identity(
     })
 }
 
+/// Starts a sign-in for any name: one that is no operator's gets decoy passkeys
+/// and is refused at the end like a wrong passkey.
 pub(crate) async fn login_start(
     state: &AppState,
     payload: AdminAuthStartRequest,
 ) -> Result<AdminAuthStartResponse, ApiError> {
     let username = validate_operator_username(&payload.username)?;
-    let identity = repositories::load_active_identity(&state.pool, username)
+    let passkeys = repositories::load_active_identity(&state.pool, username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
-    auth_start_for_identity(state, &identity).await
+        .map(|identity| identity.security_keys)
+        .filter(|passkeys| !passkeys.is_empty());
+    let passkeys = match passkeys {
+        Some(passkeys) => passkeys,
+        None => decoy_passkeys(&state.config.admin_totp_kek, username).map_err(internal_error)?,
+    };
+    auth_start(state, &passkeys).await
 }
 
+/// Checks the passkey, then the code. Until the passkey is proven, the server
+/// does not look at the code or look the operator up, so neither the answer nor
+/// its time depends on them.
 async fn finish_passkey_and_totp(
     state: &AppState,
     payload: &AdminAuthFinishRequest,
 ) -> Result<AdminIdentity, ApiError> {
-    let username = validate_operator_username(&payload.username)?;
-    let identity = repositories::load_active_identity(&state.pool, username)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
-    verify_admin_totp(state, &identity, &payload.totp_code)?;
-    let credential: PublicKeyCredential = serde_json::from_slice(&payload.credential)
-        .map_err(|_| bad_request("invalid credential"))?;
+    let credential: PublicKeyCredential =
+        serde_json::from_slice(&payload.credential).map_err(|_| sign_in_refused())?;
     let result = state
         .admin_passkeys
         .finish_operator_passkey_authentication(payload.flow_id, credential)
         .await
-        .map_err(|_| unauthenticated("operator passkey verification failed"))?;
+        .map_err(|_| sign_in_refused())?;
+    // The attempt may have started under another operator's name.
+    let identity = repositories::load_active_identity(&state.pool, payload.username.trim())
+        .await
+        .map_err(internal_error)?
+        .filter(|identity| {
+            identity
+                .security_keys
+                .iter()
+                .any(|passkey| passkey.cred_id() == result.cred_id())
+        })
+        .ok_or_else(sign_in_refused)?;
+    // The passkey was used, whatever the code: a copy of it must not be able to
+    // repeat this signature counter.
     repositories::persist_security_key_result(&state.pool, identity.id, &result)
         .await
         .map_err(internal_error)?;
+    if !admin_totp_is_valid(state, &identity, &payload.totp_code)? {
+        return Err(unauthenticated(
+            "the passkey was accepted, but the code was not; try again with the current code",
+        ));
+    }
     Ok(identity)
 }
 
@@ -263,8 +303,8 @@ pub(crate) async fn reauth_start(
     let identity = repositories::load_active_identity(&state.pool, &session.username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
-    auth_start_for_identity(state, &identity).await
+        .ok_or_else(sign_in_refused)?;
+    auth_start(state, &identity.security_keys).await
 }
 
 pub(crate) async fn reauth_finish(
@@ -310,7 +350,7 @@ pub(crate) async fn add_security_key_start(
     let identity = repositories::load_active_identity(&state.pool, &actor.username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(|| unauthenticated("operator authentication failed"))?;
+        .ok_or_else(sign_in_refused)?;
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys

@@ -242,38 +242,42 @@ pub(crate) async fn activate_with_security_key(
     Ok(true)
 }
 
+/// One query, whether the operator exists or not: a second one for the passkeys
+/// of those who do would show in the response time.
 pub(crate) async fn load_active_identity(
     pool: &PgPool,
     username: &str,
 ) -> anyhow::Result<Option<AdminIdentity>> {
-    let row = sqlx::query(
-        "SELECT id, username, totp_secret_ciphertext FROM admin_users WHERE username = $1 AND status = 'active'",
+    let rows = sqlx::query(
+        r#"
+        SELECT admin.id, admin.username, admin.totp_secret_ciphertext, key.security_key_data
+        FROM admin_users admin
+        LEFT JOIN admin_security_keys key ON key.admin_user_id = admin.id
+        WHERE admin.username = $1 AND admin.status = 'active'
+        ORDER BY key.created_at
+        "#,
     )
     .bind(username)
-    .fetch_optional(pool)
-    .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let id: Uuid = row.try_get("id")?;
-    let key_rows = sqlx::query(
-        "SELECT security_key_data FROM admin_security_keys WHERE admin_user_id = $1 ORDER BY created_at",
-    )
-    .bind(id)
     .fetch_all(pool)
     .await?;
-    let security_keys = key_rows
-        .iter()
-        .map(|row| decode_passkey(&row.try_get::<Vec<u8>, _>("security_key_data")?))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let Some(admin) = rows.first() else {
+        return Ok(None);
+    };
+    let mut security_keys = Vec::new();
+    for row in &rows {
+        if let Some(key) = row.try_get::<Option<Vec<u8>>, _>("security_key_data")? {
+            security_keys.push(decode_passkey(&key)?);
+        }
+    }
     Ok(Some(AdminIdentity {
-        id,
-        username: row.try_get("username")?,
-        totp_secret_ciphertext: row.try_get("totp_secret_ciphertext")?,
+        id: admin.try_get("id")?,
+        username: admin.try_get("username")?,
+        totp_secret_ciphertext: admin.try_get("totp_secret_ciphertext")?,
         security_keys,
     }))
 }
 
+/// Records a use of the passkey: the time and its signature counter.
 pub(crate) async fn persist_security_key_result(
     pool: &PgPool,
     admin_id: Uuid,
@@ -304,10 +308,6 @@ pub(crate) async fn persist_security_key_result(
     .bind(encode_passkey(&key)?)
     .execute(pool)
     .await?;
-    sqlx::query("UPDATE admin_users SET last_login_at = now() WHERE id = $1")
-        .bind(admin_id)
-        .execute(pool)
-        .await?;
     Ok(())
 }
 
@@ -520,6 +520,10 @@ pub(crate) async fn issue_token(
     .bind(expires_at)
     .execute(pool)
     .await?;
+    sqlx::query("UPDATE admin_users SET last_login_at = now() WHERE id = $1")
+        .bind(admin_id)
+        .execute(pool)
+        .await?;
     // Only the log keeps the address: the session row is gone in 30 days.
     sqlx::query(
         r#"

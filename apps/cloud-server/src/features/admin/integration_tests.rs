@@ -7,6 +7,7 @@ use axum::{
     body::{Body, to_bytes},
     extract::ConnectInfo,
     http::{Request, StatusCode, header},
+    response::Response,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Serialize, de::DeserializeOwned};
@@ -44,7 +45,7 @@ use crate::{
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
-async fn test_pool() -> PgPool {
+pub(super) async fn test_pool() -> PgPool {
     let database_url = required_test_database_url();
     let pool = PgPoolOptions::new()
         .max_connections(2)
@@ -120,12 +121,12 @@ async fn operator_sign_ins_are_logged_with_their_address() {
 }
 
 /// Posts `payload` as Caddy does: from its address, with the caller's headers.
-async fn post<T: DeserializeOwned>(
+pub(super) async fn send(
     app: &Router,
     path: &str,
     headers: &[(&str, &str)],
     payload: &impl Serialize,
-) -> T {
+) -> Response {
     let mut body = Vec::new();
     payload
         .serialize(
@@ -144,13 +145,22 @@ async fn post<T: DeserializeOwned>(
         request = request.header(*name, *value);
     }
     let request = request.body(Body::from(body)).unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+pub(super) async fn post<T: DeserializeOwned>(
+    app: &Router,
+    path: &str,
+    headers: &[(&str, &str)],
+    payload: &impl Serialize,
+) -> T {
+    let response = send(app, path, headers, payload).await;
     assert_eq!(response.status(), StatusCode::OK, "{path}");
     let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
     T::deserialize(&mut rmp_serde::Deserializer::new(&bytes[..]).with_human_readable()).unwrap()
 }
 
-fn challenge(options: &[u8]) -> Vec<u8> {
+pub(super) fn challenge(options: &[u8]) -> Vec<u8> {
     let options: Value = serde_json::from_slice(options).unwrap();
     URL_SAFE_NO_PAD
         .decode(options["challenge"].as_str().unwrap())
