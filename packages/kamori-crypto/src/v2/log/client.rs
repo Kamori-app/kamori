@@ -3899,15 +3899,16 @@ impl SpaceView {
                 if out[i] != EntryOutcome::Waiting || !matches!(item.status, Status::Verified) {
                     continue;
                 }
-                // The own store's candidates are judged by their levels: one
-                // that waits is not cut by its own closure either.
+                // By the levels in both profiles (rule 3): a manifest that waits
+                // may be a removal, and no closure of its own level or of its
+                // own hides it. In the own store any closure cuts a newer
+                // writer's one (2b «Совместимость вперёд»), and one that a stop
+                // holds back: no key is given there.
                 let hash = &item.entry_ref.entry_hash;
-                let cut = match self.profile {
-                    Profile::Cloud => run.cut(&item.entry),
-                    Profile::OwnStore => {
-                        manifest_index.get(hash).is_none() && closures.cuts(&item.entry_ref)
-                    }
-                };
+                let held_back = allowed.is_some_and(|a| a.get(hash).is_none());
+                let by_any =
+                    self.profile == Profile::OwnStore && (held_back || newer_manifest(&item.entry));
+                let cut = by_any && closures.cuts(&item.entry_ref) || run.cut(&item.entry);
                 if cut {
                     out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
                 }

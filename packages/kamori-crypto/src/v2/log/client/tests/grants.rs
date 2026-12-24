@@ -4,9 +4,9 @@
 //! `rotation::tests::grants` tells.
 
 use super::draft::stops;
-use super::own::{ACC, Ow, ch, grind, gv, inherited_world, nm, ov, ow};
+use super::own::{ACC, Ow, ch, cpd, grind, gv, inherited_world, nm, ov, ow, pt};
 use super::stop::{at_head, of, remade, second_device, slot_of, unknown_kind};
-use super::withheld::case;
+use super::withheld::{case, orders};
 use super::*;
 use crate::v2::key_package::PackageFor;
 use crate::v2::log::testkit::{Directory, epoch_key, package};
@@ -543,6 +543,43 @@ fn a_closure_below_a_waiting_manifest_ends_the_wait() {
         gv(&mut v, &w, &gone);
         v.reached_server_head();
         assert_eq!(both(&v, &w, &w.b), want, "closed at {}", at.position);
+    }
+}
+
+/// `b` takes `c` out over a checkpoint that is not here, while `a` takes `b` out by
+/// a manifest of the same level. That closure does not cut the removal (2a, rule
+/// 3), which acts once the checkpoint comes: until then `c` gets no key.
+#[test]
+fn a_rival_of_its_level_does_not_hide_a_removal_that_waits() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let chains = [&w.a, &w.b, &w.c].map(|s| ch(s, 1));
+    let point = cpd(
+        g.entry_ref.entry_hash,
+        pt(&w.log, &chains, 1, None, &[]),
+        None,
+    );
+    let rival = nm(&g, |next| without(&w, next, &w.b));
+    let rival = w.log.append(&w.a, 1, rival);
+    let point = w.log.append(&w.b, 1, point);
+    let mut removal = nm(&g, |next| without(&w, next, &w.c));
+    removal.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let removal = w.log.append(&w.b, 1, removal);
+    for order in orders(&[&rival, &removal]) {
+        let mut v = ov(Some(w.a.device_id()), None);
+        gv(&mut v, &w, &g);
+        order.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(v.health(), SpaceHealth::Syncing);
+        assert_eq!(both(&v, &w, &w.c), STALE);
+        assert_eq!(both(&v, &w, &w.a), GIVEN);
+        gv(&mut v, &w, &point);
+        v.reached_server_head();
+        assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        let gone = [Err(ErrorCode::KeyPackageRecipientMismatch); 2];
+        assert_eq!(both(&v, &w, &w.c), gone);
     }
 }
 
