@@ -61,7 +61,7 @@ fn write(name: &'static str, cases: Vec<Value>) -> &'static str {
 
 /// The numbers of the labels that left the registry. No other label takes one,
 /// so the cases of the rest stay as they are.
-const LABELS_GONE: [usize; 3] = [51, 52, 63];
+const LABELS_GONE: [usize; 7] = [51, 52, 53, 54, 55, 57, 63];
 
 /// One `derive` and one `H` case for every label of the registry. The context
 /// is empty for every second number, so both shapes of `info` are covered.

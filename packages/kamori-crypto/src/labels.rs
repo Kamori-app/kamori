@@ -69,11 +69,7 @@ pub const AEAD_SECRET_VAULT: &str = "kamori/v2/aead/secret-vault";
 pub const HASH_PUBLIC_KEY: &str = "kamori/v2/hash/public-key";
 pub const HASH_ACCOUNT_IDENTITY: &str = "kamori/v2/hash/account-identity";
 pub const HASH_DEVICE_CERTIFICATE: &str = "kamori/v2/hash/device-certificate";
-pub const HASH_SNAPSHOT: &str = "kamori/v2/hash/snapshot";
-pub const HASH_SNAPSHOT_SET: &str = "kamori/v2/hash/snapshot-set";
-pub const HASH_MANIFEST: &str = "kamori/v2/hash/manifest";
 pub const HASH_LOG_ENTRY: &str = "kamori/v2/hash/log-entry";
-pub const HASH_CHECKPOINT: &str = "kamori/v2/hash/checkpoint";
 pub const HASH_CHAIN_GENESIS: &str = "kamori/v2/hash/chain-genesis";
 pub const HASH_MANIFEST_GENESIS: &str = "kamori/v2/hash/manifest-genesis";
 pub const HASH_CHECKPOINT_GENESIS: &str = "kamori/v2/hash/checkpoint-genesis";
@@ -143,11 +139,7 @@ pub const ALL: &[&str] = &[
     HASH_PUBLIC_KEY,
     HASH_ACCOUNT_IDENTITY,
     HASH_DEVICE_CERTIFICATE,
-    HASH_SNAPSHOT,
-    HASH_SNAPSHOT_SET,
-    HASH_MANIFEST,
     HASH_LOG_ENTRY,
-    HASH_CHECKPOINT,
     HASH_CHAIN_GENESIS,
     HASH_MANIFEST_GENESIS,
     HASH_CHECKPOINT_GENESIS,
@@ -239,6 +231,16 @@ mod tests {
             assert_eq!(label, text);
             assert!(is_well_formed(label), "{label}");
             assert!(is_registered(label), "{label}");
+        }
+    }
+
+    /// The hash of a manifest, a checkpoint and a snapshot is their `entry_hash`
+    /// (2a and 2b «Новые метки»).
+    #[test]
+    fn labels_the_log_does_without_are_gone() {
+        for name in ["snapshot", "snapshot-set", "manifest", "checkpoint"] {
+            let label = format!("{MLDSA_CONTEXT}/hash/{name}");
+            assert!(!is_registered(&label), "{label}");
         }
     }
 
