@@ -3556,6 +3556,23 @@ mod tests {
         assert!(state.pending_totp_login.lock().await.is_none());
     }
 
+    /// The phone's core hands reqwest's text to the app, which finds the reason of a
+    /// refused code in it (`codeRefusalKey` in `bridge_controller.dart`). reqwest is the
+    /// same in both, so an update that changes the text stops here.
+    #[tokio::test]
+    async fn the_text_of_a_refused_request_is_the_one_the_phone_reads() {
+        let server = SessionServer::start();
+        let path = Issuing::Totp.path();
+        server.fail(path, "423 Locked", kamori_error("two_factor_code_blocked"));
+        let url = format!("{}{path}", server.base);
+        let answer = reqwest::Client::new().post(&url).body("").send().await;
+        let refused = answer.unwrap().error_for_status().unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!("HTTP status client error (423 Locked) for url ({url})")
+        );
+    }
+
     #[tokio::test]
     async fn the_window_learns_how_long_codes_are_blocked() {
         let server = SessionServer::start();
