@@ -191,7 +191,9 @@ type EngineError = { code: string; message: string; details?: Record<string, unk
 type Outcome = { ok: true; value: unknown } | { ok: false; error: EngineError };
 type Then = "terminate" | "reload";
 
-const bytes = (data: Uint8Array) => ({ $bytes: Array.from(data) });
+// Base64, not a list of numbers: Playwright copies a list item by item, and the 16 MB
+// vector file filled the heap of its worker process.
+const bytes = (data: Uint8Array) => ({ $bytes: Buffer.from(data).toString("base64") });
 /** The 16 bytes of a UUID, as the core hashes it. */
 const uuidBytes = (id: string) => Buffer.from(id.replaceAll("-", ""), "hex");
 
@@ -757,7 +759,7 @@ test("a_quarantined_operation_does_not_stop_the_engine", async ({ page }) => {
     signingPrivateKey: bytes(other.signingPrivateKey),
   }) as Record<string, unknown>;
   const envelope = Object.fromEntries(Object.entries(sealed).map(([key, value]) =>
-    [key, value && typeof value === "object" && "$bytes" in value ? Uint8Array.from((value as { $bytes: number[] }).$bytes) : value]));
+    [key, value && typeof value === "object" && "$bytes" in value ? new Uint8Array(Buffer.from((value as { $bytes: string }).$bytes, "base64")) : value]));
   cloud.operations.push({ space_seq: 1, received_at_unix_ms: Date.now(), envelope });
 
   await open(page, owner);
@@ -1016,7 +1018,7 @@ async function remoteOperation(page: Page, home: Space, author: Device, operatio
     signingPrivateKey: bytes(author.signingPrivateKey),
   }) as Record<string, unknown>;
   const envelope = Object.fromEntries(Object.entries(sealed).map(([key, value]) =>
-    [key, value && typeof value === "object" && "$bytes" in value ? Uint8Array.from((value as { $bytes: number[] }).$bytes) : value]));
+    [key, value && typeof value === "object" && "$bytes" in value ? new Uint8Array(Buffer.from((value as { $bytes: string }).$bytes, "base64")) : value]));
   cloud.operations.push({ space_seq: cloud.operations.length + 1, received_at_unix_ms: Date.now(), envelope });
   return clientOpId;
 }
