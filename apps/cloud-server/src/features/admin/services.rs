@@ -140,6 +140,7 @@ pub(crate) async fn bootstrap_start(
 
 pub(crate) async fn bootstrap_finish(
     state: &AppState,
+    headers: &HeaderMap,
     payload: AdminSecurityKeyRegistrationFinishRequest,
 ) -> Result<AdminMutationResponse, ApiError> {
     let username = validate_operator_username(&payload.username)?;
@@ -156,11 +157,14 @@ pub(crate) async fn bootstrap_finish(
         .finish_operator_passkey_registration(payload.flow_id, identity.id, credential)
         .await
         .map_err(|error| passkey_registration_failure(payload.flow_id, error))?;
+    let client = client_metadata_from_headers(headers);
     let changed = repositories::activate_with_security_key(
         &state.pool,
         identity.id,
         &payload.bootstrap_token,
         &passkey,
+        client.user_agent.as_deref(),
+        client.ip_address.as_deref(),
     )
     .await
     .map_err(internal_error)?;

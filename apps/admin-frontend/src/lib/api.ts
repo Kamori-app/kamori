@@ -45,6 +45,8 @@ export interface AuditEntry {
   target_id?: string | null;
   reason?: string | null;
   details: unknown;
+  ip_address?: string | null;
+  user_agent?: string | null;
   created_at_unix_ms: number;
 }
 

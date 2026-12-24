@@ -415,9 +415,11 @@
       <h2>Audit log</h2>
       <div class="audit">
         {#each audit as entry}
+          {@const source = [entry.ip_address, entry.user_agent].filter(Boolean).join(" · ")}
           <article>
             <strong>{entry.event_kind}</strong>
             <span>{new Date(entry.created_at_unix_ms).toLocaleString()} · {entry.actor_username ?? "bootstrap"}</span>
+            {#if source}<span>{source}</span>{/if}
             {#if entry.target_id}<code>{entry.target_kind}: {entry.target_id}</code>{/if}
             {#if entry.reason}<p>{entry.reason}</p>{/if}
           </article>
@@ -474,7 +476,7 @@
   .checkbox input { width: auto; }
   .audit { display: grid; gap: 8px; max-height: 520px; overflow: auto; }
   .audit article { display: grid; gap: 4px; padding: 12px; border-radius: 10px; background: #08111f; }
-  .audit span { color: #94a3b8; font-size: .75rem; }
+  .audit span { color: #94a3b8; font-size: .75rem; overflow-wrap: anywhere; }
   .audit p { margin: 4px 0 0; }
   @media (max-width: 700px) {
     main { width: min(100% - 20px, 1120px); padding-top: 24px; }

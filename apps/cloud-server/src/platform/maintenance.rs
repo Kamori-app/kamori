@@ -223,6 +223,8 @@ pub struct CleanupReport {
     pub egress_quarter_hour_buckets: u64,
     pub egress_month_buckets: u64,
     pub security_events: u64,
+    /// Entries of the operators' log whose IP address and user agent were erased.
+    pub operator_log_addresses: u64,
     /// Devices of deleted accounts that no remaining operation names.
     pub deleted_account_devices: u64,
     /// Tables whose pass stopped early on a lock conflict (the cleanup lost
@@ -322,6 +324,19 @@ const SECURITY_EVENTS: &str = r#"
     WHERE id IN (
         SELECT id FROM security_events
         WHERE created_at < now() - interval '90 days'
+        ORDER BY created_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED)"#;
+/// The operators' log keeps its entries: only the IP address and the user agent
+/// go, after the same 90 days as security events (C44). No other code changes
+/// or deletes an entry.
+const OPERATOR_LOG_ADDRESSES: &str = r#"
+    UPDATE admin_audit_log
+    SET ip_address = NULL, user_agent = NULL
+    WHERE id IN (
+        SELECT id FROM admin_audit_log
+        WHERE created_at < now() - interval '90 days'
+          AND (ip_address IS NOT NULL OR user_agent IS NOT NULL)
         ORDER BY created_at
         LIMIT $1
         FOR UPDATE SKIP LOCKED)"#;
@@ -451,6 +466,13 @@ pub async fn cleanup_expired_rows(state: &AppState) -> anyhow::Result<CleanupRep
         .await?;
         report.security_events =
             clean_table(state, "security_events", SECURITY_EVENTS, &mut report).await?;
+        report.operator_log_addresses = clean_table(
+            state,
+            "operator_log_addresses",
+            OPERATOR_LOG_ADDRESSES,
+            &mut report,
+        )
+        .await?;
         report.deleted_account_devices = clean_table(
             state,
             "deleted_account_devices",

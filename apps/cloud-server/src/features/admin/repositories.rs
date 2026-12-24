@@ -182,6 +182,8 @@ pub(crate) async fn activate_with_security_key(
     admin_id: Uuid,
     bootstrap_token: &str,
     key: &Passkey,
+    user_agent: Option<&str>,
+    ip_address: Option<&str>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     let bootstrap_id: Option<Uuid> = sqlx::query_scalar(
@@ -223,11 +225,17 @@ pub(crate) async fn activate_with_security_key(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO admin_audit_log (id, actor_admin_user_id, event_kind, target_kind, target_id) VALUES ($1, $2, 'operator_activated', 'admin_user', $3)",
+        r#"
+        INSERT INTO admin_audit_log (
+            id, actor_admin_user_id, event_kind, target_kind, target_id, ip_address, user_agent
+        ) VALUES ($1, $2, 'operator_activated', 'admin_user', $3, $4, $5)
+        "#,
     )
     .bind(Uuid::new_v4())
     .bind(admin_id)
     .bind(admin_id.to_string())
+    .bind(ip_address)
+    .bind(user_agent)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -501,8 +509,8 @@ pub(crate) async fn issue_token(
     sqlx::query(
         r#"
         INSERT INTO admin_sessions (
-            id, admin_user_id, token_hash, session_kind, expires_at, user_agent, ip_address
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+            id, admin_user_id, token_hash, session_kind, expires_at
+        ) VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(Uuid::new_v4())
@@ -510,12 +518,15 @@ pub(crate) async fn issue_token(
     .bind(hash)
     .bind(kind)
     .bind(expires_at)
-    .bind(user_agent)
-    .bind(ip_address)
     .execute(pool)
     .await?;
+    // Only the log keeps the address: the session row is gone in 30 days.
     sqlx::query(
-        "INSERT INTO admin_audit_log (id, actor_admin_user_id, event_kind, target_kind, target_id) VALUES ($1, $2, $3, 'admin_user', $4)",
+        r#"
+        INSERT INTO admin_audit_log (
+            id, actor_admin_user_id, event_kind, target_kind, target_id, ip_address, user_agent
+        ) VALUES ($1, $2, $3, 'admin_user', $4, $5, $6)
+        "#,
     )
     .bind(Uuid::new_v4())
     .bind(admin_id)
@@ -525,6 +536,8 @@ pub(crate) async fn issue_token(
         "operator_login"
     })
     .bind(admin_id.to_string())
+    .bind(ip_address)
+    .bind(user_agent)
     .execute(pool)
     .await?;
     Ok(IssuedAdminToken { token, expires_at })
@@ -836,6 +849,7 @@ pub(crate) async fn list_audit(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<
         r#"
         SELECT audit.id, actor.username AS actor_username, audit.event_kind,
                audit.target_kind, audit.target_id, audit.reason, audit.details,
+               audit.ip_address, audit.user_agent,
                (extract(epoch FROM audit.created_at) * 1000)::bigint AS created_at_ms
         FROM admin_audit_log audit
         LEFT JOIN admin_users actor ON actor.id = audit.actor_admin_user_id
@@ -855,6 +869,8 @@ pub(crate) async fn list_audit(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<
                 target_id: row.try_get("target_id")?,
                 reason: row.try_get("reason")?,
                 details: row.try_get("details")?,
+                ip_address: row.try_get("ip_address")?,
+                user_agent: row.try_get("user_agent")?,
                 created_at_unix_ms: row.try_get("created_at_ms")?,
             })
         })
