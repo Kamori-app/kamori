@@ -52,7 +52,7 @@
     }
   },
   "inputs": {
-    "Cargo.lock": "b6f435d5275bf0e7a4b038808d396b54487b5778a7dceebe89fbd3c1f3383e30",
+    "Cargo.lock": "962008fc989a930081217c320cb6b79d20574446bab024c8652e5a8f51da9239",
     "Cargo.toml": "a0e301163bd11da02bb7e4b1bbf0ca673e3fe8bfbbe5bb832b8c4fa19cc93384",
     "apps/cloud-server/Cargo.toml": "83d681a18f6fcd974410b85b3433a947e9efc20dc03050454edd016fcd482aac",
     "apps/kamori-desktop/src-tauri/Cargo.toml": "dc5714feba6ac4a53595570df6401f8d62de5dd80795e76f3476e8799c9618f8",
@@ -155,7 +155,7 @@
     "packages/kamori-crypto/src/v2/vectors_log.rs": "ced1eb82addc7bd19933770b27f2475446623de48912976c8bd9670cf2087f9b",
     "packages/kamori-crypto/src/v2/vectors_scenarios.rs": "daf614fe3c5cfd1aba0ca33a0ce501312d4c31c63237d5482845b1ec36c501a2",
     "packages/kamori-crypto/src/v2/words.rs": "31839310154e473639b456e2af9e4aee33861473681568b5ad83c46312e5f4e5",
-    "packages/kamori-engine/Cargo.toml": "7524650f2765113af92fb56f8c748660c99a8dee19fad3cfaa970221008905c1",
+    "packages/kamori-engine/Cargo.toml": "eb525fdff1a356686dd0d198c4e2070c3bc77c54ee47f1fbed89288a4cbe23fe",
     "packages/kamori-engine/src/apply.rs": "a4bd8d3c543b2cbf5b0232514c10ca258c8ea18df4bf1b609294d947f51e4a0f",
     "packages/kamori-engine/src/cache/credentials.rs": "2131c4509e5446533b87355236618f625e457811fb739f63bb7a90c0b6fe9e86",
     "packages/kamori-engine/src/cache/keys.rs": "fe884572a0f91d889ba8d216a31dce339ab64012535b60166b16f23336b65f98",
@@ -210,7 +210,7 @@
   "outputs": {
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.d.ts": "22bbe5202ef19b0c75d3ffdbca67b9291256ee9c1c827d3443d5ed36fa398e2e",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine.js": "9bab7847f481dc27b956f6d9cc8905ed914e9555578ed3a3d4b72e6552cd542f",
-    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "8f38ff700d3ecf1fd7a04bf6ab40901c366e0930919525c096416ee5f79b8b75",
+    "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm": "4d05b8787297c3b2c93bf479774fce772411e7622e1ac7e5cbbed06e612b4c08",
     "apps/web-frontend/src/lib/wasm/kamori-engine/kamori_engine_bg.wasm.d.ts": "881436f4c7b11cb31bc7d57ab8fd6fd98baf4444b4faec6d6efc11494b1dcd61"
   }
 }
