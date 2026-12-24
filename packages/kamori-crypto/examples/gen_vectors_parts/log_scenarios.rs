@@ -2676,6 +2676,58 @@ fn generation_close_under_an_older_manifest() -> Vec<Value> {
     cases
 }
 
+/// `o` closes the generation with a checkpoint the server had before; since
+/// then `p` closed its own chain where the frontier of that checkpoint stands.
+fn generation_close_with_an_earlier_checkpoint() -> Vec<Value> {
+    let mut w = World::new();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let m1 = w
+        .log
+        .append(&w.m, 1, Draft::ordinary(g, id(STREAM), vec![]));
+    let frontier = heads_of(&w, &genesis_chains(&w));
+    let point = point_by_o(&mut w, 1, None, g, frontier, &[&genesis, &m1]);
+    let end = w.log.head(&chain(&w.p, 1));
+    let mut own = after(&w, &genesis, |next| {
+        let slots = next.members.iter_mut().flat_map(|m| &mut m.devices);
+        for slot in slots.filter(|slot| slot.device_id == end.chain.device_id) {
+            slot.chain_segment = 2;
+        }
+        next.closed_chains.push(Closed {
+            chain: end.chain,
+            position: end.position,
+            entry_hash: end.entry_hash,
+            fork: None,
+        });
+    });
+    own.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let own = w.log.append(&w.p, 1, own);
+    let named = own.entry_ref.entry_hash;
+    let mut d = Draft::control(
+        entry::KIND_GENERATION_CLOSE,
+        named,
+        Section::GenerationClose,
+    );
+    d.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let close = w.log.append(&w.o, 1, d);
+    let next = next_genesis_of(&w, &close, &w.o, 2, 0x9D8);
+    let mut s = Scenario::new(
+        "generation_close_with_an_earlier_checkpoint",
+        "the server took a checkpoint, and then a manifest that closes its own chain where the frontier of that checkpoint stands; the generation is closed with the same checkpoint and a close under the new manifest: the server refuses all three as stale, though nothing stands past the frontier, and served anyway the close is an integrity error",
+        &w,
+    );
+    s.order_sensitive = true;
+    s.entry(&genesis, APPLIED, ACCEPTED);
+    s.entry(&m1, APPLIED, ACCEPTED);
+    s.entry(&point, APPLIED, ACCEPTED);
+    s.entry(&own, APPLIED, ACCEPTED);
+    s.entry_in(&point, APPLIED, "manifest_stale", 1);
+    s.entry_in(&close, "rejected:manifest_stale", "manifest_stale", 1);
+    s.next_genesis(&next, "manifest_stale", 1);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("integrity_error:manifest_stale")
+}
+
 fn generation_close_by_ordinary_entries_refused() -> Vec<Value> {
     let (mut w, genesis, m1, _, _, _) = closed_generation();
     let g = genesis.entry_ref.entry_hash;
@@ -3210,6 +3262,7 @@ fn point_scenario_cases() -> Vec<Value> {
     cases.extend(next_generation_genesis_not_by_close_author());
     cases.extend(next_generation_epoch_out_of_range());
     cases.extend(generation_close_under_an_older_manifest());
+    cases.extend(generation_close_with_an_earlier_checkpoint());
     cases.extend(generation_close_by_ordinary_entries_refused());
     cases.extend(generation_close_replayed());
     cases.extend(p08_cases());

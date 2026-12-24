@@ -177,3 +177,74 @@ fn a_fork_of_manifests_under_a_close_is_an_integrity_error() {
         });
     }
 }
+
+/// The server took the checkpoint before, as any other, and since then a
+/// manifest that closes its own chain where the frontier of that checkpoint
+/// stands: the frontier does not tell it, the manifest the checkpoint names
+/// does. A new checkpoint closes the generation.
+#[cfg(feature = "log-server")]
+#[test]
+fn a_checkpoint_under_the_manifest_before_closes_no_generation() {
+    for (leaves, rotates) in [(true, false), (true, true), (false, false)] {
+        let what = format!("leaves {leaves}, rotates {rotates}");
+        let mut w = world();
+        let g = w.genesis.clone();
+        let section = Section::Checkpoint(point_over(&w, 1, None, &[]));
+        let old = under(&g, entry::KIND_CHECKPOINT, section);
+        let old = w.log.append(&w.o, 1, old);
+        let end = w.log.head(&chain_of(&w.p));
+        let mut own = next_manifest(&w, &g, |m| {
+            closes(m, end);
+            if leaves {
+                m.members.remove(3);
+            }
+            if rotates {
+                set_epoch(&SPACE, m, 2);
+            }
+        });
+        own.checkpoint_ref = Some(old.entry_ref.entry_hash);
+        let own = w.log.append(&w.p, 1, own);
+        let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
+        for s in [&g, &old, &own] {
+            let taken = server.append(&[(&s.body, &s.signature)], &[], &w.certs, &|_| None);
+            assert_eq!(taken, [Ok(s.entry_ref)], "{what}");
+        }
+        let mut closed = |k: &Signed, x: &Signed| {
+            let next = cloud_genesis_of(&g, x, &w.o, 0x7841);
+            let pair = |s: &Signed| (s.body.clone(), s.signature.clone());
+            let [k, x, next] = [k, x, &next].map(pair);
+            server
+                .close_generation(
+                    (&k.0, &k.1),
+                    (&x.0, &x.1),
+                    (&next.0, &next.1),
+                    &w.certs,
+                    &|_| None,
+                )
+                .err()
+        };
+        let mut log = w.log.clone();
+        let x = log.append(&w.o, 1, close_of(&own, &old));
+        assert_eq!(closed(&old, &x), Some(ErrorCode::ManifestStale), "{what}");
+        let mut section = point_over(&w, 2, Some(old.entry_ref.entry_hash), &[]);
+        if !leaves {
+            // The new segment of `p`, with nothing in it.
+            let chain = ChainId {
+                chain_segment: 2,
+                ..chain_of(&w.p)
+            };
+            let at = section.frontier.partition_point(|r| r.chain < chain);
+            section.frontier.insert(at, w.log.head(&chain));
+        }
+        for r in &mut section.frontier {
+            if r.chain == end.chain {
+                *r = end;
+            }
+        }
+        let mut k = under(&own, entry::KIND_CHECKPOINT, Section::Checkpoint(section));
+        k.checkpoint_ref = Some(old.entry_ref.entry_hash);
+        let k = w.log.append(&w.o, 1, k);
+        let x = w.log.append(&w.o, 1, close_of(&own, &k));
+        assert_eq!(closed(&k, &x), None, "{what}");
+    }
+}

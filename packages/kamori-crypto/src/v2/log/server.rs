@@ -293,9 +293,11 @@ impl ServerSpace {
     /// accepted and the base the server put together itself; on any refusal
     /// nothing changes. `point` must be a checkpoint and `close` a
     /// `generation-close` accepted by this very request (`checkpoint_mismatch`
-    /// otherwise): old entries replayed in their places close nothing. A
-    /// closed generation answers the same three entries again with
-    /// [`Closing::Replayed`] and any other request with `generation_closed`.
+    /// otherwise): old entries replayed in their places close nothing. The
+    /// checkpoint may be one accepted before, while the manifest it names is
+    /// still the current one (`manifest_stale` otherwise). A closed generation
+    /// answers the same three entries again with [`Closing::Replayed`] and any
+    /// other request with `generation_closed`.
     pub fn close_generation(
         &mut self,
         point: (&[u8], &[u8]),
@@ -641,6 +643,13 @@ impl ServerSpace {
                 Pair::Close(point)
                     if entry.checkpoint_ref == Some(point) && entry.prev_entry_hash == point =>
                 {
+                    // Both under one manifest, the last of the generation (2b
+                    // «Закрытие»). The frontier alone does not tell: one that
+                    // closed its own chain right past a head of it came since.
+                    let named = self.by_hash(&point).map(|k| k.manifest_hash);
+                    if named != Some(entry.manifest_hash) {
+                        return Err(ErrorCode::ManifestStale);
+                    }
                     self.check_final_frontier(&entry.chain, &point)?;
                 }
                 _ => return Err(ErrorCode::CheckpointMismatch),
