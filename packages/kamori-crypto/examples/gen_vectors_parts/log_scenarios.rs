@@ -5769,6 +5769,8 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_reopened_generation_second_attempt_no_fork());
     cases.extend(own_store_preliminary_close_lifted_by_closure_resend());
     cases.extend(own_store_sealed_device_cannot_lift_close());
+    cases.extend(own_store_close_past_a_waiting_checkpoint());
+    cases.extend(own_store_late_checkpoint_lifts_no_close());
     cases.extend(own_store_next_genesis_of_another_account_ignored());
     cases.extend(own_store_f6_rebase_device_addition());
     cases.extend(own_store_f6_empty_difference());
@@ -6546,6 +6548,99 @@ fn own_store_sealed_device_cannot_lift_close() -> Vec<Value> {
     s.reached_server_head();
     s.next_genesis = Some(o.next.entry_ref.entry_hash);
     s.close_final = true;
+    s.cases("ok")
+}
+
+/// `b` and `c` sign checkpoints on top of the last one of `a`; the smaller is
+/// that of `c`, past a file that has not come. `b` signs a manifest behind its
+/// own, `a` closes the generation under that, and `b` seals the close.
+fn own_store_close_past_a_waiting_checkpoint() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xAA0));
+    let chains = own_chains(&w, &b, &c);
+    let heads = heads_of(&w, &chains);
+    let point = point_by(&mut w.log, &w.o, 1, None, g, heads, &[&c1]);
+    let over = Some(point.entry_ref.entry_hash);
+    let d = point_draft(2, over, g, heads_of(&w, &chains), &[&c1]);
+    let mut of_c = w.log.clone();
+    of_c.append(&c, 1, op_draft(g, 0xAA1));
+    let waits = of_c.append(&c, 1, d.clone());
+    let lost = grind_by(&mut w.log, &b, &d, 0x1_0000, |s| below(&waits, s));
+    let mut d = after(&w, &genesis, |_| {});
+    d.checkpoint_ref = over;
+    let second = w.log.append(&b, 1, d);
+    let mh2 = second.entry_ref.entry_hash;
+    let close = close_over(&mut w.log, &w.o, mh2, &point);
+    let seal = seal_by(&mut w.log, &b, mh2, &close);
+    let next = next_genesis_of(&w, &close, &w.o, 1, 0xAA2);
+    let mut s = own_scenario(
+        "own_store_close_past_a_waiting_checkpoint",
+        "of two checkpoints on top of the last one the smaller waits for a file of its chain, and the close cuts both: the other does not wait for it any more, so the manifest behind that, which the close stands on, and the seal stay applied",
+        &w,
+        &[&b, &c],
+    );
+    s.own(&b);
+    for x in [&genesis, &c1, &point] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.entry(&waits, WAITING, NOT_SENT);
+    for x in [&lost, &second, &close] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.settle(&waits, AFTER_CUT);
+    s.settle(&lost, REQUEUED);
+    s.entry(&seal, APPLIED, NOT_SENT);
+    s.next_genesis(&next, NOT_SENT, 1);
+    s.next_genesis = Some(next.entry_ref.entry_hash);
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&lost]),
+        "blocked": [],
+        "reordered_streams": [],
+    }));
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+/// `b` takes `c` out below what the first checkpoint of `a` covers; `a` signs
+/// another one of that level and closes the generation. `b` signs one of that
+/// level too, before it has seen those.
+fn own_store_late_checkpoint_lifts_no_close() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let start = w.log.head(&chain(&c, 1));
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xAA4));
+    let heads = heads_of(&w, &own_chains(&w, &b, &c));
+    let first = point_by(&mut w.log, &w.o, 1, None, g, heads, &[&c1]);
+    let d = without_last(&w, &genesis, &start);
+    let out = w.log.append(&b, 1, d);
+    let mh2 = out.entry_ref.entry_hash;
+    let mut heads = heads_of(&w, &own_chains(&w, &b, &c)[..2]);
+    heads.push(start);
+    let d = point_draft(1, None, mh2, heads, &[]);
+    let point = w.log.append(&w.o, 1, d.clone());
+    let close = close_over(&mut w.log, &w.o, mh2, &point);
+    let late = grind_by(&mut w.log, &b, &d, 0x1_0000, |s| below(s, &first));
+    let mut s = own_scenario(
+        "own_store_late_checkpoint_lifts_no_close",
+        "the author of the close signed a checkpoint of the same level before, which a closure left unused, and another device signs one with a smaller hash than that after the close: the checkpoint of the close holds its level, and the late one is not used",
+        &w,
+        &[&b, &c],
+    );
+    for x in [&genesis, &c1, &first, &out, &point, &close] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.settle(&c1, AFTER_CUT);
+    s.settle(&first, DISCARDED);
+    s.entry(&late, DISCARDED, NOT_SENT);
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&c1, &first]),
+        "blocked": [],
+        "reordered_streams": [id(STREAM).to_string()],
+    }));
+    s.states.insert("1".into(), state_hash(&point));
     s.cases("ok")
 }
 
