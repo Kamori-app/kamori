@@ -1,5 +1,5 @@
 //! The second factor of a password sign-in and of a reauthentication: how many wrong
-//! codes an account takes, and what still works after them.
+//! codes an account takes, what still works after them, and that a code works once.
 
 use futures_util::future::join_all;
 
@@ -23,6 +23,7 @@ use crate::{
 const PASSWORD: &str = "P@ssword123!";
 const NEW_PASSWORD: &str = "New-P@ssword123!";
 const WRONG: (StatusCode, &str) = (StatusCode::FORBIDDEN, "two_factor_code_wrong");
+const USED: (StatusCode, &str) = (StatusCode::CONFLICT, "two_factor_code_used");
 const BLOCKED: (StatusCode, &str) = (StatusCode::LOCKED, "two_factor_code_blocked");
 
 /// Someone with TOTP, backup codes and an open session.
@@ -75,6 +76,10 @@ async fn send<T: Serialize>(app: &TestApp, path: &str, request: &T, headers: &He
 
 impl Person {
     async fn new(app: &TestApp) -> Self {
+        Self::with_secret(app, support::generate_totp_manual_entry_key()).await
+    }
+
+    async fn with_secret(app: &TestApp, secret: String) -> Self {
         let username = format!("it-two-factor-{}", Uuid::new_v4());
         register_user(app, &username, PASSWORD).await;
         let signin = signin_user(app, &username, PASSWORD, SigninTransport::Body).await;
@@ -84,7 +89,6 @@ impl Person {
             .fetch_one(&app.state.pool)
             .await
             .unwrap();
-        let secret = support::generate_totp_manual_entry_key();
         let kek = &app.state.config.auth_totp_kek;
         let sealed = encrypt_user_totp(kek, &id.to_string(), &secret).unwrap();
         let backup = support::generate_account_recovery_code_batch();
@@ -402,5 +406,70 @@ async fn wrong_codes_sent_at_once_share_the_ten_attempts() {
     let statuses = person.sign_in_at_once(&app, 30, &person.wrong_code()).await;
     let with = |status| statuses.iter().filter(|sent| **sent == status).count();
     assert_eq!((with(WRONG.0), with(BLOCKED.0)), (10, 20), "{statuses:?}");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_code_signs_in_or_reauthenticates_once() {
+    let app = setup_test_app().await;
+    let person = Person::new(&app).await;
+    // The same secret, so the same codes: a used one is used for its account only.
+    let other = Person::with_secret(&app, person.secret.clone()).await;
+    let (code, next) = (person.code(0), person.code(1));
+    person.sign_in(&app, &code).await.ok();
+    let continuation = person.password_step(&app).await;
+    for answer in [
+        person.sign_in(&app, &code).await,
+        person.code_step(&app, &continuation, &code).await,
+        person.reauth(&app, &code).await,
+    ] {
+        answer.refused(USED);
+    }
+    person.reauth(&app, &next).await.ok();
+    let answer = person.code_step(&app, &continuation, &next).await;
+    answer.refused(USED);
+    other.sign_in(&app, &code).await.ok();
+    app.shutdown().await;
+}
+
+/// The settings page of the web app sends one code to both.
+#[tokio::test]
+async fn one_code_reauthenticates_and_turns_totp_off() {
+    let app = setup_test_app().await;
+    let person = Person::new(&app).await;
+    let code = person.code(0);
+    let reauthenticated = person.reauth(&app, &code).await;
+    let answer = person.disable_totp(&app, &reauthenticated, &code).await;
+    answer.ok();
+    signin_user(&app, &person.username, PASSWORD, SigninTransport::Body).await;
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_code_sent_at_once_signs_in_once() {
+    let mut app = setup_test_app().await;
+    app.state.state_store = Arc::new(test_valkey_store());
+    app.app = build_router(app.state.clone()).unwrap();
+    let person = Person::new(&app).await;
+    let statuses = person.sign_in_at_once(&app, 8, &person.code(0)).await;
+    let with = |status| statuses.iter().filter(|sent| **sent == status).count();
+    assert_eq!((with(StatusCode::OK), with(USED.0)), (1, 7), "{statuses:?}");
+    app.shutdown().await;
+}
+
+/// The server took the code, and its answer never arrived.
+#[tokio::test]
+async fn a_sign_in_repeated_after_a_lost_answer_needs_the_next_code() {
+    let app = setup_test_app().await;
+    let person = Person::new(&app).await;
+    let (code, next) = (person.code(0), person.code(1));
+    let continuation = person.password_step(&app).await;
+    person.code_step(&app, &continuation, &code).await.ok();
+    let repeated = person.code_step(&app, &continuation, &code).await;
+    repeated.refused((StatusCode::UNAUTHORIZED, "unauthenticated"));
+    let continuation = person.password_step(&app).await;
+    let answer = person.code_step(&app, &continuation, &code).await;
+    answer.refused(USED);
+    person.code_step(&app, &continuation, &next).await.ok();
     app.shutdown().await;
 }

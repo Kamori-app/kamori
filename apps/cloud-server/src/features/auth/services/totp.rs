@@ -222,7 +222,10 @@ pub(crate) async fn totp_disable(
     if !second_factor::is_totp_code(code) {
         return Err(bad_request("invalid totp code format"));
     }
-    second_factor::verify_totp_code(state, user_id, binding.generation, &ciphertext, code).await?;
+    // The web app sends the code of the reauthentication again, so it may be a used one:
+    // the proof of that reauthentication, taken above, works once.
+    let generation = binding.generation;
+    second_factor::verify_totp_code(state, user_id, generation, &ciphertext, code, false).await?;
 
     let mut tx = state.pool.begin().await.map_err(internal_error)?;
     binding.lock(&mut tx).await?;

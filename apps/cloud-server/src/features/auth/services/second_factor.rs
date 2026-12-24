@@ -43,6 +43,16 @@ fn code_wrong() -> ApiError {
     )
 }
 
+fn code_used() -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        MsgPack(ErrorResponse::new(
+            "two_factor_code_used",
+            "this two-factor code was already used; wait for the next one",
+        )),
+    )
+}
+
 fn codes_blocked(wait: Duration) -> ApiError {
     let seconds = wait.as_secs().max(1);
     let mut response = ErrorResponse::new(
@@ -61,16 +71,18 @@ pub(super) fn is_totp_code(code: &str) -> bool {
         && code.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Takes a TOTP code or a backup code, which also works while the codes are blocked: the
-/// owner must get in when someone else uses the attempts up. Its 80 random bits need no
-/// longer limit than those per minute on the password steps and on the code step.
+/// Takes a TOTP code or a backup code, each once. A backup code also works while the
+/// codes are blocked: the owner must get in when someone else uses the attempts up. Its
+/// 80 random bits need no longer limit than those per minute on the password steps and on
+/// the code step.
 pub(super) async fn verify(state: &AppState, user: &UserRow, code: &str) -> Result<(), ApiError> {
     let ciphertext = user
         .totp_secret_ciphertext
         .as_deref()
         .ok_or_else(|| unauthenticated("two-factor authentication is not enabled"))?;
     if is_totp_code(code) {
-        return verify_totp_code(state, user.id, user.auth_generation, ciphertext, code).await;
+        let (id, generation) = (user.id, user.auth_generation);
+        return verify_totp_code(state, id, generation, ciphertext, code, true).await;
     }
     let accepted = match normalize_recovery_code(code) {
         Ok(canonical) => {
@@ -84,13 +96,15 @@ pub(super) async fn verify(state: &AppState, user: &UserRow, code: &str) -> Resu
 
 /// Takes a TOTP code. A new password, a recovery and a new TOTP secret raise the
 /// `auth_generation` of the account and so start the count of attempts over: whoever
-/// used them up no longer gets this far.
+/// used them up no longer gets this far. With `once`, no later check takes the same code
+/// of this account.
 pub(super) async fn verify_totp_code(
     state: &AppState,
     user_id: Uuid,
     auth_generation: i64,
     totp_secret_ciphertext: &[u8],
     code: &str,
+    once: bool,
 ) -> Result<(), ApiError> {
     let attempts = CodeAttempts {
         key: format!("auth:code-attempts:{user_id}:{auth_generation}"),
@@ -103,13 +117,20 @@ pub(super) async fn verify_totp_code(
         totp_secret_ciphertext,
     )
     .map_err(internal_error)?;
-    let checked =
-        code_check::check_code(state.state_store.as_ref(), &attempts, &secret, code, None)
-            .await
-            .map_err(internal_error)?;
+    let used_codes = once.then(|| format!("auth:code-used:{user_id}"));
+    let checked = code_check::check_code(
+        state.state_store.as_ref(),
+        &attempts,
+        &secret,
+        code,
+        used_codes.as_deref(),
+    )
+    .await
+    .map_err(internal_error)?;
     match checked {
         CodeCheck::Accepted => Ok(()),
-        CodeCheck::Wrong | CodeCheck::Used => Err(code_wrong()),
+        CodeCheck::Wrong => Err(code_wrong()),
+        CodeCheck::Used => Err(code_used()),
         CodeCheck::Blocked { wait } => Err(codes_blocked(wait)),
     }
 }
