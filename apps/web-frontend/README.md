@@ -141,7 +141,12 @@ Server-side token TTL policy (cloud-server env):
     codes and returns 8 replacements).
 - Disable flow:
   - consume a scoped reauthentication proof and call `POST /auth/totp/disable`
-    with the current TOTP code.
+    with the current TOTP code, the same one for both. A backup code does not
+    work here and is refused before the reauthentication would spend it.
+- A TOTP code works once, so the settings page clears it after every
+  reauthentication, and the next protected change needs a new one.
+- Refused codes (wrong, already used, too many wrong ones) are put into the words
+  of the page by `src/lib/auth/twoFactorRefusal.ts`.
 - Security note:
   - QR is generated client-side only; `otpauth_uri` is never sent to third-party QR services.
 

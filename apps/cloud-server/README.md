@@ -214,8 +214,26 @@ TOTP management contract:
   - generates 8 one-time TOTP backup codes and returns them once.
 - `POST /auth/totp/disable` (authenticated):
   - idempotent when already disabled,
-  - when enabled, requires a valid current TOTP `code` to clear `users.totp_secret`.
+  - when enabled, requires a valid current TOTP `code` to clear `users.totp_secret`;
+    a backup code is refused with 400. The code may be the one the
+    reauthentication has just used: the web app sends one code to both.
 - Password signin finish (`POST /auth/signin/finish`) supports `totp_code` only when TOTP is enabled.
+
+Two-factor code contract (`signin/finish`, `signin/totp`, `reauth/finish`,
+`totp/disable`; always after the password was verified):
+- A TOTP code works once: a sign-in or a reauthentication uses it up. Used codes
+  are remembered in Valkey for two minutes, longer than a code is valid.
+- An account has ten attempts an hour, counted in Valkey over all four
+  endpoints from the first of them. An accepted code starts the count over, and
+  so does whatever raises `users.auth_generation`: a new password, an account
+  recovery, a new TOTP secret.
+- A backup code also works while the codes are blocked. It is limited by the
+  per-minute limits of these endpoints only.
+- Each refusal has its own code and its own status, for clients that see only
+  the status; none is a 401, which clients take for an expired session:
+  - 403 `two_factor_code_wrong`,
+  - 409 `two_factor_code_used`,
+  - 423 `two_factor_code_blocked`, with `Retry-After` in seconds.
 
 Account recovery contract:
 - `POST /auth/account-recovery/codes/regenerate` (authenticated):
