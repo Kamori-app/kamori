@@ -624,31 +624,40 @@ fn a_draft_past_the_own_seal_is_checked_as_a_closing_manifest() {
 }
 
 /// A file of `c` has not come, so its checkpoint waits. `b` signed a larger one
-/// before it read the close, and its seal stands behind that: the seal counts,
-/// and `b` is not asked for another one.
+/// of its level, that of the close's own checkpoint or the next, before it read
+/// the close, and its seal stands behind that: the seal counts, and `b` is not
+/// asked for another one.
 #[test]
 fn a_seal_behind_a_checkpoint_that_lost_counts() {
-    let mut s = sw();
-    let chains = [ch(&s.w.a, 1), ch(&s.w.b, 1), ch(&s.w.c, 1)];
-    let point = pt(&s.w.log, &chains, 1, None, &[&s.c1]);
-    let point = cpd(s.mh(), point, None);
-    let mut of_c = s.w.log.clone();
-    of_c.append(&s.w.c, 1, opd(s.mh(), 0x7904, vec![]));
-    let waits = of_c.append(&s.w.c, 1, point.clone());
-    let lost = grind(&mut s.w.log, &s.w.b, 1, &point, |p| {
-        p.entry_ref.entry_hash > waits.entry_ref.entry_hash
-    });
-    let sb = s.seal(Who::B);
-    let mut all = entries(&[&waits, &s.g, &s.c1, &s.k, &s.x, &lost, &sb]);
-    all.push(In::Next(&s.gen2));
-    for order in orders(&all) {
-        let mut v = ov(Some(s.w.b.device_id()), None);
-        feed(&mut v, &s.w, &order);
-        v.reached_server_head();
-        assert!(applied(&v, &s.x));
-        let outcome = v.outcome(&sb.entry_ref);
-        assert_eq!(outcome, Some(EntryOutcome::Applied));
-        assert_eq!(v.seal_target(), None);
-        assert_eq!(v.health(), SpaceHealth::Ok);
+    for next_level in [false, true] {
+        let mut s = sw();
+        let (seq, over, read) = if next_level {
+            (2, Some(s.k.entry_ref.entry_hash), &s.k)
+        } else {
+            (1, None, &s.g)
+        };
+        let chains = [ch(&s.w.a, 1), ch(&s.w.b, 1), ch(&s.w.c, 1)];
+        let mut point = pt(&s.w.log, &chains, seq, over, &[&s.c1]);
+        point.frontier[0] = read.entry_ref;
+        let point = cpd(s.mh(), point, over);
+        let mut of_c = s.w.log.clone();
+        of_c.append(&s.w.c, 1, opd(s.mh(), 0x7904, vec![]));
+        let waits = of_c.append(&s.w.c, 1, point.clone());
+        let lost = grind(&mut s.w.log, &s.w.b, 1, &point, |p| {
+            p.entry_ref.entry_hash > waits.entry_ref.entry_hash
+        });
+        let sb = s.seal(Who::B);
+        let mut all = entries(&[&waits, &s.g, &s.c1, &s.k, &s.x, &lost, &sb]);
+        all.push(In::Next(&s.gen2));
+        for order in orders(&all) {
+            let mut v = ov(Some(s.w.b.device_id()), None);
+            feed(&mut v, &s.w, &order);
+            v.reached_server_head();
+            assert!(applied(&v, &s.x));
+            let outcome = v.outcome(&sb.entry_ref);
+            assert_eq!(outcome, Some(EntryOutcome::Applied));
+            assert_eq!(v.seal_target(), None);
+            assert_eq!(v.health(), SpaceHealth::Ok);
+        }
     }
 }

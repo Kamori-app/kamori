@@ -234,6 +234,8 @@ enum CloseRule {
     Served,
     /// The own store: this one, with the checkpoints under it going first.
     Only(usize),
+    /// The same, with no other checkpoint used at their levels at all.
+    Holds(usize),
     /// The own store: none.
     Unsealed,
 }
@@ -3197,14 +3199,13 @@ impl SpaceView {
         let levels = self.own_levels(ix, allowed, &Seals::default());
         let mut waiting: Option<Pass> = None;
         for k in self.sealing_closes(ix) {
-            let (trial, sealed) = self.trial(ix, allowed, &levels, k, true);
+            let (mut trial, sealed) = self.trial(ix, allowed, &levels, k, true);
             match trial.out[k] {
                 // A close above its author's seal of another close that
                 // holds does not act (2b «Печать цепочки»: a device that
                 // sealed cannot lift the close).
                 EntryOutcome::Applied if self.barred(ix, allowed, &levels, k) => {}
                 EntryOutcome::Applied => {
-                    let mut trial = trial;
                     trial.sealed = sealed.then_some(k);
                     return trial;
                 }
@@ -3212,11 +3213,7 @@ impl SpaceView {
                 // levels for them, and whatever does not wait goes on. Its
                 // seals act only once it applies.
                 EntryOutcome::Waiting if waiting.is_none() => {
-                    waiting = Some(if sealed {
-                        self.trial(ix, allowed, &levels, k, false).0
-                    } else {
-                        trial
-                    });
+                    waiting = Some(self.trial(ix, allowed, &levels, k, false).0);
                 }
                 _ => {}
             }
@@ -3227,15 +3224,15 @@ impl SpaceView {
     }
 
     /// The trial of the close `k` (an item): the run that may apply only
-    /// it, its checkpoints first, with its seals acting when `seals` (and
-    /// whether any did).
+    /// it, its checkpoints first. When `whole`, as if it applied: they hold
+    /// their levels, and its seals act (and whether any did).
     fn trial(
         &self,
         ix: &Index,
         allowed: Option<&Keys>,
         levels: &Levels,
         k: usize,
-        seals: bool,
+        whole: bool,
     ) -> (Pass, bool) {
         let mut prefer = Keys::default();
         let mut at = self.items[k].entry.checkpoint_ref;
@@ -3254,17 +3251,17 @@ impl SpaceView {
         // The seals of this close act in its trial, once the genesis of
         // `g + 1` it anchors is here: above one, only a closing manifest
         // is a candidate (2b «Печать цепочки»).
-        let acting = if seals {
-            self.acting_seals(ix, k)
+        let (acting, close) = if whole {
+            (self.acting_seals(ix, k), CloseRule::Holds(k))
         } else {
-            Seals::default()
+            (Seals::default(), CloseRule::Only(k))
         };
         if acting.at.is_empty() {
-            let pass = self.settle_points(ix, allowed, levels, &prefer, CloseRule::Only(k));
+            let pass = self.settle_points(ix, allowed, levels, &prefer, close);
             return (pass, false);
         }
         let sealed = self.own_levels(ix, allowed, &acting);
-        let pass = self.settle_points(ix, allowed, &sealed, &prefer, CloseRule::Only(k));
+        let pass = self.settle_points(ix, allowed, &sealed, &prefer, close);
         (pass, true)
     }
 
@@ -4588,7 +4585,7 @@ impl SpaceView {
                     // In the own store only the close the run seals with.
                     let chosen = match run.close {
                         CloseRule::Served => true,
-                        CloseRule::Only(k) => k == i,
+                        CloseRule::Only(k) | CloseRule::Holds(k) => k == i,
                         CloseRule::Unsealed => false,
                     };
                     // The cloud's close is under the manifest of its
@@ -4809,15 +4806,27 @@ impl SpaceView {
                 .is_some()
         };
         let own_preferred = preferred(i);
+        let same_level = |other: &CheckpointSection| {
+            other.checkpoint_seq == section.checkpoint_seq
+                && other.prev_checkpoint_hash == section.prev_checkpoint_hash
+        };
+        // One that stands before the close's own in its chain cannot wait for it.
+        if matches!(run.close, CloseRule::Holds(_)) && !own_preferred {
+            let of = |j: usize| point_section(&self.items[j].entry);
+            if run
+                .prefer
+                .values()
+                .into_iter()
+                .any(|j| of(j).is_some_and(same_level))
+            {
+                return unused();
+            }
+        }
         for (j, item) in self.items.iter().enumerate() {
             let Some(other) = point_section(&item.entry) else {
                 continue;
             };
-            if j == i
-                || !matches!(item.status, Status::Verified)
-                || other.checkpoint_seq != section.checkpoint_seq
-                || other.prev_checkpoint_hash != section.prev_checkpoint_hash
-            {
+            if j == i || !matches!(item.status, Status::Verified) || !same_level(other) {
                 continue;
             }
             let goes_first = match (own_preferred, preferred(j)) {

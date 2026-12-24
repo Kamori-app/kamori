@@ -792,3 +792,51 @@ fn a_checkpoint_the_close_cuts_holds_no_sibling_back() {
     let all = [&g, &waits, &wins, &lost, &on, &k, &x];
     all_apply(&w, &all, &[&waits, &lost]);
 }
+
+/// The same one level above the checkpoint of the close, which holds only its
+/// own: `b` and `c` signed theirs on top of it, before they read the close.
+#[test]
+fn a_checkpoint_the_close_cuts_above_its_own_holds_no_sibling_back() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+    let point = cpd(hash_of(&g), pt(&w.log, &chains, 1, None, &[]), None);
+    let k = w.log.append(&w.a, 1, point);
+    let hk = Some(hash_of(&k));
+    let point = cpd(hash_of(&g), pt(&w.log, &chains, 2, hk, &[]), hk);
+    let mut of_c = w.log.clone();
+    of_c.append(&w.c, 1, opd(hash_of(&g), 0x7001, vec![]));
+    let waits = of_c.append(&w.c, 1, point.clone());
+    let lost = grind(&mut w.log, &w.b, 1, &point, |p| {
+        hash_of(p) > hash_of(&waits)
+    });
+    let on = w.log.append(&w.b, 1, over(&k, nm(&g, |_| {})));
+    let x = w.log.append(&w.a, 1, closed(hash_of(&on), &k));
+    let all = [&g, &k, &waits, &lost, &on, &x];
+    all_apply(&w, &all, &[&waits, &lost]);
+}
+
+/// A closure made the first checkpoint of `a` unused, so it signed another one
+/// of the same level behind it and closed the generation. `b` had not seen that
+/// and signs one of that level too, before the first by its hash: the close holds
+/// all the same.
+#[test]
+fn a_late_checkpoint_undoes_no_close() {
+    let mut w = ow();
+    let (g, cc) = (w.g.clone(), ch(&w.c, 1));
+    let c1 = w.log.append(&w.c, 1, opd(hash_of(&g), 0x7001, vec![]));
+    let chains = [ch(&w.a, 1), ch(&w.b, 1), cc];
+    let point = pt(&w.log, &chains, 1, None, &[&c1]);
+    let first = w.log.append(&w.a, 1, cpd(hash_of(&g), point, None));
+    let out = w.log.append(&w.b, 1, revoking(&g, cc, gen0(&cc)));
+    let point = at_head(pt(&w.log, &chains, 1, None, &[]), gen0(&cc));
+    let point = cpd(hash_of(&out), point, None);
+    let k = w.log.append(&w.a, 1, point.clone());
+    let x = w.log.append(&w.a, 1, closed(hash_of(&out), &k));
+    let late = grind(&mut w.log, &w.b, 1, &point, |p| {
+        hash_of(p) < hash_of(&first)
+    });
+    let all = [&g, &c1, &first, &out, &k, &x, &late];
+    all_apply(&w, &all[..6], &[&c1, &first]);
+    all_apply(&w, &all, &[&c1, &first, &late]);
+}
