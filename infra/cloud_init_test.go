@@ -1360,11 +1360,7 @@ func TestEdgePreservesApplicationGeneratedCSP(t *testing.T) {
 
 func TestWalArchiveAlertsExist(t *testing.T) {
 	t.Parallel()
-	alerts, err := deploymentAsset("ops/alerts.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []struct{ name, expr, forDuration, severity string }{
+	requireAlerts(t, []wantedAlert{
 		{
 			"KamoriWalArchiveFailing",
 			"expr: max(kamori_postgres_wal_archive_last_failure_timestamp_seconds) > max(kamori_postgres_wal_archive_last_success_timestamp_seconds)",
@@ -1377,7 +1373,38 @@ func TestWalArchiveAlertsExist(t *testing.T) {
 			"for: 15m",
 			"severity: warning",
 		},
-	} {
+	})
+}
+
+// The metric and its steps are pinned by the server's test
+// metrics_endpoint_has_no_dynamic_labels.
+func TestOperatorSignInAlertsExist(t *testing.T) {
+	t.Parallel()
+	requireAlerts(t, []wantedAlert{
+		{
+			"KamoriOperatorPasskeyWithoutCode",
+			`expr: sum(increase(kamori_operator_sign_in_failures_total{step="code"}[15m])) >= 3`,
+			"",
+			"severity: critical",
+		},
+		{
+			"KamoriOperatorSignInGuessing",
+			`expr: sum(increase(kamori_operator_sign_in_failures_total{step=~"name|passkey"}[15m])) > 100`,
+			"for: 5m",
+			"severity: warning",
+		},
+	})
+}
+
+type wantedAlert struct{ name, expr, forDuration, severity string }
+
+func requireAlerts(t *testing.T, wanted []wantedAlert) {
+	t.Helper()
+	alerts, err := deploymentAsset("ops/alerts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range wanted {
 		start := strings.Index(alerts, "alert: "+want.name)
 		if start < 0 {
 			t.Fatalf("alert %s is missing", want.name)

@@ -30,6 +30,7 @@ use crate::{
         },
     },
     platform::{
+        metrics::OperatorSignInStep,
         secret_box::decrypt_admin_totp,
         security::{
             auth::{TotpConfig, matching_totp_step, parse_bearer},
@@ -61,7 +62,8 @@ fn passkey_registration_failure(flow_id: Uuid, error: anyhow::Error) -> ApiError
 /// The answer to a sign-in or reauthentication without a valid passkey, whatever
 /// was wrong with it: nothing else about the attempt is said, neither about the
 /// code nor about the operator.
-fn sign_in_refused() -> ApiError {
+fn sign_in_refused(state: &AppState, step: OperatorSignInStep) -> ApiError {
+    state.operator_sign_in_metrics.record_failure(step);
     unauthenticated(
         "operator authentication failed; check the username and the passkey, then try again",
     )
@@ -305,7 +307,12 @@ pub(crate) async fn login_start(
         .filter(|passkeys| !passkeys.is_empty());
     let passkeys = match passkeys {
         Some(passkeys) => passkeys,
-        None => decoy_passkeys(&state.config.admin_totp_kek, username).map_err(internal_error)?,
+        None => {
+            state
+                .operator_sign_in_metrics
+                .record_failure(OperatorSignInStep::Name);
+            decoy_passkeys(&state.config.admin_totp_kek, username).map_err(internal_error)?
+        }
     };
     auth_start(state, &passkeys).await
 }
@@ -317,13 +324,13 @@ async fn finish_passkey_and_totp(
     state: &AppState,
     payload: &AdminAuthFinishRequest,
 ) -> Result<AdminIdentity, ApiError> {
-    let credential: PublicKeyCredential =
-        serde_json::from_slice(&payload.credential).map_err(|_| sign_in_refused())?;
+    let credential: PublicKeyCredential = serde_json::from_slice(&payload.credential)
+        .map_err(|_| sign_in_refused(state, OperatorSignInStep::Passkey))?;
     let result = state
         .admin_passkeys
         .finish_operator_passkey_authentication(payload.flow_id, credential)
         .await
-        .map_err(|_| sign_in_refused())?;
+        .map_err(|_| sign_in_refused(state, OperatorSignInStep::Passkey))?;
     // The attempt may have started under another operator's name.
     let identity = repositories::load_active_identity(&state.pool, payload.username.trim())
         .await
@@ -334,22 +341,27 @@ async fn finish_passkey_and_totp(
                 .iter()
                 .any(|passkey| passkey.cred_id() == result.cred_id())
         })
-        .ok_or_else(sign_in_refused)?;
+        .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Name))?;
     // The passkey was used, whatever the code: a copy of it must not be able to
     // repeat this signature counter.
     repositories::persist_security_key_result(&state.pool, identity.id, &result)
         .await
         .map_err(internal_error)?;
-    match check_code(state, &identity, result.cred_id(), &payload.totp_code, true).await? {
-        CodeCheck::Accepted => Ok(identity),
-        CodeCheck::Wrong => Err(unauthenticated(
-            "the passkey was accepted, but the code was not; try again with the current code",
-        )),
-        CodeCheck::Used => Err(unauthenticated(
-            "the passkey was accepted, but this code was already used; wait for the next one",
-        )),
-        CodeCheck::Blocked => Err(code_blocked()),
-    }
+    let refusal =
+        match check_code(state, &identity, result.cred_id(), &payload.totp_code, true).await? {
+            CodeCheck::Accepted => return Ok(identity),
+            CodeCheck::Wrong => unauthenticated(
+                "the passkey was accepted, but the code was not; try again with the current code",
+            ),
+            CodeCheck::Used => unauthenticated(
+                "the passkey was accepted, but this code was already used; wait for the next one",
+            ),
+            CodeCheck::Blocked => code_blocked(),
+        };
+    state
+        .operator_sign_in_metrics
+        .record_failure(OperatorSignInStep::Code);
+    Err(refusal)
 }
 
 fn token_response(token: repositories::IssuedAdminToken) -> AdminAuthFinishResponse {
@@ -387,7 +399,7 @@ pub(crate) async fn reauth_start(
     let identity = repositories::load_active_identity(&state.pool, &session.username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(sign_in_refused)?;
+        .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Name))?;
     auth_start(state, &identity.security_keys).await
 }
 
@@ -434,7 +446,7 @@ pub(crate) async fn add_security_key_start(
     let identity = repositories::load_active_identity(&state.pool, &actor.username)
         .await
         .map_err(internal_error)?
-        .ok_or_else(sign_in_refused)?;
+        .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Name))?;
     let flow_id = Uuid::new_v4();
     let challenge = state
         .admin_passkeys

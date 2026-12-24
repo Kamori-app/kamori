@@ -129,6 +129,21 @@ groups:
         annotations:
           summary: More than three PostgreSQL WAL segments are waiting to be archived
 
+      - alert: KamoriOperatorPasskeyWithoutCode
+        expr: sum(increase(kamori_operator_sign_in_failures_total{step="code"}[15m])) >= 3
+        labels:
+          severity: critical
+        annotations:
+          summary: An operator passkey was accepted at least three times in 15 minutes with a wrong code, so it may be stolen
+
+      - alert: KamoriOperatorSignInGuessing
+        expr: sum(increase(kamori_operator_sign_in_failures_total{step=~"name|passkey"}[15m])) > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Someone without an operator passkey keeps trying to sign in to the operator console
+
   - name: kamori-hosts
     rules:
       - alert: KamoriHostDiskSpaceWarning

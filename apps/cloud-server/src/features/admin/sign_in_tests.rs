@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    body::to_bytes,
-    http::{HeaderMap, StatusCode},
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request, StatusCode},
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::{
@@ -174,7 +175,8 @@ impl Console {
             .finish_operator_passkey_registration(flow_id, operator.id, credential)
             .await
             .unwrap();
-        let added = add_security_key(&self.pool, operator.id, "Backup", &key, "For a test", None);
+        let name = flow_id.to_string();
+        let added = add_security_key(&self.pool, operator.id, &name, &key, "For a test", None);
         assert!(added.await.unwrap());
         passkey
     }
@@ -225,6 +227,23 @@ impl Console {
             code,
         );
         self.finish(LOGIN, &[], &request).await
+    }
+
+    /// The refusals `/metrics` reports by step: name, passkey, code.
+    async fn failures(&self) -> [u64; 3] {
+        let token = &self.state.config.metrics_bearer_token;
+        let request = Request::get("/metrics")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        ["name", "passkey", "code"].map(|step| {
+            let series = format!("kamori_operator_sign_in_failures_total{{step=\"{step}\"}} ");
+            let value = body.lines().find_map(|line| line.strip_prefix(&series));
+            value.expect(step).parse().unwrap()
+        })
     }
 
     /// The stored signature counter, and whether the passkey was used and the
@@ -572,4 +591,73 @@ async fn wrong_codes_block_the_enrollment_token_they_came_with() {
     }
     let status = start(&token, operator.code(0)).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// `/metrics` tells a stolen passkey, whose code is refused, from everybody else
+/// who tries.
+#[tokio::test]
+async fn refusals_are_counted_by_step() {
+    let console = Console::new().await;
+    let operator = console.enroll().await;
+    let other = console.enroll().await;
+    assert_eq!(console.failures().await, [0, 0, 0]);
+
+    let started = console.start(&unused_name()).await;
+    assert_eq!(console.failures().await, [1, 0, 0]);
+    let request = answer(
+        &started,
+        &operator.username,
+        &operator.passkey,
+        1,
+        operator.code(0),
+    );
+    console.finish(LOGIN, &[], &request).await.unwrap_err();
+    assert_eq!(console.failures().await, [1, 1, 0]);
+    let started = console.start(&operator.username).await;
+    let request = answer(
+        &started,
+        &other.username,
+        &operator.passkey,
+        1,
+        other.code(0),
+    );
+    console.finish(LOGIN, &[], &request).await.unwrap_err();
+    assert_eq!(console.failures().await, [2, 1, 0]);
+
+    let session = console
+        .sign_in(&operator, 2, operator.code(0))
+        .await
+        .unwrap();
+    assert_eq!(console.failures().await, [2, 1, 0]);
+    let bearer = format!("Bearer {}", session.token);
+    let headers = [("authorization", bearer.as_str())];
+    // A used code, wrong ones, and a right one after the passkey is blocked.
+    for (counter, code) in (3..).zip([
+        operator.code(0),
+        operator.wrong_code(),
+        operator.wrong_code(),
+        operator.wrong_code(),
+        operator.wrong_code(),
+        operator.code(1),
+    ]) {
+        let started = post(
+            &console.app,
+            &format!("{REAUTH}/start"),
+            &headers,
+            &json!({}),
+        )
+        .await;
+        let request = answer(
+            &started,
+            &operator.username,
+            &operator.passkey,
+            counter,
+            code,
+        );
+        console
+            .finish(REAUTH, &headers, &request)
+            .await
+            .unwrap_err();
+    }
+    assert_eq!(console.failures().await, [2, 1, 6]);
 }

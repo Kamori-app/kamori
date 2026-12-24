@@ -3,7 +3,7 @@
 use crate::platform::config::Config;
 use crate::platform::inflight::PrincipalLedger;
 use crate::platform::jwt::{JwtManager, TokenKind};
-use crate::platform::metrics::HttpMetrics;
+use crate::platform::metrics::{HttpMetrics, OperatorSignInMetrics};
 use crate::platform::object_storage::build_object_store;
 use crate::platform::security::opaque::OpaqueServer;
 use crate::platform::security::passkey::PasskeyService;
@@ -36,6 +36,8 @@ pub struct AppState {
     pub http_metrics: Arc<HttpMetrics>,
     /// Skipped and stopped cleanup passes, without labels.
     pub cleanup_metrics: Arc<crate::platform::maintenance::CleanupMetrics>,
+    /// Refused operator sign-ins by step.
+    pub operator_sign_in_metrics: Arc<OperatorSignInMetrics>,
     /// Process-local memory/backpressure guard for streamed blob delivery.
     pub blob_download_semaphore: Arc<Semaphore>,
     /// Process-local concurrency cap for large authenticated request bodies.
@@ -134,6 +136,7 @@ impl AppState {
             object_store,
             http_metrics,
             cleanup_metrics: Arc::default(),
+            operator_sign_in_metrics: Arc::default(),
             blob_download_semaphore,
             large_request_semaphore,
             request_byte_semaphore,
