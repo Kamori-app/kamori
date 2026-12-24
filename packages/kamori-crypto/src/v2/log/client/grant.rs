@@ -57,6 +57,10 @@ impl SpaceView {
     ///   the way out of them is the next generation, and before the close
     ///   everybody is to have the keys of this one.
     ///
+    /// Only after a whole read, not in the middle of the next one: the view
+    /// knows of the first head, not that another read has begun, and a removal
+    /// may be in the part still to come. That is the caller's to keep.
+    ///
     /// In the own store a file may take weeks, and a manifest that waits for one
     /// holds back only the keys of those it takes out: `manifest_stale` too,
     /// after the codes of the server.
@@ -115,7 +119,7 @@ impl SpaceView {
     /// opened its epoch, its recipient and its bytes: the codes of
     /// [`SpaceView::seal_epoch`] but for the keys, over the whole request, its
     /// bounds and the form of each package too. Somebody may have been taken
-    /// out since they were sealed.
+    /// out since they were sealed. After a whole read too.
     pub fn check_grant(&self, packages: &[([u8; 32], PackageFor, &[u8])]) -> Result<(), ErrorCode> {
         self.giving()?
             .check(packages, |ground, given| ground.check(given))
@@ -143,27 +147,66 @@ impl SpaceView {
         })
     }
 
-    /// Who of `current` a manifest that waits does not name: its author's device
-    /// signed it, and whether it will act shows only when what it stands on is
-    /// here. One of a lower number than the segment of a device is older than
-    /// that device, and says nothing of it.
+    /// Who of `current` a manifest that waits takes out: it does not name the
+    /// device, by whatever certificate. Its author signed it, and whether it
+    /// will act shows only when what it stands on is here. One of a lower number
+    /// than the manifest that let the device in is older than the device, and
+    /// says nothing of it. The device's segment does not tell that: a device can
+    /// open the next one for itself.
+    ///
+    /// Nor does one count whose author is out, as far as anybody here can tell:
+    /// of an account that is no member, or a device the main branch names no
+    /// more and never named in that segment. A manifest closes only a segment of
+    /// its own line, so nothing would ever end such a wait. A device the main
+    /// branch has not named at all may have been let in by what is not here.
     fn leaving(&self, current: &ManifestSection) -> Vec<PackageFor> {
+        let line = self.sections(&self.main_branch(&self.level_candidates));
+        let mut chains = Keys::default();
+        let members = line.iter().flat_map(|m| &m.members);
+        for slot in members.flat_map(|m| &m.devices) {
+            chains.insert(chain_key(&slot.chain()), 0);
+        }
+        let of_space = |entry: &LogEntry| {
+            let (author, hash) = (&entry.chain, &entry.device_certificate_hash);
+            let account = self.certificates.certificate(hash);
+            let account = account.map(|c| c.account_identity_hash);
+            let mut members = current.members.iter();
+            let tip = line.last().and_then(|m| m.device(&author.device_id));
+            members.any(|m| Some(m.account_identity_hash) == account)
+                && (tip.is_some()
+                    || chains.get(&chain_key(author)).is_some()
+                    || !chains.has_prefix(author.device_id.as_bytes()))
+        };
+        // The number of the manifest that let a device in: down the main branch
+        // for as long as it is named.
+        let since = |id: &Uuid| {
+            let named = line.iter().rev().map_while(|m| m.device(id));
+            named.last().map_or(1, |(_, slot)| slot.chain_segment)
+        };
         let items = self.items.iter().zip(&self.outcomes);
         let waiting = items.filter(|(item, outcome)| {
             **outcome == EntryOutcome::Waiting && matches!(item.status, Status::Verified)
         });
+        let waiting = waiting.filter(|(item, _)| of_space(&item.entry));
         let waiting = waiting.filter_map(|(item, _)| manifest_section(&item.entry));
+        let waiting: Vec<&ManifestSection> = waiting.collect();
         let mut leaving = Vec::new();
-        for next in waiting {
-            let since = |to: &PackageFor| {
-                let mut slots = current.members.iter().flat_map(|m| &m.devices);
-                let slot = slots.find(|d| PackageFor::Device(d.device_certificate_hash) == *to);
-                slot.map_or(1, |slot| slot.chain_segment)
+        for member in &current.members {
+            let account = member.account_identity_hash;
+            let named = |m: &ManifestSection| {
+                let mut members = m.members.iter();
+                members.any(|m| m.account_identity_hash == account)
             };
-            let known = current
-                .recipients()
-                .filter(|to| since(to) <= next.manifest_seq);
-            leaving.extend(known.filter(|to| next.recipients().all(|r| r != *to)));
+            if !waiting.iter().all(|next| named(next)) {
+                leaving.push(PackageFor::Recovery(account));
+            }
+            for slot in &member.devices {
+                let since = since(&slot.device_id);
+                let mut later = waiting.iter().filter(|next| since <= next.manifest_seq);
+                if later.any(|next| next.device(&slot.device_id).is_none()) {
+                    leaving.push(PackageFor::Device(slot.device_certificate_hash));
+                }
+            }
         }
         leaving
     }

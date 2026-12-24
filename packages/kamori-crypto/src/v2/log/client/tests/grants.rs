@@ -4,7 +4,7 @@
 //! `rotation::tests::grants` tells.
 
 use super::draft::stops;
-use super::own::{ACC, Ow, ch, gv, inherited_world, nm, ov, ow};
+use super::own::{ACC, Ow, ch, grind, gv, inherited_world, nm, ov, ow};
 use super::stop::{at_head, of, remade, second_device, slot_of, unknown_kind};
 use super::withheld::case;
 use super::*;
@@ -112,6 +112,26 @@ fn a_stopped_own_store_gives_no_packages() {
     assert_eq!(one(&v, &g, device(&other)), NOT_HIS);
 }
 
+/// A manifest it has read is gone from the store: it may be a removal.
+#[test]
+fn a_device_with_an_alarm_gives_no_packages() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let next = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let mut v = ov(Some(w.a.device_id()), None);
+    [&g, &next].iter().for_each(|s| gv(&mut v, &w, s));
+    v.reached_server_head();
+    assert_eq!(both(&v, &w, &w.c), GIVEN);
+    let mut v = ov(Some(w.a.device_id()), v.pins());
+    gv(&mut v, &w, &g);
+    v.reached_server_head();
+    assert_eq!(v.write_gate(), WriteGate::Alarm);
+    assert_eq!(both(&v, &w, &w.c), [NOT_HIS; 2]);
+    gv(&mut v, &w, &next);
+    v.reached_server_head();
+    assert_eq!(both(&v, &w, &w.c), GIVEN);
+}
+
 /// `b` took `c` out by a manifest that lost to one of `a`: the closure acts,
 /// and the main branch still names `c`.
 #[test]
@@ -176,6 +196,33 @@ fn without(w: &Ow, next: &mut ManifestSection, signer: &Signer) {
     });
 }
 
+/// The device of `signer` closes its segment `from` where it stands and goes on
+/// in the one of `next`.
+fn moves(w: &Ow, next: &mut ManifestSection, signer: &Signer, from: u64) {
+    let head = w.log.head(&ch(signer, from));
+    let mut slots = next.members[0].devices.iter_mut();
+    let slot = slots.find(|d| d.device_id == signer.device_id());
+    slot.expect("a device").chain_segment = next.manifest_seq;
+    next.closed_chains.push(Closed {
+        chain: head.chain,
+        position: head.position,
+        entry_hash: head.entry_hash,
+        fork: None,
+    });
+}
+
+/// A manifest over one that nobody has; it names the device `a` alone.
+fn over_nothing(w: &Ow) -> Draft {
+    let mut draft = nm(&w.g, |next| {
+        next.manifest_seq = 1 << 40;
+        next.prev_manifest_hash = [0x99; 32];
+        let devices = &mut next.members[0].devices;
+        devices.retain(|d| d.device_id == w.a.device_id());
+    });
+    draft.manifest_hash = [0x99; 32];
+    draft
+}
+
 const GIVEN: [Result<(), ErrorCode>; 2] = [Ok(()); 2];
 const STALE: [Result<(), ErrorCode>; 2] = [Err(ErrorCode::ManifestStale); 2];
 
@@ -205,6 +252,12 @@ fn a_device_that_a_waiting_manifest_takes_out_gets_no_key() {
     let request = [&w.b, &w.c].map(|to| (hash, device(to), package(1)));
     let request = request.each_ref().map(|(e, to, p)| (*e, *to, &p[..]));
     assert_eq!(v.check_grant(&request), Err(ErrorCode::ManifestStale));
+    // What the server would refuse comes first.
+    let cut = [
+        (hash, device(&w.c), &package(1)[..]),
+        (hash, device(&w.b), &[2][..]),
+    ];
+    assert_eq!(v.check_grant(&cut), Err(ErrorCode::KeyPackageMalformed));
     gv(&mut v, &w, &before);
     v.reached_server_head();
     let gone = [Err(ErrorCode::KeyPackageRecipientMismatch); 2];
@@ -283,4 +336,259 @@ fn a_waiting_manifest_of_a_removed_device_does_not_count() {
     v.reached_server_head();
     assert_ne!(v.outcome(&revenge.entry_ref), Some(EntryOutcome::Waiting));
     assert_eq!(both(&v, &w, &w.b), GIVEN);
+}
+
+/// It names the device by the certificate it had then.
+#[test]
+fn a_waiting_manifest_does_not_take_out_a_device_that_renewed_its_certificate() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let before = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let waits = w.log.append(&w.b, 1, nm(&before, |_| {}));
+    let new = w.c.reissued(|_| {});
+    w.certs.0.push(new.certificate.clone());
+    let renewal = nm(&g, |next| {
+        let mut slots = next.members[0].devices.iter_mut();
+        let slot = slots.find(|d| d.device_id == new.device_id());
+        slot.expect("a device").device_certificate_hash = new.certificate_hash;
+    });
+    let renewal = w.log.append(&w.a, 1, renewal);
+    let mut v = ov(Some(w.a.device_id()), None);
+    [&g, &renewal, &waits]
+        .iter()
+        .for_each(|s| gv(&mut v, &w, s));
+    v.reached_server_head();
+    assert_eq!(v.outcome(&waits.entry_ref), Some(EntryOutcome::Waiting));
+    assert_eq!(both(&v, &w, &new), GIVEN);
+}
+
+/// The device being taken out goes on writing manifests, each with a new segment
+/// of its own, past the number of the one that waits.
+#[test]
+fn a_new_segment_does_not_hide_a_device_from_a_waiting_removal() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let before = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let removal = nm(&before, |next| without(&w, next, &w.c));
+    let removal = w.log.append(&w.b, 1, removal);
+    let mut v = ov(Some(w.a.device_id()), None);
+    [&g, &removal].iter().for_each(|s| gv(&mut v, &w, s));
+    let mut last = g.clone();
+    for (segment, seq) in [(1, 2), (2, 3), (3, 4)] {
+        let draft = nm(&last, |next| moves(&w, next, &w.c, segment));
+        // `b`'s branch is the main one as soon as it is whole.
+        last = grind(&mut w.log, &w.c, segment, &draft, |s| {
+            seq > 2 || s.entry_ref.entry_hash > before.entry_ref.entry_hash
+        });
+        gv(&mut v, &w, &last);
+        v.reached_server_head();
+        assert_eq!(v.outcome(&last.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(both(&v, &w, &w.c), STALE, "in segment {seq}");
+        assert_eq!(both(&v, &w, &w.b), GIVEN);
+    }
+    gv(&mut v, &w, &before);
+    v.reached_server_head();
+    let gone = [Err(ErrorCode::KeyPackageRecipientMismatch); 2];
+    assert_eq!(both(&v, &w, &w.c), gone);
+}
+
+/// Neither a stranger nor a removed device, in a segment nobody opened, holds
+/// back a key: no closure would end that wait. A device nobody here has heard
+/// of may have been let in by the manifest that is not here.
+#[test]
+fn a_waiting_manifest_counts_only_from_a_device_of_the_space() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let removal = w.log.sign(&w.a, 1, nm(&g, |next| without(&w, next, &w.c)));
+    let stranger = Signer::new(9, [0xEE; 32], Uuid::from_u128(0x90), &["pim"]);
+    let new = Signer::new(7, ACC, Uuid::from_u128(0x70), &["pim"]);
+    for s in [&stranger, &new] {
+        w.certs.0.push(s.certificate.clone());
+    }
+    for (by, segment, want) in [(&w.c, 77, GIVEN), (&stranger, 1, GIVEN), (&new, 2, STALE)] {
+        let made_up = w.log.clone().append(by, segment, over_nothing(&w));
+        let mut v = ov(Some(w.a.device_id()), None);
+        [&g, &removal, &made_up]
+            .iter()
+            .for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.outcome(&made_up.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(both(&v, &w, &w.b), want);
+        assert_eq!(both(&v, &w, &w.a), GIVEN);
+    }
+}
+
+/// `c` opens a segment on a branch that loses, and the main one takes it out.
+/// No manifest can close a segment that its line has not opened, so what waits
+/// there would hold the keys back for good.
+#[test]
+fn a_segment_of_a_losing_branch_holds_nothing_back_once_its_device_is_out() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let main = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let beside = nm(&g, |next| moves(&w, next, &w.c, 1));
+    let beside = grind(&mut w.log, &w.c, 1, &beside, |s| {
+        s.entry_ref.entry_hash > main.entry_ref.entry_hash
+    });
+    let mut v = ov(Some(w.a.device_id()), None);
+    let log = [&g, &main, &beside];
+    log.iter().for_each(|s| gv(&mut v, &w, s));
+    v.reached_server_head();
+    let made_up = w.log.append(&w.c, 2, over_nothing(&w));
+    gv(&mut v, &w, &made_up);
+    v.reached_server_head();
+    // As long as `c` is of the space, it may know what is not here.
+    assert_eq!(both(&v, &w, &w.b), STALE);
+
+    let closed = v.accumulated_closures();
+    let gone = nm(&main, |next| {
+        let devices = &mut next.members[0].devices;
+        devices.retain(|d| d.device_id != w.c.device_id());
+        next.closed_chains.extend(closed);
+    });
+    let gone = w.log.append(&w.a, 1, gone);
+    gv(&mut v, &w, &gone);
+    v.reached_server_head();
+    assert_eq!(v.outcome(&beside.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&made_up.entry_ref), Some(EntryOutcome::Waiting));
+    let close = nm(&gone, |next| {
+        let chain = ch(&w.c, 2);
+        next.closed_chains.push(Closed {
+            chain,
+            position: 0,
+            entry_hash: entry::chain_genesis(&SPACE, 1, &chain),
+            fork: None,
+        });
+    });
+    let close = w.log.sign(&w.a, 1, close);
+    let refused = Err(ErrorCode::ManifestChangeNotPermitted);
+    assert_eq!(v.check_draft_manifest(&close.entry, &w.certs), refused);
+    assert_eq!(both(&v, &w, &w.b), GIVEN);
+}
+
+/// Let in by a branch that lost, or by a manifest that is not here: the device
+/// may know of a removal. The way out is to let it in and take it out.
+#[test]
+fn a_waiting_manifest_counts_until_its_author_was_in_the_main_branch() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let new = Signer::new(7, ACC, Uuid::from_u128(0x70), &["pim"]);
+    w.certs.0.push(new.certificate.clone());
+    let lets_in = |next: &mut ManifestSection| {
+        let mut slot = slot_of(&new);
+        slot.chain_segment = next.manifest_seq;
+        next.members[0].devices.push(slot);
+    };
+    let main = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let beside = grind(&mut w.log, &w.b, 1, &nm(&g, lets_in), |s| {
+        s.entry_ref.entry_hash > main.entry_ref.entry_hash
+    });
+    let made_up = w.log.append(&new, 2, over_nothing(&w));
+    let in_again = w.log.append(&w.a, 1, nm(&main, lets_in));
+    let gone = nm(&in_again, |next| {
+        let chain = ch(&new, 3);
+        let devices = &mut next.members[0].devices;
+        devices.retain(|d| d.device_id != new.device_id());
+        next.closed_chains.push(Closed {
+            chain,
+            position: 0,
+            entry_hash: entry::chain_genesis(&SPACE, 1, &chain),
+            fork: None,
+        });
+    });
+    let gone = w.log.append(&w.a, 1, gone);
+    for heard in [true, false] {
+        let mut v = ov(Some(w.a.device_id()), None);
+        let beside = heard.then_some(&beside);
+        let log = [&g, &main, &made_up].into_iter().chain(beside);
+        log.for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(both(&v, &w, &w.b), STALE);
+        for (s, want) in [(&in_again, STALE), (&gone, GIVEN)] {
+            gv(&mut v, &w, s);
+            v.reached_server_head();
+            assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
+            assert_eq!(both(&v, &w, &w.b), want);
+        }
+        assert_eq!(v.outcome(&made_up.entry_ref), Some(EntryOutcome::Waiting));
+    }
+}
+
+/// The way out of a file that never comes: the closure stands below the
+/// manifest that waits. One above it leaves it waiting.
+#[test]
+fn a_closure_below_a_waiting_manifest_ends_the_wait() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let below = w.log.head(&ch(&w.c, 1));
+    let made_up = w.log.append(&w.c, 1, over_nothing(&w));
+    let above = made_up.entry_ref;
+    for (at, want) in [(below, GIVEN), (above, STALE)] {
+        let gone = nm(&g, |next| {
+            let devices = &mut next.members[0].devices;
+            devices.retain(|d| d.device_id != w.c.device_id());
+            next.closed_chains.push(Closed {
+                chain: at.chain,
+                position: at.position,
+                entry_hash: at.entry_hash,
+                fork: None,
+            });
+        });
+        let gone = w.log.sign(&w.a, 1, gone);
+        let mut v = ov(Some(w.a.device_id()), None);
+        [&g, &made_up].iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(both(&v, &w, &w.b), STALE);
+        assert_eq!(v.check_draft_manifest(&gone.entry, &w.certs), Ok(()));
+        gv(&mut v, &w, &gone);
+        v.reached_server_head();
+        assert_eq!(both(&v, &w, &w.b), want, "closed at {}", at.position);
+    }
+}
+
+/// `c` was taken out and let in again: a removal of a lower number is of the
+/// device it was before.
+#[test]
+fn a_waiting_manifest_says_nothing_of_a_device_that_came_back_later() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let before = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let waits = nm(&before, |next| without(&w, next, &w.c));
+    let waits = w.log.append(&w.b, 1, waits);
+    let same = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let out = nm(&same, |next| without(&w, next, &w.c));
+    let out = w.log.append(&w.a, 1, out);
+    let back = nm(&out, |next| {
+        let mut slot = slot_of(&w.c);
+        slot.chain_segment = next.manifest_seq;
+        next.members[0].devices.push(slot);
+    });
+    let back = w.log.append(&w.a, 1, back);
+    let mut v = ov(Some(w.a.device_id()), None);
+    let log = [&g, &waits, &same, &out, &back];
+    log.iter().for_each(|s| gv(&mut v, &w, s));
+    v.reached_server_head();
+    assert_eq!(v.outcome(&waits.entry_ref), Some(EntryOutcome::Waiting));
+    assert_eq!(both(&v, &w, &w.c), GIVEN);
+}
+
+#[test]
+fn a_waiting_manifest_without_the_account_holds_its_recovery_key_back() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let recovery = PackageFor::Recovery(ACC);
+    for (named, want) in [(true, Ok(())), (false, Err(ErrorCode::ManifestStale))] {
+        let mut draft = over_nothing(&w);
+        if let Section::Manifest(next) = &mut draft.section
+            && !named
+        {
+            next.members[0].account_identity_hash = [0xEE; 32];
+        }
+        let waits = w.log.sign(&w.b, 1, draft);
+        let mut v = ov(Some(w.a.device_id()), None);
+        [&g, &waits].iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.outcome(&waits.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(one(&v, &g, recovery), want);
+    }
 }
