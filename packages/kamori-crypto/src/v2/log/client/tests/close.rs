@@ -284,6 +284,38 @@ fn a_checkpoint_under_an_older_manifest_counts_nothing_the_later_one_cut() {
     }
 }
 
+/// The server refused a checkpoint under the manifest before, its author signed
+/// it again under the current one, and the server shows both. The fork is
+/// closed below them: the first never counted, so it is no history to cut.
+#[test]
+fn a_fork_with_a_refused_checkpoint_can_be_closed() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let m2 = next_manifest(&w, &g, |m| set_epoch(&SPACE, m, 2));
+    let m2 = w.log.append(&w.p, 1, m2);
+    let section = Section::Checkpoint(point_over(&w, 1, None, &[]));
+    let refused = under(&g, entry::KIND_CHECKPOINT, section.clone());
+    let refused = w.log.sign(&w.o, 1, refused);
+    let k = under(&m2, entry::KIND_CHECKPOINT, section);
+    let k = w.log.append(&w.o, 1, k);
+    let next = cloud_genesis_of(&g, &k, &w.o, 0x7841);
+    let start = g.entry_ref;
+    let out = next_manifest(&w, &m2, |m| {
+        closes(m, start);
+        let hash = start.entry_hash;
+        m.closed_chains = vec![fork_closed(start.chain, 1, hash, &refused, &k)];
+    });
+    let out = w.log.append(&w.p, 1, out);
+    for order in orders(&[&g, &m2, &refused, &k, &out]) {
+        for batch in [false, true] {
+            let mut v = read(&w, None, &next, &order, batch);
+            v.reached_server_head();
+            assert_eq!(v.health(), SpaceHealth::Ok);
+            assert_eq!(v.outcome(&out.entry_ref), Some(EntryOutcome::Applied));
+        }
+    }
+}
+
 /// An owner the manifest took out signs past the end of its chain, over that
 /// manifest and under the one before: dropped as any entry past a closure,
 /// whichever of the two chains is read first.
