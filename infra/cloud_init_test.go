@@ -1378,7 +1378,7 @@ func TestWalArchiveAlertsExist(t *testing.T) {
 
 // The metric and its steps are pinned by the server's test
 // metrics_endpoint_has_no_dynamic_labels.
-func TestOperatorSignInAlertsExist(t *testing.T) {
+func TestOperatorSignInAlertExists(t *testing.T) {
 	t.Parallel()
 	requireAlerts(t, []wantedAlert{
 		{
@@ -1386,12 +1386,6 @@ func TestOperatorSignInAlertsExist(t *testing.T) {
 			`expr: sum(increase(kamori_operator_sign_in_failures_total{step="code"}[15m])) >= 5 or sum(increase(kamori_operator_sign_in_failures_total{step="code"}[1d])) >= 20`,
 			"",
 			"severity: critical",
-		},
-		{
-			"KamoriOperatorSignInGuessing",
-			`expr: sum(increase(kamori_operator_sign_in_failures_total{step=~"name|passkey"}[15m])) > 100`,
-			"for: 5m",
-			"severity: warning",
 		},
 	})
 }

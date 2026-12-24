@@ -750,8 +750,7 @@ then promote the same digests to app-2. CI/CD performs no availability probe.
   passkey), `passkey` (not proven, or the attempt was spent) and `code` (the
   passkey was right; the code was wrong, already used or blocked). A login under
   an unknown name counts as `name` when it starts and as `passkey` when it ends.
-  `KamoriOperatorPasskeyWithoutCode` and `KamoriOperatorSignInGuessing` alert on
-  it; see the [runbook](../../docs/runbooks/hosted-beta.md#when-an-operator-sign-in-alert-fires).
+  `KamoriOperatorPasskeyWithoutCode` alerts on `code`; see the [runbook](../../docs/runbooks/hosted-beta.md#when-an-operator-sign-in-alert-fires).
 - Invite codes are owner-created, rotation-bound, exact-retry idempotent,
   transactionally redeemed, and usable only while valid.
 - A key rotation (`rotate-key`, `/revoke`) checks snapshot signatures before

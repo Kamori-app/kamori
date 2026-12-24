@@ -200,7 +200,8 @@ confirmation.
 ### When an operator sign-in alert fires
 
 `/metrics` counts refused sign-ins and reauthentications without names or
-addresses. Two alerts read the count:
+addresses. Refusals without a right passkey raise no alert: nobody signs in or
+learns anything that way.
 
 - `KamoriOperatorPasskeyWithoutCode` (critical): a right passkey came with a
   refused code at least 5 times in 15 minutes, or 20 times in a day. Either an
@@ -231,10 +232,6 @@ addresses. Two alerts read the count:
 
      Then enroll a new operator with `admin-bootstrap` (section 4). It needs
      another name: the suspended one is refused.
-- `KamoriOperatorSignInGuessing` (warning): more than 100 refusals without a
-  passkey in 15 minutes. Nobody signs in or learns anything this way, and one
-  address gets 30 requests a minute, so nothing has to be done at once. The
-  server does not record who it was.
 
 ## 5. Release gates
 

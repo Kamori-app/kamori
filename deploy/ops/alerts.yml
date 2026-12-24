@@ -138,14 +138,6 @@ groups:
         annotations:
           summary: Operator passkeys were accepted with refused codes at least 5 times in 15 minutes or 20 times in a day, so one may be stolen
 
-      - alert: KamoriOperatorSignInGuessing
-        expr: sum(increase(kamori_operator_sign_in_failures_total{step=~"name|passkey"}[15m])) > 100
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: Someone without an operator passkey keeps trying to sign in to the operator console
-
   - name: kamori-hosts
     rules:
       - alert: KamoriHostDiskSpaceWarning
