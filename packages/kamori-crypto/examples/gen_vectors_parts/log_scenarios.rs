@@ -4176,6 +4176,101 @@ fn own_store_close_keeps_its_branch_past_a_closure() -> Vec<Value> {
     s.cases("ok")
 }
 
+/// `c` had not seen the close and moved to its next segment, where it wrote; so
+/// did `b`, under that manifest.
+fn own_store_close_cuts_a_later_manifest() -> Vec<Value> {
+    let mut o = own_closed(0xA94);
+    let d = after(&o.w, &o.genesis, |next| {
+        move_device(next, 2, &o.c1.entry_ref)
+    });
+    let moved = o.w.log.append(&o.c, 1, d);
+    let mh2 = moved.entry_ref.entry_hash;
+    let c2 = in_stream(mh2, STREAM + 1, 0xA96, vec![]);
+    let c2 = o.w.log.append(&o.c, 2, c2);
+    let b1 = in_stream(mh2, STREAM + 2, 0xA97, vec![]);
+    let b1 = o.w.log.append(&o.b, 1, b1);
+    let mut s = o.scenario(
+        "own_store_close_cuts_a_later_manifest",
+        "a device that had not seen the close moved to its next segment and wrote there: neither the last checkpoint, nor an entry of its set, nor the close stands on that manifest, so the close cuts it with what is under it, and what the device wrote goes back to its queue",
+    );
+    s.own(&o.c);
+    o.base(&mut s);
+    s.entry(&o.x, APPLIED, NOT_SENT);
+    s.entry(&moved, REQUEUED, NOT_SENT);
+    s.entry(&c2, REQUEUED, NOT_SENT);
+    s.entry(&b1, AFTER_CUT, NOT_SENT);
+    s.candidates = Some(vec![o.genesis.clone(), moved]);
+    s.cases("ok")
+}
+
+/// `a` signs the last checkpoint; `b`, which had not seen it, wrote two
+/// manifests on a branch that wins, and `a` closes under the second.
+fn own_store_close_under_a_newer_manifest() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xA98));
+    let second = after(&w, &genesis, |_| {});
+    let loses = w.log.append(&w.o, 1, second.clone());
+    let frontier = heads_of(&w, &own_chains(&w, &b, &c));
+    let named = loses.entry_ref.entry_hash;
+    let point = point_by(&mut w.log, &w.o, 1, None, named, frontier, &[&c1]);
+    let wins = grind_by(&mut w.log, &b, &second, 0x1_0000, |s| below(s, &loses));
+    let d = after(&w, &wins, |_| {});
+    let newer = w.log.append(&b, 1, d);
+    let close = close_over(&mut w.log, &w.o, newer.entry_ref.entry_hash, &point);
+    let mut s = own_scenario(
+        "own_store_close_under_a_newer_manifest",
+        "the author of the last checkpoint reads two newer manifests, of a branch that wins, and closes the generation under the second: no frontier reaches them, but the close stands on them, so it leaves them, and the manifest of its checkpoint too",
+        &w,
+        &[&b, &c],
+    );
+    for x in [&genesis, &c1, &loses, &point, &wins, &newer, &close] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
+/// `c` moved to its next segment by a manifest that loses its level; `b` wrote
+/// on the main branch and saw that manifest.
+fn own_store_close_cuts_a_manifest_only_seen() -> Vec<Value> {
+    let (mut w, b, c) = own_world();
+    let genesis = w.genesis();
+    let g = genesis.entry_ref.entry_hash;
+    let c1 = w.log.append(&c, 1, op_draft(g, 0xA9A));
+    let d = after(&w, &genesis, |next| move_device(next, 2, &c1.entry_ref));
+    let moved = w.log.append(&c, 1, d);
+    let d = after(&w, &genesis, |_| {});
+    let wins = grind_by(&mut w.log, &w.o, &d, 0x1_0000, |s| below(s, &moved));
+    let mh2 = wins.entry_ref.entry_hash;
+    let mut d = in_stream(mh2, STREAM + 1, 0xA9B, vec![]);
+    d.seen_heads = vec![moved.entry_ref];
+    let b1 = w.log.append(&b, 1, d);
+    let mut heads = heads_of(&w, &own_chains(&w, &b, &c)[..2]);
+    heads.push(c1.entry_ref);
+    let point = point_by(&mut w.log, &w.o, 1, None, mh2, heads, &[&c1, &b1]);
+    let close = close_over(&mut w.log, &w.o, mh2, &point);
+    let mut s = own_scenario(
+        "own_store_close_cuts_a_manifest_only_seen",
+        "an entry of the last checkpoint's set has a manifest of a losing branch among its seen heads, and nothing stands on that manifest: the close cuts it, and the entry stays applied",
+        &w,
+        &[&b, &c],
+    );
+    for x in [&genesis, &c1, &moved, &wins, &b1, &point, &close] {
+        s.entry(x, APPLIED, NOT_SENT);
+    }
+    s.settle(&moved, AFTER_CUT);
+    s.changes = Some(json!({
+        "rolled_back": refs(&[&moved]),
+        "blocked": [],
+        "reordered_streams": [],
+    }));
+    s.candidates = Some(vec![genesis, moved, wins]);
+    s.states.insert("1".into(), state_hash(&point));
+    s.cases("ok")
+}
+
 fn own_store_single_owner_account() -> Vec<Value> {
     let (mut w, b, c) = own_world();
     // A second account in the store's genesis: the store is not shared.
@@ -5461,6 +5556,9 @@ fn own_store_scenario_cases() -> Vec<Value> {
     cases.extend(own_store_close_keeps_a_losing_branch(false));
     cases.extend(own_store_close_keeps_a_losing_branch(true));
     cases.extend(own_store_close_keeps_its_branch_past_a_closure());
+    cases.extend(own_store_close_cuts_a_later_manifest());
+    cases.extend(own_store_close_under_a_newer_manifest());
+    cases.extend(own_store_close_cuts_a_manifest_only_seen());
     cases.extend(own_store_single_owner_account());
     cases.extend(own_store_generation_close());
     cases.extend(own_store_next_generation_two_geneses());

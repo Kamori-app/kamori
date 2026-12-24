@@ -649,6 +649,38 @@ fn a_close_keeps_the_newer_manifest_it_names() {
     }
 }
 
+/// `c` moved to its next segment by a manifest that lost its level, and others
+/// saw that: it is a seen head of an entry of the set, of the checkpoint or of
+/// the close. None of them stands on it, so the close cuts it.
+#[test]
+fn a_close_cuts_a_manifest_that_is_only_seen() {
+    for by in 0..3 {
+        let mut w = ow();
+        let g = w.g.clone();
+        let c1 = w.log.append(&w.c, 1, opd(hash_of(&g), 0x7001, vec![]));
+        let moved = nm(&g, |m| closes(m, c1.entry_ref));
+        let moved = w.log.append(&w.c, 1, moved);
+        let wins = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |m| {
+            hash_of(m) < hash_of(&moved)
+        });
+        let sees = |n: usize, mut draft: Draft| {
+            draft.seen_heads = (n == by).then_some(moved.entry_ref).into_iter().collect();
+            draft
+        };
+        let b1 = sees(0, opd(hash_of(&wins), 0x7002, vec![]));
+        let b1 = w.log.append(&w.b, 1, b1);
+        let chains = [ch(&w.a, 1), ch(&w.b, 1), ch(&w.c, 1)];
+        let point = at_head(pt(&w.log, &chains, 1, None, &[&c1, &b1]), c1.entry_ref);
+        let k = sees(1, cpd(hash_of(&wins), point, None));
+        let k = w.log.append(&w.a, 1, k);
+        let x = w.log.append(&w.a, 1, sees(2, closed(hash_of(&wins), &k)));
+        let before = [&g, &c1, &moved, &wins, &b1, &k];
+        all_apply(&w, &before, &[]);
+        let all: Vec<&Signed> = before.into_iter().chain([&x]).collect();
+        all_apply(&w, &all, &[&moved]);
+    }
+}
+
 /// The outcome of `s` in the store of `c`, both ways round.
 fn to_c(w: &Ow, all: &[&Signed], s: &Signed) -> [Option<EntryOutcome>; 2] {
     [false, true].map(|rev| {
