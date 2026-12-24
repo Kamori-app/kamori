@@ -494,16 +494,14 @@ async fn wrong_codes_block_the_passkey_they_came_with() {
     }
 
     // A right code starts the count over.
+    let used = operator.code(0);
     for counter in 1..=4 {
         let refusal = console
             .sign_in(&operator, counter, operator.wrong_code())
             .await;
         assert_eq!(refusal.unwrap_err().status, StatusCode::UNAUTHORIZED);
     }
-    console
-        .sign_in(&operator, 5, operator.code(0))
-        .await
-        .unwrap();
+    console.sign_in(&operator, 5, used.clone()).await.unwrap();
 
     // A code that was already used counts as a wrong one.
     for (counter, code) in (6..).zip([
@@ -511,7 +509,7 @@ async fn wrong_codes_block_the_passkey_they_came_with() {
         operator.wrong_code(),
         operator.wrong_code(),
         operator.wrong_code(),
-        operator.code(0),
+        used,
     ]) {
         let refusal = console.sign_in(&operator, counter, code).await;
         assert_eq!(refusal.unwrap_err().status, StatusCode::UNAUTHORIZED);
@@ -638,16 +636,14 @@ async fn refusals_are_counted_by_step() {
     console.finish(LOGIN, &[], &request).await.unwrap_err();
     assert_eq!(console.failures().await, [2, 1, 0]);
 
-    let session = console
-        .sign_in(&operator, 2, operator.code(0))
-        .await
-        .unwrap();
+    let used = operator.code(0);
+    let session = console.sign_in(&operator, 2, used.clone()).await.unwrap();
     assert_eq!(console.failures().await, [2, 1, 0]);
     let bearer = format!("Bearer {}", session.token);
     let headers = [("authorization", bearer.as_str())];
     // A used code, wrong ones, and a right one after the passkey is blocked.
     for (counter, code) in (3..).zip([
-        operator.code(0),
+        used,
         operator.wrong_code(),
         operator.wrong_code(),
         operator.wrong_code(),
