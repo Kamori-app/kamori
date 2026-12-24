@@ -4123,3 +4123,86 @@ fn a_checkpoint_keeps_the_order_of_manifests_in_its_chain() {
         assert_eq!(v.outcome(&k.entry_ref), Some(regressed));
     }
 }
+
+/// A manifest of `b` over an entry that waits: the checkpoint it names has an
+/// entry in its set that is not here yet.
+struct Late {
+    w: Ow,
+    missing: Signed,
+    /// The operation and the checkpoint of the others, and `b`'s entry.
+    below: [Signed; 3],
+    /// The checkpoint's hash.
+    point: [u8; 32],
+}
+
+fn late() -> Late {
+    let mut w = ow();
+    let mh = w.g.entry_ref.entry_hash;
+    let missing = w.log.append(&w.c, 1, opd(mh, 0x7891, vec![]));
+    let op = w.log.append(&w.c, 1, opd(mh, 0x7892, vec![]));
+    let section = pt(&w.log, &all3(&w), 1, None, &[&missing, &op]);
+    let point = w.log.append(&w.a, 1, cpd(mh, section, None));
+    let mut waits = opd(mh, 0x7893, vec![]);
+    waits.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let waits = w.log.append(&w.b, 1, waits);
+    let hash = point.entry_ref.entry_hash;
+    Late {
+        w,
+        missing,
+        below: [op, point, waits],
+        point: hash,
+    }
+}
+
+impl Late {
+    /// `b`'s next entry; it names the checkpoint too.
+    fn next(&mut self, mut draft: Draft) -> Signed {
+        draft.checkpoint_ref = Some(self.point);
+        self.w.log.append(&self.w.b, 1, draft)
+    }
+
+    /// `waiting` waits in every order of `more` over what is below it, before
+    /// the head and at it, and applies with what was missing.
+    fn waits_then_applies(&self, waiting: &Signed, more: &[&Signed]) {
+        let Late { w, below, .. } = self;
+        let list: Vec<&Signed> = below.iter().chain(more.iter().copied()).collect();
+        for own in [&w.a, &w.b].map(Signer::device_id) {
+            for order in super::withheld::orders(&list) {
+                let mut v = ov(Some(own), None);
+                gv(&mut v, w, &w.g);
+                order.iter().for_each(|s| gv(&mut v, w, s));
+                let waits = Some(EntryOutcome::Waiting);
+                assert_eq!(v.outcome(&waiting.entry_ref), waits);
+                v.reached_server_head();
+                assert_eq!(v.outcome(&waiting.entry_ref), waits);
+                gv(&mut v, w, &self.missing);
+                assert_eq!(v.health(), SpaceHealth::Ok);
+                assert!(applied(&v, waiting));
+            }
+        }
+    }
+}
+
+/// A device takes itself out while an entry below the manifest that does it still
+/// waits. The manifest waits with it: its closure cuts what follows it, not the
+/// manifest.
+#[test]
+fn a_manifest_that_closes_its_own_chain_waits_for_what_is_below_it() {
+    let mut k = late();
+    let last = k.below[2].entry_ref;
+    let leaving = k.next(revoking(&k.w.g.clone(), last.chain, last));
+    let past = k.next(opd(leaving.entry_ref.entry_hash, 0x7894, vec![]));
+    k.waits_then_applies(&leaving, &[&leaving, &past]);
+}
+
+/// A closure of its own level does not cut a manifest (2a, rule 3), nor one that
+/// still waits.
+#[test]
+fn a_closure_of_its_own_level_does_not_cut_a_manifest_that_waits() {
+    let mut k = late();
+    let g = k.w.g.clone();
+    let next = k.next(nm(&g, |_| {}));
+    let revoking = revoking(&g, ch(&k.w.b, 1), gen0(&ch(&k.w.b, 1)));
+    let rival = k.w.log.append(&k.w.a, 1, revoking);
+    k.waits_then_applies(&next, &[&next, &rival]);
+}

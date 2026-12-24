@@ -3872,12 +3872,12 @@ impl SpaceView {
                 if out[i] != EntryOutcome::Waiting || !matches!(item.status, Status::Verified) {
                     continue;
                 }
-                // The own store's manifests are judged by their levels.
-                let cut = match self.profile {
-                    Profile::Cloud => run.cut(&item.entry),
-                    Profile::OwnStore => closures.cuts(&item.entry_ref),
-                };
-                if cut {
+                // By the levels, as in the cloud: a manifest that waits is not
+                // cut by its own closure. But the own store has no server to
+                // refuse a newer writer's one, so there a closure of its own
+                // level cuts it too (2b «Совместимость вперёд»).
+                let newer = self.profile == Profile::OwnStore && newer_manifest(&item.entry);
+                if newer && closures.cuts(&item.entry_ref) || run.cut(&item.entry) {
                     out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
                 }
             }
