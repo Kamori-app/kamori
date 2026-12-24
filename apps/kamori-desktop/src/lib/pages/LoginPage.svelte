@@ -1,6 +1,6 @@
 <script lang="ts">
     import { navigate } from "../router";
-    import { api, describeError, toUiError } from "../tauri";
+    import { api, describeError, toUiError, UiError, type ErrorText } from "../tauri";
     import {
         backendSettings,
         blockingCodes,
@@ -17,11 +17,15 @@
     import LocaleSwitch from "../components/LocaleSwitch.svelte";
     import { locale } from "../i18n";
 
+    /** The wait for a blocked code; without an answer, the longest one, an hour. */
+    const minutesLeft = ({ retryAfterSeconds = 3600 }: UiError) =>
+        Math.max(1, Math.ceil(retryAfterSeconds / 60));
+
     const copies = {
         en: {
             title: "Kamori desktop",
             intro: "Your encrypted control center and optional CalDAV/CardDAV bridge. Registration stays in the web app.",
-            signIn: "Sign in", username: "Username", password: "Password", totp: "TOTP (optional)",
+            signIn: "Sign in", username: "Username", password: "Password", totp: "TOTP or backup code (optional)",
             loggingIn: "Signing in…", login: "Sign in", browserBusy: "Opening browser…", browser: "Continue in browser", stop: "Stop signing in",
             passkey: "The trusted Kamori web origin handles passkeys. A new device needs your password once before browser-only sign-in can restore its keys.",
             usernameRequired: "Enter your username to continue.", passwordRequired: "Enter your password to continue.",
@@ -31,6 +35,9 @@
             general: (code: string) => `Kamori could not finish this (${code}).`,
             errors: {
                 totp_required: "Enter the code from your authenticator app and sign in again.",
+                two_factor_code_wrong: "The two-factor code is wrong. Enter the current code.",
+                two_factor_code_used: "This code was already used. Wait up to 30 seconds for the next one.",
+                two_factor_code_blocked: (failure) => `Too many wrong codes. Try again in ${minutesLeft(failure)} min or enter a backup code.`,
                 browser_login_unreadable: "The server's answer to the browser sign-in cannot be read. Nothing was opened. Check the Kamori service address.",
                 sign_in_cancelled: "The sign-in was stopped: you signed out or started another sign-in. Sign in again to continue.",
                 cache_unreadable: "The local data on this computer cannot be opened. The system keychain has no key for it, or the file is damaged. You can set it aside and start over: your data on the server stays, but edits that were never sent stay only in the set-aside data.",
@@ -44,7 +51,7 @@
                 offline: "No network. Check the connection and sign in again.",
                 unavailable: "The Kamori service is not answering right now. Try again in a while.",
                 rate_limited: "Too many attempts. Wait a while and try again.",
-            } as Partial<Record<string, string>>,
+            } as Partial<Record<string, ErrorText>>,
             resetAction: "Set local data aside…", resetTitle: "Set local data aside?",
             resetBody: "Nothing is deleted: the old data is kept in the app folder under a new name, and so is its key if the keychain still has one. Kamori then starts with empty local data and downloads your spaces again when you sign in. Edits that were never sent stay only in the old data.",
             cancel: "Cancel", resetConfirm: "Set aside and start over", resetting: "Setting aside…",
@@ -54,7 +61,7 @@
         ru: {
             title: "Kamori для компьютера",
             intro: "Центр управления зашифрованными данными и необязательный мост CalDAV/CardDAV. Регистрация доступна в веб-приложении.",
-            signIn: "Вход", username: "Имя пользователя", password: "Пароль", totp: "TOTP (необязательно)",
+            signIn: "Вход", username: "Имя пользователя", password: "Пароль", totp: "TOTP или резервный код (необязательно)",
             loggingIn: "Входим…", login: "Войти", browserBusy: "Открываем браузер…", browser: "Продолжить в браузере", stop: "Остановить вход",
             passkey: "Passkey обрабатывается на доверенном веб-домене Kamori. На новом устройстве пароль нужен один раз, чтобы затем восстанавливать ключи через браузер.",
             usernameRequired: "Введите имя пользователя.", passwordRequired: "Введите пароль.",
@@ -64,6 +71,9 @@
             general: (code: string) => `Kamori не удалось выполнить это действие (${code}).`,
             errors: {
                 totp_required: "Введите код из приложения-аутентификатора и войдите снова.",
+                two_factor_code_wrong: "Неверный код двухфакторной аутентификации. Введите текущий код.",
+                two_factor_code_used: "Этот код уже использован. Подождите следующего, до 30 секунд.",
+                two_factor_code_blocked: (failure) => `Слишком много неверных кодов. Попробуйте через ${minutesLeft(failure)} мин. или введите резервный код.`,
                 browser_login_unreadable: "Ответ сервера на вход через браузер не читается. Ничего не открыто. Проверьте адрес сервиса Kamori.",
                 sign_in_cancelled: "Вход прерван: вы вышли из аккаунта или начали другой вход. Войдите снова, чтобы продолжить.",
                 cache_unreadable: "Локальные данные на этом компьютере не открываются. Для них нет ключа в связке ключей, или файл повреждён. Их можно отложить и начать заново: данные на сервере сохранятся, а правки, которые не были отправлены, останутся только в отложенных данных.",
@@ -77,7 +87,7 @@
                 offline: "Нет сети. Проверьте подключение и войдите снова.",
                 unavailable: "Сервис Kamori сейчас не отвечает. Попробуйте позже.",
                 rate_limited: "Слишком много попыток. Подождите и попробуйте снова.",
-            } as Partial<Record<string, string>>,
+            } as Partial<Record<string, ErrorText>>,
             resetAction: "Отложить локальные данные…", resetTitle: "Отложить локальные данные?",
             resetBody: "Ничего не удаляется: старые данные остаются в папке приложения под новым именем, а их ключ — тоже, если он ещё есть в связке ключей. Затем Kamori начнёт с пустыми локальными данными и снова загрузит пространства после входа. Правки, которые не были отправлены, останутся только в старых данных.",
             cancel: "Отмена", resetConfirm: "Отложить и начать заново", resetting: "Откладываем…",
@@ -272,7 +282,7 @@
         stopping = true;
         try {
             await api.logout();
-            loginNotice.set(copy.errors.sign_in_cancelled ?? "");
+            loginNotice.set(describeError(new UiError("sign_in_cancelled", ""), copy.errors, copy.general));
         } catch (error) {
             showFailure(error);
         } finally {

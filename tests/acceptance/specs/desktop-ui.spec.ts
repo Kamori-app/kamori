@@ -337,6 +337,33 @@ test("an unreadable cache found at sign-in offers the reset, and a second factor
   await expect(page.getByRole("button", { name: "Set local data aside…", exact: true })).toBeVisible();
 });
 
+test("a refused two-factor code says why, in English and in Russian", async ({ page }) => {
+  const ipc = await desktop(page);
+  const refused = async (locale: string, texts: Record<string, string>) => {
+    await page.evaluate(locale => localStorage.setItem("kamori.desktop.locale", locale), locale);
+    await page.reload();
+    await page.locator("form input").nth(0).fill("alice");
+    await page.locator("form input").nth(1).fill("synthetic-password");
+    await page.locator("form input").nth(2).fill("123456");
+    for (const [code, text] of Object.entries(texts)) {
+      const wait = code === "two_factor_code_blocked" ? { retry_after_seconds: 1741 } : {};
+      ipc.failures.set("password_login", { code, message: "synthetic", ...wait });
+      await page.locator("form button[type=submit]").click();
+      await expect(page.getByText(text)).toBeVisible();
+    }
+  };
+  await refused("en", {
+    two_factor_code_wrong: "Sign-in failed: The two-factor code is wrong. Enter the current code.",
+    two_factor_code_used: "Sign-in failed: This code was already used. Wait up to 30 seconds for the next one.",
+    two_factor_code_blocked: "Sign-in failed: Too many wrong codes. Try again in 30 min or enter a backup code.",
+  });
+  await refused("ru", {
+    two_factor_code_wrong: "Не удалось войти: Неверный код двухфакторной аутентификации. Введите текущий код.",
+    two_factor_code_used: "Не удалось войти: Этот код уже использован. Подождите следующего, до 30 секунд.",
+    two_factor_code_blocked: "Не удалось войти: Слишком много неверных кодов. Попробуйте через 30 мин. или введите резервный код.",
+  });
+});
+
 test("a sign-in ended by a sign-out says why, in English and in Russian", async ({ page }) => {
   const ipc = await desktop(page);
   await page.locator("form input").nth(0).fill("alice");

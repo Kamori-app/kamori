@@ -880,23 +880,49 @@ async fn password_sign_in(
     let base = state.cloud_base_url().await;
     // Before the first request: a cache that cannot be used must not cost a session.
     check_cache(state, &base, true)?;
-    let pending = state.pending_totp_login.lock().await.clone();
-    let login = if let (Some(pending), Some(code)) = (pending, totp_code.clone()) {
-        if pending.username != username {
-            return Err("The pending TOTP continuation belongs to another account."
-                .to_string()
-                .into());
+    let continued =
+        continue_with_totp(state, &attempt, &base, &username, totp_code.as_deref()).await?;
+    let login = match continued {
+        Some(login) => login,
+        None => {
+            execute_opaque_login_round(state, &attempt, &base, &username, &password, totp_code)
+                .await?
         }
-        let continuation = pending.continuation_token;
-        let issued = execute_totp_continuation(state, &attempt, &base, continuation, code).await?;
-        DesktopOpaqueLogin {
-            issued,
-            export_key: pending.export_key,
-        }
-    } else {
-        execute_opaque_login_round(state, &attempt, &base, &username, &password, totp_code).await?
     };
     finish_password_login(state, &mut attempt, username, &base, login).await
+}
+
+/// Sends the code to the password step that waits for it. `None` when no step waits, or
+/// the server has ended it, after five minutes or five codes: it did not look at the
+/// code then, so the code can go with the password again.
+async fn continue_with_totp(
+    state: &DesktopState,
+    attempt: &SignInAttempt,
+    base: &str,
+    username: &str,
+    totp_code: Option<&str>,
+) -> Result<Option<DesktopOpaqueLogin>, UiError> {
+    let pending = state.pending_totp_login.lock().await.clone();
+    let (Some(pending), Some(code)) = (pending, totp_code) else {
+        return Ok(None);
+    };
+    if pending.username != username {
+        return Err("The pending TOTP continuation belongs to another account."
+            .to_string()
+            .into());
+    }
+    let continuation = pending.continuation_token;
+    match execute_totp_continuation(state, attempt, base, continuation, code.to_string()).await {
+        Ok(issued) => Ok(Some(DesktopOpaqueLogin {
+            issued,
+            export_key: pending.export_key,
+        })),
+        Err(error) if error.code == "unauthenticated" => {
+            *state.pending_totp_login.lock().await = None;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// What a password sign-in needs of an answer that issued a session: its refresh token,
@@ -3508,6 +3534,51 @@ mod tests {
         );
         server.revokes_exactly(&["T0"]).await;
         server.assert_nothing_kept(&state).await;
+    }
+
+    /// The server ends a password step after five minutes or five codes, and then refuses
+    /// every code that follows it.
+    #[tokio::test]
+    async fn a_code_for_an_ended_password_step_goes_to_a_new_one() {
+        let server = SessionServer::start();
+        let state = server.state();
+        let export_key = server.register("alice", "pw");
+        waiting_for_totp(&state, &export_key).await;
+        let ended = kamori_error("unauthenticated");
+        server.fail(Issuing::Totp.path(), "401 Unauthorized", ended);
+        let answer = encode_msgpack(&password_answer(&export_key)).unwrap();
+        server.answer(Issuing::Password.path(), answer);
+
+        let code = Some("123456".into());
+        let signed_in = password_sign_in(&state, "alice".into(), "pw".into(), code).await;
+
+        assert!(signed_in.unwrap().access_token.is_some());
+        assert!(state.pending_totp_login.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_window_learns_how_long_codes_are_blocked() {
+        let server = SessionServer::start();
+        let state = server.state();
+        waiting_for_totp(&state, &[1; 64]).await;
+        let refuse = |status, code| server.fail(Issuing::Totp.path(), status, kamori_error(code));
+        let sign_in = async || {
+            let code = Some("123456".into());
+            let refused = password_sign_in(&state, "alice".into(), "pw".into(), code).await;
+            serde_json::to_value(refused.unwrap_err()).unwrap()
+        };
+
+        refuse("423 Locked\r\nRetry-After: 1741", "two_factor_code_blocked");
+        let blocked = sign_in().await;
+        assert_eq!(blocked["code"], "two_factor_code_blocked");
+        assert_eq!(blocked["retry_after_seconds"], 1741);
+
+        refuse("409 Conflict", "two_factor_code_used");
+        let used = sign_in().await;
+        assert_eq!(used["code"], "two_factor_code_used");
+        assert_eq!(used.get("retry_after_seconds"), None);
+        // The password step goes on: only the code is refused.
+        assert!(state.pending_totp_login.lock().await.is_some());
     }
 
     /// The task holds requests of the runner and wants the lock of the bridge afterwards.

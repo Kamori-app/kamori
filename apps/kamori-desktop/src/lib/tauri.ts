@@ -2,16 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 
 /**
  * Every failed command arrives as this error. A command that returns `UiError` in Rust
- * rejects with `{code, message}`; one that still returns a string gets the code
- * `unknown`. Pages choose their text by `code` and never render `message` as HTML.
+ * rejects with `{code, message}`, and `retry_after_seconds` when the server asks to
+ * wait; one that still returns a string gets the code `unknown`. Pages choose their
+ * text by `code` and never render `message` as HTML.
  */
 export class UiError extends Error {
   readonly code: string;
+  /** How long the server asks to wait, when it says so. */
+  readonly retryAfterSeconds?: number;
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, retryAfterSeconds?: number) {
     super(message);
     this.name = "UiError";
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -20,13 +24,21 @@ export const toUiError = (error: unknown): UiError => {
   if (typeof error === "string") return new UiError("unknown", error);
   if (error instanceof Error) return new UiError("unknown", error.message);
   if (typeof error === "object" && error !== null) {
-    const { code, message } = error as { code?: unknown; message?: unknown };
+    const { code, message, retry_after_seconds: wait } =
+      error as { code?: unknown; message?: unknown; retry_after_seconds?: unknown };
     if (typeof code === "string" && code) {
-      return new UiError(code, typeof message === "string" ? message : "");
+      return new UiError(
+        code,
+        typeof message === "string" ? message : "",
+        typeof wait === "number" ? wait : undefined,
+      );
     }
   }
   return new UiError("unknown", String(error));
 };
+
+/** A page's words for a code; a function when they depend on the error. */
+export type ErrorText = string | ((failure: UiError) => string);
 
 /**
  * The text of an error for a page: the page's own words for a code it knows, the
@@ -34,11 +46,12 @@ export const toUiError = (error: unknown): UiError => {
  */
 export const describeError = (
   error: unknown,
-  known: Partial<Record<string, string>>,
+  known: Partial<Record<string, ErrorText>>,
   general: (code: string) => string,
 ): string => {
   const failure = toUiError(error);
-  const text = known[failure.code];
+  const words = known[failure.code];
+  const text = typeof words === "function" ? words(failure) : words;
   if (text) return text;
   if (failure.code === "unknown" && failure.message) return failure.message;
   return failure.message ? `${general(failure.code)} ${failure.message}` : general(failure.code);
