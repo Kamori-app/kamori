@@ -706,6 +706,41 @@ fn a_closure_ends_the_wait_of_a_manifest_on_a_refused_one() {
     }
 }
 
+/// The manifest that the removal cut let a device in, and its certificate is not
+/// here: the one on top of it lacks that, whatever became of the other, and waits
+/// until it comes.
+#[test]
+fn a_manifest_on_a_refused_one_waits_for_a_certificate() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let new = Signer::new(7, ACC, Uuid::from_u128(0x70), &["pim"]);
+    let removal = w
+        .log
+        .append(&w.a, 1, nm(&g, |next| without(&w, next, &w.b)));
+    let second = grind(&mut w.log, &w.b, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash > removal.entry_ref.entry_hash
+    });
+    let lets_in = nm(&second, |next| {
+        let mut slot = slot_of(&new);
+        slot.chain_segment = next.manifest_seq;
+        next.members[0].devices.push(slot);
+    });
+    let lets_in = w.log.append(&w.b, 1, lets_in);
+    let end = w.log.head(&ch(&w.c, 1));
+    let stuck = w.log.append(&w.c, 1, nm(&lets_in, |_| {}));
+    let third = w.log.append(&w.a, 1, nm(&removal, |_| {}));
+    let last = w.log.append(&w.a, 1, nm(&third, |next| closes(next, end)));
+    let cut = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+    for want in [EntryOutcome::Waiting, cut] {
+        let mut v = ov(Some(w.a.device_id()), None);
+        for s in [&g, &removal, &second, &lets_in, &stuck, &third, &last] {
+            gv(&mut v, &w, s);
+        }
+        assert_eq!(v.outcome(&stuck.entry_ref), Some(want));
+        w.certs.0.push(new.certificate.clone());
+    }
+}
+
 /// `c` took `a` out by a file that is late, and then `b`, over a manifest that a
 /// closure of `a` cut. The file takes that closure away and the removal acts:
 /// until it comes no closure of the levels above ends the wait.

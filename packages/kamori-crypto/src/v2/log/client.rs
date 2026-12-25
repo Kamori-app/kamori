@@ -2041,7 +2041,7 @@ impl SpaceView {
             kept: &self.certificates,
             given: certificates,
         };
-        self.own_rules(&run, &ix, entry, next, &before, &certificates)
+        self.own_rules(&run, &ix, entry, true, &before, &certificates)
     }
 
     /// The pins to keep: those the last whole read left, or before one those of
@@ -5326,7 +5326,7 @@ impl SpaceView {
         if seals.cut(entry, run.manifest(&entry.manifest_hash), next) {
             return Verdict::Refused(ErrorCode::LogAfterCut);
         }
-        match self.own_rules(run, ix, entry, next, &before, &self.certificates) {
+        match self.own_rules(run, ix, entry, true, &before, &self.certificates) {
             Ok(()) => Verdict::Candidate,
             Err(ErrorCode::LogReferenceUnknown) => Verdict::Waits,
             Err(code @ (ErrorCode::LogAfterCut | ErrorCode::LogOpIdConflict)) => {
@@ -5346,9 +5346,6 @@ impl SpaceView {
     fn awaits_a_file(&self, run: &Run<'_>, ix: &Index, i: usize, levels: &Levels) -> bool {
         let item = &self.items[i];
         let hash = &item.entry_ref.entry_hash;
-        let Section::Manifest(next) = &item.entry.section else {
-            return false;
-        };
         if run.allowed.is_some_and(|a| a.get(hash).is_none()) {
             return false;
         }
@@ -5359,9 +5356,13 @@ impl SpaceView {
             levels.verdicts[j] == Some(Verdict::Waits) && levels.awaits[j]
                 || self.items[j].entry.is_unknown_control()
         };
-        before.iter().any(held)
-            || self.own_rules(run, ix, &item.entry, next, &before, &self.certificates)
-                == Err(ErrorCode::LogReferenceUnknown)
+        if before.iter().any(held) {
+            return true;
+        }
+        let under = run.manifest_index.get(&item.entry.manifest_hash);
+        let passed = under.is_some_and(|j| levels.verdicts[j] == Some(Verdict::Candidate));
+        let rules = self.own_rules(run, ix, &item.entry, passed, &before, &self.certificates);
+        rules == Err(ErrorCode::LogReferenceUnknown)
     }
 
     /// Rule 1 over the entries `before` a manifest in its chain: what holds
@@ -5383,9 +5384,10 @@ impl SpaceView {
         None
     }
 
-    /// The rules of one own store's manifest `entry` (section `next`) after
-    /// the entries `before` it in its chain, against the candidates of the
-    /// levels below (`run.manifests`): `log_reference_unknown` while it
+    /// The rules of one own store's manifest `entry` after the entries `before`
+    /// it in its chain, against the candidates of the levels below
+    /// (`run.manifests`; `prev_passed`: the one under it is one, not only taken
+    /// for one): `log_reference_unknown` while it
     /// waits, `log_after_cut` and `log_op_id_conflict` for a refused place,
     /// `log_fork` at a place a lower closure names for another entry, any
     /// other code for an invalid manifest. A draft is checked by the same
@@ -5395,10 +5397,13 @@ impl SpaceView {
         run: &Run<'_>,
         ix: &Index,
         entry: &LogEntry,
-        next: &ManifestSection,
+        prev_passed: bool,
         before: &[usize],
         certificates: &dyn CertificateLookup,
     ) -> Result<(), ErrorCode> {
+        let Section::Manifest(next) = &entry.section else {
+            return Err(ErrorCode::LogKindNotAccepted);
+        };
         // Only the trusted genesis is here of all the manifests of seq 1:
         // the index left out every other (2b «Доверие к составу `seq 1`»).
         let is_genesis = self.is_seq_one(entry);
@@ -5472,7 +5477,7 @@ impl SpaceView {
             inherited: &inherited,
             device_accounts: &listed.accounts,
             last_certificates: &listed.certificates,
-            prev_passed: true,
+            prev_passed,
         };
         match prev {
             None => transition::check_genesis_manifest(
