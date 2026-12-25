@@ -2,7 +2,7 @@
 //! manifest, or the close of the generation (2a «Запись при остановке»).
 
 use super::epochs::adds_rights;
-use super::stop::{Ground, taken};
+use super::stop::{Ground, close, taken};
 use super::*;
 
 impl SpaceView {
@@ -66,6 +66,56 @@ impl SpaceView {
             given: certificates,
         };
         self.check_next(&run, &line, &certificates, entry, &[0; 32], false)
+    }
+
+    /// The section of the next manifest in the cloud, as the last one the rules
+    /// accept: the caller changes what it means to and leaves the rest. Refused
+    /// as [`SpaceView::next_entry`] refuses a manifest, which gives the place
+    /// for it. Whether the change may be signed is
+    /// [`SpaceView::check_draft_manifest`]'s to say.
+    pub fn draft_section(&self) -> Result<ManifestSection, ErrorCode> {
+        self.next_entry(entry::KIND_MANIFEST)?;
+        let (hash, current) = self.current_manifest().ok_or(ErrorCode::ManifestStale)?;
+        Ok(ManifestSection {
+            manifest_seq: current.manifest_seq.saturating_add(1),
+            prev_manifest_hash: hash,
+            ..current.clone()
+        })
+    }
+
+    /// [`SpaceView::draft_section`] with `chain` closed: at its last entry the
+    /// rules take, or right before its fork, with the proof. The device goes on
+    /// in a new segment with `reopen`, or is out; its person stays in the
+    /// section, with no device if that was the last one.
+    ///
+    /// `manifest_change_not_permitted` when the last manifest does not have
+    /// `chain` open, and `log_fork` when nobody can close its fork. One entry of
+    /// the proof is not in the server's log: it goes in the request as evidence.
+    /// When the chain went on since the read the server answers `cut_stale`:
+    /// read on and draft again.
+    pub fn draft_closing(
+        &self,
+        chain: &ChainId,
+        reopen: bool,
+    ) -> Result<ManifestSection, ErrorCode> {
+        let mut next = self.draft_section()?;
+        if next
+            .device(&chain.device_id)
+            .is_none_or(|(_, slot)| slot.chain() != *chain)
+        {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
+        let trusted = self.pins.as_ref().map(|p| p.trusted_genesis);
+        let trusted = trusted.ok_or(ErrorCode::LogReferenceUnknown)?;
+        let ix = self.index(&trusted);
+        let pass = self.settle(&ix, None);
+        let on = self.ground(&ix, &pass);
+        let closed = match self.forks(&on).iter().find(|f| f.chain == *chain) {
+            Some(fork) => fork.closure.ok_or(ErrorCode::LogFork)?,
+            None => self.closure_at_head(&self.taken_heads(&on), *chain),
+        };
+        close(&mut next, closed, reopen);
+        Ok(next)
     }
 
     /// The place of the next entry of the signer's `chain`, and the hash before

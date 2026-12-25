@@ -571,13 +571,8 @@ impl SpaceView {
         offers
     }
 
-    /// Whether there is a person or a device `own` can take out. One closure is
-    /// easier to carry than all of a person's.
-    fn can_remove(&self, on: &Ground<'_>, draft: &Draft<'_>, own: &Member) -> bool {
-        let Section::Manifest(tip) = &draft.entry.section else {
-            return false;
-        };
-        // The last entry of each chain that the rules take.
+    /// The last entry of each chain that the rules take, by chain.
+    pub(super) fn taken_heads(&self, on: &Ground<'_>) -> Keys {
         let mut heads = Keys::default();
         for (i, item) in self.items.iter().enumerate() {
             let r = &item.entry_ref;
@@ -588,19 +583,33 @@ impl SpaceView {
                 heads.insert(key, i);
             }
         }
-        let closure = |chain: ChainId| {
-            let head = heads.get(&chain_key(&chain));
-            let head = head.map(|i| &self.items[i].entry_ref);
-            Closed {
-                chain,
-                position: head.map_or(0, |r| r.position),
-                entry_hash: head.map_or_else(
-                    || entry::chain_genesis(&self.space_id, self.log_generation, &chain),
-                    |r| r.entry_hash,
-                ),
-                fork: None,
-            }
+        heads
+    }
+
+    /// The plain closure of `chain` at its last entry in `heads`, or before the
+    /// first one.
+    pub(super) fn closure_at_head(&self, heads: &Keys, chain: ChainId) -> Closed {
+        let head = heads.get(&chain_key(&chain));
+        let head = head.map(|i| &self.items[i].entry_ref);
+        Closed {
+            chain,
+            position: head.map_or(0, |r| r.position),
+            entry_hash: head.map_or_else(
+                || entry::chain_genesis(&self.space_id, self.log_generation, &chain),
+                |r| r.entry_hash,
+            ),
+            fork: None,
+        }
+    }
+
+    /// Whether there is a person or a device `own` can take out. One closure is
+    /// easier to carry than all of a person's.
+    fn can_remove(&self, on: &Ground<'_>, draft: &Draft<'_>, own: &Member) -> bool {
+        let Section::Manifest(tip) = &draft.entry.section else {
+            return false;
         };
+        let heads = self.taken_heads(on);
+        let closure = |chain| self.closure_at_head(&heads, chain);
         let owner = own.role() == Role::Owner;
         tip.members.iter().any(|member| {
             let account = member.account_identity_hash;
@@ -633,7 +642,7 @@ pub(super) fn taken(outcome: EntryOutcome) -> bool {
 
 /// Adds `closed` to `next`. The device goes on in a new segment with
 /// `reopen`, or is out.
-fn close(next: &mut ManifestSection, closed: Closed, reopen: bool) {
+pub(super) fn close(next: &mut ManifestSection, closed: Closed, reopen: bool) {
     let seq = next.manifest_seq;
     for member in &mut next.members {
         if reopen {

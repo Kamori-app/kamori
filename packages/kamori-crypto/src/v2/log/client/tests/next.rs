@@ -361,11 +361,169 @@ fn a_forked_chain_is_named_only_below_the_fork() {
     }
 }
 
+/// The manifest `section` at the place the view gives.
+fn drafted(v: &SpaceView, by: &Signer, op: u128, section: ManifestSection) -> Signed {
+    let at = v.next_entry(MANIFEST).unwrap();
+    let section = Section::Manifest(section);
+    signed_at(
+        by,
+        &at,
+        op,
+        Draft::control(MANIFEST, at.manifest_hash, section),
+    )
+}
+
+fn checked(v: &SpaceView, w: &World, by: &Signer, section: ManifestSection) -> bool {
+    let entry = drafted(v, by, 0xC00, section).entry;
+    v.check_draft_manifest(&entry, &w.certs) == Ok(())
+}
+
+/// The next section is the last one, and one step on; a closure stands at the
+/// last entry the rules take.
+#[test]
+fn a_draft_is_the_last_manifest_and_its_change() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let m1 = w.log.append(&w.m, 1, opd(gh, 0xC01, vec![]));
+    let v = at_head(&w, &w.o, &[&g, &m1]);
+    let of = |draft: Draft| match draft.section {
+        Section::Manifest(section) => section,
+        _ => unreachable!(),
+    };
+    let plain = of(next_manifest(&w, &g, |_| {}));
+    assert_eq!(v.draft_section(), Ok(plain));
+    for (whom, at, head) in [
+        (&w.o, 0, g.entry_ref),
+        (&w.m, 1, m1.entry_ref),
+        (&w.r, 2, start_of(&w.r)),
+    ] {
+        let again = of(next_manifest(&w, &g, |m| closes(m, head)));
+        assert_eq!(v.draft_closing(&chain_of(whom), true), Ok(again.clone()));
+        let mut out = again;
+        out.members[at].devices.clear();
+        assert_eq!(v.draft_closing(&chain_of(whom), false), Ok(out));
+    }
+    // Not open: a segment to come, one closed, and no device of the space.
+    let closing = closing_m_by(&mut w, &m1, true);
+    let v = at_head(&w, &w.o, &[&g, &m1, &closing]);
+    let stranger = Uuid::from_u128(0x99);
+    for (device_id, chain_segment) in [(w.m.device_id(), 1), (w.m.device_id(), 3), (stranger, 1)] {
+        let chain = ChainId {
+            device_id,
+            chain_segment,
+        };
+        let refused = Err(ErrorCode::ManifestChangeNotPermitted);
+        assert_eq!(v.draft_closing(&chain, true), refused);
+    }
+    // Refused as the next manifest is, and before the chain is looked at.
+    let mut v = view(&w);
+    give(&mut v, &w, &g);
+    v.reached_server_head();
+    let refused = v.next_entry(MANIFEST).unwrap_err();
+    assert_eq!(v.draft_section(), Err(refused));
+    let nowhere = ChainId {
+        device_id: stranger,
+        chain_segment: 1,
+    };
+    assert_eq!(v.draft_closing(&nowhere, true), Err(refused));
+}
+
+/// In a sound space and in one that each cause stops.
+#[test]
+fn every_draft_passes_the_views_own_check() {
+    let sound = (world(), Vec::new());
+    for (w, list) in stops().into_iter().chain([sound]) {
+        let mut given = vec![&w.genesis];
+        given.extend(&list);
+        let v = at_head(&w, &w.o, &given);
+        let state = v.health();
+        assert!(
+            checked(&v, &w, &w.o, v.draft_section().unwrap()),
+            "{state:?}"
+        );
+        for whom in [&w.o, &w.p, &w.m, &w.r] {
+            for reopen in [true, false] {
+                let draft = v.draft_closing(&chain_of(whom), reopen).unwrap();
+                assert!(checked(&v, &w, &w.o, draft), "{state:?}, {reopen}");
+            }
+        }
+        // A device leaves by itself.
+        let v = at_head(&w, &w.r, &given);
+        let draft = v.draft_closing(&chain_of(&w.r), false).unwrap();
+        assert!(checked(&v, &w, &w.r, draft), "{state:?}");
+    }
+}
+
+/// The drafts themselves add nobody; what the caller adds is refused.
+#[test]
+fn a_stopped_space_drafts_a_removal_and_no_admission() {
+    for (w, list) in stops() {
+        let mut given = vec![&w.genesis];
+        given.extend(&list);
+        let v = at_head(&w, &w.o, &given);
+        assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+        let mut out = v.draft_closing(&chain_of(&w.r), false).unwrap();
+        out.members.retain(|m| !m.devices.is_empty());
+        assert!(checked(&v, &w, &w.o, out.clone()));
+        out.members[1].sources[0].role = Role::Owner;
+        let entry = drafted(&v, &w.o, 0xC02, out).entry;
+        let refused = v.check_draft_manifest(&entry, &w.certs);
+        assert_eq!(refused, Err(ErrorCode::ManifestChangeNotPermitted));
+    }
+}
+
+/// What waits past a hole is not the end of the chain.
+#[test]
+fn a_draft_closes_a_chain_below_its_hole() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let p = [0xC05, 0xC06, 0xC07].map(|op| w.log.append(&w.p, 1, opd(gh, op, vec![])));
+    for (given, end) in [
+        (vec![&g, &p[0], &p[2]], p[0].entry_ref),
+        (vec![&g, &p[1], &p[2]], start_of(&w.p)),
+    ] {
+        let v = at_head(&w, &w.o, &given);
+        assert_eq!(v.health(), SpaceHealth::Withheld);
+        let next = v.draft_closing(&chain_of(&w.p), false).unwrap();
+        let closed = next.closed_chains[0];
+        assert_eq!(
+            (closed.position, closed.entry_hash),
+            (end.position, end.entry_hash)
+        );
+    }
+}
+
+/// No closure ends it: a manifest stays in the history.
+#[test]
+fn a_fork_at_a_manifest_is_not_drafted() {
+    let w = world();
+    let g = w.genesis.clone();
+    let edit = opd(g.entry_ref.entry_hash, 0xC03, vec![]);
+    let edit = w.log.clone().append(&w.p, 1, edit);
+    let manifest = next_manifest(&w, &g, |_| {});
+    let manifest = w.log.clone().append(&w.p, 1, manifest);
+    for list in [[&g, &edit, &manifest], [&g, &manifest, &edit]] {
+        let v = at_head(&w, &w.o, &list);
+        assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+        for reopen in [true, false] {
+            let refused = v.draft_closing(&chain_of(&w.p), reopen);
+            assert_eq!(refused, Err(ErrorCode::LogFork));
+        }
+        // The other chains close as ever.
+        assert!(v.draft_closing(&chain_of(&w.r), false).is_ok());
+    }
+}
+
 #[cfg(feature = "log-server")]
 mod served {
     use super::super::batch_random::Random;
     use super::super::honest::{Honest, asked, hash};
+    use super::super::withheld::mending;
     use super::*;
+    use crate::v2::log::testkit::{Account, Directory};
+    use crate::v2::rotation::NewEpoch;
     use std::collections::BTreeMap;
 
     /// The device of `who`, with all of the log read.
@@ -599,10 +757,217 @@ mod served {
         let mut v = of(&h.w, &h.w.o, pins, &[&g, kept, lost]);
         assert!(!v.reached_server_head());
         let next = v.next_entry(MANIFEST).unwrap();
-        let what = super::super::withheld::mending(&h.w, &g, 1, &f);
+        let what = mending(&h.w, &g, 1, &f);
         let mending = signed_at(&h.w.o, &next, 0xB93, what);
         let checked = v.check_draft_manifest(&mending.entry, &h.w.certs);
         assert_eq!(checked, Ok(()));
         assert_eq!(h.ask(&mending, &[lost]).answers[0], Ok(mending.entry_ref));
+    }
+
+    /// The members of [`world`] with real accounts, for their keys.
+    fn with_accounts() -> (World, Directory) {
+        let accounts = [0x21, 0x22, 0x23, 0x24].map(Account::new);
+        let mut w = world();
+        let signer =
+            |n: usize, seed, id| Signer::new(seed, accounts[n].hash, Uuid::from_u128(id), &["pim"]);
+        w.o = signer(0, 1, 0x10);
+        w.m = signer(1, 2, 0x20);
+        w.r = signer(2, 4, 0x30);
+        w.p = signer(3, 5, 0x40);
+        let known = Directory {
+            devices: [&w.o, &w.m, &w.r, &w.p]
+                .map(|s| s.certificate.clone())
+                .into(),
+            accounts: accounts.each_ref().map(|a| a.identity.clone()).into(),
+        };
+        let mut members = vec![
+            member(accounts[0].hash, Role::Owner, &w.o),
+            member(accounts[1].hash, Role::Editor, &w.m),
+            member(accounts[2].hash, Role::Reader, &w.r),
+            member(accounts[3].hash, Role::Owner, &w.p),
+        ];
+        members.sort_by_key(|m| m.account_identity_hash);
+        w.certs = Certs(known.devices.clone());
+        (remade(w, &[], |list| *list = members), known)
+    }
+
+    /// A person is out, and the key is a new one: the manifest goes alone in
+    /// its request, with the package of each who stays.
+    #[test]
+    fn a_drafted_removal_is_taken_by_the_server() {
+        let (mut w, known) = with_accounts();
+        let g = w.genesis.clone();
+        let mut server = ServerSpace::genesis(SPACE, 1, [0; 32], None, 1 << 24).unwrap();
+        assert_eq!(send_to(&mut server, &w.certs, &g), Ok(g.entry_ref));
+        let edit = w.log.append(&w.m, 1, opd(hash(&g), 0xC11, vec![]));
+        assert_eq!(send_to(&mut server, &w.certs, &edit), Ok(edit.entry_ref));
+
+        let trusted = Pins::created(
+            Profile::Cloud,
+            &g.entry,
+            hash(&g),
+            &w.o.certificate.account_identity_hash,
+        );
+        let mut v = of(&w, &w.o, Some(trusted.unwrap()), &[&g, &edit]);
+        assert!(v.reached_server_head());
+        let mut next = v.draft_closing(&chain_of(&w.m), false).unwrap();
+        next.members.retain(|m| !m.devices.is_empty());
+        assert_eq!(next.members.len(), 3);
+        let epoch = NewEpoch::generate(SPACE, next.key_epoch + 1);
+        next.key_epoch += 1;
+        next.epoch_key_commitment = epoch.commitment();
+        let removal = drafted(&v, &w.o, 0xC12, next);
+        let refused = v.check_draft_manifest(&removal.entry, &w.certs);
+        assert_eq!(refused, Ok(()));
+        let sealed = epoch.seal(&removal.entry, &known).unwrap();
+        assert_eq!(sealed.packages.len(), 6);
+        let packages: Vec<_> = sealed
+            .packages
+            .iter()
+            .map(|(to, p)| (*to, &p[..]))
+            .collect();
+        let at = v.next_entry(MANIFEST).unwrap();
+        let after = edit_at(&w.o, &at.after(&removal.entry, hash(&removal)), 0xC13);
+        let batch = [&removal, &after].map(|s| (&s.body[..], &s.signature[..]));
+        let mut ask = |batch: &[(&[u8], &[u8])], packages: &[_]| {
+            let got = server.append(batch, &[], packages, &w.certs, &|_| Some(64));
+            got.answers
+        };
+        assert_eq!(ask(&batch[..1], &packages), [Ok(removal.entry_ref)]);
+        assert_eq!(ask(&batch[1..], &[]), [Ok(after.entry_ref)]);
+        for s in [&removal, &after] {
+            give(&mut v, &w, s);
+        }
+        assert!(v.reached_server_head());
+        assert_eq!(v.write_gate(), WriteGate::Open);
+        assert_eq!(v.outcome(&after.entry_ref), Some(EntryOutcome::Applied));
+    }
+
+    /// `section` by `by` on what `v` read, sent and read: the view goes on.
+    fn takes(h: &mut Honest, v: &mut SpaceView, by: usize, op: u128, section: ManifestSection) {
+        let s = drafted(v, h.signer(by), op, section);
+        let checked = v.check_draft_manifest(&s.entry, &h.w.certs);
+        assert_eq!(checked, Ok(()), "{op:#x}");
+        assert_eq!(h.ask(&s, &[]).answers[0], Ok(s.entry_ref), "{op:#x}");
+        give(v, &h.w, &s);
+        assert!(v.reached_server_head());
+        assert_eq!(v.write_gate(), WriteGate::Open);
+        assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Applied));
+    }
+
+    /// After random logs, of each open chain, the signer's own too.
+    #[test]
+    fn a_drafted_new_segment_is_taken() {
+        let mut drafts = 0;
+        for seed in 2000..2030 {
+            let mut h = random_log(seed);
+            let owner = (0..2).find(|&who| h.head(who).is_some());
+            let Some(by) = owner else { continue };
+            let mut v = device(&h, h.signer(by));
+            let slots = h.section().members.iter().flat_map(|m| &m.devices);
+            let chains: Vec<ChainId> = slots.map(|slot| slot.chain()).collect();
+            for (n, chain) in chains.into_iter().enumerate() {
+                let next = v.draft_closing(&chain, true).unwrap();
+                let segment = next.manifest_seq;
+                let (_, slot) = next.device(&chain.device_id).unwrap();
+                assert_eq!(slot.chain_segment, segment);
+                takes(&mut h, &mut v, by, 0x5_0000 + n as u128, next);
+                drafts += 1;
+            }
+        }
+        assert!(drafts > 60, "{drafts}");
+    }
+
+    /// Both entries are read in the log; the server has one, and the other goes
+    /// with the manifest.
+    #[test]
+    fn a_drafted_fork_closure_is_taken() {
+        for reopen in [true, false] {
+            let mut h = Honest::new("a fork".into());
+            let g = h.w.genesis.clone();
+            let below = h.send(2, opd(hash(&g), 0xC21, vec![])).unwrap();
+            let mut log = h.w.log.clone();
+            let lost = log.sign(&h.w.m, 1, opd(hash(&g), 0xC22, vec![]));
+            let kept = h.send(2, opd(hash(&g), 0xC23, vec![])).unwrap();
+            let above = h.send(2, opd(hash(&g), 0xC24, vec![])).unwrap();
+            let pins = at_head(&h.w, &h.w.o, &[&g, &below, &lost]).pins();
+            let mut v = of(&h.w, &h.w.o, pins, &[&g, &below, &kept, &above, &lost]);
+            assert!(!v.reached_server_head());
+            let next = v.draft_closing(&chain_of(&h.w.m), reopen).unwrap();
+            let closed = next.closed_chains[0];
+            assert_eq!((closed.position, closed.entry_hash), (1, hash(&below)));
+            assert!(closed.fork.is_some());
+            let mending = drafted(&v, &h.w.o, 0xC25, next);
+            let checked = v.check_draft_manifest(&mending.entry, &h.w.certs);
+            assert_eq!(checked, Ok(()));
+            assert_eq!(h.ask(&mending, &[&lost]).answers[0], Ok(mending.entry_ref));
+            give(&mut v, &h.w, &mending);
+            assert!(v.reached_server_head());
+            assert_eq!(v.write_gate(), WriteGate::Open);
+        }
+    }
+
+    /// An entry came between the read and the request: read again, draft again.
+    #[test]
+    fn a_draft_after_a_late_entry_is_cut_stale() {
+        let mut h = Honest::new("a late entry".into());
+        let g = h.w.genesis.clone();
+        let mut v = device(&h, &h.w.o);
+        let draft = v.draft_closing(&chain_of(&h.w.m), false).unwrap();
+        let early = drafted(&v, &h.w.o, 0xC31, draft);
+        let late = h.send(2, opd(hash(&g), 0xC32, vec![])).unwrap();
+        let refused = h.ask(&early, &[]).answers[0];
+        assert_eq!(refused, Err(ErrorCode::CutStale));
+        give(&mut v, &h.w, &late);
+        assert!(v.reached_server_head());
+        let draft = v.draft_closing(&chain_of(&h.w.m), false).unwrap();
+        takes(&mut h, &mut v, 0, 0xC33, draft);
+    }
+
+    /// The server lost the checkpoint of `o`, and `o` wrote an edit in its place.
+    /// `p`, which pinned the checkpoint, may close the chain and take people out
+    /// as long as the view is not given the lost one. That is the caller's to
+    /// keep: with it, the header names a checkpoint the server has not.
+    #[test]
+    fn a_lost_checkpoint_is_kept_from_the_view_that_drafts() {
+        let mut h = Honest::new("a lost checkpoint".into());
+        let g = h.w.genesis.clone();
+        let section = Section::Checkpoint(point_over(&h.w, 1, None, &[]));
+        let point = Draft::control(POINT, hash(&g), section);
+        let point = h.w.log.sign(&h.w.o, 1, point);
+        let pins = at_head(&h.w, &h.w.p, &[&g, &point]).pins();
+        let edit = h.send(0, opd(hash(&g), 0xC41, vec![])).unwrap();
+        for whom in [0, 3] {
+            let chain = chain_of(h.signer(whom));
+            let server = h.server.restored(&[g.body.clone(), edit.body.clone()]);
+            let mut without = of(&h.w, &h.w.p, pins.clone(), &[&g, &edit]);
+            let mut with = of(&h.w, &h.w.p, pins.clone(), &[&g, &edit, &point]);
+            for v in [&mut without, &mut with] {
+                assert!(!v.reached_server_head());
+                assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+            }
+            let next = without.draft_closing(&chain, false).unwrap();
+            let removal = drafted(&without, &h.w.p, 0xC42, next);
+            let checked = without.check_draft_manifest(&removal.entry, &h.w.certs);
+            assert_eq!(checked, Ok(()));
+            let mut server = server.unwrap();
+            let answer = send_to(&mut server, &h.w.certs, &removal);
+            assert_eq!(answer, Ok(removal.entry_ref));
+
+            // Given to the view: `o`'s chain cannot be closed, and what can be is
+            // refused by the server.
+            if whom == 0 {
+                let refused = with.draft_closing(&chain, false);
+                assert_eq!(refused, Err(ErrorCode::LogFork));
+                continue;
+            }
+            let next = with.draft_closing(&chain, false).unwrap();
+            let removal = drafted(&with, &h.w.p, 0xC43, next);
+            assert_eq!(removal.entry.checkpoint_ref, Some(hash(&point)));
+            let checked = with.check_draft_manifest(&removal.entry, &h.w.certs);
+            assert_eq!(checked, Ok(()));
+            let answer = h.ask(&removal, &[]).answers[0];
+            assert_eq!(answer, Err(ErrorCode::LogReferenceUnknown));
+        }
     }
 }
