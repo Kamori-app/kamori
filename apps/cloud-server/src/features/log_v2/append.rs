@@ -137,7 +137,7 @@ impl Uploaded {
 }
 
 /// `Refused` is only what `ServerSpace::append` answered, or `manifest_stale` of
-/// `answers_to_removed`.
+/// `answers_to_removed`; no answer comes after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
     Accepted {
@@ -254,8 +254,9 @@ pub(super) async fn answers(
         let entry_hash = match answer {
             Ok(entry_ref) => entry_ref.entry_hash,
             Err(code) => {
+                // The core has two for a checkpoint with a `generation-close`.
                 answers.push(Answer::Refused(*code));
-                continue;
+                break;
             }
         };
         // A repeat, of an entry of this very request too, changes nothing.
@@ -272,7 +273,9 @@ pub(super) async fn answers(
                 entry,
                 signed: &batch.entries[at],
             };
-            // One by one: a manifest frees the op ids the next entries take.
+            // One by one is the simplest, not a must: the entries are of one
+            // device, whose closure of its own chain stands right before the
+            // manifest, so none takes an op id that another of them frees.
             let context = || format!("write entry {head_seq} of the space {space_id}");
             put_entry(&mut tx, space_id, &new, &uploaded)
                 .await

@@ -413,7 +413,9 @@ async fn an_entry_of_another_device_is_403() {
         packages: vec![],
     };
     let answer = server.append(&member, space, encoded(&request)).await;
-    assert_eq!(answers(&answer).len(), 1);
+    // The core was asked: nobody published the certificate that the entry names.
+    let unknown = [refused(ErrorCode::LogReferenceUnknown)];
+    assert_eq!(answers(&answer), unknown);
     server.close().await;
 }
 
@@ -428,7 +430,9 @@ async fn only_the_device_it_names_begins_a_log() {
     let answer = server
         .append(&device, space, append_of(vec![genesis(space)]))
         .await;
-    assert_eq!(answers(&answer).len(), 1);
+    // Let in to the core, which knows no such certificate: the log is still to begin.
+    let unknown = [refused(ErrorCode::LogReferenceUnknown)];
+    assert_eq!(answers(&answer), unknown);
     for (what, entries) in [
         (
             "it names another",
@@ -437,10 +441,7 @@ async fn only_the_device_it_names_begins_a_log() {
         ("no genesis", vec![manifest(space, own, 2, own)]),
         ("not the first", vec![operation(space, own), genesis(space)]),
     ] {
-        // A space of its own: the genesis above may have been taken.
-        let answer = server
-            .append(&device, Uuid::new_v4(), append_of(entries))
-            .await;
+        let answer = server.append(&device, space, append_of(entries)).await;
         assert_refused(&answer, StatusCode::NOT_FOUND, "not_found", what);
     }
 
@@ -829,6 +830,8 @@ async fn a_removed_device_repeats_what_was_taken() {
     server.take(&leaving, &mut log, last.clone()).await;
     let rotation = log.rotation(&owner.device, &[]);
     server.take(&owner, &mut log, rotation).await;
+    // It still writes to a space of its own.
+    let beside = server.begin(&leaving, &[]).await;
 
     let stale = || refused(ErrorCode::ManifestStale);
     let new = log.operation(&leaving.device);
@@ -846,6 +849,11 @@ async fn a_removed_device_repeats_what_was_taken() {
             vec![accepted(&edit, 5), stale()],
         ),
         ("a new one before", vec![&new, &edit], vec![stale()]),
+        (
+            "one of another space",
+            vec![&beside.entries[0]],
+            vec![stale()],
+        ),
     ] {
         let answer = server.send_entries(&leaving, space, &entries).await;
         assert_eq!(answers(&answer), expected, "{what}");

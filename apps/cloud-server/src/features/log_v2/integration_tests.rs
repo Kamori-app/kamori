@@ -844,6 +844,31 @@ async fn a_refused_batch_keeps_its_good_start() {
     database.close().await;
 }
 
+/// Of a checkpoint and the close behind it the core refuses each; one refusal
+/// is the last answer all the same.
+#[tokio::test]
+async fn a_checkpoint_with_a_close_is_refused_once() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    log.take(log.operation(&owner));
+    log.take(log.checkpoint(&owner));
+    let (edit, checkpoint) = (&log.entries[1], &log.entries[2]);
+    let close = log.generation_close(&owner);
+    assert_eq!(
+        sent(pool, &[edit, checkpoint, &close]).await,
+        [
+            accepted(edit, 2),
+            Answer::Refused(ErrorCode::CheckpointMismatch),
+        ]
+    );
+    assert_eq!(rows(pool, log.space_id, "entries", false).await.len(), 2);
+    // The checkpoint alone is a good one.
+    assert_eq!(sent(pool, &[checkpoint]).await, [accepted(checkpoint, 3)]);
+    database.close().await;
+}
+
 #[tokio::test]
 async fn a_refused_genesis_leaves_no_space() {
     let database = TestDatabase::create().await;
@@ -1003,12 +1028,15 @@ async fn the_first_package_stays_and_the_last_is_replaced() {
     let epoch_manifest = [5; 32];
     // An identity may have the hash of a certificate: another recipient.
     let hash = [6; 32];
+    let beside = begun(pool, &owner, &[]).await;
     let request = "INSERT INTO log_v2.package_requests VALUES ($1, sha256('other'), $2, now(), true), \
-                   ($1, $3, $2, now(), true), ($1, $3, sha256('other'), now(), true)";
+                   ($1, $3, $2, now(), true), ($1, $3, sha256('other'), now(), true), \
+                   ($4, $3, $2, now(), true)";
     sqlx::query(request)
         .bind(log.space_id)
         .bind(&hash[..])
         .bind(&epoch_manifest[..])
+        .bind(beside.space_id)
         .execute(pool)
         .await
         .unwrap();
@@ -1030,11 +1058,11 @@ async fn the_first_package_stays_and_the_last_is_replaced() {
                 .unwrap();
         open
     };
-    assert_eq!(given(PackageFor::Recovery(hash), 1, &owner).await, 3);
-    // Of the three requests one is of this epoch and this device.
-    assert_eq!(given(PackageFor::Device(hash), 2, &owner).await, 2);
-    assert_eq!(given(PackageFor::Device(hash), 3, &owner).await, 2);
-    assert_eq!(given(PackageFor::Device(hash), 4, &second).await, 2);
+    assert_eq!(given(PackageFor::Recovery(hash), 1, &owner).await, 4);
+    // Of the four requests one is of this space, this epoch and this device.
+    assert_eq!(given(PackageFor::Device(hash), 2, &owner).await, 3);
+    assert_eq!(given(PackageFor::Device(hash), 3, &owner).await, 3);
+    assert_eq!(given(PackageFor::Device(hash), 4, &second).await, 3);
 
     let stored: Vec<Place> = sqlx::query_as(
         "SELECT to_kind, slot, get_byte(package, 0)::smallint, issuer FROM log_v2.packages \
@@ -1187,6 +1215,17 @@ async fn a_fork_closure_keeps_its_evidence() {
     database.close().await;
 }
 
+/// Seeds `log` in `seeding`, and finds there the rows that `accepting` has of it.
+async fn assert_seeded_the_same(accepting: &PgPool, seeding: &PgPool, log: &Log) {
+    seed(seeding, log.space_id, &log.entries).await;
+    for table in ["spaces", "entries", "readers", "named", "evidence"] {
+        let accepted = rows(accepting, log.space_id, table, false).await;
+        assert!(!accepted.is_empty(), "{table}");
+        let seeded = rows(seeding, log.space_id, table, false).await;
+        assert_eq!(accepted, seeded, "{table}");
+    }
+}
+
 /// The tests of the other routes stand on seeded logs.
 #[tokio::test]
 async fn accepting_and_seeding_leave_the_same_rows() {
@@ -1221,13 +1260,64 @@ async fn accepting_and_seeding_leave_the_same_rows() {
     log.take(log.operation(&owner));
 
     send_from(&accepting.pool, &log, 1).await;
-    seed(&seeding.pool, log.space_id, &log.entries).await;
-    for table in ["spaces", "entries", "readers", "named", "evidence"] {
-        let accepted = rows(&accepting.pool, log.space_id, table, false).await;
-        assert!(!accepted.is_empty(), "{table}");
-        let seeded = rows(&seeding.pool, log.space_id, table, false).await;
-        assert_eq!(accepted, seeded, "{table}");
+    assert_seeded_the_same(&accepting.pool, &seeding.pool, &log).await;
+    accepting.close().await;
+    seeding.close().await;
+}
+
+/// The same with many entries in a request, beside a space with the same
+/// devices, segments and places.
+#[tokio::test]
+async fn long_requests_leave_the_same_rows_and_another_space_alone() {
+    let (accepting, seeding) = (TestDatabase::create().await, TestDatabase::create().await);
+    let pool = &accepting.pool;
+    let owner = Device::new(1);
+    let (second, joining) = (owner.sibling(2), owner.sibling(6));
+    let (editor, forked) = (Device::new(3), Device::new(4));
+    joining.publish(pool).await;
+    let others = [&second, &editor, &forked];
+    let mut beside = Log::begin(Uuid::new_v4(), &owner, &others);
+    for device in [others; 3].concat() {
+        beside.take(beside.operation(device));
     }
+    seed(pool, beside.space_id, &beside.entries).await;
+    let before = everything(pool, beside.space_id).await;
+
+    let mut log = begun(pool, &owner, &others).await;
+    log.know(&joining);
+    // Three places in the first segment; the next one is closed at its first.
+    for _ in 0..3 {
+        log.take(log.operation(&second));
+    }
+    log.take(log.reopening(&second, &second));
+    log.take(log.operation(&second));
+    let (taken, other) = (log.operation(&forked), log.operation(&forked));
+    log.take(taken.clone());
+    log.take(log.operation(&forked));
+    log.take(log.fork_closure(&owner, &forked, (&taken, &other), true));
+    // Named by two manifests of one request, first by this one.
+    log.take(log.manifest(&owner, |next| add(next, &joining, Role::Owner)));
+    log.take(log.manifest(&owner, |_| {}));
+    log.take(log.rotation(&owner, &[&second, &editor]));
+
+    // All that one author has in a row; packages come beside one entry alone.
+    let together = |a: &Stored, b: &Stored| {
+        let (a, b) = (a.entry(), b.entry());
+        a.chain.device_id == b.chain.device_id
+            && a.opens_epoch().is_none()
+            && b.opens_epoch().is_none()
+    };
+    let (mut lengths, mut numbers) = (vec![], 2..);
+    for request in log.entries[1..].chunk_by(together) {
+        let entries: Vec<&Stored> = request.iter().collect();
+        let expected = entries.iter().zip(&mut numbers);
+        let expected: Vec<Answer> = expected.map(|(entry, at)| accepted(entry, at)).collect();
+        assert_eq!(sent(pool, &entries).await, expected);
+        lengths.push(entries.len());
+    }
+    assert_eq!(lengths, [5, 2, 3, 1]);
+    assert_seeded_the_same(pool, &seeding.pool, &log).await;
+    assert_eq!(everything(pool, beside.space_id).await, before);
     accepting.close().await;
     seeding.close().await;
 }

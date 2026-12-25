@@ -22,8 +22,9 @@ use kamori_crypto::v2::{
         bounds::CHECKPOINT_STATE_MAX_BYTES,
         checkpoint::{CheckpointSection, REPLACES_PREFIX_NONE, checkpoint_genesis},
         entry::{
-            self, AEAD_SUITE_XCHACHA20_POLY1305, ChainId, EntryRef, KIND_CHECKPOINT, KIND_MANIFEST,
-            KIND_OPERATION, LogEntry, OrdinarySection, Section,
+            self, AEAD_SUITE_XCHACHA20_POLY1305, ChainId, EntryRef, KIND_CHECKPOINT,
+            KIND_GENERATION_CLOSE, KIND_MANIFEST, KIND_OPERATION, LogEntry, OrdinarySection,
+            Section,
         },
         manifest::{
             Closed, DeviceSlot, ForkProof, ManifestSection, Member, Role, Source, SourceKind,
@@ -729,6 +730,12 @@ impl Log {
             state_sha256: kdf::sha256(&state),
         };
         self.draft(author, KIND_CHECKPOINT, Section::Checkpoint(section))
+    }
+
+    /// The entry that closes the generation behind the last checkpoint. The log
+    /// itself takes none: it comes only with the genesis of the next generation.
+    pub(crate) fn generation_close(&self, author: &Device) -> Stored {
+        self.draft(author, KIND_GENERATION_CLOSE, Section::GenerationClose)
     }
 }
 
