@@ -172,6 +172,30 @@ jobs:
           fi
       - name: Workspace tests
         run: cargo test --workspace
+      - name: The v2 log stand
+        # `log-v2` is off by default, so no step above builds it. The whole
+        # workspace is selected to keep the features of the dependencies: only the
+        # server is compiled again. Its tests in `tests/` do not depend on `log-v2`
+        # and ran above.
+        run: |
+          cargo clippy --workspace --all-targets --features cloud-server/log-v2 -- -D warnings
+          cargo test --workspace --features cloud-server/log-v2 --bin cloud-server
+      - name: The shipped server has no v2 log
+        run: |
+          # `-e features` does not print the server's own features.
+          tree=(cargo tree -p cloud-server -e normal,build --prefix none -f '{p} [{f}]')
+          log_features='\[[^]]*(log-server|log-v2)'
+          shipped=$("${tree[@]}")
+          stand=$("${tree[@]}" --features log-v2)
+          if ! grep -qE "$log_features" <<<"$stand"; then
+            echo "::error::cargo tree does not show the v2 log even in a stand: this check sees nothing."
+            exit 1
+          fi
+          if leaked=$(grep -E "$log_features" <<<"$shipped"); then
+            echo "::error::The shipped server is built with the v2 log:"
+            echo "$leaked"
+            exit 1
+          fi
       - name: Flutter bridge feature tests
         run: cargo test -p crypto-core-lib --features frb
       - name: Stage 4 vectors with fixed randomness

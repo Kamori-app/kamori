@@ -203,3 +203,15 @@ test("@smoke the engine worker is served with a CSP", async ({ page, request }) 
   }, { foreign: `${adminUrl}/`, api: apiUrl });
   expect(outcome).toEqual({ foreignFetch: "refused", violation: "connect-src", apiFetch: "status 200" });
 });
+
+test("@smoke the shipped server has no v2 log", async ({ request }) => {
+  const apiUrl =
+    process.env.KAMORI_ACCEPTANCE_API_URL ?? "http://127.0.0.1:18080";
+  expect((await request.get(`${apiUrl}/health/ready`)).status()).toBe(200);
+  // A right request without a session: a server with the log answers 401.
+  const entries = await request.get(
+    `${apiUrl}/v2/spaces/${crypto.randomUUID()}/entries`,
+    { params: { after: 0, log_hash: "0".repeat(64), limit: 1 } },
+  );
+  expect(entries.status()).toBe(404);
+});
