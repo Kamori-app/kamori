@@ -35,7 +35,7 @@ use crate::{
         security::{
             auth::parse_bearer,
             code_check::{self, CodeAttempts, CodeCheck},
-            passkey::decoy_passkeys,
+            passkey::{decoy_passkeys, parse_credential},
         },
         state::AppState,
     },
@@ -228,8 +228,8 @@ pub(crate) async fn bootstrap_finish(
         &payload.totp_code,
     )
     .await?;
-    let credential: RegisterPublicKeyCredential = serde_json::from_slice(&payload.credential)
-        .map_err(|_| bad_request("invalid credential"))?;
+    let credential: RegisterPublicKeyCredential =
+        parse_credential(&payload.credential).ok_or_else(|| bad_request("invalid credential"))?;
     let passkey = state
         .admin_passkeys
         .finish_operator_passkey_registration(payload.flow_id, identity.id, credential)
@@ -332,8 +332,8 @@ async fn finish_passkey_and_totp(
     headers: &HeaderMap,
     payload: &AdminAuthFinishRequest,
 ) -> Result<AdminIdentity, ApiError> {
-    let credential: PublicKeyCredential = serde_json::from_slice(&payload.credential)
-        .map_err(|_| sign_in_refused(state, OperatorSignInStep::Passkey))?;
+    let credential: PublicKeyCredential = parse_credential(&payload.credential)
+        .ok_or_else(|| sign_in_refused(state, OperatorSignInStep::Passkey))?;
     let result = state
         .admin_passkeys
         .finish_operator_passkey_authentication(payload.flow_id, credential)
@@ -504,8 +504,8 @@ pub(crate) async fn add_security_key_finish(
     if binding.as_slice() != actor.id.as_bytes() {
         return Err(unauthenticated("passkey enrollment identity mismatch"));
     }
-    let credential: RegisterPublicKeyCredential = serde_json::from_slice(&payload.credential)
-        .map_err(|_| bad_request("invalid credential"))?;
+    let credential: RegisterPublicKeyCredential =
+        parse_credential(&payload.credential).ok_or_else(|| bad_request("invalid credential"))?;
     let passkey = state
         .admin_passkeys
         .finish_operator_passkey_registration(payload.flow_id, actor.id, credential)
