@@ -866,6 +866,72 @@ fn check_10_evidence_under_an_unknown_certificate_is_an_unknown_reference() {
     );
 }
 
+/// Every device gets the proof, and one that names a manifest nobody has would shut
+/// their gates for good. No honest closure needs it: the segment closes at its head
+/// without a proof.
+#[test]
+fn check_10_evidence_under_an_unknown_manifest_is_an_unknown_reference() {
+    for case in 0..5 {
+        let mut w = world();
+        let mine = w.write(Who::M);
+        let first = w.mh;
+        let second = w.second_manifest().entry_ref.entry_hash;
+        let mut draft = Draft::ordinary(first, OTHER, vec![]);
+        draft.op_id = Some(Uuid::from_u128(0x998));
+        let want = match case {
+            0 => Ok(()),
+            1 => {
+                draft.manifest_hash = second;
+                Ok(())
+            }
+            2 => {
+                draft.manifest_hash = [0x99; 32];
+                Err(LogReferenceUnknown)
+            }
+            // An entry that is no manifest.
+            3 => {
+                draft.manifest_hash = mine.entry_ref.entry_hash;
+                Err(LogReferenceUnknown)
+            }
+            // A manifest proves no fork, whatever it names.
+            _ => {
+                let own = Section::Manifest(w.genesis.clone());
+                draft = Draft::control(entry::KIND_MANIFEST, [0x99; 32], own);
+                Err(ForkProofInvalid)
+            }
+        };
+        let rival = LogBuilder::new(SPACE, 1).sign(&w.m, 1, draft);
+        let mut pair = [mine.entry_ref.entry_hash, rival.entry_ref.entry_hash];
+        pair.sort_unstable();
+        let mut closed = Closed {
+            chain: chain(&w.m),
+            position: 0,
+            entry_hash: entry::chain_genesis(&SPACE, 1, &chain(&w.m)),
+            fork: Some(ForkProof {
+                fork_position: 1,
+                hash_a: pair[0],
+                hash_b: pair[1],
+            }),
+        };
+        let closes = |w: &mut World, closed: &Closed| {
+            w.manifest(Who::O, |m| {
+                m.members[1].devices.clear();
+                m.closed_chains = vec![closed.clone()];
+            })
+        };
+        let by_proof = closes(&mut w, &closed);
+        let got = w.send_with(&[&by_proof], &[&rival], &|_| Some(64));
+        assert_eq!(got, [want.map(|()| by_proof.entry_ref)], "{case}");
+        if want.is_err() {
+            closed.position = 1;
+            closed.entry_hash = mine.entry_ref.entry_hash;
+            closed.fork = None;
+            let at_head = closes(&mut w, &closed);
+            assert_eq!(w.send(&at_head), Ok(at_head.entry_ref), "{case}");
+        }
+    }
+}
+
 #[test]
 fn check_10_checkpoint() {
     let mut w = world();

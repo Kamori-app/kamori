@@ -808,7 +808,7 @@ impl ServerSpace {
     /// Check 10 for a manifest: `seq 1`, or the transition from the current
     /// one. A fork closure proves with entries the server has or the request
     /// carries as evidence; without them it is `fork_proof_invalid`, and
-    /// evidence under a certificate the server does not know is
+    /// evidence under a certificate or a manifest the server does not know is
     /// `log_reference_unknown`. A new fork closure below the head takes
     /// entries out of the next checkpoint's state: the size counted again
     /// comes back, and a manifest after which it would pass the limit is
@@ -928,6 +928,13 @@ impl ServerSpace {
         transition::check_transition(current, entry, next, &ctx)?;
         if forks.is_empty() {
             return Ok(None);
+        }
+        // A proof goes to every device. Under a manifest that nobody has it would
+        // shut the gates of them all, and a member can sign one (2a «Кто может
+        // остановить запись»).
+        let known = |e: &LogEntry| self.manifest_index.get(&e.manifest_hash).is_some();
+        if !proofs.iter().all(|(_, e)| known(e)) {
+            return Err(ErrorCode::LogReferenceUnknown);
         }
         let with = WithClosures {
             space: self,
