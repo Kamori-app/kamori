@@ -6,8 +6,11 @@ mod dto;
 mod handlers;
 #[cfg(test)]
 mod http_tests;
+#[cfg(test)]
+mod integration_tests;
 pub(crate) mod router;
 pub(crate) mod schema;
+mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
 

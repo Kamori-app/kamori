@@ -1,6 +1,13 @@
 //! The routes of the v2 log over HTTP: who is let in, with what bodies.
 
-use std::{convert::Infallible, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     body::{Body, Bytes},
@@ -27,7 +34,7 @@ use super::{
         RecipientKind, SignedBody,
     },
     router::LOG_V2_BODY_LIMIT,
-    test_support::{Answer, Session, TestServer},
+    test_support::{Answer, Device, Log, Session, TestServer, seed},
 };
 use crate::features::common::{ErrorResponse, encode_msgpack};
 
@@ -174,26 +181,21 @@ impl TestServer {
         self.call(session, "POST", &path, body).await
     }
 
-    /// A space whose log is empty, read by `readers`: a device, and the
-    /// number of the manifest that took it out.
-    async fn space(&self, readers: &[(Uuid, Option<i64>)]) -> Uuid {
-        let space_id = Uuid::new_v4();
-        sqlx::query("INSERT INTO log_v2.spaces VALUES ($1, 1, $2, 0, $2)")
-            .bind(space_id)
-            .bind(vec![0_u8; 32])
-            .execute(&self.database.pool)
-            .await
-            .expect("insert space");
-        for (device_id, last_seq) in readers {
-            sqlx::query("INSERT INTO log_v2.readers VALUES ($1, $2, $3)")
-                .bind(space_id)
-                .bind(device_id)
-                .bind(last_seq)
-                .execute(&self.database.pool)
-                .await
-                .expect("insert reader");
+    /// A space that another device began, with `members` in its current
+    /// manifest; `removed` were in the one before.
+    async fn space(&self, members: &[&Session], removed: &[&Session]) -> Uuid {
+        let owner = Device::random();
+        let others: Vec<&Device> = members.iter().chain(removed).map(|s| &s.device).collect();
+        let mut log = Log::begin(Uuid::new_v4(), &owner, &others);
+        if !removed.is_empty() {
+            let removed: Vec<&Device> = removed.iter().map(|s| &s.device).collect();
+            log.take(log.rotation(&owner, &removed));
         }
-        space_id
+        for device in others.into_iter().chain([&owner]) {
+            device.publish(&self.database.pool).await;
+        }
+        seed(&self.database.pool, log.space_id, &log.entries).await;
+        log.space_id
     }
 }
 
@@ -235,9 +237,7 @@ async fn an_outsider_gets_the_same_404_as_for_no_space() {
     let server = TestServer::start(|_| {}).await;
     let (member, outsider) = (server.session().await, server.session().await);
     let removed = server.session().await;
-    let space = server
-        .space(&[(member.device_id, None), (removed.device_id, Some(3))])
-        .await;
+    let space = server.space(&[&member], &[&removed]).await;
     let nowhere = Uuid::new_v4();
     let nothing = server
         .call(
@@ -251,10 +251,10 @@ async fn an_outsider_gets_the_same_404_as_for_no_space() {
     let nothing = without_request_id(nothing);
 
     for (space_id, device) in [(space, &outsider), (nowhere, &outsider), (space, &removed)] {
-        for (method, path, body) in routes(space_id, device.device_id) {
+        for (method, path, body) in routes(space_id, device.device.id) {
             let what = format!("{method} {path}");
             let answer = server.call(device, method, &path, body).await;
-            if device.device_id == removed.device_id && is_open_to_a_removed_device(&path) {
+            if device.device.id == removed.device.id && is_open_to_a_removed_device(&path) {
                 assert_let_in(&answer, &what);
             } else {
                 assert_eq!(answer.status, StatusCode::NOT_FOUND, "{what}: {answer:?}");
@@ -262,7 +262,7 @@ async fn an_outsider_gets_the_same_404_as_for_no_space() {
             }
         }
     }
-    for (method, path, body) in routes(space, member.device_id) {
+    for (method, path, body) in routes(space, member.device.id) {
         let answer = server.call(&member, method, &path, body).await;
         assert_let_in(&answer, &format!("member: {method} {path}"));
     }
@@ -273,16 +273,16 @@ async fn an_outsider_gets_the_same_404_as_for_no_space() {
 async fn a_session_without_a_device_is_401() {
     let mut server = TestServer::start(|_| {}).await;
     let enrolled = server.session().await;
-    let not_enrolled = server.session_of(None).await;
-    let space = server.space(&[(enrolled.device_id, None)]).await;
-    for (method, path, body) in routes(space, enrolled.device_id) {
+    let not_enrolled = server.session_of(Device::random(), false).await;
+    let space = server.space(&[&enrolled], &[]).await;
+    for (method, path, body) in routes(space, enrolled.device.id) {
         let answer = server.call(&not_enrolled, method, &path, body).await;
         let what = format!("{method} {path}");
         assert_refused(&answer, StatusCode::UNAUTHORIZED, "unauthenticated", &what);
     }
     // Without the account checks a session has no device known to the server.
     server.state.account_state_checks_enabled = false;
-    for (method, path, body) in routes(space, enrolled.device_id) {
+    for (method, path, body) in routes(space, enrolled.device.id) {
         let answer = server.call(&enrolled, method, &path, body).await;
         let what = format!("unchecked: {method} {path}");
         assert_refused(&answer, StatusCode::UNAUTHORIZED, "unauthenticated", &what);
@@ -294,8 +294,8 @@ async fn a_session_without_a_device_is_401() {
 async fn an_entry_of_another_device_is_403() {
     let server = TestServer::start(|_| {}).await;
     let member = server.session().await;
-    let own = member.device_id;
-    let space = server.space(&[(own, None)]).await;
+    let own = member.device.id;
+    let space = server.space(&[&member], &[]).await;
     let foreign = operation(space, Uuid::new_v4());
     let unreadable = NewEntry {
         body: vec![0xFF],
@@ -334,7 +334,7 @@ async fn an_entry_of_another_device_is_403() {
 async fn only_the_device_it_names_begins_a_log() {
     let server = TestServer::start(|_| {}).await;
     let device = server.session().await;
-    let own = device.device_id;
+    let own = device.device.id;
     let genesis = |space| manifest(space, own, 1, own);
 
     let space = Uuid::new_v4();
@@ -358,16 +358,7 @@ async fn only_the_device_it_names_begins_a_log() {
     }
 
     // The log of another device has begun.
-    let taken = server.space(&[(Uuid::new_v4(), None)]).await;
-    sqlx::query(
-        "INSERT INTO log_v2.entries VALUES ($1, 1, $2, $2, $3, 1, 1, 129, $3, true, $2, $2)",
-    )
-    .bind(taken)
-    .bind(vec![1_u8; 32])
-    .bind(Uuid::new_v4())
-    .execute(&server.database.pool)
-    .await
-    .expect("insert entry");
+    let taken = server.space(&[], &[]).await;
     let answer = server
         .append(&device, taken, append_of(vec![genesis(taken)]))
         .await;
@@ -384,7 +375,7 @@ async fn only_the_device_it_names_begins_a_log() {
 async fn a_request_out_of_its_bounds_is_400() {
     let server = TestServer::start(|_| {}).await;
     let member = server.session().await;
-    let space = server.space(&[(member.device_id, None)]).await;
+    let space = server.space(&[&member], &[]).await;
     let page = |after: &str, hash: &str, limit: &str| {
         let path = format!("entries?after={after}&log_hash={hash}&limit={limit}");
         ("GET", path, vec![])
@@ -428,12 +419,12 @@ async fn a_request_out_of_its_bounds_is_400() {
 async fn a_storage_failure_is_500_without_its_cause() {
     let server = TestServer::start(|_| {}).await;
     let member = server.session().await;
-    let space = server.space(&[(member.device_id, None)]).await;
+    let space = server.space(&[&member], &[]).await;
     sqlx::query("DROP TABLE log_v2.readers")
         .execute(&server.database.pool)
         .await
         .expect("drop the readers");
-    for (method, path, body) in routes(space, member.device_id) {
+    for (method, path, body) in routes(space, member.device.id) {
         let answer = server.call(&member, method, &path, body).await;
         let what = format!("{method} {path}");
         assert_refused(
@@ -452,8 +443,8 @@ async fn a_storage_failure_is_500_without_its_cause() {
 async fn a_list_past_its_bound_is_400() {
     let server = TestServer::start(|_| {}).await;
     let member = server.session().await;
-    let space = server.space(&[(member.device_id, None)]).await;
-    let own = operation(space, member.device_id);
+    let space = server.space(&[&member], &[]).await;
+    let own = operation(space, member.device.id);
     let proof = SignedBody {
         body: vec![1],
         signature: vec![2],
@@ -507,25 +498,28 @@ async fn a_session_revoked_during_its_body_is_401() {
     let server = TestServer::start(|_| {}).await;
     for write in ["entries", "packages"] {
         let member = server.session().await;
-        let device_id = member.device_id;
-        let space = server.space(&[(device_id, None)]).await;
+        let device_id = member.device.id;
+        let space = server.space(&[&member], &[]).await;
         let body = match write {
             "entries" => append_of(vec![operation(space, device_id)]),
             _ => grant_of(1),
         };
         let length = body.len();
         let pool = server.database.pool.clone();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let done = revoked.clone();
         let (first, rest) = (vec![body[0]], body[1..].to_vec());
         let revoking =
             stream::once(async { Ok::<_, Infallible>(first) }).chain(stream::once(async move {
-                let revoked = sqlx::query(
+                let rows = sqlx::query(
                     "UPDATE refresh_tokens SET revoked_at = now() WHERE device_id = $1",
                 )
                 .bind(device_id)
                 .execute(&pool)
                 .await
                 .expect("revoke the session");
-                assert_eq!(revoked.rows_affected(), 1);
+                assert_eq!(rows.rows_affected(), 1);
+                done.store(true, Ordering::SeqCst);
                 Ok(rest)
             }));
         let path = format!("/v2/spaces/{space}/{write}");
@@ -534,9 +528,8 @@ async fn a_session_revoked_during_its_body_is_401() {
             .send(&member, ("POST", &path), Some(length), body)
             .await;
         assert_refused(&answer, StatusCode::UNAUTHORIZED, "unauthenticated", write);
-        // Refused by the handler, so the guard had let it in.
-        let error: ErrorResponse = rmp_serde::from_slice(&answer.body).unwrap();
-        assert_eq!(error.message, "account is unavailable", "{write}");
+        // The body was read to the end, so the guard had let the session in.
+        assert!(revoked.load(Ordering::SeqCst), "{write}");
     }
     server.close().await;
 }
@@ -561,12 +554,12 @@ async fn log_v2_writes_pass_the_request_guard() {
     })
     .await;
     let member = server.session().await;
-    let space = server.space(&[(member.device_id, None)]).await;
+    let space = server.space(&[&member], &[]).await;
     let entries = format!("/v2/spaces/{space}/entries");
     let packages = format!("/v2/spaces/{space}/packages");
     let entry = NewEntry {
         ciphertext: Some(vec![7; 3 * 1024 * 1024]),
-        ..operation(space, member.device_id)
+        ..operation(space, member.device.id)
     };
     // Over the 2 MiB axum gives a route without a limit of its own.
     let (append, grant) = (append_of(vec![entry]), grant_of(2_048));
