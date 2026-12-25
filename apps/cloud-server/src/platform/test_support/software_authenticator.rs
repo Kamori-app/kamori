@@ -12,6 +12,13 @@ use openssl::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// The same JSON, `length` bytes long.
+pub fn padded(mut json: Vec<u8>, length: usize) -> Vec<u8> {
+    assert!(json.len() <= length);
+    json.resize(length, b' ');
+    json
+}
+
 /// Minimal software authenticator: fresh ES256 key, discoverable user handle,
 /// UV+UP flags, none attestation and real SHA-256/ECDSA assertion signatures.
 /// CBOR is deliberately limited to this fixed, documented fixture shape.
