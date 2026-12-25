@@ -4,7 +4,9 @@
 
 use super::stop::{Ground, taken};
 use super::*;
+use crate::v2::kdf;
 use crate::v2::log::bounds::SEEN_HEADS_MAX;
+use crate::v2::log::checkpoint;
 
 /// All that the header of the next entry takes from the view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +132,66 @@ impl SpaceView {
                 .last()
                 .map(|&p| self.items[p].entry_ref.entry_hash),
             seen_heads: self.heads_since(&on, section, &chain, position),
+        })
+    }
+
+    /// The section of the next checkpoint, over all the rules take: each chain
+    /// the last manifest has open at its last entry, each closed one at its
+    /// closure. Refused as [`SpaceView::next_entry`] refuses a checkpoint, which
+    /// gives the place for it: nothing goes in between, for the section names
+    /// the entry before. `checkpoint_state_too_large` past the limit. When one
+    /// is due is the caller's to say
+    /// ([`CLOSED_CHAIN_CHECKPOINT_AT`](crate::v2::log::bounds::CLOSED_CHAIN_CHECKPOINT_AT)).
+    pub fn draft_checkpoint(&self) -> Result<CheckpointSection, ErrorCode> {
+        self.next_entry(entry::KIND_CHECKPOINT)?;
+        let trusted = self.pins.as_ref().map(|p| p.trusted_genesis);
+        let trusted = trusted.ok_or(ErrorCode::LogReferenceUnknown)?;
+        let ix = self.index(&trusted);
+        let pass = self.settle(&ix, None);
+        let on = self.ground(&ix, &pass);
+        let (_, current) = self.current_manifest().ok_or(ErrorCode::ManifestStale)?;
+        let ends = self.taken_heads(&on);
+        let open = current.members.iter().flat_map(|m| &m.devices);
+        let open = open.map(|slot| self.closure_at_head(&ends, slot.chain()));
+        let closed = current.closed_chains.iter().copied();
+        let mut frontier: Vec<EntryRef> = Vec::new();
+        let mut by_chain = Keys::default();
+        for end in open.chain(closed) {
+            by_chain.insert(chain_key(&end.chain), frontier.len());
+            frontier.push(end.anchor());
+        }
+        let order = by_chain.values();
+        let frontier: Vec<EntryRef> = order.into_iter().map(|n| frontier[n]).collect();
+        // A chain whose closure was let go stays in the set, as high as a
+        // checkpoint before had it.
+        let mut heads = frontier.clone();
+        for &p in on.points.iter().rev() {
+            let before = point_section(&self.items[p].entry);
+            for head in before.iter().flat_map(|c| &c.frontier) {
+                let key = chain_key(&head.chain);
+                if by_chain.get(&key).is_none() {
+                    by_chain.insert(key, heads.len());
+                    heads.push(*head);
+                }
+            }
+        }
+        let run = self.run_on(&on);
+        let owner = |e: &LogEntry| rights::owner_signed(&run, e);
+        let set = rights::checkpoint_set(&[], &heads, &run)?;
+        let base = self.base_view(&owner);
+        let state = rights::checkpoint_state(&set, &run, &run, base.as_ref())?;
+        let last = on.points.last().map(|&p| &self.items[p]);
+        let before = last.and_then(|p| point_section(&p.entry));
+        Ok(CheckpointSection {
+            checkpoint_seq: before.map_or(0, |c| c.checkpoint_seq).saturating_add(1),
+            prev_checkpoint_hash: last.map_or_else(
+                || checkpoint::checkpoint_genesis(&self.space_id, self.log_generation),
+                |p| p.entry_ref.entry_hash,
+            ),
+            frontier,
+            replaces_prefix: checkpoint::REPLACES_PREFIX_NONE,
+            state_len: state.len() as u64,
+            state_sha256: kdf::sha256(&state),
         })
     }
 

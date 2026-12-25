@@ -4574,8 +4574,7 @@ impl SpaceView {
         }
     }
 
-    /// The base as [`rights::check_checkpoint`] reads it.
-    #[cfg(test)]
+    /// The base as [`rights::checkpoint_state`] reads it.
     fn base_view<'a>(
         &'a self,
         owner: &'a dyn Fn(&LogEntry) -> bool,

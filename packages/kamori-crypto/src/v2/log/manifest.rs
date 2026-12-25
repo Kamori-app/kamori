@@ -272,6 +272,18 @@ impl ManifestSection {
         })
     }
 
+    /// Lets go of the closures that a checkpoint with `frontier` covers: a head
+    /// of the chain stands at the closure or above it, as the transition asks
+    /// (2a, invariant 3).
+    pub fn drop_covered(&mut self, frontier: &[EntryRef]) {
+        self.closed_chains.retain(|closed| {
+            !frontier.iter().any(|head| {
+                head.chain == closed.chain
+                    && (head.position > closed.position || *head == closed.anchor())
+            })
+        });
+    }
+
     /// The chains it names, open and closed: those of the frontier of a
     /// checkpoint under it, no more than `FRONTIER_MAX`.
     pub(crate) fn chains(&self) -> Keys {

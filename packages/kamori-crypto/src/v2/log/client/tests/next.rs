@@ -541,6 +541,65 @@ fn a_fork_at_a_manifest_is_not_drafted() {
     }
 }
 
+/// An owner's to sign, and an open space's.
+#[test]
+fn a_member_drafts_no_checkpoint() {
+    let w = world();
+    let g = w.genesis.clone();
+    let refused = Err(ErrorCode::LogAuthorNotPermitted);
+    for who in [&w.m, &w.r] {
+        assert_eq!(at_head(&w, who, &[&g]).draft_checkpoint(), refused);
+    }
+    assert_eq!(
+        of(&w, &w.o, None, &[&g]).draft_checkpoint(),
+        Err(ErrorCode::LogReferenceUnknown)
+    );
+    for (w, list) in stops() {
+        let mut given = vec![&w.genesis];
+        given.extend(&list);
+        assert_eq!(at_head(&w, &w.o, &given).draft_checkpoint(), refused);
+    }
+    let section = at_head(&w, &w.o, &[&g]).draft_checkpoint();
+    assert_eq!(section, Ok(point_over(&w, 1, None, &[])));
+}
+
+#[test]
+fn the_checkpoint_threshold_is_half_the_limit() {
+    use crate::v2::log::bounds::{CLOSED_CHAIN_CHECKPOINT_AT, MANIFEST_CLOSED_CHAIN_MAX};
+    assert_eq!(CLOSED_CHAIN_CHECKPOINT_AT, 256);
+    assert_eq!(CLOSED_CHAIN_CHECKPOINT_AT * 2, MANIFEST_CLOSED_CHAIN_MAX);
+}
+
+/// A closure is let go where a head stands at it, with its hash, or above.
+#[test]
+fn only_what_the_frontier_covers_is_dropped() {
+    let w = world();
+    let at = |position, n: u8| EntryRef {
+        chain: chain_of(&w.m),
+        position,
+        entry_hash: [n; 32],
+    };
+    let section = manifest_section(&w.genesis.entry).unwrap();
+    for (head, dropped) in [
+        (Some(at(3, 7)), true),
+        (Some(at(4, 8)), true),
+        (Some(at(3, 8)), false),
+        (Some(at(2, 7)), false),
+        (None, false),
+    ] {
+        let mut m = section.clone();
+        closes(&mut m, at(3, 7));
+        closes(&mut m, start_of(&w.r));
+        let mut frontier = vec![start_of(&w.o)];
+        frontier.extend(head);
+        frontier.push(start_of(&w.r));
+        m.drop_covered(&frontier);
+        let left: Vec<EntryRef> = m.closed_chains.iter().map(Closed::anchor).collect();
+        let expected = if dropped { vec![] } else { vec![at(3, 7)] };
+        assert_eq!(left, expected, "{head:?}");
+    }
+}
+
 #[cfg(feature = "log-server")]
 mod served {
     use super::super::batch_random::Random;
@@ -554,6 +613,10 @@ mod served {
     /// The device of `who`, with all of the log read.
     fn device(h: &Honest, who: &Signer) -> SpaceView {
         let mut v = h.view_of(me(&h.w, Some(who.device_id())), None);
+        for s in &h.evidence {
+            v.ingest_evidence(&s.body, &s.signature, &h.w.certs)
+                .unwrap();
+        }
         let all: Vec<&Signed> = h.all.iter().collect();
         give_batch(&mut v, &h.w.certs, &parts(&all));
         assert!(v.reached_server_head());
@@ -953,6 +1016,197 @@ mod served {
         assert!(v.reached_server_head());
         let draft = v.draft_closing(&chain_of(&h.w.m), false).unwrap();
         takes(&mut h, &mut v, 0, 0xC33, draft);
+    }
+
+    /// `s`, which the server is to take, in the log.
+    fn sent(h: &mut Honest, s: &Signed) {
+        assert_eq!(h.ask(s, &[]).answers[0], Ok(s.entry_ref), "{:?}", s.entry);
+        h.w.log.advance(&s.entry_ref);
+        h.all.push(s.clone());
+    }
+
+    /// The checkpoint each owner drafts is the one counted over the whole log,
+    /// and the server takes it; so are the ones after it, once a manifest has
+    /// let go of the closures. The logs have forks closed, closures let go,
+    /// entries whose parent never came, and one of two is a second generation.
+    #[test]
+    fn the_server_takes_a_drafted_checkpoint() {
+        let (logs, from) = asked(60);
+        let (mut points, mut over_forks, mut dropped, mut later, mut blocked) = (0, 0, 0, 0, 0);
+        for seed in from..from + logs {
+            let r = &mut Random::new(0x6_0000 + seed);
+            let mut h = Honest::new(format!("log {seed}"));
+            let mut generation = 1;
+            if r.one_in(2) {
+                (0..6).for_each(|_| h.step(r));
+                if let Some(end) = h.close(r) {
+                    h = h.next_generation(end);
+                    generation = 2;
+                }
+            }
+            for round in 0..3 {
+                for _ in 0..3 + r.below(6) {
+                    if r.one_in(4) {
+                        let who = r.below(2);
+                        h.fork(r, who);
+                    } else {
+                        h.step(r);
+                    }
+                }
+                // Its parent is nowhere: it waits, and the state counts it.
+                let nowhere = OpRef {
+                    device_id: h.w.m.device_id(),
+                    op_id: Uuid::from_u128(0x7_0000 + round),
+                };
+                let what = Draft::ordinary(hash(h.manifest()), STREAM, vec![nowhere]);
+                let what = what.in_epoch(h.section().key_epoch);
+                let who = r.below(3);
+                let waits = h.send(who, what);
+                for who in 0..2 {
+                    if h.head(who).is_none() {
+                        continue;
+                    }
+                    let name = format!("{}, round {round}, {who}", seed);
+                    let mut v = device(&h, h.signer(who));
+                    if let Some(s) = &waits {
+                        let outcome = v.outcome(&s.entry_ref);
+                        if outcome == Some(EntryOutcome::BlockedCausalHistory) {
+                            blocked += 1;
+                        }
+                    }
+                    let section = v.draft_checkpoint().unwrap();
+                    let (whole, state) = h.checkpoint(r, who, true);
+                    assert_eq!(
+                        Section::Checkpoint(section.clone()),
+                        whole.section,
+                        "{name}"
+                    );
+                    let op = 0x8_0000 + 8 * round + 4 * who as u128;
+                    let at = v.next_entry(POINT).unwrap();
+                    let what = Draft::control(POINT, at.manifest_hash, whole.section);
+                    let point = signed_in(generation, h.signer(who), &at, op, what);
+                    let at = at.after(&point.entry, hash(&point));
+                    let mut next = v.draft_section().unwrap();
+                    let before = next.closed_chains.len();
+                    over_forks += next
+                        .closed_chains
+                        .iter()
+                        .filter(|c| c.fork.is_some())
+                        .count();
+                    next.drop_covered(&section.frontier);
+                    assert_eq!(next.closed_chains, [], "{name}");
+                    sent(&mut h, &point);
+                    h.points.push((point.clone(), state));
+                    give(&mut v, &h.w, &point);
+                    points += 1;
+                    if generation == 2 {
+                        later += 1;
+                    }
+                    // Not each time: the next checkpoint then has them to cover.
+                    if r.one_in(2) {
+                        let checked = {
+                            let what = Section::Manifest(next.clone());
+                            let what = Draft::control(MANIFEST, at.manifest_hash, what);
+                            signed_in(generation, h.signer(who), &at, op + 1, what)
+                        };
+                        let answer = v.check_draft_manifest(&checked.entry, &h.w.certs);
+                        assert_eq!(answer, Ok(()), "{name}");
+                        sent(&mut h, &checked);
+                        h.manifests.push(checked.clone());
+                        give(&mut v, &h.w, &checked);
+                        dropped += before;
+                    }
+                    assert!(v.reached_server_head(), "{name}");
+                    assert_eq!(v.write_gate(), WriteGate::Open, "{name}");
+                    assert_eq!(v.outcome(&point.entry_ref), Some(EntryOutcome::Applied));
+                }
+            }
+        }
+        let seen = [points, over_forks, dropped, later, blocked];
+        assert!(logs < 60 || seen.iter().all(|&n| n > 5), "{seen:?}");
+    }
+
+    /// An edit over a branch of the generation before has its place by the base,
+    /// once an owner carried the stream over.
+    #[test]
+    fn a_checkpoint_counts_the_base_of_its_generation() {
+        let r = &mut Random::new(1);
+        let mut h = Honest::new("over a base".into());
+        let first = opd(hash(&h.w.genesis), 0xC41, vec![]);
+        h.send(2, first).unwrap();
+        let end = h.close(r).expect("closed");
+        let mut h = h.next_generation(end);
+        let mut carry = Draft::ordinary(hash(h.manifest()), STREAM, vec![]);
+        carry.content_kind = entry::KIND_SNAPSHOT;
+        let anchor = h.view(None).anchor;
+        carry.op_id = Some(crate::v2::log::state::carry_op_id(&anchor, &STREAM));
+        h.send(0, carry.in_epoch(h.section().key_epoch)).unwrap();
+        let over = opd(hash(h.manifest()), 0xC42, vec![opref(&h.w.m, 0xC41)]);
+        let over = h.send(2, over.in_epoch(h.section().key_epoch)).unwrap();
+        let v = device(&h, &h.w.o);
+        assert_eq!(v.outcome(&over.entry_ref), Some(EntryOutcome::Applied));
+        let section = v.draft_checkpoint().unwrap();
+        let (whole, _) = h.checkpoint(r, 0, true);
+        assert_eq!(Section::Checkpoint(section.clone()), whole.section);
+        let at = v.next_entry(POINT).unwrap();
+        let what = Draft::control(POINT, at.manifest_hash, Section::Checkpoint(section));
+        let point = signed_in(2, &h.w.o, &at, 0xC43, what);
+        send_all(&mut h.server, &h.w.certs, &[point]);
+    }
+
+    /// One request: the checkpoint, and the manifest that lets go of what it
+    /// covers and closes one more chain in the place.
+    #[test]
+    fn a_checkpoint_and_the_manifest_that_drops_closures_go_together() {
+        let mut h = Honest::new("closures".into());
+        let mut v = device(&h, &h.w.o);
+        for (n, who) in [2, 3].into_iter().enumerate() {
+            let chain = h.head(who).unwrap().chain;
+            let next = v.draft_closing(&chain, true).unwrap();
+            takes(&mut h, &mut v, 0, 0xC51 + n as u128, next);
+        }
+        let section = v.draft_checkpoint().unwrap();
+        let mut next = v.draft_section().unwrap();
+        assert_eq!(next.closed_chains.len(), 2);
+        next.drop_covered(&section.frontier);
+        assert_eq!(next.closed_chains, []);
+        let at = v.next_entry(POINT).unwrap();
+        let what = Draft::control(POINT, at.manifest_hash, Section::Checkpoint(section));
+        let point = signed_at(&h.w.o, &at, 0xC53, what);
+        let at = at.after(&point.entry, hash(&point));
+        let what = Draft::control(MANIFEST, at.manifest_hash, Section::Manifest(next));
+        let lets_go = signed_at(&h.w.o, &at, 0xC54, what);
+        send_all(&mut h.server, &h.w.certs, &[point.clone(), lets_go.clone()]);
+        give_batch(&mut v, &h.w.certs, &parts(&[&point, &lets_go]));
+        assert!(v.reached_server_head());
+        assert_eq!(v.write_gate(), WriteGate::Open);
+        assert_eq!(v.outcome(&lets_go.entry_ref), Some(EntryOutcome::Applied));
+    }
+
+    /// `m` wrote after the checkpoint, then its chain was closed: the server
+    /// would refuse to let go of that closure.
+    #[test]
+    fn a_closure_above_the_checkpoint_stays() {
+        let mut h = Honest::new("a closure above".into());
+        let g = h.w.genesis.clone();
+        h.send(2, opd(hash(&g), 0xC61, vec![])).unwrap();
+        assert!(h.point(&mut Random::new(1), 0, true));
+        let mut late = opd(hash(&g), 0xC62, vec![]);
+        late.checkpoint_ref = Some(hash(&h.points[0].0));
+        h.send(2, late).unwrap();
+        let mut v = device(&h, &h.w.o);
+        let next = v.draft_closing(&chain_of(&h.w.m), true).unwrap();
+        takes(&mut h, &mut v, 0, 0xC63, next);
+        let mut next = v.draft_section().unwrap();
+        let point = h.points[0].0.clone();
+        let old = &point_section(&point.entry).unwrap().frontier;
+        next.drop_covered(old);
+        assert_eq!(next, v.draft_section().unwrap());
+        // Dropped all the same, it is refused.
+        next.closed_chains.clear();
+        let forced = drafted(&v, &h.w.o, 0xC64, next);
+        let refused = h.ask(&forced, &[]).answers[0];
+        assert_eq!(refused, Err(ErrorCode::ManifestChangeNotPermitted));
     }
 
     /// The server lost the checkpoint of `o`, and `o` wrote an edit in its place.

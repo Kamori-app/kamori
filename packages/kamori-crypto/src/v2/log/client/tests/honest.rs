@@ -34,6 +34,8 @@ pub(super) struct Honest {
     /// The manifests the server took, and the checkpoints with their states.
     pub manifests: Vec<Signed>,
     pub points: Vec<(Signed, Vec<u8>)>,
+    /// The entries that proved the forks closed here, not in the log.
+    pub evidence: Vec<Signed>,
     /// Every request goes to a server restored from `all`, too.
     restores: bool,
     seen: Seen,
@@ -109,6 +111,7 @@ impl Honest {
             newer: None,
             manifests: vec![g],
             points: Vec::new(),
+            evidence: Vec::new(),
             restores: false,
             seen: Seen::default(),
         }
@@ -136,6 +139,7 @@ impl Honest {
             newer: None,
             manifests: vec![next],
             points: Vec::new(),
+            evidence: Vec::new(),
             restores: self.restores,
             seen: Seen::default(),
         }
@@ -297,7 +301,7 @@ impl Honest {
 
     /// A checkpoint of `who`; it names the heads, or for some chains an entry
     /// below, and always all of them with `whole`.
-    fn checkpoint(&self, r: &mut Random, who: usize, whole: bool) -> (Draft, Vec<u8>) {
+    pub(super) fn checkpoint(&self, r: &mut Random, who: usize, whole: bool) -> (Draft, Vec<u8>) {
         let m = self.section();
         let own = self.signer(who).device_id();
         let open = m.members.iter().flat_map(|m| &m.devices);
@@ -485,7 +489,7 @@ impl Honest {
 
     /// The owner `who` closes a chain for a fork: at an entry of its last
     /// segment the server never took another one. What comes after goes too.
-    fn fork(&mut self, r: &mut Random, who: usize) {
+    pub(super) fn fork(&mut self, r: &mut Random, who: usize) {
         let whom = r.below(4);
         let Some(end) = self.head(whom) else { return };
         let ordinary = |s: &&Signed| matches!(s.entry.section, Section::Ordinary(_));
@@ -515,6 +519,9 @@ impl Honest {
             *m.closed_chains.iter_mut().find(of).unwrap() = closed;
         });
         self.seen.forks += usize::from(taken);
+        if taken {
+            self.evidence.push(rival);
+        }
     }
 
     /// An owner's control entry of a newer version, which a newer server took:

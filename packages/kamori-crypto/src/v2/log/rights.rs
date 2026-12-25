@@ -355,9 +355,8 @@ pub(crate) fn check_header(
 /// The state bytes of a checkpoint's `set`: its admissible ordinary
 /// entries, over the `base` of the generation from generation 2 on. One
 /// that waits makes the whole state wait, so the state never depends on
-/// what is missing. The server puts the base of the next generation together
-/// with it.
-#[cfg(any(test, feature = "log-server"))]
+/// what is missing. A device drafts the next checkpoint with it, and the server
+/// puts the base of the next generation together.
 pub(crate) fn checkpoint_state(
     set: &[EntryRef],
     manifests: &dyn ManifestHistory,
