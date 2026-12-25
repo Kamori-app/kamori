@@ -704,7 +704,7 @@ fn both<'a>(
 
 /// The slots of `section` that `before` does not hold under the same account
 /// and identity generation, with their members: all of them without `before`.
-fn new_slots<'a>(
+pub(super) fn new_slots<'a>(
     before: Option<&ManifestSection>,
     section: &'a ManifestSection,
 ) -> Vec<(&'a Member, &'a DeviceSlot)> {

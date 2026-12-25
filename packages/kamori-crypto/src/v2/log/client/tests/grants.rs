@@ -803,10 +803,10 @@ fn a_removal_past_a_gap_waits_though_the_one_under_it_is_refused() {
 
 /// The same removal by `d`, which has nothing of its own missing: that it read the
 /// late file, only the heads tell that are named by it, by its entry before, or by
-/// the manifest under it.
+/// the manifest under it, and the manifest that its entry before stands on.
 #[test]
 fn a_removal_waits_for_a_file_that_its_author_saw() {
-    for told in 0..8 {
+    for told in 0..11 {
         let mut w = ow();
         let g = w.g.clone();
         let d = Signer::new(7, ACC, Uuid::from_u128(0x70), &["pim"]);
@@ -826,7 +826,12 @@ fn a_removal_waits_for_a_file_that_its_author_saw() {
         let cuts = nm(&first, |next| moves(&w, next, &w.b, 1));
         let cuts = w.log.append(&w.a, 1, cuts);
         // Of the chain of `c` only this is here: the late file is right below.
-        let above = w.log.append(&w.c, 1, opd(mh, 0x7E0, vec![]));
+        let above = match told {
+            8 => nm(&first, |_| {}),
+            10 => cpd(mh, pt(&w.log, &[ch(&w.c, 1)], 1, None, &[]), None),
+            _ => opd(mh, 0x7E0, vec![]),
+        };
+        let above = w.log.append(&w.c, 1, above);
         let third = grind(&mut w.log, &w.b, 1, &nm(&first, |_| {}), |s| {
             s.entry_ref.entry_hash > cuts.entry_ref.entry_hash
         });
@@ -846,6 +851,11 @@ fn a_removal_waits_for_a_file_that_its_author_saw() {
             let point = pt(&w.log, &[ch(&w.c, 1)], 1, None, &[]);
             edit = cpd(mh, point, None);
         }
+        match told {
+            8 => edit = opd(above.entry_ref.entry_hash, 0x7E1, vec![]),
+            9 => edit = nm(&first, |next| closes(next, head)),
+            _ => {}
+        }
         let mut removal = nm(&cut, |next| {
             without(&w, next, &w.b);
             if told == 7 {
@@ -856,9 +866,13 @@ fn a_removal_waits_for_a_file_that_its_author_saw() {
         match told {
             0 | 1 => removal.seen_heads = vec![head],
             2 | 3 => edit.seen_heads = vec![head],
+            10 => removal.checkpoint_ref = Some(above.entry_ref.entry_hash),
             _ => {}
         }
-        let edit = w.log.append(&d, 2, edit);
+        // As a manifest it loses its level.
+        let edit = grind(&mut w.log, &d, 2, &edit, |s| {
+            told != 9 || s.entry_ref.entry_hash > cuts.entry_ref.entry_hash
+        });
         let removal = w.log.append(&d, 2, removal);
         let fourth = w.log.append(&w.a, 1, nm(&cuts, |_| {}));
         let ends = nm(&fourth, |next| closes(next, edit.entry_ref));
@@ -878,6 +892,115 @@ fn a_removal_waits_for_a_file_that_its_author_saw() {
                 assert_eq!(v.health(), SpaceHealth::Ok);
             }
             all.push(&late);
+        }
+    }
+}
+
+/// What `d` read is here, but it needs a file that is not, and `d` had to have that
+/// one too: a manifest needs the chains of those under it, the checkpoint it names
+/// and the certificates of the devices it lets in. So it is with an entry here that
+/// only an update reads (the last case).
+#[test]
+fn a_removal_waits_for_a_file_that_what_its_author_saw_needs() {
+    for told in 0..6 {
+        let mut w = ow();
+        let g = w.g.clone();
+        let [d, e, new] = [7, 8, 9].map(|n: u8| {
+            let id = Uuid::from_u128(u128::from(n) << 4);
+            Signer::new(n, ACC, id, &["pim"])
+        });
+        w.certs.0.push(d.certificate.clone());
+        w.certs.0.push(e.certificate.clone());
+        let lets_in = |next: &mut ManifestSection, signer: &Signer| {
+            let mut slot = slot_of(signer);
+            slot.chain_segment = next.manifest_seq;
+            next.members[0].devices.push(slot);
+        };
+        let base = nm(&g, |next| {
+            lets_in(next, &d);
+            lets_in(next, &e);
+        });
+        let base = w.log.append(&w.a, 1, base);
+        let mut all = vec![g, base.clone()];
+        let point = pt(&w.log, &[ch(&w.c, 1), ch(&e, 2)], 1, None, &[]);
+        let point = cpd(base.entry_ref.entry_hash, point, None);
+        let point = (told == 2).then(|| w.log.append(&e, 2, point));
+        if told == 5 {
+            let unknown = Section::UnknownControl(vec![]);
+            let unknown = Draft::control(0x83, base.entry_ref.entry_hash, unknown);
+            all.push(w.log.append(&w.c, 1, unknown));
+        }
+        let mut takes_out = nm(&base, |next| {
+            without(&w, next, &w.a);
+            if told == 3 || told == 4 {
+                lets_in(next, &new);
+            }
+        });
+        takes_out.checkpoint_ref = point.as_ref().map(|p| p.entry_ref.entry_hash);
+        let takes_out = w.log.append(&w.c, 1, takes_out);
+        // The manifest of `a` wins the level.
+        let first = grind(&mut w.log, &w.a, 1, &nm(&base, |_| {}), |s| {
+            s.entry_ref.entry_hash < takes_out.entry_ref.entry_hash
+        });
+        let mh = first.entry_ref.entry_hash;
+        let cuts = nm(&first, |next| moves(&w, next, &w.b, 1));
+        let cuts = w.log.append(&w.a, 1, cuts);
+        // `c` goes on over it, and `e` over that.
+        let above = w.log.append(&w.c, 1, nm(&first, |_| {}));
+        let over = w.log.append(&e, 2, nm(&above, |_| {}));
+        let theirs = opd(above.entry_ref.entry_hash, 0x7E0, vec![]);
+        let theirs = w.log.append(&e, 2, theirs);
+        let third = grind(&mut w.log, &w.b, 1, &nm(&first, |_| {}), |s| {
+            s.entry_ref.entry_hash > cuts.entry_ref.entry_hash
+        });
+        let cut = w.log.append(&w.b, 1, nm(&third, |_| {}));
+        let mut edit = opd(mh, 0x7E1, vec![]);
+        let mut removal = nm(&cut, |next| without(&w, next, &w.b));
+        match told {
+            0 | 4 => edit.manifest_hash = over.entry_ref.entry_hash,
+            1 => removal.seen_heads = vec![theirs.entry_ref],
+            _ => removal.seen_heads = vec![takes_out.entry_ref],
+        }
+        let edit = w.log.append(&d, 2, edit);
+        let removal = w.log.append(&d, 2, removal);
+        // Only a closure below what is unknown lets the others go on.
+        let fourth = nm(&cuts, |next| {
+            if told == 5 {
+                let devices = &mut next.members[0].devices;
+                devices.retain(|slot| slot.device_id != w.c.device_id());
+                closes(next, gen0(&ch(&w.c, 1)));
+            }
+        });
+        let fourth = w.log.append(&w.a, 1, fourth);
+        let ends = nm(&fourth, |next| closes(next, edit.entry_ref));
+        let ends = w.log.append(&w.a, 1, ends);
+        // Late are the manifest that takes `a` out, its checkpoint, or the
+        // certificate of the device it lets in.
+        let late = match (told, point) {
+            (0 | 1, _) => Some(takes_out),
+            (_, point) => {
+                all.push(takes_out);
+                point
+            }
+        };
+        all.extend([first, cuts, above, over, theirs, third, cut, edit]);
+        all.extend([removal.clone(), fourth, ends.clone()]);
+        for want in [EntryOutcome::Waiting, EntryOutcome::Applied] {
+            let mut v = ov(Some(w.a.device_id()), None);
+            all.iter().for_each(|s| gv(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.outcome(&removal.entry_ref), Some(want), "{told}");
+            if want == EntryOutcome::Waiting {
+                assert_eq!(v.outcome(&ends.entry_ref), Some(EntryOutcome::Applied));
+                assert_eq!(both(&v, &w, &w.b), STALE, "{told}");
+            } else {
+                assert_eq!(v.health(), SpaceHealth::Ok);
+            }
+            if told == 5 {
+                break;
+            }
+            all.extend(late.clone());
+            w.certs.0.push(new.certificate.clone());
         }
     }
 }

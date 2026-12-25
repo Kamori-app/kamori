@@ -5240,7 +5240,7 @@ impl SpaceView {
             saw_more: vec![false; self.items.len()],
             candidates: Vec::new(),
         };
-        let whole = LazyCell::new(|| self.whole_chains(ix));
+        let read_more = LazyCell::new(|| self.read_more(ix));
         let mut index = Keys::default();
         let mut closures = Closures::default();
         // The manifests that await no file.
@@ -5275,8 +5275,7 @@ impl SpaceView {
             // each manifest would be cubic once a file is late.
             let under = ix.by_hash.get(&self.items[i].entry.manifest_hash);
             levels.saw_more[i] = verdict != Verdict::Candidate
-                && (under.is_some_and(|j| levels.saw_more[j])
-                    || self.names_what_is_not_here(ix, i, &whole));
+                && (under.is_some_and(|j| levels.saw_more[j]) || read_more[i]);
             levels.awaits[i] =
                 verdict == Verdict::Waits && self.awaits_a_file(&run, ix, i, &levels);
             if !levels.awaits[i] {
@@ -5377,46 +5376,83 @@ impl SpaceView {
         rules == Err(ErrorCode::LogReferenceUnknown)
     }
 
-    /// Whether the author of the manifest `i` read an entry that is not here: a
-    /// head that `i` or an entry before it in its chain names (`seen_heads`, the
-    /// frontier of a checkpoint, a closure that `i` adds), or one below that head.
-    fn names_what_is_not_here(&self, ix: &Index, i: usize, whole: &[bool]) -> bool {
-        let entry = &self.items[i].entry;
-        let Ok(before) = self.chain_before(ix, entry) else {
-            return true;
-        };
-        let Ok(points) = self.bound_points(ix, entry, &before) else {
-            return true;
-        };
-        let missing = |r: &EntryRef| {
-            r.position > 0 && !ix.by_hash.get(&r.entry_hash).is_some_and(|j| whole[j])
-        };
-        let mut chain = before.iter().map(|&j| &self.items[j].entry);
-        let mut points = points
-            .iter()
-            .filter_map(|&p| point_section(&self.items[p].entry));
-        let under = ix.by_hash.get(&entry.manifest_hash);
-        let under = under.and_then(|j| manifest_section(&self.items[j].entry));
-        let closed = manifest_section(entry).map_or(&[][..], |m| &m.closed_chains);
-        entry.seen_heads.iter().any(missing)
-            || chain.any(|e| e.seen_heads.iter().any(missing))
-            || points.any(|c| c.frontier.iter().any(missing))
-            || closed.iter().any(|c| {
-                under.is_none_or(|m| m.closure(&c.chain).is_none()) && missing(&c.anchor())
-            })
-    }
-
-    /// By item: whether it and all the entries before it in its chain are here.
-    fn whole_chains(&self, ix: &Index) -> Vec<bool> {
-        let mut whole = vec![false; self.items.len()];
+    /// By item: whether its author had read, when it signed it, what is not here:
+    /// something that the entry or one before it in its chain needs (`whole`), or
+    /// that a head they name does, in `seen_heads` or in a closure they add.
+    fn read_more(&self, ix: &Index) -> Vec<bool> {
+        let whole = self.whole(ix);
+        let missing = |hash: &[u8; 32]| !ix.by_hash.get(hash).is_some_and(|i| whole[i]);
         let mut list = ix.by_hash.values();
         list.sort_unstable_by_key(|&i| self.items[i].entry.position);
+        let mut read = vec![false; self.items.len()];
         for i in list {
             let entry = &self.items[i].entry;
             let before = ix.by_hash.get(&entry.prev_entry_hash);
-            whole[i] = entry.position == 1 || before.is_some_and(|j| whole[j]);
+            let under = ix.by_hash.get(&entry.manifest_hash);
+            let under = under.and_then(|j| manifest_section(&self.items[j].entry));
+            let closed = manifest_section(entry).map_or(&[][..], |m| &m.closed_chains);
+            let adds = |c: &&Closed| under.is_none_or(|m| m.closure(&c.chain).is_none());
+            read[i] = !whole[i]
+                || before.is_some_and(|j| read[j])
+                || entry.seen_heads.iter().any(|r| missing(&r.entry_hash))
+                || (closed.iter().filter(adds)).any(|c| c.position > 0 && missing(&c.entry_hash));
         }
-        whole
+        read
+    }
+
+    /// By item: whether it is here with all that a device needs to take it, and this
+    /// version reads all of that. A device needs the entry before it in its chain,
+    /// the manifest it stands on and the checkpoint it names (for a checkpoint that
+    /// is the one under it); for a checkpoint also the heads of its frontier, for a
+    /// manifest the certificates it brings; and all that these need.
+    fn whole(&self, ix: &Index) -> Vec<bool> {
+        let mut known: Vec<Option<bool>> = vec![None; self.items.len()];
+        let mut todo = ix.by_hash.values();
+        while let Some(&i) = todo.last() {
+            if known[i].is_some() {
+                todo.pop();
+                continue;
+            }
+            let entry = &self.items[i].entry;
+            let depth = todo.len();
+            let mut whole =
+                !entry.is_unknown_control() && self.brings_known_certificates(ix, entry);
+            let mut needs = |hash: &[u8; 32]| match ix.by_hash.get(hash) {
+                Some(j) if known[j].is_none() => todo.push(j),
+                found => whole &= found.is_some_and(|j| known[j] == Some(true)),
+            };
+            if entry.position > 1 {
+                needs(&entry.prev_entry_hash);
+            }
+            if !self.is_seq_one(entry) {
+                needs(&entry.manifest_hash);
+            }
+            entry.checkpoint_ref.iter().for_each(&mut needs);
+            if let Some(c) = point_section(entry) {
+                let heads = c.frontier.iter().filter(|r| r.position > 0);
+                heads.for_each(|r| needs(&r.entry_hash));
+            }
+            // Judged when all it needs is, or at the first that is not whole.
+            if !whole || todo.len() == depth {
+                known[i] = Some(whole);
+                todo.truncate(depth - 1);
+            }
+        }
+        known.into_iter().map(|whole| whole == Some(true)).collect()
+    }
+
+    /// Whether the certificates of the devices that the manifest `entry` lets in, or
+    /// gives another one, are here; an entry of another kind brings none.
+    fn brings_known_certificates(&self, ix: &Index, entry: &LogEntry) -> bool {
+        let under = ix.by_hash.get(&entry.manifest_hash);
+        let under = under.and_then(|j| manifest_section(&self.items[j].entry));
+        manifest_section(entry).is_none_or(|m| {
+            let mut slots = transition::new_slots(under, m).into_iter();
+            slots.all(|(_, slot)| {
+                let hash = &slot.device_certificate_hash;
+                self.certificates.certificate(hash).is_some()
+            })
+        })
     }
 
     /// Rule 1 over the entries `before` a manifest in its chain: what holds
