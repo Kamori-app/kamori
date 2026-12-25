@@ -1,15 +1,17 @@
-//! The log in PostgreSQL: how a space comes back from it, and the lock.
+//! The log in PostgreSQL: how a space comes back from it, the lock, and what an
+//! accepted request leaves there.
 
 use std::time::Duration;
 
 use kamori_crypto::v2::{
     error::ErrorCode,
     kdf,
+    key_package::PackageFor,
     log::{
         bounds::CHECKPOINT_STATE_MAX_BYTES,
         entry::{ChainId, Section},
-        manifest::{Closed, ForkProof, Member, Role, Source, SourceKind},
-        server::ServerSpace,
+        manifest::{Member, Role, Source, SourceKind},
+        server::{AcceptedPackages, ServerSpace},
         transition::CertificateLookup,
     },
 };
@@ -17,10 +19,10 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::{
-    store::{self, Loaded},
+    append::{self, Answer, Uploaded},
+    store::{self, Loaded, NAMED_CERTIFICATE, NAMED_IDENTITY},
     test_support::{
-        Device, Log, NAMED_CERTIFICATE, NAMED_IDENTITY, Stored, TestDatabase, add, close, seed,
-        seed_in, take_out,
+        Device, Log, Stored, TestDatabase, add, rehash, request_of, seed, seed_in, spoil,
     },
 };
 
@@ -41,49 +43,6 @@ async fn refused(pool: &PgPool, space_id: Uuid, what: &str) -> String {
         "{what}: {text}"
     );
     text
-}
-
-/// Runs `statement`, whose `$1` is the space, on one row.
-async fn spoil(pool: &PgPool, space_id: Uuid, statement: &'static str) {
-    let done = sqlx::query(statement)
-        .bind(space_id)
-        .execute(pool)
-        .await
-        .expect(statement);
-    assert_eq!(done.rows_affected(), 1, "{statement}");
-}
-
-/// Makes every `entry_hash` and `log_hash` right for the bodies that are there now.
-async fn rehash(pool: &PgPool, space_id: Uuid) {
-    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT space_seq, body FROM log_v2.entries WHERE space_id = $1 ORDER BY space_seq",
-    )
-    .bind(space_id)
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    let mut log_hash = [0; 32];
-    for (space_seq, body) in rows {
-        let entry_hash = kamori_crypto::v2::log::entry::entry_hash(&body);
-        log_hash = kdf::sha256(&[log_hash, entry_hash].concat());
-        sqlx::query(
-            "UPDATE log_v2.entries SET log_hash = $3, entry_hash = $4 \
-             WHERE space_id = $1 AND space_seq = $2",
-        )
-        .bind(space_id)
-        .bind(space_seq)
-        .bind(&log_hash[..])
-        .bind(&entry_hash[..])
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-    sqlx::query("UPDATE log_v2.spaces SET head_log_hash = $2 WHERE space_id = $1")
-        .bind(space_id)
-        .bind(&log_hash[..])
-        .execute(pool)
-        .await
-        .unwrap();
 }
 
 /// What the core alone says of a log of `entries`.
@@ -123,30 +82,10 @@ async fn a_seeded_log_comes_back() {
     log.take(log.rotation(&owner, &[&removed]));
 
     // Two entries of one place: the first is in the log, the second proves it.
-    let anchor = log.take(log.operation(&forked));
+    log.take(log.operation(&forked));
     let (taken, other) = (log.operation(&forked), log.operation(&forked));
-    let mut proof = [taken.hash(), other.hash()];
-    proof.sort();
-    let cut = log.take(taken.clone());
-    let mut fork_closure = log.manifest(&owner, |next| {
-        take_out(next, &forked);
-        let fork = ForkProof {
-            fork_position: cut.position,
-            hash_a: proof[0],
-            hash_b: proof[1],
-        };
-        close(
-            next,
-            Closed {
-                chain: anchor.chain,
-                position: anchor.position,
-                entry_hash: anchor.entry_hash,
-                fork: Some(fork),
-            },
-        );
-    });
-    fork_closure.evidence = vec![(other.body.clone(), other.signature.clone())];
-    log.take(fork_closure);
+    log.take(taken.clone());
+    log.take(log.fork_closure(&owner, &forked, (&taken, &other), false));
     log.take(log.checkpoint(&owner));
     log.take(log.operation(&editor));
     log.take(log.manifest(&owner, |_| {}));
@@ -243,33 +182,9 @@ async fn a_seed_writes_what_accepting_would() {
     let pool = &database.pool;
     let (owner, editor) = (Device::new(1), Device::new(2));
     let mut log = Log::begin(Uuid::new_v4(), &owner, &[&editor]);
-    let genesis = log.head(&ChainId {
-        device_id: editor.id,
-        chain_segment: 1,
-    });
     let (taken, other) = (log.operation(&editor), log.operation(&editor));
-    let mut proof = [taken.hash(), other.hash()];
-    proof.sort();
-    log.take(taken);
-    let mut fork_closure = log.manifest(&owner, |next| {
-        take_out(next, &editor);
-        let fork = ForkProof {
-            fork_position: 1,
-            hash_a: proof[0],
-            hash_b: proof[1],
-        };
-        close(
-            next,
-            Closed {
-                chain: genesis.chain,
-                position: 0,
-                entry_hash: genesis.entry_hash,
-                fork: Some(fork),
-            },
-        );
-    });
-    fork_closure.evidence = vec![(other.body.clone(), other.signature.clone())];
-    log.take(fork_closure);
+    log.take(taken.clone());
+    log.take(log.fork_closure(&owner, &editor, (&taken, &other), false));
     log.take(log.manifest(&owner, |_| {}));
     seed(pool, log.space_id, &log.entries).await;
 
@@ -702,5 +617,661 @@ async fn a_failed_query_keeps_its_cause() {
         });
         assert_eq!(code.as_deref(), Some("42P01"), "{what}: {error:#}");
     }
+    database.close().await;
+}
+
+/// The answers to one request of `entries`, sent by the device that signed the
+/// first.
+async fn sent(pool: &PgPool, entries: &[&Stored]) -> Vec<Answer> {
+    let (batch, uploaded) = request_of(entries);
+    let first = entries[0].entry();
+    append::append(pool, first.space_id, first.chain.device_id, batch, uploaded)
+        .await
+        .expect("the append")
+        .expect("the space")
+}
+
+fn accepted(stored: &Stored, space_seq: u64) -> Answer {
+    Answer::Accepted {
+        entry_hash: stored.hash(),
+        space_seq,
+    }
+}
+
+/// A space of `owner` and `others` whose genesis was accepted.
+async fn begun(pool: &PgPool, owner: &Device, others: &[&Device]) -> Log {
+    let log = Log::begin(Uuid::new_v4(), owner, others);
+    for device in [owner].iter().chain(others) {
+        device.publish(pool).await;
+    }
+    let genesis = &log.entries[0];
+    assert_eq!(sent(pool, &[genesis]).await, [accepted(genesis, 1)]);
+    log
+}
+
+/// The rows of the space in `table`, each with the transaction that wrote it if
+/// `written` asks for it.
+async fn rows(pool: &PgPool, space_id: Uuid, table: &str, written: bool) -> Vec<String> {
+    let xmin = if written { "t.xmin || ' ' || " } else { "" };
+    let query = format!(
+        "SELECT {xmin}to_jsonb(t)::text FROM log_v2.{table} t WHERE space_id = $1 ORDER BY 1"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(space_id)
+        .fetch_all(pool)
+        .await
+        .expect(table)
+}
+
+/// Everything the space has in the database, and who wrote it.
+async fn everything(pool: &PgPool, space_id: Uuid) -> Vec<Vec<String>> {
+    let mut all = vec![];
+    for table in [
+        "spaces", "entries", "readers", "named", "evidence", "packages",
+    ] {
+        all.push(rows(pool, space_id, table, true).await);
+    }
+    all
+}
+
+/// An entry as `entries` has it: its `space_seq`, `log_hash`, `entry_hash`,
+/// body, signature and ciphertext.
+type EntryRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+/// A package: its epoch, kind, recipient, slot, issuer and bytes.
+type PackageRow = (Vec<u8>, i16, Vec<u8>, i16, Uuid, Vec<u8>);
+
+/// The packages of the space are those of `opening`, each in the first place.
+async fn assert_packages_of(pool: &PgPool, opening: &[&Stored]) {
+    let mut expected: Vec<PackageRow> = vec![];
+    for stored in opening {
+        let author = stored.entry().chain.device_id;
+        for (to, package) in stored.request().0.packages {
+            let (kind, to) = match to {
+                PackageFor::Device(hash) => (1, hash),
+                PackageFor::Recovery(hash) => (2, hash),
+            };
+            let epoch = stored.hash().to_vec();
+            expected.push((epoch, kind, to.to_vec(), 1, author, package));
+        }
+    }
+    expected.sort();
+    let mut stored: Vec<PackageRow> = sqlx::query_as(
+        "SELECT epoch_manifest, to_kind, to_hash, slot, issuer, package \
+         FROM log_v2.packages WHERE space_id = $1",
+    )
+    .bind(opening[0].entry().space_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    stored.sort();
+    assert!(!expected.is_empty());
+    assert_eq!(stored, expected);
+}
+
+#[tokio::test]
+async fn a_space_begins_and_goes_on() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, editor) = (Device::new(1), Device::new(2));
+    let mut log = begun(pool, &owner, &[&editor]).await;
+    for _ in 0..3 {
+        log.take(log.operation(&owner));
+    }
+    let edits: Vec<&Stored> = log.entries[1..].iter().collect();
+    let numbers = [
+        accepted(edits[0], 2),
+        accepted(edits[1], 3),
+        accepted(edits[2], 4),
+    ];
+    assert_eq!(sent(pool, &edits).await, numbers);
+    log.take(log.manifest(&owner, |_| {}));
+    let manifest = &log.entries[4];
+    assert_eq!(sent(pool, &[manifest]).await, [accepted(manifest, 5)]);
+
+    let stored: Vec<EntryRow> = sqlx::query_as(
+        "SELECT space_seq, log_hash, entry_hash, body, signature, ciphertext \
+         FROM log_v2.entries WHERE space_id = $1 ORDER BY space_seq",
+    )
+    .bind(log.space_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut log_hash = [0; 32];
+    let expected = log.entries.iter().zip(1..).map(|(entry, space_seq)| {
+        log_hash = kdf::sha256(&[log_hash, entry.hash()].concat());
+        let Stored {
+            body,
+            signature,
+            ciphertext,
+            ..
+        } = entry.clone();
+        let entry_hash = entry.hash().to_vec();
+        (
+            space_seq,
+            log_hash.to_vec(),
+            entry_hash,
+            body,
+            signature,
+            ciphertext,
+        )
+    });
+    assert_eq!(stored, expected.collect::<Vec<EntryRow>>());
+    let head: (i64, Vec<u8>) =
+        sqlx::query_as("SELECT head_seq, head_log_hash FROM log_v2.spaces WHERE space_id = $1")
+            .bind(log.space_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(head, (5, log_hash.to_vec()));
+    // The last manifest opens no epoch.
+    assert_packages_of(pool, &[&log.entries[0]]).await;
+    assert!(load(pool, log.space_id).await.unwrap().is_some());
+    database.close().await;
+}
+
+#[tokio::test]
+async fn the_same_bytes_answer_the_same_and_store_nothing() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    log.take(log.operation(&owner));
+    log.take(log.operation(&owner));
+    log.take(log.rotation(&owner, &[]));
+    let (genesis, edits) = (&log.entries[0], [&log.entries[1], &log.entries[2]]);
+    let rotation = &log.entries[3];
+    sent(pool, &edits).await;
+    sent(pool, &[rotation]).await;
+    let before = everything(pool, log.space_id).await;
+
+    let again = [accepted(edits[0], 2), accepted(edits[1], 3)];
+    assert_eq!(sent(pool, &edits).await, again);
+    assert_eq!(sent(pool, &[genesis]).await, [accepted(genesis, 1)]);
+    assert_eq!(sent(pool, &[rotation]).await, [accepted(rotation, 4)]);
+    // Packages beside the same entry are not those that came with it.
+    let (mut batch, uploaded) = rotation.request();
+    for (_, package) in &mut batch.packages {
+        package.fill(9);
+    }
+    let answers = append::append(pool, log.space_id, owner.id, batch, uploaded).await;
+    assert_eq!(answers.unwrap().unwrap(), [accepted(rotation, 4)]);
+    assert_eq!(everything(pool, log.space_id).await, before);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn the_same_entry_twice_in_a_request_is_stored_once() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    log.take(log.operation(&owner));
+    log.take(log.operation(&owner));
+    let (twice, next) = (&log.entries[1], &log.entries[2]);
+    assert_eq!(
+        sent(pool, &[twice, twice, next]).await,
+        [accepted(twice, 2), accepted(twice, 2), accepted(next, 3)]
+    );
+    assert_eq!(load(pool, log.space_id).await.unwrap().unwrap().head_seq, 3);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_refused_batch_keeps_its_good_start() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    // Of a place the first operation takes.
+    let late = log.operation(&owner);
+    for _ in 0..4 {
+        log.take(log.operation(&owner));
+    }
+    let [_, first, second, third, fourth] = &log.entries[..] else {
+        panic!("a genesis and four operations");
+    };
+    assert_eq!(
+        sent(pool, &[first, second, &late, third, fourth]).await,
+        [
+            accepted(first, 2),
+            accepted(second, 3),
+            Answer::Refused(ErrorCode::LogChainMismatch),
+        ]
+    );
+    let loaded = load(pool, log.space_id).await.unwrap().unwrap();
+    assert_eq!(loaded.head_seq, 3);
+    assert_eq!(sent(pool, &[third]).await, [accepted(third, 4)]);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_refused_genesis_leaves_no_space() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    owner.publish(pool).await;
+    let log = Log::begin(Uuid::new_v4(), &owner, &[]);
+    let genesis = &log.entries[0];
+    let mut forged = genesis.clone();
+    *forged.signature.last_mut().unwrap() ^= 1;
+    let refused = [Answer::Refused(ErrorCode::SignatureInvalid)];
+    assert_eq!(sent(pool, &[&forged]).await, refused);
+    // Its first epoch needs packages too.
+    let (mut batch, uploaded) = genesis.request();
+    batch.packages.clear();
+    let answers = append::append(pool, log.space_id, owner.id, batch, uploaded).await;
+    let refused = [Answer::Refused(ErrorCode::KeyPackageRecipientMismatch)];
+    assert_eq!(answers.unwrap().unwrap(), refused);
+    assert!(load(pool, log.space_id).await.unwrap().is_none());
+
+    assert_eq!(sent(pool, &[genesis]).await, [accepted(genesis, 1)]);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn the_op_ids_of_two_devices_may_be_the_same() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, editor) = (Device::new(1), Device::new(2));
+    let mut log = begun(pool, &owner, &[&editor]).await;
+    log.take(log.operation(&owner));
+    let op_id = log.entries[1].entry().op_id;
+    log.take(log.operation_with(&editor, |entry| entry.op_id = op_id));
+    assert_eq!(
+        sent(pool, &[&log.entries[1]]).await,
+        [accepted(&log.entries[1], 2)]
+    );
+    assert_eq!(
+        sent(pool, &[&log.entries[2]]).await,
+        [accepted(&log.entries[2], 3)]
+    );
+    // Of one device they may not.
+    let again = log.operation_with(&editor, |entry| entry.op_id = op_id);
+    let refused = [Answer::Refused(ErrorCode::LogOpIdConflict)];
+    assert_eq!(sent(pool, &[&again]).await, refused);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_missing_ciphertext_is_an_unknown_reference() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    log.take(log.operation(&owner));
+    let edit = &log.entries[1];
+    let before = everything(pool, log.space_id).await;
+    for ciphertext in [None, Some(vec![1; 64])] {
+        let without = Stored {
+            ciphertext,
+            ..edit.clone()
+        };
+        let refused = [Answer::Refused(ErrorCode::LogReferenceUnknown)];
+        assert_eq!(sent(pool, &[&without]).await, refused);
+    }
+    assert_eq!(everything(pool, log.space_id).await, before);
+    assert_eq!(sent(pool, &[edit]).await, [accepted(edit, 2)]);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_ciphertext_of_another_length_is_refused() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    let refused = [Answer::Refused(ErrorCode::OuterFieldMismatch)];
+    // The entry says another length than its ciphertext has.
+    let longer = log.operation_with(&owner, |entry| {
+        let Section::Ordinary(section) = &mut entry.section else {
+            panic!("an operation");
+        };
+        section.ciphertext_len += 1;
+    });
+    assert_eq!(sent(pool, &[&longer]).await, refused);
+    log.take(log.operation(&owner));
+    let edit = &log.entries[1];
+    let sha256 = kdf::sha256(edit.ciphertext.as_ref().unwrap());
+    for (length, expected) in [(65, refused), (64, [accepted(edit, 2)])] {
+        let uploaded = Uploaded::claimed(&[(sha256, length)]);
+        let (batch, _) = edit.request();
+        let answers = append::append(pool, log.space_id, owner.id, batch, uploaded).await;
+        assert_eq!(answers.unwrap().unwrap(), expected, "{length}");
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn packages_beside_two_entries_are_refused_whole() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    log.take(log.operation(&owner));
+    log.take(log.rotation(&owner, &[]));
+    let before = everything(pool, log.space_id).await;
+    let refused = [Answer::Refused(ErrorCode::KeyPackageRecipientMismatch)];
+    let both = [&log.entries[1], &log.entries[2]];
+    assert_eq!(sent(pool, &both).await, refused);
+    assert_eq!(everything(pool, log.space_id).await, before);
+    database.close().await;
+}
+
+/// The table of the packages is away for one request: the epoch would open
+/// with a key that nobody can get.
+#[tokio::test]
+async fn packages_come_with_their_manifest_or_not_at_all() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, editor) = (Device::new(1), Device::new(2));
+    let mut log = begun(pool, &owner, &[&editor]).await;
+    log.take(log.rotation(&owner, &[]));
+    let rotation = &log.entries[1];
+    let before = everything(pool, log.space_id).await;
+
+    let rename = async |statement: &'static str| {
+        sqlx::raw_sql(statement)
+            .execute(pool)
+            .await
+            .expect(statement);
+    };
+    rename("ALTER TABLE log_v2.packages RENAME TO away").await;
+    let (batch, uploaded) = rotation.request();
+    let answers = append::append(pool, log.space_id, owner.id, batch, uploaded).await;
+    let error = answers.expect_err("no place for the packages");
+    assert!(
+        format!("{error:#}").contains(&log.space_id.to_string()),
+        "{error:#}"
+    );
+    rename("ALTER TABLE log_v2.away RENAME TO packages").await;
+    assert_eq!(everything(pool, log.space_id).await, before);
+
+    assert_eq!(sent(pool, &[rotation]).await, [accepted(rotation, 2)]);
+    assert_packages_of(pool, &[&log.entries[0], rotation]).await;
+    database.close().await;
+}
+
+/// The kind of a package, its place, first byte and issuer.
+type Place = (i16, i16, i16, Uuid);
+
+#[tokio::test]
+async fn the_first_package_stays_and_the_last_is_replaced() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, second) = (Device::new(1), Device::new(2));
+    let log = begun(pool, &owner, &[]).await;
+    let epoch_manifest = [5; 32];
+    // An identity may have the hash of a certificate: another recipient.
+    let hash = [6; 32];
+    let request = "INSERT INTO log_v2.package_requests VALUES ($1, sha256('other'), $2, now(), true), \
+                   ($1, $3, $2, now(), true), ($1, $3, sha256('other'), now(), true)";
+    sqlx::query(request)
+        .bind(log.space_id)
+        .bind(&hash[..])
+        .bind(&epoch_manifest[..])
+        .execute(pool)
+        .await
+        .unwrap();
+    let given = async |to: PackageFor, byte: u8, issuer: &Device| {
+        let accepted = AcceptedPackages {
+            epoch_manifest,
+            issuer: issuer.id,
+            packages: vec![(to, vec![byte; 3])],
+        };
+        let mut tx = pool.begin().await.unwrap();
+        store::put_packages(&mut tx, log.space_id, &accepted)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let open: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM log_v2.package_requests WHERE open")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        open
+    };
+    assert_eq!(given(PackageFor::Recovery(hash), 1, &owner).await, 3);
+    // Of the three requests one is of this epoch and this device.
+    assert_eq!(given(PackageFor::Device(hash), 2, &owner).await, 2);
+    assert_eq!(given(PackageFor::Device(hash), 3, &owner).await, 2);
+    assert_eq!(given(PackageFor::Device(hash), 4, &second).await, 2);
+
+    let stored: Vec<Place> = sqlx::query_as(
+        "SELECT to_kind, slot, get_byte(package, 0)::smallint, issuer FROM log_v2.packages \
+         WHERE epoch_manifest = $1 ORDER BY 1, 2",
+    )
+    .bind(&epoch_manifest[..])
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        [
+            (1, 1, 2, owner.id),
+            (1, 2, 4, second.id),
+            (2, 1, 1, owner.id)
+        ]
+    );
+    database.close().await;
+}
+
+/// `op_taken` of each entry of the space, in the order of the log.
+async fn op_taken(pool: &PgPool, space_id: Uuid) -> Vec<bool> {
+    sqlx::query_scalar("SELECT op_taken FROM log_v2.entries WHERE space_id = $1 ORDER BY space_seq")
+        .bind(space_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Sends the entries of `log` past the first `from`, each alone.
+async fn send_from(pool: &PgPool, log: &Log, from: usize) {
+    for (stored, space_seq) in log.entries.iter().zip(1..).skip(from) {
+        assert_eq!(sent(pool, &[stored]).await, [accepted(stored, space_seq)]);
+    }
+}
+
+#[tokio::test]
+async fn a_closure_frees_the_op_ids_past_it() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, forked) = (Device::new(1), Device::new(2));
+    let mut log = begun(pool, &owner, &[&forked]).await;
+    log.take(log.operation(&forked));
+    let (taken, other) = (log.operation(&forked), log.operation(&forked));
+    log.take(taken.clone());
+    log.take(log.operation(&forked));
+    log.take(log.fork_closure(&owner, &forked, (&taken, &other), true));
+    // The author sends what was cut again, in its new chain.
+    for cut in [2, 3] {
+        let op_id = log.entries[cut].entry().op_id;
+        log.take(log.operation_with(&forked, |entry| entry.op_id = op_id));
+    }
+    send_from(pool, &log, 1).await;
+    let freed = [true, true, false, false, true, true, true];
+    assert_eq!(op_taken(pool, log.space_id).await, freed);
+    // Nothing of the chain below the closure is freed.
+    let op_id = log.entries[1].entry().op_id;
+    let kept = log.operation_with(&forked, |entry| entry.op_id = op_id);
+    let refused = [Answer::Refused(ErrorCode::LogOpIdConflict)];
+    assert_eq!(sent(pool, &[&kept]).await, refused);
+    database.close().await;
+}
+
+/// The answers of the core do not show it: only the column does.
+#[tokio::test]
+async fn a_carried_closure_frees_nothing() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let (second, editor) = (owner.sibling(2), Device::new(3));
+    let mut log = begun(pool, &owner, &[&second, &editor]).await;
+    log.take(log.operation(&second));
+    // The device closes its own chain, and the next manifest carries it over: in
+    // the same request, in another one, beside a closure of its own.
+    log.take(log.reopening(&second, &second));
+    log.take(log.manifest(&second, |_| {}));
+    log.take(log.manifest(&owner, |_| {}));
+    log.take(log.rotation(&owner, &[&editor]));
+    let closures = log.entries[2..].iter().map(|stored| {
+        let Section::Manifest(manifest) = stored.entry().section else {
+            panic!("a manifest");
+        };
+        manifest.closed_chains.len()
+    });
+    assert_eq!(closures.collect::<Vec<_>>(), [1, 1, 1, 2]);
+
+    let [_, edit, closing, carrying, ..] = &log.entries[..] else {
+        panic!("six entries");
+    };
+    let numbers = [
+        accepted(edit, 2),
+        accepted(closing, 3),
+        accepted(carrying, 4),
+    ];
+    assert_eq!(sent(pool, &[edit, closing, carrying]).await, numbers);
+    assert_eq!(op_taken(pool, log.space_id).await, [true; 4]);
+    send_from(pool, &log, 4).await;
+    assert_eq!(op_taken(pool, log.space_id).await, [true; 6]);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_fork_closure_keeps_its_evidence() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, forked) = (Device::new(1), Device::new(2));
+    // The same device under a certificate that nothing in the log names.
+    let renewed = forked.renewed();
+    renewed.publish(pool).await;
+    let mut log = begun(pool, &owner, &[&forked]).await;
+    log.know(&renewed);
+    let (taken, other) = (log.operation(&forked), log.operation(&renewed));
+    log.take(taken.clone());
+    let mut closure = log.fork_closure(&owner, &forked, (&taken, &other), false);
+    // Beside the proof: an entry of the log, one of no fork, the proof again.
+    let proof = closure.evidence[0].clone();
+    let needless = log.operation(&owner);
+    closure.evidence.extend([
+        (taken.body, taken.signature),
+        (needless.body, needless.signature),
+        proof.clone(),
+    ]);
+    log.take(closure);
+    // One that only carries the closure over brings no proof of its own.
+    let mut carrying = log.manifest(&owner, |_| {});
+    carrying.evidence = vec![proof];
+    log.take(carrying);
+    send_from(pool, &log, 1).await;
+
+    let evidence: Vec<EvidenceRow> = sqlx::query_as(
+        "SELECT space_seq, entry_hash, body, signature FROM log_v2.evidence WHERE space_id = $1",
+    )
+    .bind(log.space_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let hash = other.hash().to_vec();
+    assert_eq!(evidence, [(3, hash, other.body, other.signature)]);
+    // Without a name the page of the manifest would come without it.
+    let named: Vec<i64> = sqlx::query_scalar(
+        "SELECT space_seq FROM log_v2.named WHERE space_id = $1 AND kind = $2 AND hash = $3",
+    )
+    .bind(log.space_id)
+    .bind(NAMED_CERTIFICATE)
+    .bind(&renewed.certificate_hash[..])
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(named, [3]);
+    database.close().await;
+}
+
+/// The tests of the other routes stand on seeded logs.
+#[tokio::test]
+async fn accepting_and_seeding_leave_the_same_rows() {
+    let (accepting, seeding) = (TestDatabase::create().await, TestDatabase::create().await);
+    let owner = Device::new(1);
+    let second = owner.sibling(2);
+    let (editor, forked, removed) = (Device::new(3), Device::new(4), Device::new(5));
+    let renewed = forked.renewed();
+    renewed.publish(&accepting.pool).await;
+    let others = [&second, &editor, &forked, &removed];
+    let mut log = begun(&accepting.pool, &owner, &others).await;
+    log.know(&renewed);
+    for device in others {
+        log.take(log.operation(device));
+    }
+    log.take(log.rotation(&owner, &[&removed]));
+    // It closes its own chain and goes on in another.
+    log.take(log.reopening(&second, &second));
+    log.take(log.operation(&second));
+    let (taken, other) = (log.operation(&forked), log.operation(&renewed));
+    log.take(taken.clone());
+    log.take(log.operation(&forked));
+    log.take(log.fork_closure(&second, &forked, (&taken, &other), true));
+    let op_id = taken.entry().op_id;
+    log.take(log.operation_with(&forked, |entry| entry.op_id = op_id));
+    // The closures above are carried over from here on.
+    log.take(log.manifest(&owner, |next| add(next, &removed, Role::Editor)));
+    log.take(log.operation(&removed));
+    log.take(log.rotation(&owner, &[&editor, &second]));
+    log.take(log.checkpoint(&owner));
+    log.take(log.manifest(&owner, |next| next.closed_chains.clear()));
+    log.take(log.operation(&owner));
+
+    send_from(&accepting.pool, &log, 1).await;
+    seed(&seeding.pool, log.space_id, &log.entries).await;
+    for table in ["spaces", "entries", "readers", "named", "evidence"] {
+        let accepted = rows(&accepting.pool, log.space_id, table, false).await;
+        assert!(!accepted.is_empty(), "{table}");
+        let seeded = rows(&seeding.pool, log.space_id, table, false).await;
+        assert_eq!(accepted, seeded, "{table}");
+    }
+    accepting.close().await;
+    seeding.close().await;
+}
+
+/// Between the admission of a request and the lock another one may begin the
+/// space or take the device out.
+#[tokio::test]
+async fn append_asks_again_under_the_lock() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, removed, stranger) = (Device::new(1), Device::new(2), Device::new(3));
+    stranger.publish(pool).await;
+    let mut log = begun(pool, &owner, &[&removed]).await;
+    log.take(log.operation(&removed));
+    log.take(log.rotation(&owner, &[&removed]));
+    send_from(pool, &log, 1).await;
+    let before = everything(pool, log.space_id).await;
+    let asked = async |space_id: Uuid, device: &Device, entries: &[&Stored]| {
+        let (batch, uploaded) = request_of(entries);
+        let answers = append::append(pool, space_id, device.id, batch, uploaded).await;
+        answers.expect("the append")
+    };
+
+    // One that never stood in the space, and one that is not there.
+    let edit = log.operation(&stranger);
+    assert_eq!(asked(log.space_id, &stranger, &[&edit]).await, None);
+    let nowhere = Uuid::new_v4();
+    assert_eq!(asked(nowhere, &stranger, &[&edit]).await, None);
+    assert!(rows(pool, nowhere, "spaces", false).await.is_empty());
+    // A log begins once.
+    let second = Log::begin(log.space_id, &stranger, &[]);
+    let genesis = &second.entries[0];
+    assert_eq!(asked(log.space_id, &stranger, &[genesis]).await, None);
+    // The core would say that the manifest is unknown, and so that the epoch is
+    // the current one.
+    let lost = log.operation_with(&removed, |entry| entry.manifest_hash = [9; 32]);
+    let taken = &log.entries[1];
+    assert_eq!(
+        asked(log.space_id, &removed, &[taken, &lost]).await,
+        Some(vec![
+            accepted(taken, 2),
+            Answer::Refused(ErrorCode::ManifestStale),
+        ])
+    );
+    assert_eq!(everything(pool, log.space_id).await, before);
     database.close().await;
 }

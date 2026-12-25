@@ -1,4 +1,5 @@
-//! A space of the v2 log out of its rows, and the lock its writers take.
+//! A space of the v2 log out of its rows, the lock its writers take, and the key
+//! packages they leave.
 
 use std::collections::HashMap;
 
@@ -6,8 +7,11 @@ use anyhow::{Context, anyhow, ensure};
 use kamori_crypto::v2::{
     identity::DeviceCertificate,
     kdf,
+    key_package::PackageFor,
     log::{
-        bounds::CHECKPOINT_STATE_MAX_BYTES, entry, server::ServerSpace,
+        bounds::CHECKPOINT_STATE_MAX_BYTES,
+        entry,
+        server::{AcceptedPackages, ServerSpace},
         transition::CertificateLookup,
     },
 };
@@ -19,8 +23,11 @@ use uuid::Uuid;
 const GENERATION: i32 = 1;
 const ZEROS: [u8; 32] = [0; 32];
 
+/// The kinds of `log_v2.named`.
+pub(super) const NAMED_CERTIFICATE: i16 = 1;
+pub(super) const NAMED_IDENTITY: i16 = 2;
+
 /// The space and what of the log it was made from.
-#[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
 pub(crate) struct Loaded {
     pub space: ServerSpace,
     /// The `space_seq` of each entry, by its hash.
@@ -39,7 +46,6 @@ type EntryRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
 ///
 /// The space and its entries are two queries: under the lock of the space or
 /// in one snapshot, else a write between them looks like a spoiled log.
-#[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
 pub(crate) async fn load(
     tx: &mut Transaction<'_, Postgres>,
     space_id: Uuid,
@@ -121,7 +127,7 @@ fn restored(space_id: Uuid, space: SpaceRow, entries: &[EntryRow]) -> anyhow::Re
 }
 
 /// `log_hash` of the entry `entry_hash` after the one with `previous`.
-fn next_log_hash(previous: &[u8; 32], entry_hash: &[u8; 32]) -> [u8; 32] {
+pub(super) fn next_log_hash(previous: &[u8; 32], entry_hash: &[u8; 32]) -> [u8; 32] {
     kdf::sha256(&[*previous, *entry_hash].concat())
 }
 
@@ -135,7 +141,6 @@ fn hash32(bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
 ///
 /// It reads nothing of the log: a statement that waited for the lock sees the
 /// log as it was before the wait, so `load` comes after it.
-#[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
 pub(crate) async fn lock(tx: &mut Transaction<'_, Postgres>, space_id: Uuid) -> anyhow::Result<()> {
     let context = || format!("lock the space {space_id}");
     sqlx::raw_sql("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'")
@@ -177,19 +182,17 @@ impl CertificateLookup for Certificates {
 /// The certificates the log names and those of `also`. The core found each one
 /// the log names when it took the entry, so a missing one is an error; one that
 /// only `also` names is left out, for the core to refuse.
-#[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
 pub(crate) async fn certificates(
     tx: &mut Transaction<'_, Postgres>,
     space_id: Uuid,
     also: &[[u8; 32]],
 ) -> anyhow::Result<Certificates> {
     let also: Vec<&[u8]> = also.iter().map(<[u8; 32]>::as_slice).collect();
-    // A name of kind 1 is of a certificate.
     let rows: Vec<CertificateRow> = sqlx::query_as(
         "SELECT hash, body FROM ( \
              SELECT hash, bool_or(of_the_log) AS of_the_log FROM ( \
                  SELECT hash, true AS of_the_log FROM log_v2.named \
-                 WHERE space_id = $1 AND kind = 1 \
+                 WHERE space_id = $1 AND kind = $3 \
                  UNION ALL SELECT unnest($2::bytea[]), false \
              ) AS names GROUP BY hash \
          ) AS wanted LEFT JOIN log_v2.certificates USING (hash) \
@@ -197,6 +200,7 @@ pub(crate) async fn certificates(
     )
     .bind(space_id)
     .bind(also)
+    .bind(NAMED_CERTIFICATE)
     .fetch_all(&mut **tx)
     .await
     .with_context(|| format!("read the certificates of the space {space_id}"))?;
@@ -222,4 +226,70 @@ fn verified((hash, body): &CertificateRow) -> anyhow::Result<([u8; 32], DeviceCe
         hex::encode(hash)
     );
     Ok((hash, certificate))
+}
+
+/// The kinds of `log_v2.packages` and its places.
+const TO_DEVICE: i16 = 1;
+const TO_RECOVERY: i16 = 2;
+const FIRST: i16 = 1;
+const LAST: i16 = 2;
+
+/// Writes packages the core took, under the lock of the space: the first one of
+/// a pair of an epoch and a recipient stays, a later one replaces the last. The
+/// request of the pair is met.
+pub(super) async fn put_packages(
+    tx: &mut Transaction<'_, Postgres>,
+    space_id: Uuid,
+    accepted: &AcceptedPackages,
+) -> anyhow::Result<()> {
+    let context = || format!("write the packages of the space {space_id}");
+    let (mut kinds, mut recipients, mut packages) = (vec![], vec![], vec![]);
+    let mut devices = vec![];
+    for (to, package) in &accepted.packages {
+        let (kind, hash) = match to {
+            PackageFor::Device(hash) => (TO_DEVICE, &hash[..]),
+            PackageFor::Recovery(hash) => (TO_RECOVERY, &hash[..]),
+        };
+        kinds.push(kind);
+        recipients.push(hash);
+        packages.push(&package[..]);
+        if kind == TO_DEVICE {
+            devices.push(hash);
+        }
+    }
+    sqlx::query(
+        "INSERT INTO log_v2.packages \
+             (space_id, epoch_manifest, to_kind, to_hash, slot, package, issuer) \
+         SELECT $1, $2, given.to_kind, given.to_hash, \
+             CASE WHEN held.slot IS NULL THEN $6 ELSE $7 END, given.package, $8 \
+         FROM unnest($3::smallint[], $4::bytea[], $5::bytea[]) \
+             AS given (to_kind, to_hash, package) \
+         LEFT JOIN log_v2.packages AS held ON held.space_id = $1 AND held.epoch_manifest = $2 \
+             AND held.to_kind = given.to_kind AND held.to_hash = given.to_hash AND held.slot = $6 \
+         ON CONFLICT (space_id, epoch_manifest, to_kind, to_hash, slot) \
+         DO UPDATE SET package = excluded.package, issuer = excluded.issuer",
+    )
+    .bind(space_id)
+    .bind(&accepted.epoch_manifest[..])
+    .bind(kinds)
+    .bind(recipients)
+    .bind(packages)
+    .bind(FIRST)
+    .bind(LAST)
+    .bind(accepted.issuer)
+    .execute(&mut **tx)
+    .await
+    .with_context(context)?;
+    // Only a device asks; the hash of an identity may be that of a certificate.
+    sqlx::query(
+        "UPDATE log_v2.package_requests SET open = false \
+         WHERE space_id = $1 AND epoch_manifest = $2 AND to_hash = ANY($3) AND open",
+    )
+    .bind(space_id)
+    .bind(&accepted.epoch_manifest[..])
+    .bind(devices)
+    .execute(&mut **tx)
+    .await
+    .with_context(context)?;
+    Ok(())
 }

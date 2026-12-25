@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use kamori_crypto::v2::log::entry::LogEntry;
+use kamori_crypto::v2::{key_package::PackageFor, log::entry::LogEntry};
 use uuid::Uuid;
 
 use crate::{
@@ -18,10 +18,12 @@ use crate::{
 };
 
 use super::{
-    access::{self, Reader},
+    access::{self, Reader, Writer},
+    append::{self, Batch, Signed, Uploaded},
     dto::{
-        AppendRequest, AppendResponse, EntriesPage, EntriesQuery, GrantRequest, HeadResponse,
-        MissingPackagesResponse, OutcomeResponse, OwnPackagesResponse, PackageRequest,
+        AppendRequest, AppendResponse, EntriesPage, EntriesQuery, EntryAnswer, GrantRequest,
+        HeadResponse, MissingPackagesResponse, OutcomeResponse, OwnPackagesResponse,
+        PackageRequest, RecipientKind,
     },
 };
 
@@ -69,8 +71,75 @@ pub async fn append(
             first = Some(entry);
         }
     }
-    require_append(&state, space_id, device_id, first.as_ref()).await?;
-    Err(unfinished().into())
+    let mut tx = begin(&state).await?;
+    let writer = require_append(&mut tx, space_id, device_id, first.as_ref()).await?;
+    let (batch, ciphertexts) = split(request);
+    let answers = match writer {
+        // Without the lock: a wait for it would tell that somebody writes.
+        Writer::Removed => append::answers_to_removed(&mut *tx, space_id, &batch.entries)
+            .await
+            .map_err(storage_error)?,
+        Writer::Core => {
+            // The append takes a connection of its own: while this one is held,
+            // as many requests as there are connections wait for each other.
+            tx.rollback()
+                .await
+                .map_err(|error| storage_error(error.into()))?;
+            let uploaded = tokio::task::spawn_blocking(|| Uploaded::of(ciphertexts))
+                .await
+                .map_err(|error| storage_error(error.into()))?;
+            append::append(&state.pool, space_id, device_id, batch, uploaded)
+                .await
+                .map_err(storage_error)?
+                .ok_or_else(no_space)?
+        }
+    };
+    let answers = answers.into_iter().map(EntryAnswer::from).collect();
+    Ok(MsgPack(AppendResponse { answers }))
+}
+
+/// The request as the space takes it, and the ciphertexts of its entries.
+fn split(request: AppendRequest) -> (Batch, Vec<Vec<u8>>) {
+    let mut ciphertexts = vec![];
+    let entries = request.entries.into_iter().map(|entry| {
+        ciphertexts.extend(entry.ciphertext);
+        Signed {
+            body: entry.body,
+            signature: entry.signature,
+        }
+    });
+    let evidence = request.evidence.into_iter().map(|proof| Signed {
+        body: proof.body,
+        signature: proof.signature,
+    });
+    let packages = request.packages.into_iter().map(|package| {
+        let to = match package.to_kind {
+            RecipientKind::Device => PackageFor::Device(package.to),
+            RecipientKind::Recovery => PackageFor::Recovery(package.to),
+        };
+        (to, package.package)
+    });
+    let batch = Batch {
+        entries: entries.collect(),
+        evidence: evidence.collect(),
+        packages: packages.collect(),
+    };
+    (batch, ciphertexts)
+}
+
+impl From<append::Answer> for EntryAnswer {
+    fn from(answer: append::Answer) -> EntryAnswer {
+        match answer {
+            append::Answer::Accepted {
+                entry_hash,
+                space_seq,
+            } => EntryAnswer::Accepted {
+                entry_hash,
+                space_seq,
+            },
+            append::Answer::Refused(code) => EntryAnswer::Refused(code.as_str().to_owned()),
+        }
+    }
 }
 
 pub async fn entries(
@@ -169,24 +238,23 @@ async fn begin(state: &AppState) -> Result<sqlx::Transaction<'static, sqlx::Post
         .map_err(|error| storage_error(error.into()))
 }
 
-/// Refuses a request that the space takes from no such device. The admission
-/// is a transaction of its own, closed on return: work that needs a second
-/// connection must not hold a first one.
+/// Who answers the request; refuses it if the space does not exist for the
+/// device.
 async fn require_append(
-    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     space_id: Uuid,
     device_id: Uuid,
     first: Option<&LogEntry>,
-) -> Result<(), ApiError> {
-    let mut tx = begin(state).await?;
-    let taken = access::may_append(&mut tx, space_id, device_id, first)
+) -> Result<Writer, ApiError> {
+    access::writer(tx, space_id, device_id, first)
         .await
-        .map_err(storage_error)?;
-    if taken { Ok(()) } else { Err(no_space()) }
+        .map_err(storage_error)?
+        .ok_or_else(no_space)
 }
 
-/// Refuses a device that never stood in a manifest of the space; a transaction
-/// of its own, as in `require_append`.
+/// Refuses a device that never stood in a manifest of the space. The admission
+/// is a transaction of its own, closed on return: work that needs a second
+/// connection must not hold a first one.
 async fn require_reader(
     state: &AppState,
     space_id: Uuid,

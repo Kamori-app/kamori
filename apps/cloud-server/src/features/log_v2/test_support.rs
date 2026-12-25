@@ -26,7 +26,8 @@ use kamori_crypto::v2::{
             KIND_OPERATION, LogEntry, OrdinarySection, Section,
         },
         manifest::{
-            Closed, DeviceSlot, ManifestSection, Member, Role, Source, SourceKind, manifest_genesis,
+            Closed, DeviceSlot, ForkProof, ManifestSection, Member, Role, Source, SourceKind,
+            manifest_genesis,
         },
         rights,
         server::{Appended, ServerSpace},
@@ -44,7 +45,11 @@ use sqlx::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{schema, store::Certificates};
+use super::{
+    append::{self, Batch, Uploaded},
+    schema,
+    store::{Certificates, NAMED_CERTIFICATE, NAMED_IDENTITY},
+};
 use crate::{
     app::router::build_router,
     platform::{
@@ -65,17 +70,26 @@ pub(crate) struct TestDatabase {
 impl TestDatabase {
     /// The release migrations and the schema of the log.
     pub(crate) async fn create() -> TestDatabase {
-        let database = Self::migrated().await;
+        Self::create_with(8).await
+    }
+
+    /// The same behind a pool of so many connections.
+    async fn create_with(connections: u32) -> TestDatabase {
+        let database = Self::migrated_with(connections).await;
         schema::install(&database.pool).await.expect("install");
         database
     }
 
     /// The release migrations only.
     pub(super) async fn migrated() -> TestDatabase {
+        Self::migrated_with(8).await
+    }
+
+    async fn migrated_with(connections: u32) -> TestDatabase {
         let name = format!("kamori_v2_{}", Uuid::new_v4().simple());
         administer(format!("CREATE DATABASE {name}")).await;
         let pool = PgPoolOptions::new()
-            .max_connections(8)
+            .max_connections(connections)
             .connect_with(options().database(&name))
             .await
             .expect("connect to the test database");
@@ -126,7 +140,15 @@ pub(crate) struct Answer {
 
 impl TestServer {
     pub(crate) async fn start(adjust: impl FnOnce(&mut Config)) -> TestServer {
-        let database = TestDatabase::create().await;
+        TestServer::start_with(8, adjust).await
+    }
+
+    /// `start` over a pool of so many connections; `start` itself has 8.
+    pub(crate) async fn start_with(
+        connections: u32,
+        adjust: impl FnOnce(&mut Config),
+    ) -> TestServer {
+        let database = TestDatabase::create_with(connections).await;
         let mut config = test_config();
         adjust(&mut config);
         let store = Arc::new(InMemoryStore::new(Duration::from_secs(
@@ -233,10 +255,6 @@ impl TestServer {
 const SCOPE: &str = "https://api.kamori.app";
 const MODULE: &str = "calendar";
 
-/// The kinds of `log_v2.named`.
-pub(super) const NAMED_CERTIFICATE: i16 = 1;
-pub(super) const NAMED_IDENTITY: i16 = 2;
-
 /// A body and its signature.
 type Signed = (Vec<u8>, Vec<u8>);
 
@@ -247,6 +265,7 @@ pub(crate) struct Device {
     pub account: [u8; 32],
     pub certificate_hash: [u8; 32],
     account_seed: [u8; 32],
+    seed: [u8; 32],
     key: SigningKey,
     certificate: DeviceCertificate,
     signed_certificate: Signed,
@@ -256,14 +275,14 @@ pub(crate) struct Device {
 impl Device {
     /// The device of `seed`, of an account of its own.
     pub(crate) fn new(seed: u8) -> Device {
-        Device::of(&[seed; 32], &[seed; 32], Uuid::from_bytes([seed; 16]))
+        Device::of(&[seed; 32], &[seed; 32], Uuid::from_bytes([seed; 16]), 1)
     }
 
     /// A new device of a new account.
     pub(crate) fn random() -> Device {
         let id = Uuid::new_v4();
         let seed = kdf::sha256(id.as_bytes());
-        Device::of(&seed, &seed, id)
+        Device::of(&seed, &seed, id, 1)
     }
 
     /// The device of `seed`, of the same account.
@@ -272,10 +291,17 @@ impl Device {
             &self.account_seed,
             &[seed; 32],
             Uuid::from_bytes([seed; 16]),
+            1,
         )
     }
 
-    fn of(account_seed: &[u8; 32], seed: &[u8; 32], id: Uuid) -> Device {
+    /// The same device under its next certificate.
+    pub(crate) fn renewed(&self) -> Device {
+        let cert_generation = self.certificate.cert_generation + 1;
+        Device::of(&self.account_seed, &self.seed, self.id, cert_generation)
+    }
+
+    fn of(account_seed: &[u8; 32], seed: &[u8; 32], id: Uuid, cert_generation: u32) -> Device {
         let account_key = SigningKey::from_seed(&kdf::sha256(account_seed));
         let identity = AccountIdentity {
             service_scope: SCOPE.to_owned(),
@@ -292,7 +318,7 @@ impl Device {
             account_identity_hash: identity.hash(),
             identity_generation: 1,
             device_id: id,
-            cert_generation: 1,
+            cert_generation,
             sig_public_key: key.public_key(),
             kem_generation: 1,
             kem_public_key: KemPublicKey::from_private_seed(seed),
@@ -307,6 +333,7 @@ impl Device {
             account: identity.hash(),
             certificate_hash: certificate.hash(),
             account_seed: *account_seed,
+            seed: *seed,
             key,
             certificate,
             signed_certificate: (body, signature.to_bytes()),
@@ -371,36 +398,51 @@ impl Stored {
         self.entry().entry_ref(self.hash())
     }
 
-    /// The answer of `space` to a request of this entry, with a package for
-    /// each recipient of the epoch it opens.
-    pub(crate) fn offer(&self, space: &mut ServerSpace, certificates: &Certificates) -> Appended {
-        // Of the right form: the server does not open them.
-        let mut package = vec![7; KEY_PACKAGE_BYTES];
-        package[..3].copy_from_slice(&[0x02, 0x00, 0x01]);
-        let entry = self.entry();
-        let recipients = entry.opens_epoch().into_iter();
-        let packages: Vec<_> = recipients
-            .flat_map(ManifestSection::recipients)
-            .map(|to| (to, &package[..]))
-            .collect();
-        let evidence: Vec<_> = self
-            .evidence
-            .iter()
-            .map(|(b, s)| (&b[..], &s[..]))
-            .collect();
-        let uploaded = self.ciphertext.as_deref();
-        space.append(
-            &[(&self.body, &self.signature)],
-            &evidence,
-            &packages,
-            certificates,
-            &|sha256| {
-                uploaded
-                    .filter(|bytes| kdf::sha256(bytes) == *sha256)
-                    .map(|bytes| bytes.len() as u64)
-            },
-        )
+    /// The request of this entry alone, with a package for each recipient of the
+    /// epoch it opens.
+    pub(crate) fn request(&self) -> (Batch, Uploaded) {
+        request_of(&[self])
     }
+
+    /// The answer of `space` to that request.
+    pub(crate) fn offer(&self, space: &mut ServerSpace, certificates: &Certificates) -> Appended {
+        let (batch, uploaded) = self.request();
+        batch.offer(space, certificates, &uploaded)
+    }
+}
+
+/// One request of `entries`, with all that each has beside it.
+pub(crate) fn request_of(entries: &[&Stored]) -> (Batch, Uploaded) {
+    // Of the right form: the server does not open them.
+    let mut package = vec![7; KEY_PACKAGE_BYTES];
+    package[..3].copy_from_slice(&[0x02, 0x00, 0x01]);
+    let signed = |body: &[u8], signature: &[u8]| append::Signed {
+        body: body.to_vec(),
+        signature: signature.to_vec(),
+    };
+    let mut batch = Batch {
+        entries: vec![],
+        evidence: vec![],
+        packages: vec![],
+    };
+    for stored in entries {
+        batch.entries.push(signed(&stored.body, &stored.signature));
+        batch
+            .evidence
+            .extend(stored.evidence.iter().map(|(b, s)| signed(b, s)));
+        // One that does not parse is a test's too: it opens nothing.
+        if let Ok(entry) = LogEntry::parse(&stored.body) {
+            let opened = entry.opens_epoch().into_iter();
+            let recipients = opened.flat_map(ManifestSection::recipients);
+            batch
+                .packages
+                .extend(recipients.map(|to| (to, package.clone())));
+        }
+    }
+    let ciphertexts = entries
+        .iter()
+        .filter_map(|stored| stored.ciphertext.clone());
+    (batch, Uploaded::of(ciphertexts.collect()))
 }
 
 /// A log the core took entry by entry, and the space that took it.
@@ -467,6 +509,17 @@ impl Log {
 
     /// The next entry of `author`, signed and not added.
     fn draft(&self, author: &Device, content_kind: u8, section: Section) -> Stored {
+        self.draft_with(author, content_kind, section, |_| {})
+    }
+
+    /// The same with `change`, signed after it.
+    fn draft_with(
+        &self,
+        author: &Device,
+        content_kind: u8,
+        section: Section,
+        change: impl FnOnce(&mut LogEntry),
+    ) -> Stored {
         let (manifest_hash, key_epoch, chain_segment) = match self.space.current_manifest() {
             Some((hash, manifest)) => {
                 let slot = manifest.device(&author.id).map(|(_, slot)| slot);
@@ -481,7 +534,7 @@ impl Log {
             chain_segment,
         };
         let head = self.head(&chain);
-        let entry = LogEntry {
+        let mut entry = LogEntry {
             content_kind,
             space_id: self.space_id,
             log_generation: 1,
@@ -497,6 +550,7 @@ impl Log {
             section,
             ext: Tlv::default(),
         };
+        change(&mut entry);
         let body = entry.encode().expect("a well-formed entry");
         let alg = match content_kind {
             0x80.. => SigAlg::Hybrid,
@@ -522,6 +576,15 @@ impl Log {
 
     /// An operation of `author` in a stream of its own.
     pub(crate) fn operation(&self, author: &Device) -> Stored {
+        self.operation_with(author, |_| {})
+    }
+
+    /// The same with `change`, signed after it.
+    pub(crate) fn operation_with(
+        &self,
+        author: &Device,
+        change: impl FnOnce(&mut LogEntry),
+    ) -> Stored {
         let stream_id = Uuid::new_v4();
         let ciphertext = stream_id.as_bytes().repeat(4);
         let section = OrdinarySection {
@@ -534,7 +597,7 @@ impl Log {
         };
         Stored {
             ciphertext: Some(ciphertext),
-            ..self.draft(author, KIND_OPERATION, Section::Ordinary(section))
+            ..self.draft_with(author, KIND_OPERATION, Section::Ordinary(section), change)
         }
     }
 
@@ -570,6 +633,62 @@ impl Log {
             }
             self.open_epoch(next);
         })
+    }
+
+    /// The next manifest, which closes the chain of `device` at its head and
+    /// gives the device a new one.
+    pub(crate) fn reopening(&self, author: &Device, device: &Device) -> Stored {
+        self.manifest(author, |next| {
+            let head = self.head(&take_out(next, device));
+            add(next, device, Role::Editor);
+            close(
+                next,
+                Closed {
+                    chain: head.chain,
+                    position: head.position,
+                    entry_hash: head.entry_hash,
+                    fork: None,
+                },
+            );
+        })
+    }
+
+    /// The next manifest, which closes the chain of `forked` right before
+    /// `taken`, an entry of the log, by the proof of `other`, an entry of the same
+    /// place. The device gets a new chain if it is to stay.
+    pub(crate) fn fork_closure(
+        &self,
+        author: &Device,
+        forked: &Device,
+        (taken, other): (&Stored, &Stored),
+        stays: bool,
+    ) -> Stored {
+        let mut hashes = [taken.hash(), other.hash()];
+        hashes.sort();
+        let fork = taken.entry();
+        let closure = self.manifest(author, |next| {
+            take_out(next, forked);
+            if stays {
+                add(next, forked, Role::Editor);
+            }
+            close(
+                next,
+                Closed {
+                    chain: fork.chain,
+                    position: fork.position - 1,
+                    entry_hash: fork.prev_entry_hash,
+                    fork: Some(ForkProof {
+                        fork_position: fork.position,
+                        hash_a: hashes[0],
+                        hash_b: hashes[1],
+                    }),
+                },
+            );
+        });
+        Stored {
+            evidence: vec![(other.body.clone(), other.signature.clone())],
+            ..closure
+        }
     }
 
     /// Moves a manifest to the next epoch.
@@ -810,4 +929,47 @@ pub(crate) async fn seed_in(tx: &mut Transaction<'_, Postgres>, space_id: Uuid, 
 /// The `space_seq` of the entry at `at` of a log.
 fn seq(at: usize) -> i64 {
     at as i64 + 1
+}
+
+/// Runs `statement`, whose `$1` is the space, on one row.
+pub(crate) async fn spoil(pool: &PgPool, space_id: Uuid, statement: &'static str) {
+    let done = sqlx::query(statement)
+        .bind(space_id)
+        .execute(pool)
+        .await
+        .expect(statement);
+    assert_eq!(done.rows_affected(), 1, "{statement}");
+}
+
+/// Makes every `entry_hash` and `log_hash` right for the bodies that are there now.
+pub(crate) async fn rehash(pool: &PgPool, space_id: Uuid) {
+    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT space_seq, body FROM log_v2.entries WHERE space_id = $1 ORDER BY space_seq",
+    )
+    .bind(space_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut log_hash = [0; 32];
+    for (space_seq, body) in rows {
+        let entry_hash = entry::entry_hash(&body);
+        log_hash = kdf::sha256(&[log_hash, entry_hash].concat());
+        sqlx::query(
+            "UPDATE log_v2.entries SET log_hash = $3, entry_hash = $4 \
+             WHERE space_id = $1 AND space_seq = $2",
+        )
+        .bind(space_id)
+        .bind(space_seq)
+        .bind(&log_hash[..])
+        .bind(&entry_hash[..])
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE log_v2.spaces SET head_log_hash = $2 WHERE space_id = $1")
+        .bind(space_id)
+        .bind(&log_hash[..])
+        .execute(pool)
+        .await
+        .unwrap();
 }

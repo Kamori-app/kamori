@@ -30,17 +30,28 @@ pub(crate) async fn reader(
     Ok(last_seq.map(|last_seq| last_seq.map_or(Reader::Current, Reader::Until)))
 }
 
-/// Whether the space takes a request of this device at all: from any reader,
-/// one taken out too, and from the device that begins the log. `first` is the
-/// first entry of the request, if it parses.
-pub(crate) async fn may_append(
+/// Who answers a request to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writer {
+    /// In the current manifest, or the one that begins the log: the core answers.
+    Core,
+    /// Taken out: the server answers, `append::answers_to_removed`. The codes
+    /// of the core would tell the device each change of the key since then.
+    Removed,
+}
+
+/// `None`: the space does not exist for this device. `first` is the first entry
+/// of the request, if it parses.
+pub(crate) async fn writer(
     tx: &mut Transaction<'_, Postgres>,
     space_id: Uuid,
     device_id: Uuid,
     first: Option<&LogEntry>,
-) -> anyhow::Result<bool> {
-    if reader(tx, space_id, device_id).await?.is_some() {
-        return Ok(true);
+) -> anyhow::Result<Option<Writer>> {
+    match reader(tx, space_id, device_id).await? {
+        Some(Reader::Current) => return Ok(Some(Writer::Core)),
+        Some(Reader::Until(_)) => return Ok(Some(Writer::Removed)),
+        None => {}
     }
     let begins = matches!(
         first.map(|entry| &entry.section),
@@ -48,12 +59,12 @@ pub(crate) async fn may_append(
             if manifest.manifest_seq == 1 && manifest.device(&device_id).is_some()
     );
     if !begins {
-        return Ok(false);
+        return Ok(None);
     }
     let empty: bool =
         sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM log_v2.entries WHERE space_id = $1)")
             .bind(space_id)
             .fetch_one(&mut **tx)
             .await?;
-    Ok(empty)
+    Ok(empty.then_some(Writer::Core))
 }

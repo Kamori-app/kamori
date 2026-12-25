@@ -1,4 +1,5 @@
-//! The routes of the v2 log over HTTP: who is let in, with what bodies.
+//! The routes of the v2 log over HTTP: who is let in, with what bodies, and what
+//! an append answers.
 
 use std::{
     convert::Infallible,
@@ -11,10 +12,13 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    http::StatusCode,
+    http::{StatusCode, header},
 };
 use futures_util::{StreamExt, stream};
 use kamori_crypto::v2::{
+    error::ErrorCode,
+    kdf,
+    key_package::PackageFor,
     log::{
         entry::{
             AEAD_SUITE_XCHACHA20_POLY1305, ChainId, KIND_MANIFEST, KIND_OPERATION, LogEntry,
@@ -30,11 +34,14 @@ use uuid::Uuid;
 
 use super::{
     dto::{
-        AppendRequest, EpochPackage, GrantRequest, GrantedPackage, NewEntry, PackageRequest,
-        RecipientKind, SignedBody,
+        AppendRequest, AppendResponse, EntryAnswer, EpochPackage, GrantRequest, GrantedPackage,
+        NewEntry, PackageRequest, RecipientKind, SignedBody,
     },
     router::LOG_V2_BODY_LIMIT,
-    test_support::{Answer, Device, Log, Session, TestServer, seed},
+    store,
+    test_support::{
+        Answer, Device, Log, Session, Stored, TestServer, add, rehash, request_of, seed, spoil,
+    },
 };
 use crate::features::common::{ErrorResponse, encode_msgpack};
 
@@ -118,6 +125,36 @@ fn append_of(entries: Vec<NewEntry>) -> Vec<u8> {
     })
 }
 
+/// One request of `entries`, with all that each has beside it.
+fn request_with(entries: &[&Stored]) -> Vec<u8> {
+    let (batch, _) = request_of(entries);
+    let entries = entries.iter().map(|stored| NewEntry {
+        body: stored.body.clone(),
+        signature: stored.signature.clone(),
+        ciphertext: stored.ciphertext.clone(),
+    });
+    let evidence = batch.evidence.into_iter().map(|proof| SignedBody {
+        body: proof.body,
+        signature: proof.signature,
+    });
+    let packages = batch.packages.into_iter().map(|(to, package)| {
+        let (to_kind, to) = match to {
+            PackageFor::Device(hash) => (RecipientKind::Device, hash),
+            PackageFor::Recovery(hash) => (RecipientKind::Recovery, hash),
+        };
+        EpochPackage {
+            to_kind,
+            to,
+            package,
+        }
+    });
+    encoded(&AppendRequest {
+        entries: entries.collect(),
+        evidence: evidence.collect(),
+        packages: packages.collect(),
+    })
+}
+
 fn encoded(value: &impl Serialize) -> Vec<u8> {
     encode_msgpack(value).expect("encode")
 }
@@ -181,6 +218,33 @@ impl TestServer {
         self.call(session, "POST", &path, body).await
     }
 
+    /// Sends one request of `entries`.
+    async fn send_entries(&self, session: &Session, space: Uuid, entries: &[&Stored]) -> Answer {
+        self.append(session, space, request_with(entries)).await
+    }
+
+    /// Adds the entry to `log` and to the space, as the only one of its request.
+    async fn take(&self, session: &Session, log: &mut Log, stored: Stored) {
+        let answer = self.send_entries(session, log.space_id, &[&stored]).await;
+        log.take(stored.clone());
+        assert_eq!(
+            answers(&answer),
+            [accepted(&stored, log.entries.len() as u64)]
+        );
+    }
+
+    /// A space that `owner` begins over HTTP, with the devices `others`.
+    async fn begin(&self, owner: &Session, others: &[&Device]) -> Log {
+        let log = Log::begin(Uuid::new_v4(), &owner.device, others);
+        for device in others.iter().chain([&&owner.device]) {
+            device.publish(&self.database.pool).await;
+        }
+        let genesis = &log.entries[0];
+        let answer = self.send_entries(owner, log.space_id, &[genesis]).await;
+        assert_eq!(answers(&answer), [accepted(genesis, 1)]);
+        log
+    }
+
     /// A space that another device began, with `members` in its current
     /// manifest; `removed` were in the one before.
     async fn space(&self, members: &[&Session], removed: &[&Session]) -> Uuid {
@@ -205,12 +269,34 @@ fn code(answer: &Answer) -> String {
     error.code
 }
 
-/// Past the admission, whatever the route does then.
+/// Past the admission, whatever the route `what` does then. Of the seven only
+/// `POST /entries` has its work.
 fn assert_let_in(answer: &Answer, what: &str) {
-    assert!(
-        matches!(answer.status, StatusCode::OK | StatusCode::NOT_IMPLEMENTED),
-        "{what}: {answer:?}"
-    );
+    let done = what.starts_with("POST") && what.ends_with("/entries");
+    let expected = if done {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_IMPLEMENTED
+    };
+    assert_eq!(answer.status, expected, "{what}: {answer:?}");
+}
+
+/// What `POST /entries` says of each entry.
+fn answers(answer: &Answer) -> Vec<EntryAnswer> {
+    assert_eq!(answer.status, StatusCode::OK, "{answer:?}");
+    let response: AppendResponse = rmp_serde::from_slice(&answer.body).expect("the answers");
+    response.answers
+}
+
+fn accepted(stored: &Stored, space_seq: u64) -> EntryAnswer {
+    EntryAnswer::Accepted {
+        entry_hash: stored.hash(),
+        space_seq,
+    }
+}
+
+fn refused(code: ErrorCode) -> EntryAnswer {
+    EntryAnswer::Refused(code.as_str().to_owned())
 }
 
 fn assert_refused(answer: &Answer, status: StatusCode, refusal: &str, what: &str) {
@@ -264,7 +350,7 @@ async fn an_outsider_gets_the_same_404_as_for_no_space() {
     }
     for (method, path, body) in routes(space, member.device.id) {
         let answer = server.call(&member, method, &path, body).await;
-        assert_let_in(&answer, &format!("member: {method} {path}"));
+        assert_let_in(&answer, &format!("{method} {path}"));
     }
     server.close().await;
 }
@@ -315,7 +401,8 @@ async fn an_entry_of_another_device_is_403() {
     let answer = server
         .append(&member, space, append_of(vec![unreadable]))
         .await;
-    assert_let_in(&answer, "an unreadable entry");
+    let unreadable = [refused(ErrorCode::EncodingTruncated)];
+    assert_eq!(answers(&answer), unreadable);
     // The proof of a fork is of entries of others.
     let request = AppendRequest {
         entries: vec![operation(space, own)],
@@ -326,7 +413,7 @@ async fn an_entry_of_another_device_is_403() {
         packages: vec![],
     };
     let answer = server.append(&member, space, encoded(&request)).await;
-    assert_let_in(&answer, "the evidence");
+    assert_eq!(answers(&answer).len(), 1);
     server.close().await;
 }
 
@@ -341,7 +428,7 @@ async fn only_the_device_it_names_begins_a_log() {
     let answer = server
         .append(&device, space, append_of(vec![genesis(space)]))
         .await;
-    assert_let_in(&answer, "a genesis");
+    assert_eq!(answers(&answer).len(), 1);
     for (what, entries) in [
         (
             "it names another",
@@ -485,7 +572,7 @@ async fn a_list_past_its_bound_is_400() {
     ] {
         let path = format!("/v2/spaces/{space}/{path}");
         let answer = server.call(&member, "POST", &path, most).await;
-        assert_let_in(&answer, what);
+        assert_let_in(&answer, &format!("POST {path}"));
         let answer = server.call(&member, "POST", &path, past).await;
         assert_refused(&answer, StatusCode::BAD_REQUEST, "invalid_request", what);
     }
@@ -574,8 +661,8 @@ async fn log_v2_writes_pass_the_request_guard() {
         ),
         server.send(&member, ("POST", &packages), Some(grant.len()), slow(grant)),
     );
-    assert_let_in(&appended, "slow entries");
-    assert_let_in(&granted, "slow packages");
+    assert_let_in(&appended, &format!("POST {entries}"));
+    assert_let_in(&granted, &format!("POST {packages}"));
 
     for path in [&entries, &packages] {
         let undeclared = server
@@ -602,5 +689,235 @@ async fn log_v2_writes_pass_the_request_guard() {
             path,
         );
     }
+    server.close().await;
+}
+
+/// The server's own fault, of which the client hears no code of the core: it
+/// would take one for the answer to its request.
+fn assert_fault(answer: &Answer, what: &str) {
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    assert_refused(answer, status, "internal_error", what);
+    let text = String::from_utf8_lossy(&answer.body);
+    for code in ErrorCode::ALL {
+        assert!(!text.contains(code.as_str()), "{what}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_spoiled_log_answers_500_without_a_code() {
+    let server = TestServer::start(|_| {}).await;
+    let pool = &server.database.pool;
+    let (owner, removed) = (server.session().await, server.session().await);
+    let (lost, third) = (Device::random(), Device::random());
+    let others = [&removed.device, &lost, &third];
+    let mut log = server.begin(&owner, &others).await;
+    let space = log.space_id;
+    let edit = log.operation(&removed.device);
+    server.take(&removed, &mut log, edit.clone()).await;
+    let rotation = log.rotation(&owner.device, &[&removed.device]);
+    server.take(&owner, &mut log, rotation).await;
+    let repeated = [accepted(&edit, 2)];
+
+    // The certificate of another member: the core would refuse the removal of a
+    // third device with `log_reference_unknown`.
+    let certificate = "DELETE FROM log_v2.certificates WHERE hash = $1";
+    let done = sqlx::query(certificate)
+        .bind(&lost.certificate_hash[..])
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    let removal = log.rotation(&owner.device, &[&third]);
+    let answer = server.send_entries(&owner, space, &[&removal]).await;
+    assert_fault(&answer, "a lost certificate");
+    let answer = server.send_entries(&removed, space, &[&edit]).await;
+    assert_eq!(answers(&answer), repeated, "a lost certificate");
+    lost.publish(pool).await;
+    server.take(&owner, &mut log, removal).await;
+
+    // A torn body under right hashes: only the core sees it, and says why.
+    let torn = "UPDATE log_v2.entries SET body = substr(body, 2) \
+                WHERE space_id = $1 AND space_seq = 4";
+    spoil(pool, space, torn).await;
+    rehash(pool, space).await;
+    let next = log.operation(&owner.device);
+    let answer = server.send_entries(&owner, space, &[&next]).await;
+    assert_fault(&answer, "a torn body");
+    // The log is not loaded for one taken out.
+    let answer = server.send_entries(&removed, space, &[&edit]).await;
+    assert_eq!(answers(&answer), repeated, "a torn body");
+    server.close().await;
+}
+
+/// It would learn from the codes of the core how many times the key changed
+/// since its removal, and when.
+#[tokio::test]
+async fn a_removed_device_gets_one_answer() {
+    let server = TestServer::start(|_| {}).await;
+    let (owner, removed) = (server.session().await, server.session().await);
+    let own = &removed.device;
+    let mut log = server.begin(&owner, &[own]).await;
+    let taken = log.operation(own);
+    server.take(&removed, &mut log, taken.clone()).await;
+    let last = log.operation(own);
+    let rotation = log.rotation(&owner.device, &[own]);
+    server.take(&owner, &mut log, rotation).await;
+
+    let mut forged = taken.clone();
+    *forged.signature.last_mut().unwrap() ^= 1;
+    let unreadable = Stored {
+        body: vec![0xFF],
+        ..last.clone()
+    };
+    let mut all = vec![];
+    for changes in 0..3 {
+        if changes > 0 {
+            let rotation = log.rotation(&owner.device, &[]);
+            server.take(&owner, &mut log, rotation).await;
+        }
+        let unknown = kdf::sha256(Uuid::new_v4().as_bytes());
+        for (what, stored) in [
+            ("under its last manifest", &last),
+            (
+                "under the current epoch and an unknown manifest",
+                &log.operation_with(own, |entry| entry.manifest_hash = unknown),
+            ),
+            ("under the current manifest", &log.operation(own)),
+            ("a manifest", &log.manifest(own, |_| {})),
+            ("a manifest with packages", &log.rotation(own, &[])),
+            ("an unreadable body", &unreadable),
+            ("taken, with another signature", &forged),
+        ] {
+            let answer = server.send_entries(&removed, log.space_id, &[stored]).await;
+            all.push((changes, what, answer));
+        }
+    }
+    let (.., first) = &all[0];
+    assert_eq!(answers(first), [refused(ErrorCode::ManifestStale)]);
+    for (changes, what, answer) in &all {
+        assert_eq!(answer, first, "{what}, after {changes} more changes");
+    }
+    server.close().await;
+}
+
+/// The answer to what it sent before its removal may have been lost.
+#[tokio::test]
+async fn a_removed_device_repeats_what_was_taken() {
+    let server = TestServer::start(|_| {}).await;
+    let owner = server.session().await;
+    // An owner too, or it could not open an epoch.
+    let leaving = owner.device.sibling(2);
+    let leaving = server.session_of(leaving, true).await;
+    let forked = server.session().await;
+    let mut log = server
+        .begin(&owner, &[&leaving.device, &forked.device])
+        .await;
+    let space = log.space_id;
+
+    let kept = log.operation(&forked.device);
+    server.take(&forked, &mut log, kept.clone()).await;
+    let other = log.operation(&forked.device);
+    let cut = log.operation(&forked.device);
+    server.take(&forked, &mut log, cut.clone()).await;
+    let closure = log.fork_closure(&owner.device, &forked.device, (&cut, &other), false);
+    server.take(&owner, &mut log, closure).await;
+
+    let edit = log.operation(&leaving.device);
+    server.take(&leaving, &mut log, edit.clone()).await;
+    // It opens an epoch without itself, with a package for each who stays.
+    let last = log.rotation(&leaving.device, &[&leaving.device]);
+    server.take(&leaving, &mut log, last.clone()).await;
+    let rotation = log.rotation(&owner.device, &[]);
+    server.take(&owner, &mut log, rotation).await;
+
+    let stale = || refused(ErrorCode::ManifestStale);
+    let new = log.operation(&leaving.device);
+    for (what, entries, expected) in [
+        ("an edit", vec![&edit], vec![accepted(&edit, 5)]),
+        ("its own removal", vec![&last], vec![accepted(&last, 6)]),
+        (
+            "both",
+            vec![&edit, &last],
+            vec![accepted(&edit, 5), accepted(&last, 6)],
+        ),
+        (
+            "a new one after",
+            vec![&edit, &new],
+            vec![accepted(&edit, 5), stale()],
+        ),
+        ("a new one before", vec![&new, &edit], vec![stale()]),
+    ] {
+        let answer = server.send_entries(&leaving, space, &entries).await;
+        assert_eq!(answers(&answer), expected, "{what}");
+    }
+    // What a closure cut off is not in the log for its author any more.
+    let answer = server.send_entries(&forked, space, &[&kept, &cut]).await;
+    assert_eq!(answers(&answer), [accepted(&kept, 2), stale()]);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_returned_device_is_answered_by_the_core() {
+    let server = TestServer::start(|_| {}).await;
+    let (owner, returned) = (server.session().await, server.session().await);
+    let own = &returned.device;
+    let mut log = server.begin(&owner, &[own]).await;
+    let space = log.space_id;
+    let rotation = log.rotation(&owner.device, &[own]);
+    server.take(&owner, &mut log, rotation).await;
+    let unknown = |entry: &mut LogEntry| entry.manifest_hash = [9; 32];
+
+    let lost = log.operation_with(own, unknown);
+    let answer = server.send_entries(&returned, space, &[&lost]).await;
+    assert_eq!(answers(&answer), [refused(ErrorCode::ManifestStale)]);
+    let back = log.manifest(&owner.device, |next| add(next, own, Role::Editor));
+    server.take(&owner, &mut log, back).await;
+    let edit = log.operation(own);
+    assert_eq!(edit.entry().chain.chain_segment, 3);
+    server.take(&returned, &mut log, edit).await;
+    let lost = log.operation_with(own, unknown);
+    let answer = server.send_entries(&returned, space, &[&lost]).await;
+    assert_eq!(answers(&answer), [refused(ErrorCode::LogReferenceUnknown)]);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_busy_space_is_503() {
+    let server = TestServer::start(|_| {}).await;
+    let (member, removed) = (server.session().await, server.session().await);
+    let mut log = server.begin(&member, &[&removed.device]).await;
+    let taken = log.operation(&removed.device);
+    server.take(&removed, &mut log, taken.clone()).await;
+    let rotation = log.rotation(&member.device, &[&removed.device]);
+    server.take(&member, &mut log, rotation).await;
+    let edit = log.operation(&member.device);
+
+    let mut held = server.database.pool.begin().await.unwrap();
+    store::lock(&mut held, log.space_id).await.unwrap();
+    // A wait would tell it that somebody writes to the space.
+    let answer = server.send_entries(&removed, log.space_id, &[&taken]).await;
+    assert_eq!(answers(&answer), [accepted(&taken, 2)]);
+    let answer = server.send_entries(&member, log.space_id, &[&edit]).await;
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    assert_refused(&answer, status, "server_busy", "a held space");
+    assert_eq!(answer.headers[header::RETRY_AFTER], "5");
+    held.rollback().await.unwrap();
+    server.take(&member, &mut log, edit).await;
+    server.close().await;
+}
+
+/// With two of them as many requests as there are connections would wait for
+/// each other.
+#[tokio::test]
+async fn a_request_holds_one_connection() {
+    let server = TestServer::start_with(1, |_| {}).await;
+    let (owner, removed) = (server.session().await, server.session().await);
+    let mut log = server.begin(&owner, &[&removed.device]).await;
+    let edit = log.operation(&removed.device);
+    server.take(&removed, &mut log, edit.clone()).await;
+    let rotation = log.rotation(&owner.device, &[&removed.device]);
+    server.take(&owner, &mut log, rotation).await;
+    let answer = server.send_entries(&removed, log.space_id, &[&edit]).await;
+    assert_eq!(answers(&answer), [accepted(&edit, 2)]);
     server.close().await;
 }

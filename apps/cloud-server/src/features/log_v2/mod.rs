@@ -2,6 +2,7 @@
 //! server has neither the routes nor the tables.
 
 mod access;
+mod append;
 mod dto;
 mod handlers;
 #[cfg(test)]
