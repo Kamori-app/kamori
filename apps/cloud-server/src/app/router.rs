@@ -224,6 +224,8 @@ pub fn build_router(state: AppState) -> anyhow::Result<Router> {
         .merge(crate::features::operations::router::router())
         .merge(crate::features::ownership::router::router())
         .merge(crate::features::invites::router::router());
+    #[cfg(feature = "log-v2")]
+    let consumer_router = consumer_router.merge(crate::features::log_v2::router::router());
     let admin_router = crate::features::admin::router::router();
 
     Ok(Router::new()

@@ -35,6 +35,7 @@ fn is_large_protected_request(method: &Method, path: &str) -> bool {
     path == "/operations"
         || (path.starts_with("/spaces/") && path.ends_with("/blobs"))
         || is_rotation(path)
+        || is_log_v2_write(path)
 }
 
 /// Key rotations: `rotate-key` and the member revocation that rotates.
@@ -42,9 +43,24 @@ fn is_rotation(path: &str) -> bool {
     path.starts_with("/spaces/") && (path.ends_with("/rotate-key") || path.ends_with("/revoke"))
 }
 
+/// The two large writes of the v2 log, which only a stand server has.
+#[cfg(feature = "log-v2")]
+fn is_log_v2_write(path: &str) -> bool {
+    path.starts_with("/v2/spaces/") && (path.ends_with("/entries") || path.ends_with("/packages"))
+}
+
+#[cfg(not(feature = "log-v2"))]
+fn is_log_v2_write(_path: &str) -> bool {
+    false
+}
+
 /// The body limit of a large route (`is_large_protected_request`), the same
 /// constant its router passes to `DefaultBodyLimit`.
 fn route_body_limit(path: &str) -> u64 {
+    #[cfg(feature = "log-v2")]
+    if is_log_v2_write(path) {
+        return crate::features::log_v2::router::LOG_V2_BODY_LIMIT as u64;
+    }
     let limit = if is_rotation(path) {
         crate::features::spaces::router::ROTATION_BODY_LIMIT
     } else if path == "/operations" {
@@ -61,6 +77,8 @@ pub(crate) fn largest_request_body() -> u64 {
         crate::features::spaces::router::ROTATION_BODY_LIMIT,
         crate::features::operations::router::APPEND_BODY_LIMIT,
         crate::features::cas::router::UPLOAD_BODY_LIMIT,
+        #[cfg(feature = "log-v2")]
+        crate::features::log_v2::router::LOG_V2_BODY_LIMIT,
     ]
     .into_iter()
     .max()
@@ -352,5 +370,21 @@ mod tests {
             &Method::POST,
             "/spaces/00000000-0000-0000-0000-000000000001/blobs/not-a-route"
         ));
+    }
+
+    /// A shipped server treats the paths of the v2 log as any unknown ones.
+    #[test]
+    fn only_a_stand_guards_the_v2_log() {
+        let stand = cfg!(feature = "log-v2");
+        let space = "/v2/spaces/00000000-0000-0000-0000-000000000001";
+        for write in ["entries", "packages"] {
+            let path = format!("{space}/{write}");
+            assert_eq!(is_large_protected_request(&Method::POST, &path), stand);
+            assert!(!is_large_protected_request(&Method::GET, &path));
+        }
+        for small in ["packages/request", "packages/missing", "heads"] {
+            let path = format!("{space}/{small}");
+            assert!(!is_large_protected_request(&Method::POST, &path));
+        }
     }
 }

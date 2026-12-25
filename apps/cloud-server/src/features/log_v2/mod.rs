@@ -1,6 +1,12 @@
 //! The v2 log on a stand. Only a server built with `log-v2` has it; a shipped
 //! server has neither the routes nor the tables.
 
+mod access;
+mod dto;
+mod handlers;
+#[cfg(test)]
+mod http_tests;
+pub(crate) mod router;
 pub(crate) mod schema;
 #[cfg(test)]
 pub(crate) mod test_support;

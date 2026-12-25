@@ -19,5 +19,7 @@ pub(crate) use errors::{
     refusal_error, removal_too_large, request_timeout, rotation_too_large, server_busy,
     space_limit_reached, with_retry_after,
 };
+#[cfg(feature = "log-v2")]
+pub use errors::{cursor_unknown, package_request_too_soon};
 pub use msgpack::MsgPack;
 pub(crate) use msgpack::encode_msgpack;
