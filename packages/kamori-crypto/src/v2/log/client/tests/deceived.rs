@@ -643,6 +643,36 @@ fn a_closure_above_the_pinned_manifest_does_not_take_it_back() {
     assert!(given.iter().all(|s| next.outcome(&s.entry_ref) == APPLIED));
 }
 
+/// The same of a manifest under the pinned one, in the chain of another device.
+#[test]
+fn a_closure_above_the_pinned_line_does_not_take_it_back() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let second = w.log.append(&w.o, 1, next_manifest(&w, &g, |_| {}));
+    let pinned = w.log.append(&w.p, 1, next_manifest(&w, &second, |_| {}));
+    let last = w.log.append(&w.o, 1, edit(&second, 0x93A));
+    let mut v = view(&w);
+    for s in [&g, &second, &pinned, &last] {
+        give(&mut v, &w, s);
+    }
+    let pins = end(&mut v);
+    let removal = w.log.append(&w.p, 1, without(&w, &pinned, &w.o));
+
+    let mut next = sv(&w, Profile::Cloud, None, pins);
+    next.reached_server_head();
+    let mut given = Vec::new();
+    for s in [&g, &second, &pinned, &removal, &last] {
+        give(&mut next, &w, s);
+        given.push(s);
+        let read = given.len() >= 3;
+        let line = [&second, &pinned];
+        let applied = line.map(|s| next.outcome(&s.entry_ref) == APPLIED);
+        assert_eq!(applied, [read; 2], "{}", given.len());
+    }
+    assert_eq!(next.health(), SpaceHealth::Ok);
+    assert!(given.iter().all(|s| next.outcome(&s.entry_ref) == APPLIED));
+}
+
 /// The space stops before the pinned manifest is read. Then the order in which
 /// the rest of that line comes tells nothing: what a later removal cuts is not
 /// applied, whichever of the two was read first.

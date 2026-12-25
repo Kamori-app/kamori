@@ -2940,14 +2940,20 @@ impl SpaceView {
     /// The entries the pins confirm: each pinned head (the earlier session's
     /// pins and, in the cloud, the last good state of this session) that is
     /// here, and its ancestors by hash as far as they are here. In the cloud
-    /// the pinned manifest too, though the head above it is not here yet. In
-    /// the own store the middle of a read confirms nothing: what it confirms
-    /// would depend on the order of the files.
+    /// the pinned manifest and its line too, though the heads above them are not
+    /// here yet. In the own store the middle of a read confirms nothing: what it
+    /// confirms would depend on the order of the files.
     fn confirmed(&self, ix: &Index) -> Keys {
         if self.profile == Profile::OwnStore {
             return self.ancestors(ix, self.pins.iter());
         }
         let mut set = self.pinned_cover(ix);
+        for r in self
+            .under_the_pinned_manifest()
+            .map(|i| self.items[i].entry_ref)
+        {
+            self.add_ancestors(ix, &mut set, &r.chain, r.entry_hash);
+        }
         for head in self.last_good.iter().flat_map(|p| &p.chain_heads) {
             self.add_ancestors(ix, &mut set, &head.chain, head.entry_hash);
         }
@@ -3021,31 +3027,37 @@ impl SpaceView {
     }
 
     /// The cloud: the last pinned manifest and those under it, as far as they
-    /// are here, and the entries their closures name. The pins hold no head of
-    /// a chain that manifest names no more; the closure under it holds the
-    /// chain (2b «Закрепления»).
-    fn held_by_the_pinned_manifest(&self) -> Vec<EntryRef> {
-        let mut line = Vec::new();
+    /// are here, by item.
+    fn under_the_pinned_manifest(&self) -> impl Iterator<Item = usize> {
         let pins = self.pins.iter().filter(|_| self.profile == Profile::Cloud);
         let last = pins.flat_map(|p| &p.manifests).max_by_key(|(seq, _)| *seq);
-        let mut next = last.map(|(_, hash)| *hash);
+        let here = |hash: &[u8; 32]| {
+            let i = self.by_body.get(hash)?;
+            let is_verified = matches!(self.items[i].status, Status::Verified);
+            (is_verified && manifest_section(&self.items[i].entry).is_some()).then_some(i)
+        };
+        core::iter::successors(last.and_then(|(_, hash)| here(hash)), move |&i| {
+            here(&manifest_section(&self.items[i].entry)?.prev_manifest_hash)
+        })
+    }
+
+    /// The manifests of that line, and the entries their closures name. The pins
+    /// hold no head of a chain that the last manifest names no more; the closure
+    /// under it holds the chain (2b «Закрепления»).
+    fn held_by_the_pinned_manifest(&self) -> Vec<EntryRef> {
+        let mut line = Vec::new();
         let mut above: &[Closed] = &[];
-        while let Some(i) = next.and_then(|hash| self.by_body.get(&hash)) {
-            let item = &self.items[i];
-            let section = manifest_section(&item.entry);
-            let Some(section) = section.filter(|_| matches!(item.status, Status::Verified)) else {
-                break;
-            };
-            line.push(item.entry_ref);
-            for c in &section.closed_chains {
+        for i in self.under_the_pinned_manifest() {
+            line.push(self.items[i].entry_ref);
+            let closed = self.closures_in(i);
+            for c in closed {
                 // Most are those of the manifest above it.
                 let told = above.binary_search_by_key(&c.chain, |a| a.chain);
                 if !told.is_ok_and(|k| above[k] == *c) {
                     line.push(c.anchor());
                 }
             }
-            above = &section.closed_chains;
-            next = Some(section.prev_manifest_hash);
+            above = closed;
         }
         line
     }
