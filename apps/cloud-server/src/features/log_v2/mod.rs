@@ -10,12 +10,16 @@ mod http_tests;
 #[cfg(test)]
 mod integration_tests;
 mod packages;
+#[cfg(test)]
+mod race_tests;
 mod read;
 pub(crate) mod router;
 pub(crate) mod schema;
 mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod vectors_tests;
 #[cfg(test)]
 mod view_tests;
 

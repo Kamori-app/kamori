@@ -455,6 +455,57 @@ async fn only_the_device_it_names_begins_a_log() {
     server.close().await;
 }
 
+/// Both are let in while the space is not there, and both wait for its row: the
+/// one that comes second finds a log of another device under the lock.
+#[tokio::test]
+async fn two_geneses_make_one_space() {
+    let server = TestServer::start(|_| {}).await;
+    let pool = &server.database.pool;
+    let (one, two) = (server.session().await, server.session().await);
+    for session in [&one, &two] {
+        session.device.publish(pool).await;
+    }
+    for number in 0..10 {
+        let space = Uuid::new_v4();
+        let logs = [&one, &two].map(|s| Log::begin(space, &s.device, &[]));
+        let geneses = logs.each_ref().map(|log| &log.entries[0]);
+        let mut held = pool.begin().await.unwrap();
+        store::lock(&mut held, space).await.unwrap();
+        let releasing = async {
+            all_wait(pool, 2).await;
+            held.rollback().await.unwrap();
+        };
+        let entries = geneses.map(|genesis| [genesis]);
+        let (first, second, ()) = tokio::join!(
+            server.send_entries(&one, space, &entries[0]),
+            server.send_entries(&two, space, &entries[1]),
+            releasing,
+        );
+        let what = format!("space {number}");
+        let won = usize::from(first.status != StatusCode::OK);
+        let sessions = [&one, &two];
+        let (winner, loser) = match won {
+            0 => (first, second),
+            _ => (second, first),
+        };
+        assert_eq!(answers(&winner), [accepted(geneses[won], 1)], "{what}");
+        let nowhere = page_path(Uuid::new_v4(), START, 1);
+        let nowhere = server.call(&one, "GET", &nowhere, vec![]).await;
+        let nowhere = without_request_id(nowhere);
+        assert_refused(&loser, StatusCode::NOT_FOUND, "not_found", &what);
+        assert_eq!(without_request_id(loser), nowhere, "{what}");
+
+        // Nothing of the second is left, and the first goes on.
+        let path = page_path(space, START, 500);
+        let page = server.call(sessions[1 - won], "GET", &path, vec![]).await;
+        assert_eq!(without_request_id(page), nowhere, "{what}");
+        let edit = logs[won].operation(&sessions[won].device);
+        let answer = server.send_entries(sessions[won], space, &[&edit]).await;
+        assert_eq!(answers(&answer), [accepted(&edit, 2)], "{what}");
+    }
+    server.close().await;
+}
+
 #[tokio::test]
 async fn a_request_out_of_its_bounds_is_400() {
     let server = TestServer::start(|_| {}).await;

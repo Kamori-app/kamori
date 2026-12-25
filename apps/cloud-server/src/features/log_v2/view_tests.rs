@@ -28,10 +28,10 @@ use super::{
 };
 
 /// The choices that make a log. Its op ids are random all the same.
-struct Choices(u64);
+pub(super) struct Choices(pub(super) u64);
 
 impl Choices {
-    fn below(&mut self, count: usize) -> usize {
+    pub(super) fn below(&mut self, count: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -159,7 +159,7 @@ impl Random {
 }
 
 /// Reads all that `device` may see, in pages of random lengths.
-async fn read_whole(
+pub(super) async fn read_whole(
     pool: &PgPool,
     log: &Log,
     device: &Device,

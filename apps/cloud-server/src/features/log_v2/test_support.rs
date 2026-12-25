@@ -331,6 +331,13 @@ impl Device {
         )
     }
 
+    /// A new device of the same account. Those of `sibling` have one id for one
+    /// seed, whatever the account.
+    pub(crate) fn random_sibling(&self) -> Device {
+        let id = Uuid::new_v4();
+        Device::of(&self.account_seed, &kdf::sha256(id.as_bytes()), id, 1)
+    }
+
     /// The same device under its next certificate.
     pub(crate) fn renewed(&self) -> Device {
         let cert_generation = self.certificate.cert_generation + 1;

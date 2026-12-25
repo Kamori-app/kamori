@@ -691,7 +691,7 @@ async fn a_failed_query_keeps_its_cause() {
 
 /// The answers to one request of `entries`, sent by the device that signed the
 /// first.
-async fn sent(pool: &PgPool, entries: &[&Stored]) -> Vec<Answer> {
+pub(super) async fn sent(pool: &PgPool, entries: &[&Stored]) -> Vec<Answer> {
     let (batch, uploaded) = request_of(entries);
     let first = entries[0].entry();
     append::append(pool, first.space_id, first.chain.device_id, batch, uploaded)
@@ -700,7 +700,7 @@ async fn sent(pool: &PgPool, entries: &[&Stored]) -> Vec<Answer> {
         .expect("the space")
 }
 
-fn accepted(stored: &Stored, space_seq: u64) -> Answer {
+pub(super) fn accepted(stored: &Stored, space_seq: u64) -> Answer {
     Answer::Accepted {
         entry_hash: stored.hash(),
         space_seq,
@@ -708,7 +708,7 @@ fn accepted(stored: &Stored, space_seq: u64) -> Answer {
 }
 
 /// A space of `owner` and `others` whose genesis was accepted.
-async fn begun(pool: &PgPool, owner: &Device, others: &[&Device]) -> Log {
+pub(super) async fn begun(pool: &PgPool, owner: &Device, others: &[&Device]) -> Log {
     let log = Log::begin(Uuid::new_v4(), owner, others);
     for device in [owner].iter().chain(others) {
         device.publish(pool).await;
@@ -1291,7 +1291,7 @@ async fn a_fork_closure_keeps_its_evidence() {
 }
 
 /// Seeds `log` in `seeding`, and finds there the rows that `accepting` has of it.
-async fn assert_seeded_the_same(accepting: &PgPool, seeding: &PgPool, log: &Log) {
+pub(super) async fn assert_seeded_the_same(accepting: &PgPool, seeding: &PgPool, log: &Log) {
     seed(seeding, log.space_id, &log.entries).await;
     for table in ["spaces", "entries", "readers", "named", "evidence"] {
         let accepted = rows(accepting, log.space_id, table, false).await;
