@@ -1127,35 +1127,39 @@ mod served {
     }
 
     /// An edit over a branch of the generation before has its place by the base,
-    /// once an owner carried the stream over.
+    /// once an owner carried the stream over. An editor's snapshot under the same
+    /// `op_id` carries nothing: the server takes it, and the edit stays blocked.
     #[test]
     fn a_checkpoint_counts_the_base_of_its_generation() {
-        let r = &mut Random::new(1);
-        let mut h = Honest::new("over a base".into());
-        let first = opd(hash(&h.w.genesis), 0xC41, vec![]);
-        h.send(2, first).unwrap();
-        let end = h.close(r).expect("closed");
-        let mut h = h.next_generation(end);
-        let mut carry = Draft::ordinary(hash(h.manifest()), STREAM, vec![]);
-        carry.content_kind = entry::KIND_SNAPSHOT;
-        let anchor = h.view(None).anchor;
-        carry.op_id = Some(crate::v2::log::state::carry_op_id(&anchor, &STREAM));
-        h.send(0, carry.in_epoch(h.section().key_epoch)).unwrap();
-        let over = opd(hash(h.manifest()), 0xC42, vec![opref(&h.w.m, 0xC41)]);
-        let over = h.send(2, over.in_epoch(h.section().key_epoch)).unwrap();
-        let v = device(&h, &h.w.o);
-        assert_eq!(v.outcome(&over.entry_ref), Some(EntryOutcome::Applied));
-        let section = v.draft_checkpoint().unwrap();
-        let (whole, _) = h.checkpoint(r, 0, true);
-        assert_eq!(Section::Checkpoint(section.clone()), whole.section);
-        let at = v.next_entry(POINT).unwrap();
-        let what = Draft::control(POINT, at.manifest_hash, Section::Checkpoint(section));
-        let point = signed_in(2, &h.w.o, &at, 0xC43, what);
-        send_all(&mut h.server, &h.w.certs, &[point]);
+        let blocked = EntryOutcome::BlockedCausalHistory;
+        for (who, outcome) in [(0, EntryOutcome::Applied), (2, blocked)] {
+            let r = &mut Random::new(1);
+            let mut h = Honest::new("over a base".into());
+            let first = opd(hash(&h.w.genesis), 0xC41, vec![]);
+            h.send(2, first).unwrap();
+            let end = h.close(r).expect("closed");
+            let mut h = h.next_generation(end);
+            let mut carry = Draft::ordinary(hash(h.manifest()), STREAM, vec![]);
+            carry.content_kind = entry::KIND_SNAPSHOT;
+            let anchor = h.view(None).anchor;
+            carry.op_id = Some(crate::v2::log::state::carry_op_id(&anchor, &STREAM));
+            h.send(who, carry.in_epoch(h.section().key_epoch)).unwrap();
+            let over = opd(hash(h.manifest()), 0xC42, vec![opref(&h.w.m, 0xC41)]);
+            let over = h.send(2, over.in_epoch(h.section().key_epoch)).unwrap();
+            let v = device(&h, &h.w.o);
+            assert_eq!(v.outcome(&over.entry_ref), Some(outcome));
+            let section = v.draft_checkpoint().unwrap();
+            let (whole, _) = h.checkpoint(r, 0, true);
+            assert_eq!(Section::Checkpoint(section.clone()), whole.section);
+            let at = v.next_entry(POINT).unwrap();
+            let what = Draft::control(POINT, at.manifest_hash, Section::Checkpoint(section));
+            let point = signed_in(2, &h.w.o, &at, 0xC43, what);
+            send_all(&mut h.server, &h.w.certs, &[point]);
+        }
     }
 
     /// One request: the checkpoint, and the manifest that lets go of what it
-    /// covers and closes one more chain in the place.
+    /// covers.
     #[test]
     fn a_checkpoint_and_the_manifest_that_drops_closures_go_together() {
         let mut h = Honest::new("closures".into());

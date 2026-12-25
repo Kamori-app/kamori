@@ -274,7 +274,10 @@ impl ManifestSection {
 
     /// Lets go of the closures that a checkpoint with `frontier` covers: a head
     /// of the chain stands at the closure or above it, as the transition asks
-    /// (2a, invariant 3).
+    /// (2a, invariant 3). For a section with no new closure in it yet: one that
+    /// [`draft_closing`](crate::v2::log::client::SpaceView::draft_closing) has
+    /// just added stands at such a head too and would go, and nobody takes a
+    /// manifest without it (`manifest_change_not_permitted`).
     pub fn drop_covered(&mut self, frontier: &[EntryRef]) {
         self.closed_chains.retain(|closed| {
             !frontier.iter().any(|head| {
