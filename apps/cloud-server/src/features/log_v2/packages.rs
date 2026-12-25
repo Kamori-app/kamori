@@ -83,9 +83,10 @@ pub(super) async fn granted(
 /// The epoch of a pair, its first package and its last.
 type OwnRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
-/// The packages for the certificate that the current manifest gives the device:
-/// those for an earlier one are of another key. `None`: the device is not in
-/// that manifest.
+/// The packages for the certificate that the current manifest gives the device.
+/// Those for an earlier one, whose key may be another or the same, are left out:
+/// the answer does not say which certificate a package is for. `None`: the
+/// device is not in that manifest.
 pub(crate) async fn own(
     pool: &PgPool,
     space_id: Uuid,
@@ -213,6 +214,11 @@ pub(crate) async fn request(
     // One statement does not write a row twice.
     let epochs: BTreeSet<[u8; 32]> = epochs.iter().copied().collect();
     if !all_opened(&mut tx, space_id, &epochs).await? {
+        // A lost entry looks the same. Only a log that is whole says that there
+        // is no such epoch.
+        store::load(&mut tx, space_id)
+            .await?
+            .with_context(|| format!("the space {space_id} is gone under its lock"))?;
         tx.rollback().await?;
         let unknown = RequestRefusal::Core(ErrorCode::LogReferenceUnknown);
         return Ok(Some(Err(unknown)));
@@ -253,23 +259,33 @@ async fn stands(
 }
 
 /// The certificate that the current manifest, the last one of the log, gives the
-/// device. The rest of the log is not needed for it.
+/// device. Of the rest of the log only the number of entries is needed: with the
+/// last manifest lost, the one before it would look current.
 async fn certificate_of(
     tx: &mut Transaction<'_, Postgres>,
     space_id: Uuid,
     device_id: Uuid,
 ) -> anyhow::Result<[u8; 32]> {
     let context = || format!("the current manifest of the space {space_id}");
-    let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-        "SELECT entry_hash, body FROM log_v2.entries \
-         WHERE space_id = $1 AND content_kind = $2 ORDER BY space_seq DESC LIMIT 1",
+    let row: Option<(Vec<u8>, Vec<u8>, i64, i64)> = sqlx::query_as(
+        "SELECT entry_hash, body, head_seq, space_seq + ( \
+             SELECT count(*) FROM log_v2.entries AS later \
+             WHERE later.space_id = $1 AND later.space_seq > manifest.space_seq \
+         ) FROM ( \
+             SELECT * FROM log_v2.entries \
+             WHERE space_id = $1 AND content_kind = $2 ORDER BY space_seq DESC LIMIT 1 \
+         ) AS manifest JOIN log_v2.spaces USING (space_id)",
     )
     .bind(space_id)
     .bind(i16::from(KIND_MANIFEST))
     .fetch_optional(&mut **tx)
     .await
     .with_context(context)?;
-    let (entry_hash, body) = row.with_context(context)?;
+    let (entry_hash, body, head_seq, last_seq) = row.with_context(context)?;
+    if last_seq != head_seq {
+        let lost = anyhow!("with those after it the log ends at {last_seq}, not {head_seq}");
+        return Err(lost.context(context()));
+    }
     let entry = parsed(&entry_hash, &body).with_context(context)?;
     let Section::Manifest(manifest) = &entry.section else {
         return Err(anyhow!("an entry of another kind").context(context()));

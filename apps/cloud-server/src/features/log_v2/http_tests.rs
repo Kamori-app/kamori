@@ -1293,6 +1293,35 @@ async fn packages_go_over_http() {
     server.close().await;
 }
 
+/// `log_reference_unknown` would tell the device that there is no such epoch.
+#[tokio::test]
+async fn a_request_for_a_lost_epoch_is_500() {
+    let server = TestServer::start(|_| {}).await;
+    let owner = server.session().await;
+    let mut log = server.begin(&owner, &[]).await;
+    for _ in 0..2 {
+        let rotation = log.rotation(&owner.device, &[]);
+        server.take(&owner, &mut log, rotation).await;
+    }
+    let (space, epochs) = (log.space_id, log.space.epochs());
+    let unknown = Some(ErrorCode::LogReferenceUnknown.as_str().to_owned());
+    let answer = server.ask(&owner, space, &[[9; 32]]).await;
+    assert_eq!(outcome(&answer), unknown);
+
+    let lose = "DELETE FROM log_v2.entries WHERE space_id = $1 AND space_seq = 2";
+    spoil(&server.database.pool, space, lose).await;
+    for asked in [&epochs[1..2], &epochs[1..], &[[9; 32]]] {
+        let answer = server.ask(&owner, space, asked).await;
+        assert_fault(&answer, &format!("{asked:?}"));
+    }
+    assert_eq!(server.count(space, REQUESTS).await, 0);
+    // The whole log is loaded for a refusal only.
+    let answer = server.ask(&owner, space, &[epochs[0], epochs[2]]).await;
+    assert_eq!(outcome(&answer), None);
+    assert_eq!(server.count(space, REQUESTS).await, 2);
+    server.close().await;
+}
+
 #[tokio::test]
 async fn a_second_request_within_a_minute_is_too_soon() {
     let server = TestServer::start(|_| {}).await;

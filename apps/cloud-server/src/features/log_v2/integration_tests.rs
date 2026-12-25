@@ -2732,7 +2732,7 @@ async fn a_device_gets_only_its_own_packages() {
         assert_eq!(own(pool, space_id, device).await, Some(vec![package]));
     }
 
-    // Under its next certificate it opens packages with another key.
+    // Its next certificate is another recipient, even with the same key.
     let renewed = renew(pool, &mut log, &second).await;
     assert_eq!(own(pool, space_id, &renewed).await, Some(vec![]));
     let line = |asked| Some(vec![lacks(epoch, to(&renewed), asked)]);
@@ -2911,6 +2911,36 @@ async fn packages_under_a_spoiled_manifest_are_an_error() {
         }
         let requests = rows(pool, space_id, "package_requests", false).await;
         assert!(requests.is_empty(), "{statement}");
+    }
+    database.close().await;
+}
+
+/// Without its last manifest a log would give the device the certificate it had
+/// before.
+#[tokio::test]
+async fn a_lost_last_manifest_does_not_bring_back_the_one_before() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, device) = (Device::new(1), Device::new(2));
+    for goes_on in [false, true] {
+        let mut log = begun(pool, &owner, &[&device]).await;
+        let renewed = renew(pool, &mut log, &device).await;
+        if goes_on {
+            let edit = log.operation(&owner);
+            put(pool, &mut log, edit).await;
+        }
+        let (space_id, epoch) = (log.space_id, log.entries[0].hash());
+        assert_eq!(own(pool, space_id, &renewed).await, Some(vec![]));
+        let lose = "DELETE FROM log_v2.entries WHERE space_id = $1 AND space_seq = 2";
+        spoil(pool, space_id, lose).await;
+        let own = packages::own(pool, space_id, device.id).await.err();
+        let request = packages::request(pool, space_id, device.id, &[epoch]).await;
+        for (what, error) in [("own", own), ("request", request.err())] {
+            let text = format!("{:#}", error.expect(what));
+            assert!(text.contains(&space_id.to_string()), "{what}: {text}");
+        }
+        let requests = rows(pool, space_id, "package_requests", false).await;
+        assert!(requests.is_empty(), "goes on: {goes_on}");
     }
     database.close().await;
 }
