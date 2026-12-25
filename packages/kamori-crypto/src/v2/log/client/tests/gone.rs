@@ -26,11 +26,16 @@ fn read(h: &Honest, pins: Option<Pins>, list: &[Signed]) -> SpaceView {
 /// `m` writes, closes its segment and goes on in the next one; an owner covers
 /// it and lets it go.
 fn round(h: &mut Honest, r: &mut Random) {
+    round_closed_by(h, r, M);
+}
+
+/// The same, the segment closed by the device `by`.
+fn round_closed_by(h: &mut Honest, r: &mut Random, by: usize) {
     for _ in 0..1 + r.below(3) {
         h.write(r, M);
     }
     let end = h.head(M).unwrap();
-    assert!(h.next(M, |m| closes(m, end)));
+    assert!(h.next(by, |m| closes(m, end)));
     let who = r.below(2);
     assert!(h.let_go(r, who));
 }
@@ -174,8 +179,10 @@ fn the_pinned_manifest_holds_every_entry_of_a_chain_let_go() {
 fn a_restart_beside_a_stop_shows_the_chains_let_go() {
     let r = &mut Random::new(0x94);
     let mut h = Honest::new("stopped".into());
-    for _ in 0..3 {
-        round(&mut h, r);
+    // The manifest that closes a chain stands in it, or in the owner's: then the
+    // closure alone vouches for the entries.
+    for by in [M, 0, M] {
+        round_closed_by(&mut h, r, by);
     }
     h.write(r, M);
     let v = read(&h, None, &h.all);
