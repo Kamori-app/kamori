@@ -534,6 +534,79 @@ fn a_reference_to_another_branch_does_not_count_for_monotonicity() {
     assert!(applied(&v, &e2), "{:?}", v.outcome(&e2.entry_ref));
 }
 
+/// Late removals make the main branch shorter, and then longer again. `c` takes `b`
+/// out below the last manifest that `a` has named, and `a` goes on under the one
+/// before it; then comes the removal of `c`, which cuts the first one. Nobody was
+/// wrong, and nothing `a` wrote is lost.
+#[test]
+fn a_reference_goes_back_with_the_main_branch() {
+    let mut w = ow();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x40), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let Section::Manifest(mut start) = w.g.entry.section.clone() else {
+        unreachable!()
+    };
+    start.members[0].devices.push(DeviceSlot {
+        device_id: d.device_id(),
+        chain_segment: 1,
+        device_certificate_hash: d.certificate_hash,
+    });
+    let start = Draft::control(
+        entry::KIND_MANIFEST,
+        start.prev_manifest_hash,
+        Section::Manifest(start),
+    );
+    w.log = LogBuilder::new(SPACE, 1);
+    let g = w.log.append(&w.a, 1, start);
+    let m2 = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let m3 = w.log.append(&w.b, 1, nm(&m2, |_| {}));
+    let m4 = w.log.append(&w.b, 1, nm(&m3, |_| {}));
+    let larger = |than: &Signed| {
+        let than = than.entry_ref.entry_hash;
+        move |s: &Signed| s.entry_ref.entry_hash > than
+    };
+    let out_b = revoking(&m2, ch(&w.b, 1), m3.entry_ref);
+    let out_b = grind(&mut w.log, &w.c, 1, &out_b, larger(&m3));
+    let out_c = revoking(&g, ch(&w.c, 1), gen0(&ch(&w.c, 1)));
+    let out_c = grind(&mut w.log, &d, 1, &out_c, larger(&m2));
+    let genesis = g.entry_ref.entry_hash;
+    let pins = Pins::created(Profile::OwnStore, &g.entry, genesis, &ACC).unwrap();
+    let last = |v: &SpaceView| v.current_manifest().map(|(hash, _)| hash);
+
+    // `a` reads, and writes under what is the last manifest for it.
+    let mut v = ov(Some(w.a.device_id()), Some(pins.clone()));
+    let mut all = vec![];
+    for (come, under) in [
+        (vec![&g, &m2, &m3, &m4], &m4),
+        (vec![&out_b], &m3),
+        (vec![&out_c], &m4),
+    ] {
+        for s in come {
+            gv(&mut v, &w, s);
+            all.push(s.clone());
+        }
+        v.reached_server_head();
+        if v.alarm().is_some() {
+            v.continue_after_alarm().unwrap();
+        }
+        assert_eq!(last(&v), Some(under.entry_ref.entry_hash));
+        let op = 0x7010 + all.len() as u128;
+        let edit = opd(under.entry_ref.entry_hash, op, vec![]);
+        let edit = w.log.append(&w.a, 1, edit);
+        gv(&mut v, &w, &edit);
+        all.push(edit);
+    }
+    let mut other = ov(Some(d.device_id()), Some(pins));
+    all.iter().rev().for_each(|s| gv(&mut other, &w, s));
+    for v in [&v, &other] {
+        assert!(sound(v), "{:?}", v.health());
+        for s in &all {
+            let is_cut = s.entry_ref == out_b.entry_ref;
+            assert_eq!(applied(v, s), !is_cut, "{:?}", v.outcome(&s.entry_ref));
+        }
+    }
+}
+
 #[test]
 fn a_smaller_checkpoint_that_cannot_come_does_not_hold_the_honest_one() {
     for revoked in [false, true] {
@@ -4101,9 +4174,9 @@ fn a_rebase_leaves_out_an_addition_that_rolls_the_lines_certificate_back() {
 }
 
 /// In the own store a checkpoint is no exception: under an older manifest than
-/// the entry before it, it is refused as any entry is.
+/// the entry before it, it is taken as any entry is.
 #[test]
-fn a_checkpoint_keeps_the_order_of_manifests_in_its_chain() {
+fn a_checkpoint_goes_back_with_the_main_branch_too() {
     let mut w = ow();
     let g = w.g.clone();
     let m2 = w.log.append(&w.a, 1, nm(&g, |_| {}));
@@ -4120,8 +4193,7 @@ fn a_checkpoint_keeps_the_order_of_manifests_in_its_chain() {
         }
         v.reached_server_head();
         assert_eq!(v.health(), SpaceHealth::Ok);
-        let regressed = EntryOutcome::Rejected(ErrorCode::LogReferenceRegressed);
-        assert_eq!(v.outcome(&k.entry_ref), Some(regressed));
+        assert_eq!(v.outcome(&k.entry_ref), Some(EntryOutcome::Applied));
     }
 }
 

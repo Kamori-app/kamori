@@ -3792,10 +3792,7 @@ impl SpaceView {
                         Decision::Apply { seq, kind } => {
                             out[i] = EntryOutcome::Applied;
                             let entry = &self.items[i].entry;
-                            // A manifest of another branch is not counted.
-                            if !off_main(&main, &manifest_index, &entry.manifest_hash) {
-                                last_seq[c] = seq;
-                            }
+                            last_seq[c] = seq;
                             if let Some(named) = &entry.checkpoint_ref
                                 && let Some(section) = self.point_named(&points, named)
                             {
@@ -4636,7 +4633,7 @@ impl SpaceView {
     ) -> Decision {
         let (last_seq, last_point) = last;
         let entry = &self.items[i].entry;
-        // The manifest it names, known and not below the chain's last.
+        // The manifest it names, known and in the cloud not below the chain's last.
         let named = run.named(&entry.manifest_hash);
         let is_genesis = run.manifests.is_empty() && self.is_seq_one(entry);
         let seq = match named {
@@ -4646,17 +4643,15 @@ impl SpaceView {
             // stops (`newer_under`).
             None => return Decision::Wait,
         };
-        // A checkpoint and a close in the cloud have stricter rules of their
-        // own, below: breaking one is an integrity error.
-        let ends_a_set = self.profile == Profile::Cloud
-            && matches!(
-                entry.section,
-                Section::Checkpoint(_) | Section::GenerationClose
-            );
-        if seq < last_seq
-            && !ends_a_set
-            && !off_main(run.main, run.manifest_index, &entry.manifest_hash)
-        {
+        // Not in the own store: there late removals make the main branch shorter and
+        // then longer again, and an honest reference goes back with it (2a «Общее
+        // хранилище»). A checkpoint and a close in the cloud have stricter rules
+        // of their own, below: breaking one is an integrity error.
+        let ends_a_set = matches!(
+            entry.section,
+            Section::Checkpoint(_) | Section::GenerationClose
+        );
+        if self.profile == Profile::Cloud && seq < last_seq && !ends_a_set {
             return Decision::Reject(ErrorCode::LogReferenceRegressed);
         }
         // The checkpoint it names, accepted and not below the chain's last.
@@ -6693,12 +6688,6 @@ fn within_limits(next: Pins, earlier: &Pins) -> Pins {
     } else {
         earlier.clone()
     }
-}
-
-/// Whether `manifest_hash` names an accepted manifest off the own store's
-/// main branch: such a reference does not count for monotonicity.
-fn off_main(main: &[usize], index: &Keys, manifest_hash: &[u8; 32]) -> bool {
-    !main.is_empty() && index.get(manifest_hash).is_some_and(|m| !main.contains(&m))
 }
 
 fn point_section(entry: &LogEntry) -> Option<&CheckpointSection> {

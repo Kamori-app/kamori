@@ -4062,7 +4062,7 @@ fn own_store_branch_race_monotonic() -> Vec<Value> {
     let back = w.log.append(&c, 1, op_draft(g, 0x953));
     let mut s = own_scenario(
         "own_store_branch_race_monotonic",
-        "monotonicity counts the main branch: after the main manifest of seq 2, naming the other one of seq 2 is no step back, naming seq 1 is",
+        "after the main manifest of seq 2 a device names the other one of seq 2, then seq 1: neither is a step back, for late removals make the main branch shorter and longer again",
         &w,
         &[&b, &c],
     );
@@ -4071,14 +4071,7 @@ fn own_store_branch_race_monotonic() -> Vec<Value> {
     s.entry(&by_b, APPLIED, NOT_SENT);
     s.entry(&first, APPLIED, NOT_SENT);
     s.entry(&second, APPLIED, NOT_SENT);
-    s.entry(&back, "rejected:log_reference_regressed", NOT_SENT);
-    s.pins_from = Some(vec![
-        genesis.clone(),
-        main.clone(),
-        other.clone(),
-        first.clone(),
-        second.clone(),
-    ]);
+    s.entry(&back, APPLIED, NOT_SENT);
     s.cases("ok")
 }
 
