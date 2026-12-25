@@ -523,6 +523,104 @@ fn a_checkpoint_does_not_roll_back_what_follows_when_the_space_stops() {
     assert_eq!(v.outcome(&op.entry_ref), Some(EntryOutcome::Applied));
 }
 
+/// `false`: the pins are those of before, and the read is not to be kept. The
+/// read after it, whole again, is.
+#[test]
+fn the_view_says_whether_a_read_was_pinned() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let op = w.log.append(&w.m, 1, opd(mh, 0xF01, vec![]));
+    let read = |pins: Option<Pins>, list: &[&Signed]| {
+        let mut v = sv(&w, Profile::Cloud, None, pins);
+        list.iter().for_each(|s| give(&mut v, &w, s));
+        v
+    };
+    let mut v = read(None, &[&g, &op]);
+    assert!(v.reached_server_head());
+    let pins = v.pins().unwrap();
+    assert!(pins.chain_heads.contains(&op.entry_ref));
+    // A read that brings nothing new.
+    assert!(v.reached_server_head());
+    assert_eq!(v.pins().as_ref(), Some(&pins));
+
+    // A fork, and a gap that is filled later.
+    let mut log = w.log.clone();
+    let gap = log.append(&w.p, 1, opd(mh, 0xF02, vec![]));
+    let past = log.append(&w.p, 1, opd(mh, 0xF03, vec![]));
+    let rival = w.log.clone().append(&w.p, 1, opd(mh, 0xF04, vec![]));
+    give(&mut v, &w, &past);
+    assert!(!v.reached_server_head());
+    assert_eq!(v.health(), SpaceHealth::Withheld);
+    assert_eq!(v.pins().as_ref(), Some(&pins));
+    // The first head of a view, with nothing told before it.
+    let mut first = read(None, &[&g, &op, &past]);
+    assert!(!first.reached_server_head());
+    assert_eq!(first.health(), SpaceHealth::Withheld);
+    assert_eq!(first.pins(), Some(trusting(&w)));
+    give(&mut v, &w, &gap);
+    assert!(v.reached_server_head());
+    let healed = v.pins().unwrap();
+    assert!(healed.chain_heads.contains(&past.entry_ref));
+    give(&mut v, &w, &rival);
+    assert!(!v.reached_server_head());
+    assert!(matches!(v.health(), SpaceHealth::IntegrityError(_)));
+    assert_eq!(v.pins(), Some(healed));
+
+    // A revocation, read in a space that stops until an update.
+    let revocation = next_manifest(&w, &g, |m| {
+        closes(m, w.log.head(&chain_of(&w.r)));
+        m.members.retain(|m| m.account_identity_hash != [0xC3; 32]);
+    });
+    let revocation = w.log.clone().append(&w.o, 1, revocation);
+    let revoked = (2, revocation.entry_ref.entry_hash);
+    let unknown = Draft::control(0x83, mh, Section::UnknownControl(vec![]));
+    let unknown = w.log.clone().append(&w.p, 1, unknown);
+    let pinned = [None, Some(pins.clone())].map(|before| {
+        let mut v = read(before, &[&g, &op, &unknown, &revocation]);
+        assert!(v.reached_server_head());
+        assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+        v.pins().unwrap()
+    });
+    assert!(pinned.iter().all(|p| p.manifests.contains(&revoked)));
+
+    // The next session without the manifest it pinned, stopped or not.
+    let [_, pins] = pinned;
+    for list in [&[&g, &op][..], &[&g, &op, &unknown]] {
+        let mut v = read(Some(pins.clone()), list);
+        assert!(!v.reached_server_head());
+        assert_eq!(v.pins().as_ref(), Some(&pins));
+    }
+}
+
+/// The stop is in the pinned line itself: a manifest that a newer version of the
+/// app pinned is here, and this one cannot tell what it holds.
+#[test]
+fn a_stop_at_the_pinned_manifest_pins_no_read() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let newer = next_manifest(&w, &g, |_| {});
+    let newer = tagged(&mut w.log, &w.o, newer, 0x8007);
+    let mut pins = trusting(&w);
+    pins.manifests.push((2, newer.entry_ref.entry_hash));
+    let mut v = sv(&w, Profile::Cloud, None, Some(pins.clone()));
+    give(&mut v, &w, &g);
+    give(&mut v, &w, &newer);
+    assert!(!v.reached_server_head());
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+    assert_eq!(v.pins(), Some(pins));
+}
+
+/// Without a trusted genesis there are no pins to keep.
+#[test]
+fn a_view_without_trust_pins_no_read() {
+    let w = world();
+    let mut v = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, None).unwrap();
+    give(&mut v, &w, &w.genesis);
+    assert!(!v.reached_server_head());
+    assert_eq!(v.pins(), None);
+}
+
 #[test]
 fn a_gap_behind_a_stop_is_still_withheld() {
     let mut w = world();
@@ -1364,6 +1462,7 @@ mod honest;
 mod kept;
 mod lapse;
 mod leaving;
+mod next;
 mod own;
 mod place;
 mod rest;

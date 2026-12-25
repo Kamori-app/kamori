@@ -94,11 +94,15 @@ impl World {
         evidence: &[&Signed],
         packages: &Packages,
     ) -> Appended {
-        let batch: Vec<_> = batch.iter().map(|s| pair_of(s)).collect();
+        let pairs: Vec<_> = batch.iter().map(|s| pair_of(s)).collect();
         let proofs: Vec<_> = evidence.iter().map(|s| pair_of(s)).collect();
         let sent = carried(packages);
-        self.space
-            .append(&batch, &proofs, &sent, &self.certs, &|_| Some(64))
+        let before = self.space.entries.len();
+        let got = self
+            .space
+            .append(&pairs, &proofs, &sent, &self.certs, &|_| Some(64));
+        self.keep(before, batch);
+        got
     }
 }
 
@@ -117,13 +121,6 @@ fn an_accepted_rotation_gives_its_packages_to_the_caller() {
         packages: packages.clone(),
     };
     assert_eq!(got.packages, Some(taken));
-    // The core keeps who has one, for each epoch apart.
-    for (to, _) in &packages {
-        assert!(w.space.holds(&epoch, to) && w.space.holds(&w.mh, to));
-    }
-    let stranger = PackageFor::Device([0x77; 32]);
-    assert!(!w.space.holds(&epoch, &stranger));
-    assert!(!w.space.holds(&[0x55; 32], &packages[0].0));
 }
 
 #[test]
@@ -184,13 +181,12 @@ fn a_stale_rotation_is_signed_again_with_another_key() {
     let packages = packages_of(&again, 2);
     let got = w.request(&[&again], &packages);
     assert_eq!(got.answers, [Ok(again.entry_ref)]);
-    assert_eq!(got.packages.expect("packages").packages, packages);
+    let taken = got.packages.expect("packages");
+    assert_eq!(taken.epoch_manifest, again.entry_ref.entry_hash);
+    assert_eq!(taken.packages, packages);
     // The refused one is stale for good.
     let got = w.request(&[&stale], &packages_of(&stale, 1));
     assert_eq!(got, refused(ManifestStale));
-    let to = &packages[0].0;
-    assert!(w.space.holds(&again.entry_ref.entry_hash, to));
-    assert!(!w.space.holds(&stale.entry_ref.entry_hash, to));
 }
 
 #[test]
@@ -202,6 +198,7 @@ fn a_first_manifest_without_every_package_opens_nothing() {
     };
     let mut w = world();
     w.space = ServerSpace::genesis(SPACE, 1, [0; 32], None, CHECKPOINT_STATE_MAX_BYTES).unwrap();
+    w.accepted.clear();
     let before = whole(&w.space);
     for (what, set, code) in bad_sets(&genesis) {
         assert_eq!(w.request(&[&genesis], &set), refused(code), "{what}");
@@ -243,14 +240,13 @@ fn a_refused_close_changes_nothing() {
     }
     let packages = packages_of(&genesis, 2);
     let got = w.close_with([&point, &close, &genesis], &packages);
-    let Ok(Closing::Opened(next, taken)) = got else {
+    let Ok(Closing::Opened(_, taken)) = got else {
         panic!("generation 2 is opened");
     };
     let epoch = genesis.entry_ref.entry_hash;
     assert_eq!(taken.epoch_manifest, epoch);
     assert_eq!(taken.issuer, w.o.device_id());
     assert_eq!(taken.packages, packages);
-    assert!(next.holds(&epoch, &packages[0].0) && !w.space.holds(&epoch, &packages[0].0));
 }
 
 /// A last checkpoint under an earlier manifest is stale before anyone looks at

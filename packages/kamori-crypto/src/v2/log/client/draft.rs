@@ -2,7 +2,7 @@
 //! manifest, or the close of the generation (2a «Запись при остановке»).
 
 use super::epochs::adds_rights;
-use super::stop::taken;
+use super::stop::{Ground, close, taken};
 use super::*;
 
 impl SpaceView {
@@ -40,25 +40,8 @@ impl SpaceView {
         if gate == WriteGate::SpaceStopped && adds_rights(current, next) {
             return Err(ErrorCode::ManifestChangeNotPermitted);
         }
-        // Past the signer's own fork it would put that below the history, and
-        // the other device could not close it any more.
         let chain = entry.chain;
-        let forks = self.forks(&on);
-        if forks
-            .iter()
-            .any(|f| f.chain == chain && f.closure.is_some())
-        {
-            return Err(ErrorCode::LogFork);
-        }
-        if self.misses_the_head_of(&chain) {
-            return Err(ErrorCode::LogReferenceUnknown);
-        }
-        let place = self.next_place(&on, &chain, taken);
-        let place = place.map_err(|i| match pass.out[i] {
-            EntryOutcome::Rejected(code) => code,
-            EntryOutcome::ReturnedToQueue => ErrorCode::LogAfterCut,
-            _ => ErrorCode::LogReferenceUnknown,
-        })?;
+        let place = self.own_place(&on, &chain)?;
         if place != (entry.position, entry.prev_entry_hash) {
             return Err(ErrorCode::LogChainMismatch);
         }
@@ -83,6 +66,87 @@ impl SpaceView {
             given: certificates,
         };
         self.check_next(&run, &line, &certificates, entry, &[0; 32], false)
+    }
+
+    /// The section of the next manifest in the cloud, as the last one the rules
+    /// accept: the caller changes what it means to and leaves the rest. Refused
+    /// as [`SpaceView::next_entry`] refuses a manifest, which gives the place
+    /// for it. Whether the change may be signed is
+    /// [`SpaceView::check_draft_manifest`]'s to say.
+    pub fn draft_section(&self) -> Result<ManifestSection, ErrorCode> {
+        self.next_entry(entry::KIND_MANIFEST)?;
+        let (hash, current) = self.current_manifest().ok_or(ErrorCode::ManifestStale)?;
+        Ok(ManifestSection {
+            manifest_seq: current.manifest_seq.saturating_add(1),
+            prev_manifest_hash: hash,
+            ..current.clone()
+        })
+    }
+
+    /// [`SpaceView::draft_section`] with `chain` closed: at its last entry that
+    /// has all below it here, or right before its fork, with the proof. The
+    /// device goes on in a new segment with `reopen`, or is out; its person stays
+    /// in the section, with no device if that was the last one, and then goes on
+    /// receiving the key of each new epoch, by its recovery package. To take the
+    /// person out the caller removes the member too.
+    ///
+    /// `manifest_change_not_permitted` when the last manifest does not have
+    /// `chain` open, and `log_fork` when nobody can close its fork. One entry of
+    /// the proof is not in the server's log: it goes in the request as evidence.
+    /// When the chain went on since the read the server answers `cut_stale`:
+    /// read on and draft again.
+    pub fn draft_closing(
+        &self,
+        chain: &ChainId,
+        reopen: bool,
+    ) -> Result<ManifestSection, ErrorCode> {
+        let mut next = self.draft_section()?;
+        if next
+            .device(&chain.device_id)
+            .is_none_or(|(_, slot)| slot.chain() != *chain)
+        {
+            return Err(ErrorCode::ManifestChangeNotPermitted);
+        }
+        let trusted = self.pins.as_ref().map(|p| p.trusted_genesis);
+        let trusted = trusted.ok_or(ErrorCode::LogReferenceUnknown)?;
+        let ix = self.index(&trusted);
+        let pass = self.settle(&ix, None);
+        let on = self.ground(&ix, &pass);
+        let closed = match self.forks(&on).iter().find(|f| f.chain == *chain) {
+            Some(fork) => fork.closure.ok_or(ErrorCode::LogFork)?,
+            None => self.closure_at_end(&on, *chain),
+        };
+        close(&mut next, closed, reopen);
+        Ok(next)
+    }
+
+    /// The place of the next entry of the signer's `chain`, and the hash before
+    /// it. No place:
+    /// - past its own fork, while another device can close that: `log_fork`. An
+    ///   entry there would put the fork below the history, and no other device
+    ///   could close it any more;
+    /// - while its last entry in the pins, or one under that, is not here, and
+    ///   past an entry that waits: `log_reference_unknown`;
+    /// - past one a closure cut, `log_after_cut`, or the rules refused: its code.
+    pub(super) fn own_place(
+        &self,
+        on: &Ground<'_>,
+        chain: &ChainId,
+    ) -> Result<(u64, [u8; 32]), ErrorCode> {
+        let forks = self.forks(on);
+        let mut forks = forks.iter();
+        if forks.any(|f| f.chain == *chain && f.closure.is_some()) {
+            return Err(ErrorCode::LogFork);
+        }
+        if self.misses_the_head_of(chain) {
+            return Err(ErrorCode::LogReferenceUnknown);
+        }
+        let place = self.next_place(on, chain, taken);
+        place.map_err(|i| match on.pass.out[i] {
+            EntryOutcome::Rejected(code) => code,
+            EntryOutcome::ReturnedToQueue => ErrorCode::LogAfterCut,
+            _ => ErrorCode::LogReferenceUnknown,
+        })
     }
 
     /// Whether this device may sign the close `entry` of the generation: under

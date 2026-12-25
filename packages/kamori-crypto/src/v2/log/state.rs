@@ -709,19 +709,27 @@ impl StateSize {
         }
     }
 
-    /// Adds an entry unless the state would then be longer than `limit`
-    /// (`space_state_full`, 2a «Контрольная точка»); a refused entry leaves
-    /// no trace. Undoing costs the touched stream once, on refusal only.
+    /// Adds an entry unless it is the first of a stream past the `streams` of
+    /// the generation (`space_stream_limit`, 2b «Пределы пространства»), or the
+    /// state would then be longer than `limit` (`space_state_full`, 2a
+    /// «Контрольная точка»); a refused entry leaves no trace. A stream of the
+    /// base counts from its first entry in this generation on. Undoing costs
+    /// the touched stream once, on a full state only.
     pub fn add_within(
         &mut self,
         entry_ref: EntryRef,
         entry: &LogEntry,
         owner_signed: bool,
         limit: u64,
+        streams: usize,
     ) -> Result<u64, ErrorCode> {
         let Some(stream_id) = stream_of(entry) else {
             return Ok(self.total());
         };
+        let new = self.by_stream.get(&uuid_key(&stream_id)).is_none();
+        if new && self.streams.len() >= streams {
+            return Err(ErrorCode::SpaceStreamLimit);
+        }
         let (at, created) = self.stream(stream_id);
         let stream = &mut self.streams[at];
         let switching = !in_graph(entry) && !stream.version_vector;

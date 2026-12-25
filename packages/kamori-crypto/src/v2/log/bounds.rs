@@ -9,6 +9,10 @@ pub const PARENTS_MAX: usize = 16;
 pub const MANIFEST_ACCOUNT_DEVICE_MAX: usize = 32;
 /// The most `closed_chains` of one manifest.
 pub const MANIFEST_CLOSED_CHAIN_MAX: usize = 512;
+/// From this many closures on, half of the most, an owner's device signs a
+/// checkpoint and a manifest that lets go of what it covers (2b «Пределы
+/// пространства (Э7)»).
+pub const CLOSED_CHAIN_CHECKPOINT_AT: usize = 256;
 /// A member may not add a closure once the manifest holds this many; the rest
 /// stays free for self-closures and the owner.
 pub const MANIFEST_MEMBER_ADD_CLOSED_LIMIT: usize = 448;

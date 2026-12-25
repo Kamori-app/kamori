@@ -7,11 +7,12 @@ use super::batch::{give_batch, parts};
 use super::batch_random::{Random, op_of};
 use super::*;
 use crate::v2::log::base::GenerationBase;
-use crate::v2::log::server::Closing;
+use crate::v2::log::server::{Appended, Closing};
 
 /// How many logs, and the first of them; others with `KAMORI_HONEST_LOGS` and
 /// `KAMORI_HONEST_FROM`.
 const LOGS: u64 = 100;
+const RESTORED_LOGS: u64 = 300;
 
 /// The cloud's space and its server.
 pub(super) struct Honest {
@@ -33,6 +34,10 @@ pub(super) struct Honest {
     /// The manifests the server took, and the checkpoints with their states.
     pub manifests: Vec<Signed>,
     pub points: Vec<(Signed, Vec<u8>)>,
+    /// The entries that proved the forks closed here, not in the log.
+    pub evidence: Vec<Signed>,
+    /// Every request goes to a server restored from `all`, too.
+    restores: bool,
     seen: Seen,
 }
 
@@ -54,6 +59,24 @@ struct Seen {
     left: usize,
     /// Devices taken out that came back.
     back: usize,
+    /// Chains closed for a fork.
+    forks: usize,
+}
+
+impl Seen {
+    fn add(&mut self, seen: &Seen) {
+        self.refused += seen.refused;
+        self.closed += seen.closed;
+        self.earlier += seen.earlier;
+        self.stale += seen.stale;
+        self.points += seen.points;
+        self.manifests += seen.manifests;
+        self.epochs += seen.epochs;
+        self.dropped += seen.dropped;
+        self.left += seen.left;
+        self.back += seen.back;
+        self.forks += seen.forks;
+    }
 }
 
 /// What closes the generation, the state of the checkpoint, the genesis of the
@@ -88,6 +111,8 @@ impl Honest {
             newer: None,
             manifests: vec![g],
             points: Vec::new(),
+            evidence: Vec::new(),
+            restores: false,
             seen: Seen::default(),
         }
     }
@@ -114,6 +139,8 @@ impl Honest {
             newer: None,
             manifests: vec![next],
             points: Vec::new(),
+            evidence: Vec::new(),
+            restores: self.restores,
             seen: Seen::default(),
         }
     }
@@ -136,13 +163,18 @@ impl Honest {
 
     /// A device with `pins`, or a new one.
     pub fn view(&self, pins: Option<Pins>) -> SpaceView {
+        self.view_of(None, pins)
+    }
+
+    /// The device `own`, in the generation of the log.
+    pub fn view_of(&self, own: Option<OwnIdentity>, pins: Option<Pins>) -> SpaceView {
         let (generation, anchor) = match &self.base {
             Some(base) => (2, base.anchor()),
             None => (1, [0; 32]),
         };
         let pins = Some(pins.unwrap_or_else(|| self.trusting.clone()));
         let base = self.base.clone();
-        SpaceView::new(Profile::Cloud, SPACE, generation, anchor, base, None, pins).unwrap()
+        SpaceView::new(Profile::Cloud, SPACE, generation, anchor, base, own, pins).unwrap()
     }
 
     pub fn signer(&self, who: usize) -> &Signer {
@@ -175,6 +207,11 @@ impl Honest {
 
     /// Sends `draft` of `who` to the server; what it refuses is not written.
     pub fn send(&mut self, who: usize, draft: Draft) -> Option<Signed> {
+        self.send_with(who, draft, &[])
+    }
+
+    /// `send`, with the `evidence` of a fork.
+    fn send_with(&mut self, who: usize, draft: Draft, evidence: &[&Signed]) -> Option<Signed> {
         let segment = self.segment(who)?;
         let mut log = self.w.log.clone();
         let mut draft = draft;
@@ -183,7 +220,7 @@ impl Honest {
             *op += 1;
         }
         let s = log.append(self.signer(who), segment, draft);
-        if send_to(&mut self.server, &self.w.certs, &s).is_err() {
+        if self.ask(&s, evidence).answers[0].is_err() {
             self.seen.refused += 1;
             self.refused.push(s);
             return None;
@@ -191,6 +228,41 @@ impl Honest {
         self.w.log = log;
         self.all.push(s.clone());
         Some(s)
+    }
+
+    /// The server's answer to `s`, the same as a restored one's.
+    pub(super) fn ask(&mut self, s: &Signed, evidence: &[&Signed]) -> Appended {
+        let twin = self.twin();
+        let packages = packages_of(s, 0);
+        let proofs = evidence.iter().map(|s| (&s.body[..], &s.signature[..]));
+        let proofs: Vec<(&[u8], &[u8])> = proofs.collect();
+        let certs = &self.w.certs;
+        let one = [(&s.body[..], &s.signature[..])];
+        let ask = |server: &mut ServerSpace| {
+            server.append(&one, &proofs, &carried(&packages), certs, &|_| Some(64))
+        };
+        let got = ask(&mut self.server);
+        if let Some(mut twin) = twin {
+            assert_eq!(ask(&mut twin), got, "{}: the answer", self.name);
+            self.same(&twin, "after the answer");
+        }
+        got
+    }
+
+    /// The server restored from all it took, if the log is to compare it.
+    fn twin(&self) -> Option<ServerSpace> {
+        if !self.restores {
+            return None;
+        }
+        let bodies: Vec<Vec<u8>> = self.all.iter().map(|s| s.body.clone()).collect();
+        let twin = self.server.restored(&bodies).expect("an open generation");
+        self.same(&twin, "restored");
+        Some(twin)
+    }
+
+    fn same(&self, twin: &ServerSpace, what: &str) {
+        let whole = |space: &ServerSpace| format!("{space:?}");
+        assert!(whole(twin) == whole(&self.server), "{}: {what}", self.name);
     }
 
     /// The checkpoint an entry names: the last, or seldom the one before.
@@ -229,7 +301,7 @@ impl Honest {
 
     /// A checkpoint of `who`; it names the heads, or for some chains an entry
     /// below, and always all of them with `whole`.
-    fn checkpoint(&self, r: &mut Random, who: usize, whole: bool) -> (Draft, Vec<u8>) {
+    pub(super) fn checkpoint(&self, r: &mut Random, who: usize, whole: bool) -> (Draft, Vec<u8>) {
         let m = self.section();
         let own = self.signer(who).device_id();
         let open = m.members.iter().flat_map(|m| &m.devices);
@@ -310,9 +382,18 @@ impl Honest {
 
     /// The next manifest, by `who`, sent; whether it was taken.
     pub fn next(&mut self, who: usize, edit: impl FnOnce(&mut ManifestSection)) -> bool {
+        self.next_with(who, &[], edit)
+    }
+
+    fn next_with(
+        &mut self,
+        who: usize,
+        evidence: &[&Signed],
+        edit: impl FnOnce(&mut ManifestSection),
+    ) -> bool {
         let mut draft = next_manifest(&self.w, self.manifest(), edit);
         draft.checkpoint_ref = self.points.last().map(|(p, _)| hash(p));
-        let Some(s) = self.send(who, draft) else {
+        let Some(s) = self.send_with(who, draft, evidence) else {
             return false;
         };
         self.manifests.push(s);
@@ -406,6 +487,43 @@ impl Honest {
         }
     }
 
+    /// The owner `who` closes a chain for a fork: at an entry of its last
+    /// segment the server never took another one. What comes after goes too.
+    pub(super) fn fork(&mut self, r: &mut Random, who: usize) {
+        let whom = r.below(4);
+        let Some(end) = self.head(whom) else { return };
+        let ordinary = |s: &&Signed| matches!(s.entry.section, Section::Ordinary(_));
+        let taken = self.all.iter().filter(ordinary);
+        let taken: Vec<&Signed> = taken.filter(|s| s.entry_ref.chain == end.chain).collect();
+        if taken.is_empty() {
+            return;
+        }
+        let s = taken[r.below(taken.len())].clone();
+        let mut log = LogBuilder::new(SPACE, self.w.log.log_generation);
+        let position = s.entry_ref.position - 1;
+        if position > 0 {
+            log.advance(&EntryRef {
+                chain: end.chain,
+                position,
+                entry_hash: s.entry.prev_entry_hash,
+            });
+        }
+        let draft = Draft::ordinary(s.entry.manifest_hash, STREAM, vec![]);
+        let mut draft = draft.in_epoch(s.entry.key_epoch);
+        draft.op_id = Some(Uuid::from_u128(0x3_0000 + self.all.len() as u128));
+        let rival = log.sign(self.signer(whom), end.chain.chain_segment, draft);
+        let closed = fork_closed(end.chain, position, s.entry.prev_entry_hash, &s, &rival);
+        let taken = self.next_with(who, &[&rival], |m| {
+            closes(m, end);
+            let of = |c: &&mut Closed| c.chain == end.chain;
+            *m.closed_chains.iter_mut().find(of).unwrap() = closed;
+        });
+        self.seen.forks += usize::from(taken);
+        if taken {
+            self.evidence.push(rival);
+        }
+    }
+
     /// An owner's control entry of a newer version, which a newer server took:
     /// this one does not know it, and refuses what comes after it in its chain.
     pub(super) fn write_newer(&mut self, r: &mut Random) {
@@ -480,14 +598,31 @@ impl Honest {
             draft.op_id = Some(next.entry.op_id);
             draft.key_epoch = next.entry.key_epoch;
             let next = LogBuilder::new(SPACE, 2).append(self.signer(who), 1, draft);
-            let closing = self.server.close_generation(
-                (&point.body, &point.signature),
-                (&close.body, &close.signature),
-                (&next.body, &next.signature),
-                &carried(&packages_of(&next, 0)),
-                &self.w.certs,
-                &|_| Some(64),
-            );
+            let twin = self.twin();
+            let packages = packages_of(&next, 0);
+            let certs = &self.w.certs;
+            let ask = |server: &mut ServerSpace| {
+                server.close_generation(
+                    (&point.body, &point.signature),
+                    (&close.body, &close.signature),
+                    (&next.body, &next.signature),
+                    &carried(&packages),
+                    certs,
+                    &|_| Some(64),
+                )
+            };
+            let closing = ask(&mut self.server);
+            if let Some(mut twin) = twin {
+                let told = |closing: &Result<Closing, ErrorCode>| match closing {
+                    Ok(Closing::Opened(next, packages)) => format!("{next:?} {packages:?}"),
+                    Ok(Closing::Replayed) => "replayed".into(),
+                    Err(code) => code.to_string(),
+                };
+                let again = ask(&mut twin);
+                let same = told(&again) == told(&closing);
+                assert!(same, "{}: the answer to the close", self.name);
+                self.same(&twin, "after the close");
+            }
             let server = match closing {
                 Ok(Closing::Opened(server, _)) => *server,
                 Ok(Closing::Replayed) => unreachable!("closed once"),
@@ -542,17 +677,7 @@ fn run(seed: u64, all: &mut Seen) {
     }
     let end = h.close(r);
     stops_no_device(&h, &end, r);
-    let seen = &h.seen;
-    all.refused += seen.refused;
-    all.closed += seen.closed;
-    all.earlier += seen.earlier;
-    all.stale += seen.stale;
-    all.points += seen.points;
-    all.manifests += seen.manifests;
-    all.epochs += seen.epochs;
-    all.dropped += seen.dropped;
-    all.left += seen.left;
-    all.back += seen.back;
+    all.add(&h.seen);
 }
 
 /// The devices read the log `h`, closed by `end`, each in its own way.
@@ -623,11 +748,18 @@ pub(super) fn stops_no_device(h: &Honest, end: &Option<End>, r: &mut Random) {
     }
 }
 
+/// How many logs to run, `logs` by default, and the first of them.
+pub(super) fn asked(logs: u64) -> (u64, u64) {
+    let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    (
+        number("KAMORI_HONEST_LOGS").unwrap_or(logs),
+        number("KAMORI_HONEST_FROM").unwrap_or(0),
+    )
+}
+
 #[test]
 fn a_log_an_honest_server_took_stops_no_device() {
-    let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
-    let logs = number("KAMORI_HONEST_LOGS").unwrap_or(LOGS);
-    let from = number("KAMORI_HONEST_FROM").unwrap_or(0);
+    let (logs, from) = asked(LOGS);
     let mut seen = Seen::default();
     for seed in from..from + logs {
         run(seed, &mut seen);
@@ -642,4 +774,56 @@ fn a_log_an_honest_server_took_stops_no_device() {
     assert!(seen.earlier > 0 && seen.stale > 0, "{seen:?}");
     assert!(seen.epochs > 0 && seen.back > 0, "{seen:?}");
     assert!(seen.dropped > seen.left && seen.left > 0, "{seen:?}");
+}
+
+/// A server that comes back from its accepted entries before every request
+/// answers as the one that never went down and keeps the same, forks and the
+/// next generation included.
+#[test]
+fn a_restored_server_answers_the_same() {
+    let (logs, from) = asked(RESTORED_LOGS);
+    let (mut seen, mut later) = (Seen::default(), Seen::default());
+    for seed in from..from + logs {
+        let r = &mut Random::new(seed);
+        let mut h = Honest::new(format!("restored log {seed}"));
+        h.restores = true;
+        // Three logs of four have forks and end with this generation: the next
+        // one starts from what a device has read, and none reads a fork without
+        // its evidence. The fourth goes on, and has its forks there.
+        let forks = !r.one_in(4);
+        for _ in 0..4 + r.below(14) {
+            match forks && r.one_in(5) {
+                true => {
+                    let who = r.below(2);
+                    h.fork(r, who);
+                }
+                false => h.step(r),
+            }
+        }
+        let end = h.close(r);
+        seen.add(&h.seen);
+        if let Some(end) = end.filter(|_| !forks) {
+            let mut h = h.next_generation(end);
+            for _ in 0..6 + r.below(6) {
+                match r.one_in(3) {
+                    true => {
+                        let who = r.below(2);
+                        h.fork(r, who);
+                    }
+                    false => h.step(r),
+                }
+            }
+            later.add(&h.seen);
+        }
+    }
+    if logs != RESTORED_LOGS {
+        println!("{seen:?} {later:?}");
+    }
+    if logs < RESTORED_LOGS {
+        return;
+    }
+    assert!(seen.forks > 0 && seen.dropped > 0, "{seen:?}");
+    assert!(seen.points > 0 && seen.refused > 0, "{seen:?}");
+    assert!(seen.closed > 0 && seen.stale > 0, "{seen:?}");
+    assert!(later.points > 0 && later.forks > 0, "{later:?}");
 }

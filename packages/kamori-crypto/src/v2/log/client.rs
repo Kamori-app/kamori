@@ -35,10 +35,12 @@ mod draft;
 mod epochs;
 mod grant;
 mod line;
+mod next;
 mod stop;
 use closures::{Closures, new_closures};
 pub use epochs::VerifiedEpoch;
 use line::{Grown, Held, Highest, Line};
+pub use next::NextEntry;
 pub use stop::{SpaceStop, StopAction, StopCause};
 
 /// What became of one entry.
@@ -1522,7 +1524,22 @@ impl SpaceView {
     /// as «continue» does, each manifest past a closure of theirs that is no
     /// candidate: it came in the same read as the closure, so it is not late
     /// for this device.
-    pub fn reached_server_head(&mut self) {
+    ///
+    /// `true` when the read gave the pins ([`SpaceView::pins`]), new or the same:
+    /// only then the caller keeps what it read and them, in one transaction.
+    /// `false` says «do not keep this read», not «do not write»: that is
+    /// [`SpaceView::write_gate`]'s, and a stopped space still takes the manifest
+    /// that mends it.
+    ///
+    /// - Give the view all the device keeps first, the entries and the evidence.
+    ///   Without them a sound log is `false` too: `log_reference_regressed`, and
+    ///   [`SpaceView::stop`] names [`StopCause::ServerBehind`].
+    /// - After an integrity error this view stays `false`, even once the server
+    ///   has mended its log: take a new one, from the same pins. What was only
+    ///   withheld heals in the same view when it comes.
+    /// - In the own store stopped until an update, `true` comes with the pins of
+    ///   before: what the stop holds back is not in them.
+    pub fn reached_server_head(&mut self) -> bool {
         self.reached_head = true;
         let before = self.pins.as_ref().and_then(|p| p.generation_close);
         let mut extra = Vec::new();
@@ -1530,7 +1547,9 @@ impl SpaceView {
             (self.alarm, extra) = self.recount();
         }
         self.evaluate();
-        if let Some((next, _)) = self.whole_read() {
+        let whole = self.whole_read();
+        let pinned = whole.is_some();
+        if let Some((next, _)) = whole {
             if self.profile == Profile::Cloud {
                 self.kept = Some(next);
             } else {
@@ -1539,6 +1558,7 @@ impl SpaceView {
             }
         }
         self.note_reopened(before);
+        pinned
     }
 
     /// The pins that a read which ends here leaves, and whether those of the set
@@ -4554,8 +4574,7 @@ impl SpaceView {
         }
     }
 
-    /// The base as [`rights::check_checkpoint`] reads it.
-    #[cfg(test)]
+    /// The base as [`rights::checkpoint_state`] reads it.
     fn base_view<'a>(
         &'a self,
         owner: &'a dyn Fn(&LogEntry) -> bool,

@@ -460,7 +460,7 @@ fn add_within_refuses_past_the_limit_and_forgets_the_entry() {
         };
         let (r, e) = &set[skip];
         assert_eq!(
-            before.add_within(*r, e, false, would - 1),
+            before.add_within(*r, e, false, would - 1, usize::MAX),
             Err(ErrorCode::SpaceStateFull)
         );
         assert_eq!(before.total(), alone.total());
@@ -475,8 +475,27 @@ fn add_within_refuses_past_the_limit_and_forgets_the_entry() {
         for (r, e) in &set[..skip] {
             exact.add(*r, e, false);
         }
-        assert_eq!(exact.add_within(*r, e, false, would), Ok(would));
+        let fits = exact.add_within(*r, e, false, would, usize::MAX);
+        assert_eq!(fits, Ok(would));
     }
+}
+
+/// The streams of the base do not count until this generation writes to them.
+#[test]
+fn a_stream_of_the_base_counts_from_its_first_entry() {
+    let before = [
+        mk(0x01, STREAM, 1, 0x10, &[]),
+        mk(0x01, OTHER, 2, 0x20, &[]),
+    ];
+    let base = compute_state(&pairs(&before), None);
+    assert_eq!(base.streams.len(), 2);
+    let mut size = StateSize::with_base([7; 32], &base);
+    let empty = size.total();
+    let mut add = |(r, e): (EntryRef, LogEntry)| size.add_within(r, &e, false, 1 << 20, 1);
+    assert!(add(mk(0x01, STREAM, 3, 0x30, &[])).is_ok_and(|total| total > empty));
+    let other = add(mk(0x01, OTHER, 4, 0x40, &[]));
+    assert_eq!(other, Err(ErrorCode::SpaceStreamLimit));
+    assert!(add(mk(0x01, STREAM, 5, 0x50, &[])).is_ok());
 }
 
 // A newer writer's entry in the state of a checkpoint (2b M-4). The
