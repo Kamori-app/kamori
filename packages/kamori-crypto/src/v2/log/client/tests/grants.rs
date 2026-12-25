@@ -744,30 +744,136 @@ fn a_manifest_on_a_refused_one_waits_for_a_certificate() {
     }
 }
 
-/// The device of `b` was restored from a copy and signed twice at one place, and
-/// then took `c` out over the second entry, at once or one more above it. That
-/// entry is late: the removal waits for it, whoever holds the place.
+/// `draft` by a newer writer: this version cannot read it.
+fn by_newer(mut draft: Draft) -> Draft {
+    draft.ext.set(0x8007, vec![1]);
+    draft
+}
+
+/// A newer writer's control entry waits for a file: the entry under it, one below
+/// that, or its manifest. Whom it takes out this version cannot tell, so nobody
+/// gets a key. With the file the space stops until an update.
 #[test]
-fn a_removal_waits_for_the_entry_under_it_whoever_holds_the_place() {
-    for between in [false, true] {
+fn what_a_newer_writer_signed_holds_every_key_back_while_it_waits() {
+    for (way, kind) in [(0, true), (1, true), (2, true), (0, false)] {
         let mut w = ow();
         let g = w.g.clone();
         let mh = g.entry_ref.entry_hash;
-        let first = w.log.sign(&w.b, 1, opd(mh, 0x7A3, vec![]));
+        let late = match way {
+            2 => w.log.append(&w.a, 1, nm(&g, |_| {})),
+            _ => w.log.append(&w.b, 1, opd(mh, 0x7A6, vec![])),
+        };
+        let more = (way == 1).then(|| w.log.append(&w.b, 1, opd(mh, 0x7A7, vec![])));
+        let over = if way == 2 { &late } else { &g };
+        let unread = match kind {
+            true => by_newer(nm(over, |next| without(&w, next, &w.c))),
+            false => Draft::control(0x83, mh, Section::UnknownControl(vec![])),
+        };
+        let unread = w.log.append(&w.b, 1, unread);
+        let mut v = ov(Some(w.a.device_id()), None);
+        let here = [&g, &unread].into_iter().chain(&more);
+        here.for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.outcome(&unread.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(v.health(), SpaceHealth::Syncing);
+        for to in [&w.a, &w.b, &w.c] {
+            assert_eq!(both(&v, &w, to), STALE, "way {way}");
+        }
+        let account = one(&v, &g, PackageFor::Recovery(ACC));
+        assert_eq!(account, Err(ErrorCode::ManifestStale));
+        gv(&mut v, &w, &late);
+        v.reached_server_head();
+        assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+        assert_eq!(both(&v, &w, &w.c), [NOT_HIS; 2]);
+    }
+}
+
+/// Nobody holds the keys back for good like that. A closure under the entry ends the
+/// wait, by a manifest of its level or of a higher one, whether another entry holds the
+/// place of the one it names or none does; and a device that is out holds nothing. The
+/// price is a limit of the own store (2b «Выдача в своём хранилище»): an honest removal
+/// cut like that is not seen by an old version, and `c` gets the key.
+#[test]
+fn a_closure_ends_the_wait_of_what_a_newer_writer_signed() {
+    for (taken, level) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let edit = |op| opd(g.entry_ref.entry_hash, op, vec![]);
+        let first = taken.then(|| w.log.sign(&w.b, 1, edit(0x7A8)));
+        let end = first.as_ref().map_or(gen0(&ch(&w.b, 1)), |s| s.entry_ref);
+        let made_up = |w: &mut Ow| {
+            w.log.append(&w.b, 1, edit(0x7A9));
+            let removal = by_newer(nm(&g, |next| without(w, next, &w.c)));
+            w.log.append(&w.b, 1, removal)
+        };
+        let removal = made_up(&mut w);
+        let mut v = ov(Some(w.a.device_id()), None);
+        let here = [&g, &removal].into_iter().chain(&first);
+        here.for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(both(&v, &w, &w.c), STALE);
+        let mut line = vec![g.clone()];
+        for seq in 2..=level {
+            let last = &line[line.len() - 1];
+            let next = match seq == level {
+                true => revoking(last, end.chain, end),
+                false => nm(last, |_| {}),
+            };
+            line.push(w.log.append(&w.a, 1, next));
+        }
+        line.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        // A device that starts here, with one more from the same author.
+        let again = made_up(&mut w);
+        let mut other = ov(Some(w.a.device_id()), None);
+        let here = [&again, &removal].into_iter().chain(&first).chain(&line);
+        here.for_each(|s| gv(&mut other, &w, s));
+        other.reached_server_head();
+        let cut = Some(EntryOutcome::Rejected(ErrorCode::LogAfterCut));
+        assert_eq!(other.outcome(&again.entry_ref), cut);
+        for v in [&v, &other] {
+            let outcome = v.outcome(&removal.entry_ref);
+            assert_eq!(outcome, cut, "taken {taken}, {level}");
+            assert_eq!(v.health(), SpaceHealth::Ok);
+            assert_eq!(both(v, &w, &w.c), GIVEN);
+        }
+    }
+}
+
+/// The device of `b` was restored from a copy and signed twice at one place, and
+/// then took `c` out over the second entry, at once or one more above it. That
+/// entry is late: the removal waits for it, whoever holds the place, and by a newer
+/// writer too. The first one names a checkpoint, which the others know nothing of.
+#[test]
+fn a_removal_waits_for_the_entry_under_it_whoever_holds_the_place() {
+    for (newer, between) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let chains = [&w.a, &w.b, &w.c].map(|s| ch(s, 1));
+        let point = cpd(mh, pt(&w.log, &chains, 1, None, &[]), None);
+        let point = w.log.append(&w.a, 1, point);
+        let mut first = opd(mh, 0x7A3, vec![]);
+        first.checkpoint_ref = Some(point.entry_ref.entry_hash);
+        let first = w.log.sign(&w.b, 1, first);
         let second = w.log.append(&w.b, 1, opd(mh, 0x7A4, vec![]));
         let more = between.then(|| w.log.append(&w.b, 1, opd(mh, 0x7A5, vec![])));
-        let removal = nm(&g, |next| without(&w, next, &w.c));
+        let mut removal = nm(&g, |next| without(&w, next, &w.c));
+        if newer {
+            removal = by_newer(removal);
+        }
         let removal = w.log.append(&w.b, 1, removal);
         let here: Vec<&Signed> = [&first, &removal].into_iter().chain(&more).collect();
         for order in orders(&here) {
             let mut v = ov(Some(w.a.device_id()), None);
-            gv(&mut v, &w, &g);
+            [&g, &point].iter().for_each(|s| gv(&mut v, &w, s));
             order.iter().for_each(|s| gv(&mut v, &w, s));
             v.reached_server_head();
             assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
             assert_eq!(v.health(), SpaceHealth::Syncing);
-            assert_eq!(both(&v, &w, &w.c), STALE);
-            assert_eq!(both(&v, &w, &w.b), GIVEN);
+            assert_eq!(both(&v, &w, &w.c), STALE, "newer {newer}");
+            assert_eq!(both(&v, &w, &w.b), if newer { STALE } else { GIVEN });
             gv(&mut v, &w, &second);
             v.reached_server_head();
             let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);

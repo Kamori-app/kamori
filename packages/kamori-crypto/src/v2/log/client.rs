@@ -3696,14 +3696,11 @@ impl SpaceView {
                         // control entry this version cannot read is judged by
                         // itself: what is refused under it may be good by the
                         // newer rules.
-                        (None, Some(code))
-                            if !self.judged_alone(&run, ix, i, code, order.levels) =>
-                        {
-                            Decision::Reject(code)
-                        }
-                        (None, _) => {
-                            self.decide(&run, &grown, i, (last_seq[c], last_point[c]), &ops)
-                        }
+                        (None, code) => self
+                            .by_chain(&run, ix, i, code, order.levels)
+                            .unwrap_or_else(|| {
+                                self.decide(&run, &grown, i, (last_seq[c], last_point[c]), &ops)
+                            }),
                     };
                     let decision = self.served_manifest(&run, i, decision);
                     // Under a newer writer's manifest, directly or through
@@ -5026,32 +5023,37 @@ impl SpaceView {
         None
     }
 
-    /// Whether the entry `i` is judged though its chain was refused with `code`
-    /// below it. In the own store a manifest refused below it, or a broken link,
-    /// refuses it as it does any other (rule 1 of the `levels`); what only
-    /// waits below it refuses nothing.
-    fn judged_alone(
+    /// What its chain makes of the entry `i`, refused below it with `code` or not;
+    /// `None` when the entry is judged by itself. In the own store a control entry
+    /// this version cannot read waits for a file missing down its chain, whoever holds
+    /// the place there; a manifest refused below it, or a broken link, refuses it as it
+    /// does any other (rule 1 of the `levels`), and what only waits there does not.
+    fn by_chain(
         &self,
         run: &Run<'_>,
         ix: &Index,
         i: usize,
-        code: ErrorCode,
+        code: Option<ErrorCode>,
         levels: Option<&Levels>,
-    ) -> bool {
+    ) -> Option<Decision> {
         let entry = &self.items[i].entry;
-        if entry.is_unknown_control() {
-            let refused = |levels: &Levels| match self.chain_before(ix, entry) {
-                Ok(before) => before
+        let alone = match levels {
+            _ if !entry.is_unknown_control() => {
+                self.profile == Profile::Cloud
+                    && code == Some(ErrorCode::LogAfterCut)
+                    && run.level(entry).is_some()
+                    && !run.cut(entry)
+            }
+            None => true,
+            Some(levels) => match self.chain_before(ix, entry) {
+                Ok(before) => !before
                     .iter()
                     .any(|&j| levels.verdicts[j].is_some_and(Verdict::refuses_chain)),
-                Err(verdict) => code == ErrorCode::LogChainMismatch || verdict.refuses_chain(),
-            };
-            return !levels.is_some_and(refused);
-        }
-        self.profile == Profile::Cloud
-            && code == ErrorCode::LogAfterCut
-            && run.level(entry).is_some()
-            && !run.cut(entry)
+                Err(Verdict::Waits) => return Some(Decision::Wait),
+                Err(_) => false,
+            },
+        };
+        code.filter(|_| !alone).map(Decision::Reject)
     }
 
     /// The server gave another entry for the place before `entry`, a control
