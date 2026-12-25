@@ -1005,6 +1005,55 @@ fn a_removal_waits_for_a_file_that_what_its_author_saw_needs() {
     }
 }
 
+/// The removal repeats a closure of a manifest that is not here yet, below what the
+/// history of its own branch says. It waits when `d` tells of that manifest;
+/// otherwise the closure is only wrong, and holds nobody.
+#[test]
+fn a_removal_waits_for_a_late_manifest_whose_closure_it_repeats() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let d = Signer::new(7, ACC, Uuid::from_u128(0x70), &["pim"]);
+    w.certs.0.push(d.certificate.clone());
+    let base = nm(&g, |next| {
+        let mut slot = slot_of(&d);
+        slot.chain_segment = next.manifest_seq;
+        next.members[0].devices.push(slot);
+    });
+    let base = w.log.append(&w.a, 1, base);
+    // `c` takes `a` out, and a manifest of `a` wins the level.
+    let late = nm(&base, |next| without(&w, next, &w.a));
+    let late = w.log.append(&w.c, 1, late);
+    let first = grind(&mut w.log, &w.a, 1, &nm(&base, |_| {}), |s| {
+        s.entry_ref.entry_hash < late.entry_ref.entry_hash
+    });
+    // `d` carries that over, and takes `b` out too.
+    let mut removal = nm(&first, |next| {
+        let devices = &mut next.members[0].devices;
+        devices.retain(|slot| slot.device_id != w.a.device_id());
+        closes(next, base.entry_ref);
+        without(&w, next, &w.b);
+    });
+    for (told, want, key) in [
+        (false, EntryOutcome::Discarded, [Ok(()); 2]),
+        (true, EntryOutcome::Waiting, STALE),
+    ] {
+        removal.seen_heads = told.then_some(late.entry_ref).into_iter().collect();
+        let removal = w.log.sign(&d, 2, removal.clone());
+        let mut v = ov(Some(w.c.device_id()), None);
+        for s in [&g, &base, &first, &removal] {
+            gv(&mut v, &w, s);
+        }
+        v.reached_server_head();
+        assert_eq!(v.outcome(&removal.entry_ref), Some(want));
+        assert_eq!(both(&v, &w, &w.b), key);
+        gv(&mut v, &w, &late);
+        v.reached_server_head();
+        let outcome = v.outcome(&removal.entry_ref);
+        assert_eq!(outcome, Some(EntryOutcome::Applied));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+    }
+}
+
 /// A closure that a manifest only repeats does not tell what its author read: its
 /// anchor may be lost, and the wait on a refused manifest still ends.
 #[test]

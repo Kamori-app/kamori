@@ -5265,7 +5265,8 @@ impl SpaceView {
                 prefer: &none,
                 close: CloseRule::Unsealed,
             };
-            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts, seals);
+            let told = || read_more[i];
+            let verdict = self.own_verdict(&run, ix, i, &levels.verdicts, seals, told);
             let run = Run {
                 manifests: &settled,
                 manifest_index: &settled_index,
@@ -5293,7 +5294,8 @@ impl SpaceView {
     }
 
     /// One manifest of the own store against the candidates of the levels
-    /// below it (`run.manifests`) and the verdicts given so far.
+    /// below it (`run.manifests`) and the verdicts given so far. `read_more`: its
+    /// author had read what is not here.
     fn own_verdict(
         &self,
         run: &Run<'_>,
@@ -5301,6 +5303,7 @@ impl SpaceView {
         i: usize,
         verdicts: &[Option<Verdict>],
         seals: &Seals,
+        read_more: impl Fn() -> bool,
     ) -> Verdict {
         let entry = &self.items[i].entry;
         let hash = &self.items[i].entry_ref.entry_hash;
@@ -5340,6 +5343,9 @@ impl SpaceView {
                 Verdict::Refused(code)
             }
             Err(ErrorCode::LogFork) => Verdict::Forked,
+            // A closure too low for its signer may repeat one of a manifest that is
+            // not here (2b «Унаследованное закрытие и инвариант 5»).
+            Err(ErrorCode::CutBelowHistory) if read_more() => Verdict::Waits,
             Err(_) => Verdict::Discarded,
         }
     }
