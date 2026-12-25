@@ -495,6 +495,31 @@ fn a_draft_closes_a_chain_below_its_hole() {
     }
 }
 
+/// The server is newer and took an entry this version cannot read, and one after
+/// it: the closure stands at the server's head, or it would be `cut_stale` for
+/// ever. What the rules refuse no honest server took.
+#[test]
+fn a_draft_closes_a_chain_past_what_waits_for_an_update() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let below = w.log.append(&w.m, 1, opd(gh, 0xC08, vec![]));
+    let newer = unknown_kind(&w);
+    let newer = w.log.append(&w.m, 1, newer);
+    let head = w.log.append(&w.m, 1, opd(gh, 0xC09, vec![]));
+    let refused = w.log.append(&w.r, 1, opd(gh, 0xC0A, vec![]));
+    let v = at_head(&w, &w.o, &[&g, &below, &newer, &head, &refused]);
+    assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
+    assert_eq!(v.outcome(&head.entry_ref), Some(EntryOutcome::Waiting));
+    for (whom, end) in [(&w.m, head.entry_ref), (&w.r, start_of(&w.r))] {
+        for reopen in [true, false] {
+            let next = v.draft_closing(&chain_of(whom), reopen).unwrap();
+            assert_eq!(next.closed_chains[0].anchor(), end);
+            assert!(checked(&v, &w, &w.o, next));
+        }
+    }
+}
+
 /// No closure ends it: a manifest stays in the history.
 #[test]
 fn a_fork_at_a_manifest_is_not_drafted() {
@@ -742,6 +767,12 @@ mod served {
         assert_eq!(v.outcome(&edit.entry_ref), Some(EntryOutcome::Applied));
         let next = v.next_entry(OP).unwrap();
         assert_eq!((next.chain, next.position), (at.chain, 2));
+        // A chain with nothing in it is closed at the start it has here.
+        let empty = v.draft_closing(&chain_of(&h.w.m), true).unwrap();
+        let at = v.next_entry(MANIFEST).unwrap();
+        let what = Draft::control(MANIFEST, at.manifest_hash, Section::Manifest(empty));
+        let closing = signed_in(2, &h.w.o, &at, 0xB97, what);
+        send_all(&mut h.server, &h.w.certs, &[closing]);
     }
 
     /// The server lost an entry and took another one for its place. An owner

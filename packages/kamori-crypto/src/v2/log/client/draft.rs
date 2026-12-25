@@ -83,10 +83,12 @@ impl SpaceView {
         })
     }
 
-    /// [`SpaceView::draft_section`] with `chain` closed: at its last entry the
-    /// rules take, or right before its fork, with the proof. The device goes on
-    /// in a new segment with `reopen`, or is out; its person stays in the
-    /// section, with no device if that was the last one.
+    /// [`SpaceView::draft_section`] with `chain` closed: at its last entry that
+    /// has all below it here, or right before its fork, with the proof. The
+    /// device goes on in a new segment with `reopen`, or is out; its person stays
+    /// in the section, with no device if that was the last one, and then goes on
+    /// receiving the key of each new epoch, by its recovery package. To take the
+    /// person out the caller removes the member too.
     ///
     /// `manifest_change_not_permitted` when the last manifest does not have
     /// `chain` open, and `log_fork` when nobody can close its fork. One entry of
@@ -112,7 +114,7 @@ impl SpaceView {
         let on = self.ground(&ix, &pass);
         let closed = match self.forks(&on).iter().find(|f| f.chain == *chain) {
             Some(fork) => fork.closure.ok_or(ErrorCode::LogFork)?,
-            None => self.closure_at_head(&self.taken_heads(&on), *chain),
+            None => self.closure_at_end(&on, *chain),
         };
         close(&mut next, closed, reopen);
         Ok(next)

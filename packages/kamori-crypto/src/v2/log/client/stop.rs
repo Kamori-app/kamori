@@ -370,16 +370,43 @@ impl SpaceView {
         chain: &ChainId,
         go_on: fn(EntryOutcome) -> bool,
     ) -> Result<(u64, [u8; 32]), usize> {
+        let (position, hash) = self.end_of(on, chain, go_on);
+        match on.ix.places.get(&place_key(chain, position)) {
+            Some(i) => Err(i),
+            None => Ok((position, hash)),
+        }
+    }
+
+    /// The first place of `chain` that is free or has an entry that does not let
+    /// it `go_on`, and the hash before it.
+    fn end_of(
+        &self,
+        on: &Ground<'_>,
+        chain: &ChainId,
+        go_on: fn(EntryOutcome) -> bool,
+    ) -> (u64, [u8; 32]) {
         let mut position = 1;
         let mut hash = entry::chain_genesis(&self.space_id, self.log_generation, chain);
-        while let Some(i) = on.ix.places.get(&place_key(chain, position)) {
-            if !go_on(on.pass.out[i]) {
-                return Err(i);
-            }
+        let at = |position| on.ix.places.get(&place_key(chain, position));
+        while let Some(i) = at(position).filter(|&i| go_on(on.pass.out[i])) {
             hash = self.items[i].entry_ref.entry_hash;
             position += 1;
         }
-        Ok((position, hash))
+        (position, hash)
+    }
+
+    /// The plain closure of `chain` where the server has its head, as far as this
+    /// device can tell: past what waits for an update too. A server takes no
+    /// closure below its head (`cut_stale`), and nothing read later would raise
+    /// one that stops at such an entry.
+    pub(super) fn closure_at_end(&self, on: &Ground<'_>, chain: ChainId) -> Closed {
+        let (next, entry_hash) = self.end_of(on, &chain, not_refused);
+        Closed {
+            chain,
+            position: next - 1,
+            entry_hash,
+            fork: None,
+        }
     }
 
     /// The pins hold a head of `chain`, the signer's, that is not here with all
