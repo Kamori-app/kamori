@@ -409,4 +409,21 @@ mod tests {
                 .is_none()
         );
     }
+
+    /// A route of the log would ask for a session first: 401.
+    #[cfg(not(feature = "log-v2"))]
+    #[tokio::test]
+    async fn the_shipped_router_has_no_v2_log() {
+        let app = build_router(crate::platform::test_support::test_state()).expect("router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/spaces/{}/entries", uuid::Uuid::new_v4()))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
 }
