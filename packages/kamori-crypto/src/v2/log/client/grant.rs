@@ -52,10 +52,11 @@ impl SpaceView {
     /// - without pins, or before the server's head, where a removal may be
     ///   still to come: `log_reference_unknown`;
     /// - in the cloud while a manifest waits: `manifest_stale`;
-    /// - in a stopped space, or with an alarm: `log_author_not_permitted` (2a
-    ///   «Запись при остановке», «Мимо журнала»). With pins that stand still
-    ///   (`pins_frozen`) too: a removal read since is not in them, and once it
-    ///   is lost nothing tells after a restart. A full list of candidates alone
+    /// - in a stopped space, with an alarm, or once a candidate of the own store
+    ///   closed the own segment: `log_author_not_permitted` (2a «Запись при
+    ///   остановке», «Мимо журнала»; 2b «Запоздавший отзыв»). With pins that stand
+    ///   still (`pins_frozen`) too: a removal read since is not in them, and once
+    ///   it is lost nothing tells after a restart. A full list of candidates alone
     ///   holds nothing back: the heads go on and hold the removal.
     ///
     /// Only after a whole read, not in the middle of the next one: the view
