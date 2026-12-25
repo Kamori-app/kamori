@@ -1528,6 +1528,15 @@ impl SpaceView {
     /// `false` says «do not keep this read», not «do not write»: that is
     /// [`SpaceView::write_gate`]'s, and a stopped space still takes the manifest
     /// that mends it.
+    ///
+    /// - Give the view all the device keeps first, the entries and the evidence.
+    ///   Without them a sound log is `false` too: `log_reference_regressed`, and
+    ///   [`SpaceView::stop`] names [`StopCause::ServerBehind`].
+    /// - After an integrity error this view stays `false`, even once the server
+    ///   has mended its log: take a new one, from the same pins. What was only
+    ///   withheld heals in the same view when it comes.
+    /// - In the own store stopped until an update, `true` comes with the pins of
+    ///   before: what the stop holds back is not in them.
     pub fn reached_server_head(&mut self) -> bool {
         self.reached_head = true;
         let before = self.pins.as_ref().and_then(|p| p.generation_close);

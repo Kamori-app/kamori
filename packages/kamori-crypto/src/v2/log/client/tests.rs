@@ -553,6 +553,11 @@ fn the_view_says_whether_a_read_was_pinned() {
     assert!(!v.reached_server_head());
     assert_eq!(v.health(), SpaceHealth::Withheld);
     assert_eq!(v.pins().as_ref(), Some(&pins));
+    // The first head of a view, with nothing told before it.
+    let mut first = read(None, &[&g, &op, &past]);
+    assert!(!first.reached_server_head());
+    assert_eq!(first.health(), SpaceHealth::Withheld);
+    assert_eq!(first.pins(), Some(trusting(&w)));
     give(&mut v, &w, &gap);
     assert!(v.reached_server_head());
     let healed = v.pins().unwrap();

@@ -3322,7 +3322,8 @@ fn pins_do_not_move_while_an_own_store_is_stopped() {
         for x in order {
             gv(&mut v, &w, x);
         }
-        v.reached_server_head();
+        // Whole, though what it leaves is what was there.
+        assert!(v.reached_server_head());
         assert_eq!(v.health(), SpaceHealth::StoppedUntilUpdate);
         // Held back by the stop: not pinned, so not applied until the
         // update's next whole read.
