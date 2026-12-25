@@ -35,10 +35,12 @@ mod draft;
 mod epochs;
 mod grant;
 mod line;
+mod next;
 mod stop;
 use closures::{Closures, new_closures};
 pub use epochs::VerifiedEpoch;
 use line::{Grown, Held, Highest, Line};
+pub use next::NextEntry;
 pub use stop::{SpaceStop, StopAction, StopCause};
 
 /// What became of one entry.

@@ -1,0 +1,566 @@
+//! The place of the next entry this device signs: what the view refuses, that
+//! an honest server takes the rest, and which heads the entry names.
+
+use super::batch::{give_batch, parts};
+use super::draft::stops;
+use super::stop::{at_head, of, remade, unknown_kind};
+use super::withheld::{case, forked, without};
+use super::*;
+use crate::v2::log::bounds::SEEN_HEADS_MAX;
+
+const OP: u8 = entry::KIND_OPERATION;
+const MANIFEST: u8 = entry::KIND_MANIFEST;
+const POINT: u8 = entry::KIND_CHECKPOINT;
+
+/// The entry of `by` at the place `at`, signed.
+fn signed_at(by: &Signer, at: &NextEntry, op: u128, what: Draft) -> Signed {
+    let entry = LogEntry {
+        content_kind: what.content_kind,
+        space_id: SPACE,
+        log_generation: 1,
+        chain: at.chain,
+        position: at.position,
+        prev_entry_hash: at.prev_entry_hash,
+        device_certificate_hash: at.device_certificate_hash,
+        op_id: Uuid::from_u128(op),
+        key_epoch: at.key_epoch,
+        manifest_hash: at.manifest_hash,
+        checkpoint_ref: at.checkpoint_ref,
+        seen_heads: at.seen_heads.clone(),
+        section: what.section,
+        ext: what.ext,
+    };
+    let body = entry.encode().expect("a well-formed entry");
+    let signature = crate::v2::log::testkit::sign_body(&by.key, &body);
+    let entry_ref = entry.entry_ref(entry::entry_hash(&body));
+    Signed {
+        entry,
+        body,
+        signature,
+        entry_ref,
+    }
+}
+
+fn edit_at(by: &Signer, at: &NextEntry, op: u128) -> Signed {
+    signed_at(by, at, op, opd(at.manifest_hash, op, vec![]))
+}
+
+/// Each row of the refusals, in their order: where it can, a view that a later
+/// row would refuse too, with another code.
+#[test]
+fn the_next_entry_is_refused_with_the_code_of() {
+    let refused = |v: &SpaceView, kind: u8, code: ErrorCode, what: &str| {
+        assert_eq!(v.next_entry(kind), Err(code), "{what}");
+    };
+    let unknown = ErrorCode::LogReferenceUnknown;
+    let not_his = ErrorCode::LogAuthorNotPermitted;
+
+    // The kind, then the trusted genesis: this view has none.
+    let blind = SpaceView::new(Profile::Cloud, SPACE, 1, [0; 32], None, None, None).unwrap();
+    for kind in [0x00, 0x80, 0x83, 0x85, 0x86, 0xFF] {
+        refused(&blind, kind, ErrorCode::LogKindNotAccepted, "the kind");
+    }
+    for kind in [OP, 0x02, 0x7F, MANIFEST, POINT] {
+        refused(&blind, kind, unknown, "no trusted genesis");
+    }
+    // The own store has its own rules.
+    let w = world();
+    let own = sv(&w, Profile::OwnStore, Some(w.o.device_id()), None);
+    refused(&own, OP, ErrorCode::LogKindNotAccepted, "the own store");
+
+    // A manifest waits: before the server's head and for a reader, too.
+    let k = case();
+    let mut v = of(&k.w, &k.w.r, None, &[&k.w.genesis, &k.x, &k.o1, &k.a]);
+    for _ in 0..2 {
+        assert_eq!(v.write_gate(), WriteGate::ManifestPending);
+        for kind in [OP, MANIFEST, POINT] {
+            refused(&v, kind, ErrorCode::ManifestStale, "a manifest waits");
+        }
+        v.reached_server_head();
+    }
+
+    // The space is stopped: before the head, too.
+    for (w, list) in stops() {
+        let mut given = vec![&w.genesis];
+        given.extend(&list);
+        let mut v = at_head(&w, &w.o, &given);
+        assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+        refused(&v, OP, not_his, "a stopped space");
+        refused(&v, POINT, not_his, "a stopped space");
+        assert!(v.next_entry(MANIFEST).is_ok(), "{:?}", v.health());
+        // The answer of the read says nothing of it.
+        assert_eq!(
+            v.reached_server_head(),
+            v.health() == SpaceHealth::StoppedUntilUpdate
+        );
+        assert!(v.next_entry(MANIFEST).is_ok(), "{:?}", v.health());
+    }
+    let mut w = world();
+    let g = w.genesis.clone();
+    let newer = unknown_kind(&w);
+    let newer = w.log.clone().append(&w.p, 1, newer);
+    let v = of(&w, &w.o, None, &[&g, &newer]);
+    assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+    refused(&v, OP, not_his, "stopped, not read");
+    refused(&v, MANIFEST, unknown, "stopped, not read");
+
+    // Not read to the head: a reader hears that first.
+    let mut v = of(&w, &w.r, None, &[&g]);
+    refused(&v, OP, unknown, "not read");
+    v.reached_server_head();
+    refused(&v, OP, not_his, "a reader writes");
+
+    // A closed generation, for a reader too.
+    let mut closed = world();
+    let (op, point, close, _) = closed_first_generation(&mut closed);
+    let next = cloud_genesis_of(&closed.genesis, &close, &closed.o, 0xB01);
+    let mut v = of(&closed, &closed.r, None, &[&g, &op, &point, &close]);
+    v.ingest_next_genesis(&next.body, &next.signature, &closed.certs)
+        .unwrap();
+    v.reached_server_head();
+    assert_eq!(v.write_gate(), WriteGate::Open);
+    for kind in [OP, MANIFEST, POINT] {
+        refused(&v, kind, ErrorCode::GenerationClosed, "closed");
+    }
+
+    // Who may sign what.
+    let mut v = view(&w);
+    give(&mut v, &w, &g);
+    v.reached_server_head();
+    refused(&v, MANIFEST, not_his, "no device of its own");
+    for (who, kinds) in [
+        (&w.o, &[OP, MANIFEST, POINT][..]),
+        (&w.m, &[OP, MANIFEST]),
+        (&w.r, &[MANIFEST]),
+    ] {
+        let v = at_head(&w, who, &[&g]);
+        for kind in [OP, MANIFEST, POINT] {
+            let answer = v.next_entry(kind).map(|_| ());
+            let expected = kinds.contains(&kind).then_some(()).ok_or(not_his);
+            assert_eq!(answer, expected, "{kind:#x}");
+        }
+    }
+    // The device id of `m` under another account.
+    let stranger = Signer::new(2, [0xEE; 32], w.m.device_id(), &["pim"]);
+    refused(&at_head(&w, &stranger, &[&g]), OP, not_his, "not its place");
+    // Out, with an entry past the closure besides.
+    let mut log = w.log.clone();
+    let out = log.append(&w.o, 1, without(&w, &g, &w.p));
+    let late = log.append(&w.p, 1, opd(out.entry_ref.entry_hash, 0xB02, vec![]));
+    let v = at_head(&w, &w.p, &[&g, &out, &late]);
+    refused(&v, MANIFEST, not_his, "out of the space");
+
+    // The own chain is forked, and a pinned entry past the fork is not here.
+    let f = forked(&w, |w| &w.p, 0xB03);
+    let mut log = w.log.clone();
+    log.advance(&f[0].entry_ref);
+    let lost = log.append(&w.p, 1, opd(g.entry_ref.entry_hash, 0xB05, vec![]));
+    let pins = earlier(&w, vec![g.entry_ref, lost.entry_ref]);
+    let mut v = of(&w, &w.p, Some(pins.clone()), &[&g, &f[0], &f[1]]);
+    v.reached_server_head();
+    refused(&v, MANIFEST, ErrorCode::LogFork, "the own fork");
+    // The pinned entry alone is missing.
+    let mut v = of(&w, &w.p, Some(pins), &[&g, &f[0]]);
+    v.reached_server_head();
+    refused(&v, MANIFEST, unknown, "an own pinned entry");
+
+    // An own entry waits.
+    let mut waits = opd(g.entry_ref.entry_hash, 0xB06, vec![]);
+    waits.checkpoint_ref = Some([0x78; 32]);
+    let waits = w.log.clone().append(&w.o, 1, waits);
+    let v = at_head(&w, &w.o, &[&g, &waits]);
+    assert_eq!(v.outcome(&waits.entry_ref), Some(EntryOutcome::Waiting));
+    refused(&v, MANIFEST, unknown, "an own entry waits");
+
+    // An own entry is refused: its own code.
+    let bad = next_manifest(&w, &g, |m| m.members[1].devices[0].chain_segment = 9);
+    let bad = w.log.append(&w.p, 1, bad);
+    let v = at_head(&w, &w.p, &[&g, &bad]);
+    let Some(EntryOutcome::Rejected(code)) = v.outcome(&bad.entry_ref) else {
+        panic!("{:?}", v.outcome(&bad.entry_ref));
+    };
+    assert!(![not_his, unknown].contains(&code));
+    refused(&v, MANIFEST, code, "an own entry refused");
+}
+
+/// The segment the last manifest names has no closure, so the code of a cut
+/// entry is asked of the chain itself; the device goes on in its next segment.
+#[test]
+fn a_cut_chain_gives_no_place() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let kept = w.log.append(&w.m, 1, opd(gh, 0xB11, vec![]));
+    let cut = w.log.append(&w.m, 1, opd(gh, 0xB12, vec![]));
+    let closing = closing_m_by(&mut w, &kept, true);
+    for own in [&w.m, &w.o] {
+        let v = at_head(&w, own, &[&g, &kept, &cut, &closing]);
+        let ix = v.index(&gh);
+        let pass = v.settle(&ix, None);
+        let on = v.ground(&ix, &pass);
+        let place = v.own_place(&on, &chain_of(&w.m));
+        assert_eq!(place, Err(ErrorCode::LogAfterCut));
+    }
+    let v = at_head(&w, &w.m, &[&g, &kept, &cut, &closing]);
+    let next = v.next_entry(OP).unwrap();
+    assert_eq!((next.chain.chain_segment, next.position), (2, 1));
+    // Not `cut`: a head is what the rules take.
+    let expected = vec![closing_head(&w, &g), kept.entry_ref, closing.entry_ref];
+    assert_eq!(next.seen_heads, expected);
+}
+
+fn closing_head(w: &World, g: &Signed) -> EntryRef {
+    assert_eq!(w.log.head(&chain_of(&w.o)), g.entry_ref);
+    g.entry_ref
+}
+
+/// `count` more people, one device each, in the genesis of the world.
+fn crowd(count: u8) -> (World, Vec<Signer>) {
+    let of = |n: u8| {
+        let mut account = [0xF0; 32];
+        account[31] = n;
+        let id = Uuid::from_u128(0x1000 + u128::from(n));
+        Signer::new(100 + n, account, id, &["pim"])
+    };
+    let more: Vec<Signer> = (0..count).map(of).collect();
+    let signers: Vec<&Signer> = more.iter().collect();
+    let w = remade(world(), &signers, |members| {
+        let account = |s: &Signer| s.certificate.account_identity_hash;
+        members.extend(more.iter().map(|s| member(account(s), Role::Editor, s)));
+    });
+    (w, more)
+}
+
+/// Seventy chains have heads: the open ones go first, and the rest is the next
+/// entry's.
+#[test]
+fn heads_past_the_64th_go_into_the_next_entry() {
+    let (mut w, more) = crowd(69);
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let edits = more.iter().enumerate();
+    let edits: Vec<Signed> = edits
+        .map(|(n, s)| w.log.append(s, 1, opd(gh, 0xB20 + n as u128, vec![])))
+        .collect();
+    let closing = next_manifest(&w, &g, |m| {
+        for s in &edits[..6] {
+            m.members
+                .retain(|x| x.devices[0].device_id != s.entry_ref.chain.device_id);
+            closes(m, s.entry_ref);
+        }
+    });
+    let closing = w.log.append(&w.o, 1, closing);
+    let mut all = vec![&g];
+    all.extend(&edits);
+    all.push(&closing);
+    let mut v = of(&w, &w.p, None, &[]);
+    give_batch(&mut v, &w.certs, &parts(&all));
+    assert!(v.reached_server_head());
+
+    let first = v.next_entry(OP).unwrap();
+    let mut expected = vec![closing.entry_ref];
+    expected.extend(edits[6..].iter().map(|s| s.entry_ref));
+    assert_eq!(expected.len(), SEEN_HEADS_MAX);
+    assert_eq!(first.seen_heads, expected);
+    let own = edit_at(&w.p, &first, 0xB80);
+    give(&mut v, &w, &own);
+    let second = v.next_entry(OP).unwrap();
+    let rest: Vec<EntryRef> = edits[..6].iter().map(|s| s.entry_ref).collect();
+    assert_eq!(second.seen_heads, rest);
+    let own = edit_at(&w.p, &second, 0xB81);
+    give(&mut v, &w, &own);
+    assert_eq!(v.next_entry(OP).unwrap().seen_heads, []);
+    assert!(v.reached_server_head());
+    assert_eq!(v.write_gate(), WriteGate::Open);
+}
+
+/// Each segment starts anew: what the one before it named does not count, and
+/// that chain is one of the others now.
+#[test]
+fn the_first_entry_of_a_segment_names_every_head() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let edit = |w: &mut World, op| {
+        let draft = opd(g.entry_ref.entry_hash, op, vec![]);
+        w.log.append(&w.p, 1, draft)
+    };
+    let p1 = edit(&mut w, 0xB31);
+    let mut v = at_head(&w, &w.m, &[&g, &p1]);
+    let first = v.next_entry(OP).unwrap();
+    assert_eq!((first.position, first.chain), (1, chain_of(&w.m)));
+    assert_eq!(first.seen_heads, [g.entry_ref, p1.entry_ref]);
+    let own = edit_at(&w.m, &first, 0xB32);
+    w.log.advance(&own.entry_ref);
+    give(&mut v, &w, &own);
+    assert_eq!(v.next_entry(OP).unwrap().seen_heads, []);
+    // Only what came since.
+    let p2 = edit(&mut w, 0xB33);
+    give(&mut v, &w, &p2);
+    assert_eq!(v.next_entry(OP).unwrap().seen_heads, [p2.entry_ref]);
+
+    let closing = closing_m_by(&mut w, &own, true);
+    give(&mut v, &w, &closing);
+    let next = v.next_entry(OP).unwrap();
+    assert_eq!((next.chain.chain_segment, next.position), (2, 1));
+    let every = [g.entry_ref, own.entry_ref, closing.entry_ref];
+    assert_eq!(next.seen_heads, every);
+}
+
+/// The server keeps an entry back: the chain is named below the hole, or not at
+/// all.
+#[test]
+fn a_head_with_a_hole_below_is_not_named() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let p = [0xB41, 0xB42, 0xB43].map(|op| w.log.append(&w.p, 1, opd(gh, op, vec![])));
+    for (given, named) in [
+        (vec![&g, &p[0], &p[2]], vec![p[0].entry_ref]),
+        (vec![&g, &p[1], &p[2]], vec![]),
+    ] {
+        let mut v = at_head(&w, &w.m, &given);
+        assert_eq!(v.health(), SpaceHealth::Withheld);
+        let seen = |v: &SpaceView, kind| v.next_entry(kind).unwrap().seen_heads;
+        let mut expected = vec![g.entry_ref];
+        expected.extend(&named);
+        assert_eq!(seen(&v, MANIFEST), expected);
+        // It is filled.
+        for s in &p {
+            give(&mut v, &w, s);
+        }
+        assert_eq!(seen(&v, OP), [g.entry_ref, p[2].entry_ref]);
+    }
+}
+
+/// Of two entries at one place the server has one, and the device cannot tell
+/// which: it may hold the other from an earlier session.
+#[test]
+fn a_forked_chain_is_named_only_below_the_fork() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let gh = g.entry_ref.entry_hash;
+    let below = w.log.append(&w.m, 1, opd(gh, 0xB51, vec![]));
+    let mut log = w.log.clone();
+    let f = [0xB52, 0xB53].map(|op| log.sign(&w.m, 1, opd(gh, op, vec![])));
+    log.advance(&f[0].entry_ref);
+    let above = log.append(&w.m, 1, opd(gh, 0xB54, vec![]));
+    let pins = earlier(&w, vec![g.entry_ref, above.entry_ref]);
+    for pins in [None, Some(pins)] {
+        for list in [[&f[0], &f[1], &above], [&f[1], &above, &f[0]]] {
+            let mut v = of(&w, &w.o, pins.clone(), &[&g, &below]);
+            list.iter().for_each(|s| give(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.write_gate(), WriteGate::SpaceStopped);
+            let next = v.next_entry(MANIFEST).unwrap();
+            assert_eq!(next.seen_heads, [below.entry_ref]);
+        }
+    }
+}
+
+#[cfg(feature = "log-server")]
+mod served {
+    use super::super::batch_random::Random;
+    use super::super::honest::{Honest, asked};
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// The device of `who`, with all of the log read.
+    fn device(h: &Honest, who: &Signer) -> SpaceView {
+        let mut v = of(&h.w, who, None, &[]);
+        let all: Vec<&Signed> = h.all.iter().collect();
+        give_batch(&mut v, &h.w.certs, &parts(&all));
+        assert!(v.reached_server_head());
+        v
+    }
+
+    /// The log of `seed`, as long as a random one of [`Honest`].
+    fn random_log(seed: u64) -> Honest {
+        let mut r = Random::new(seed);
+        let mut h = Honest::new(format!("log {seed}"));
+        for _ in 0..4 + r.below(14) {
+            h.step(&mut r);
+        }
+        h
+    }
+
+    /// Each device of the space writes after a random log, one after another:
+    /// the server takes it, and no device stops at it, its author neither.
+    #[test]
+    fn the_server_takes_the_next_entry() {
+        let (logs, from) = asked(100);
+        let (mut taken, mut refused) = (0, 0);
+        for seed in from..from + logs {
+            let mut h = random_log(seed);
+            for who in 0..4 {
+                let device_id = h.signer(who).device_id();
+                let role = h.section().device(&device_id).map(|(m, _)| m.role());
+                let mut v = device(&h, h.signer(who));
+                let next = v.next_entry(OP);
+                if role.is_none_or(|role| role == Role::Reader) {
+                    assert_eq!(next, Err(ErrorCode::LogAuthorNotPermitted), "log {seed}");
+                    refused += 1;
+                    continue;
+                }
+                let next = next.unwrap_or_else(|code| panic!("log {seed}, {who}: {code}"));
+                let s = edit_at(h.signer(who), &next, 0x4_0000 + who as u128);
+                let answer = h.ask(&s, &[]).answers[0];
+                assert_eq!(answer, Ok(s.entry_ref), "log {seed}, {who}");
+                h.w.log.advance(&s.entry_ref);
+                h.all.push(s.clone());
+                give(&mut v, &h.w, &s);
+                for mut v in [v, device(&h, h.signer(3))] {
+                    assert!(v.reached_server_head(), "log {seed}, {who}");
+                    assert_eq!(v.write_gate(), WriteGate::Open, "log {seed}, {who}");
+                    let outcome = v.outcome(&s.entry_ref);
+                    assert_eq!(outcome, Some(EntryOutcome::Applied), "log {seed}, {who}");
+                }
+                taken += 1;
+            }
+        }
+        assert!(logs < 100 || (taken > 200 && refused > 50));
+    }
+
+    /// The heads against a count over the whole log, with no index.
+    #[test]
+    fn the_seen_heads_are_what_came_since_the_own_entry() {
+        let (mut named, mut left_out) = (0, 0);
+        for seed in 1000..1060 {
+            let h = random_log(seed);
+            for who in 0..3 {
+                let v = device(&h, h.signer(who));
+                let Ok(next) = v.next_entry(OP) else {
+                    continue;
+                };
+                let own = h.all.iter().filter(|s| s.entry_ref.chain == next.chain);
+                let told: Vec<EntryRef> = own.flat_map(|s| s.entry.seen_heads.clone()).collect();
+                let mut heads: BTreeMap<ChainId, EntryRef> = BTreeMap::new();
+                for s in &h.all {
+                    let r = s.entry_ref;
+                    let last = heads.entry(r.chain).or_insert(r);
+                    if last.position < r.position {
+                        *last = r;
+                    }
+                }
+                let all = heads.len();
+                let new = |r: &EntryRef| {
+                    let mut told = told.iter().filter(|t| t.chain == r.chain);
+                    r.chain != next.chain && told.all(|t| t.position < r.position)
+                };
+                let expected: Vec<EntryRef> = heads.into_values().filter(new).collect();
+                assert_eq!(next.seen_heads, expected, "log {seed}, {who}");
+                let seen = &next.seen_heads;
+                assert!(seen.iter().all(|r| r.position > 0 && r.chain != next.chain));
+                assert!(seen.is_sorted_by(|a, b| a.chain < b.chain));
+                named += seen.len();
+                left_out += all - seen.len();
+            }
+        }
+        assert!(named > 100 && left_out > 100, "{named} {left_out}");
+    }
+
+    /// `batch` in one request, with the packages of the epoch it opens.
+    fn send_all(server: &mut ServerSpace, certs: &Certs, batch: &[Signed]) {
+        let packages: Vec<_> = batch.iter().flat_map(|s| packages_of(s, 0)).collect();
+        let entries = batch.iter().map(|s| (&s.body[..], &s.signature[..]));
+        let entries: Vec<(&[u8], &[u8])> = entries.collect();
+        let got = server.append(&entries, &[], &carried(&packages), certs, &|_| Some(64));
+        let expected: Vec<_> = batch.iter().map(|s| Ok(s.entry_ref)).collect();
+        assert_eq!(got.answers, expected);
+    }
+
+    /// One request: edits, a checkpoint and a manifest, with an edit under it.
+    /// Then a new key, and a manifest that moves the device itself to its next
+    /// segment and certificate, with an edit there.
+    #[test]
+    fn a_batch_goes_on_after_each_entry() {
+        let mut h = Honest::new("a batch".into());
+        let mut v = device(&h, &h.w.o);
+        let next = v.next_entry(OP).unwrap();
+        assert_eq!(next.position, 2);
+        let mut batch: Vec<Signed> = Vec::new();
+        let mut at = next;
+        let mut put = |at: &mut NextEntry, by: &Signer, what: Draft, log: &mut LogBuilder| {
+            let op = 0xB60 + batch.len() as u128;
+            let s = signed_at(by, at, op, what);
+            *at = at.after(&s.entry, s.entry_ref.entry_hash);
+            assert_eq!(at.seen_heads, []);
+            log.advance(&s.entry_ref);
+            batch.push(s);
+            batch.clone()
+        };
+        let g = h.w.genesis.clone();
+        let mut sent = Vec::new();
+        for _ in 0..5 {
+            let what = opd(at.manifest_hash, 0, vec![]);
+            sent = put(&mut at, &h.w.o, what, &mut h.w.log);
+        }
+        assert_eq!((at.position, at.checkpoint_ref), (7, None));
+        let edits: Vec<&Signed> = sent.iter().collect();
+        let section = Section::Checkpoint(point_over(&h.w, 1, None, &edits));
+        let what = Draft::control(POINT, at.manifest_hash, section);
+        sent = put(&mut at, &h.w.o, what, &mut h.w.log);
+        assert_eq!(at.checkpoint_ref, Some(sent[5].entry_ref.entry_hash));
+        let what = next_manifest(&h.w, &g, |_| {});
+        sent = put(&mut at, &h.w.o, what, &mut h.w.log);
+        let second = sent[6].clone();
+        assert_eq!(at.manifest_hash, second.entry_ref.entry_hash);
+        assert_eq!((at.key_epoch, at.position), (1, 9));
+        let what = opd(at.manifest_hash, 0, vec![]);
+        sent = put(&mut at, &h.w.o, what, &mut h.w.log);
+        send_all(&mut h.server, &h.w.certs, &sent);
+
+        // A new key goes alone, with its packages.
+        let what = next_manifest(&h.w, &second, |m| set_epoch(&SPACE, m, 2));
+        sent = put(&mut at, &h.w.o, what, &mut h.w.log);
+        let third = sent[8].clone();
+        send_all(&mut h.server, &h.w.certs, &sent[8..]);
+        assert_eq!((at.key_epoch, at.position), (2, 11));
+
+        // The device closes its segment where the manifest stands.
+        let renewed = h.w.o.reissued(|_| {});
+        h.w.certs.0.push(renewed.certificate.clone());
+        let head = h.w.log.head(&chain_of(&h.w.o));
+        let what = next_manifest(&h.w, &third, |m| {
+            closes(m, head);
+            m.members[0].devices[0].device_certificate_hash = renewed.certificate_hash;
+        });
+        let moved = signed_at(&h.w.o, &at, 0xB70, what);
+        at = at.after(&moved.entry, moved.entry_ref.entry_hash);
+        assert_eq!((at.chain.chain_segment, at.position), (4, 1));
+        let last = edit_at(&renewed, &at, 0xB71);
+        send_all(&mut h.server, &h.w.certs, &[moved.clone(), last.clone()]);
+
+        sent.extend([moved, last]);
+        give_batch(&mut v, &h.w.certs, &parts(&sent.iter().collect::<Vec<_>>()));
+        assert!(v.reached_server_head());
+        assert_eq!(v.write_gate(), WriteGate::Open);
+        let applied = Some(EntryOutcome::Applied);
+        assert!(sent.iter().all(|s| v.outcome(&s.entry_ref) == applied));
+        // The view tells the same place as `after`, the heads apart.
+        let next = v.next_entry(OP).unwrap();
+        let own = sent.last().unwrap();
+        let mut after = at.after(&own.entry, own.entry_ref.entry_hash);
+        after.seen_heads.clone_from(&next.seen_heads);
+        assert_eq!(next, after);
+    }
+
+    /// The server lost an entry and took another one for its place. An owner
+    /// that has both closes the fork: the server knows all the manifest names.
+    #[test]
+    fn the_server_takes_the_manifest_that_closes_a_fork() {
+        let mut h = Honest::new("a fork".into());
+        let g = h.w.genesis.clone();
+        let f = forked(&h.w, |w| &w.m, 0xB91);
+        let [kept, lost] = &f;
+        assert_eq!(h.ask(kept, &[]).answers[0], Ok(kept.entry_ref));
+        let pins = at_head(&h.w, &h.w.o, &[&g, lost]).pins();
+        let mut v = of(&h.w, &h.w.o, pins, &[&g, kept, lost]);
+        assert!(!v.reached_server_head());
+        let next = v.next_entry(MANIFEST).unwrap();
+        let what = super::super::withheld::mending(&h.w, &g, 1, &f);
+        let mending = signed_at(&h.w.o, &next, 0xB93, what);
+        let checked = v.check_draft_manifest(&mending.entry, &h.w.certs);
+        assert_eq!(checked, Ok(()));
+        assert_eq!(h.ask(&mending, &[lost]).answers[0], Ok(mending.entry_ref));
+    }
+}

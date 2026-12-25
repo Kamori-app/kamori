@@ -222,7 +222,7 @@ impl Honest {
     }
 
     /// The server's answer to `s`, the same as a restored one's.
-    fn ask(&mut self, s: &Signed, evidence: &[&Signed]) -> Appended {
+    pub(super) fn ask(&mut self, s: &Signed, evidence: &[&Signed]) -> Appended {
         let twin = self.twin();
         let packages = packages_of(s, 0);
         let proofs = evidence.iter().map(|s| (&s.body[..], &s.signature[..]));
@@ -737,7 +737,7 @@ pub(super) fn stops_no_device(h: &Honest, end: &Option<End>, r: &mut Random) {
 }
 
 /// How many logs to run, `logs` by default, and the first of them.
-fn asked(logs: u64) -> (u64, u64) {
+pub(super) fn asked(logs: u64) -> (u64, u64) {
     let number = |name| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
     (
         number("KAMORI_HONEST_LOGS").unwrap_or(logs),

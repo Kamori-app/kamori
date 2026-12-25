@@ -76,8 +76,8 @@ pub(super) struct Fork {
 
 /// What the rules accept, as the next manifest finds it.
 pub(super) struct Ground<'a> {
-    ix: &'a Index,
-    pass: &'a Pass,
+    pub(super) ix: &'a Index,
+    pub(super) pass: &'a Pass,
     manifest_index: Keys,
     /// The checkpoints, in order.
     pub(super) points: Vec<usize>,

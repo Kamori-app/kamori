@@ -2,7 +2,7 @@
 //! manifest, or the close of the generation (2a «Запись при остановке»).
 
 use super::epochs::adds_rights;
-use super::stop::taken;
+use super::stop::{Ground, taken};
 use super::*;
 
 impl SpaceView {
@@ -40,25 +40,8 @@ impl SpaceView {
         if gate == WriteGate::SpaceStopped && adds_rights(current, next) {
             return Err(ErrorCode::ManifestChangeNotPermitted);
         }
-        // Past the signer's own fork it would put that below the history, and
-        // the other device could not close it any more.
         let chain = entry.chain;
-        let forks = self.forks(&on);
-        if forks
-            .iter()
-            .any(|f| f.chain == chain && f.closure.is_some())
-        {
-            return Err(ErrorCode::LogFork);
-        }
-        if self.misses_the_head_of(&chain) {
-            return Err(ErrorCode::LogReferenceUnknown);
-        }
-        let place = self.next_place(&on, &chain, taken);
-        let place = place.map_err(|i| match pass.out[i] {
-            EntryOutcome::Rejected(code) => code,
-            EntryOutcome::ReturnedToQueue => ErrorCode::LogAfterCut,
-            _ => ErrorCode::LogReferenceUnknown,
-        })?;
+        let place = self.own_place(&on, &chain)?;
         if place != (entry.position, entry.prev_entry_hash) {
             return Err(ErrorCode::LogChainMismatch);
         }
@@ -83,6 +66,35 @@ impl SpaceView {
             given: certificates,
         };
         self.check_next(&run, &line, &certificates, entry, &[0; 32], false)
+    }
+
+    /// The place of the next entry of the signer's `chain`, and the hash before
+    /// it. No place:
+    /// - past its own fork, while another device can close that: `log_fork`. An
+    ///   entry there would put the fork below the history, and no other device
+    ///   could close it any more;
+    /// - while its last entry in the pins, or one under that, is not here, and
+    ///   past an entry that waits: `log_reference_unknown`;
+    /// - past one a closure cut, `log_after_cut`, or the rules refused: its code.
+    pub(super) fn own_place(
+        &self,
+        on: &Ground<'_>,
+        chain: &ChainId,
+    ) -> Result<(u64, [u8; 32]), ErrorCode> {
+        let forks = self.forks(on);
+        let mut forks = forks.iter();
+        if forks.any(|f| f.chain == *chain && f.closure.is_some()) {
+            return Err(ErrorCode::LogFork);
+        }
+        if self.misses_the_head_of(chain) {
+            return Err(ErrorCode::LogReferenceUnknown);
+        }
+        let place = self.next_place(on, chain, taken);
+        place.map_err(|i| match on.pass.out[i] {
+            EntryOutcome::Rejected(code) => code,
+            EntryOutcome::ReturnedToQueue => ErrorCode::LogAfterCut,
+            _ => ErrorCode::LogReferenceUnknown,
+        })
     }
 
     /// Whether this device may sign the close `entry` of the generation: under
