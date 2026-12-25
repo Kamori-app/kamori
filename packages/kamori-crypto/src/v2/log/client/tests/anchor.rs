@@ -591,7 +591,9 @@ fn an_entry_of_another_chain_checks_no_closure() {
         for step in order {
             match step {
                 Some(s) => give(&mut v, &w, s),
-                None => v.reached_server_head(),
+                None => {
+                    v.reached_server_head();
+                }
             }
             assert!(has.iter().all(|s| applied(&v, s)), "order {n}");
             has.extend(step.filter(|s| applied(&v, s)));

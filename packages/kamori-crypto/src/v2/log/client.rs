@@ -1522,7 +1522,13 @@ impl SpaceView {
     /// as «continue» does, each manifest past a closure of theirs that is no
     /// candidate: it came in the same read as the closure, so it is not late
     /// for this device.
-    pub fn reached_server_head(&mut self) {
+    ///
+    /// `true` when the read gave the pins ([`SpaceView::pins`]), new or the same:
+    /// only then the caller keeps what it read and them, in one transaction.
+    /// `false` says «do not keep this read», not «do not write»: that is
+    /// [`SpaceView::write_gate`]'s, and a stopped space still takes the manifest
+    /// that mends it.
+    pub fn reached_server_head(&mut self) -> bool {
         self.reached_head = true;
         let before = self.pins.as_ref().and_then(|p| p.generation_close);
         let mut extra = Vec::new();
@@ -1530,7 +1536,9 @@ impl SpaceView {
             (self.alarm, extra) = self.recount();
         }
         self.evaluate();
-        if let Some((next, _)) = self.whole_read() {
+        let whole = self.whole_read();
+        let pinned = whole.is_some();
+        if let Some((next, _)) = whole {
             if self.profile == Profile::Cloud {
                 self.kept = Some(next);
             } else {
@@ -1539,6 +1547,7 @@ impl SpaceView {
             }
         }
         self.note_reopened(before);
+        pinned
     }
 
     /// The pins that a read which ends here leaves, and whether those of the set
