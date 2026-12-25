@@ -4161,9 +4161,9 @@ impl Late {
         self.w.log.append(&self.w.b, 1, draft)
     }
 
-    /// `waiting` waits in every order of `more` over what is below it, before
+    /// `next` is `before` in every order of `more` over what is below it, before
     /// the head and at it, and applies with what was missing.
-    fn waits_then_applies(&self, waiting: &Signed, more: &[&Signed]) {
+    fn applies_after(&self, before: EntryOutcome, next: &Signed, more: &[&Signed]) {
         let Late { w, below, .. } = self;
         let list: Vec<&Signed> = below.iter().chain(more.iter().copied()).collect();
         for own in [&w.a, &w.b].map(Signer::device_id) {
@@ -4171,13 +4171,12 @@ impl Late {
                 let mut v = ov(Some(own), None);
                 gv(&mut v, w, &w.g);
                 order.iter().for_each(|s| gv(&mut v, w, s));
-                let waits = Some(EntryOutcome::Waiting);
-                assert_eq!(v.outcome(&waiting.entry_ref), waits);
+                assert_eq!(v.outcome(&next.entry_ref), Some(before));
                 v.reached_server_head();
-                assert_eq!(v.outcome(&waiting.entry_ref), waits);
+                assert_eq!(v.outcome(&next.entry_ref), Some(before));
                 gv(&mut v, w, &self.missing);
                 assert_eq!(v.health(), SpaceHealth::Ok);
-                assert!(applied(&v, waiting));
+                assert!(applied(&v, next));
             }
         }
     }
@@ -4192,17 +4191,56 @@ fn a_manifest_that_closes_its_own_chain_waits_for_what_is_below_it() {
     let last = k.below[2].entry_ref;
     let leaving = k.next(revoking(&k.w.g.clone(), last.chain, last));
     let past = k.next(opd(leaving.entry_ref.entry_hash, 0x7894, vec![]));
-    k.waits_then_applies(&leaving, &[&leaving, &past]);
+    k.applies_after(EntryOutcome::Waiting, &leaving, &[&leaving, &past]);
 }
 
-/// A closure of its own level does not cut a manifest (2a, rule 3), nor one that
-/// still waits.
+/// A closure of its own level does not cut a manifest (2a, rule 3), only the
+/// entry it waited for in its chain: that one never comes, and the manifest waits
+/// for it no more.
 #[test]
-fn a_closure_of_its_own_level_does_not_cut_a_manifest_that_waits() {
+fn a_candidate_does_not_wait_for_an_entry_that_is_cut() {
     let mut k = late();
     let g = k.w.g.clone();
     let next = k.next(nm(&g, |_| {}));
     let revoking = revoking(&g, ch(&k.w.b, 1), gen0(&ch(&k.w.b, 1)));
     let rival = k.w.log.append(&k.w.a, 1, revoking);
-    k.waits_then_applies(&next, &[&next, &rival]);
+    k.applies_after(EntryOutcome::Applied, &next, &[&next, &rival]);
+}
+
+/// `a` closed the segments of `b` and `c`, which knew nothing of it: `c` had put a
+/// checkpoint on top of the one of `b`, and a manifest after it. The checkpoint
+/// never applies, for the closures cut both; the manifest is a candidate of its
+/// level, and with every file here nothing waits.
+#[test]
+fn a_candidate_past_a_checkpoint_that_never_applies_does_not_wait() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let rival = w.log.append(
+        &w.a,
+        1,
+        nm(&g, |next| {
+            for s in [&w.b, &w.c] {
+                closes(next, gen0(&ch(s, 1)));
+            }
+        }),
+    );
+    let mut log = LogBuilder::new(SPACE, 1);
+    log.advance(&g.entry_ref);
+    let first = cpd(mh, pt(&log, &all3(&w), 1, None, &[]), None);
+    let first = log.append(&w.b, 1, first);
+    let hash = first.entry_ref.entry_hash;
+    let second = pt(&log, &all3(&w), 2, Some(hash), &[]);
+    let second = log.append(&w.c, 1, cpd(mh, second, Some(hash)));
+    let mut next = nm(&g, |_| {});
+    next.checkpoint_ref = Some(second.entry_ref.entry_hash);
+    let next = log.append(&w.c, 1, next);
+    for order in super::withheld::orders(&[&rival, &first, &second, &next]) {
+        let mut v = ov(Some(w.a.device_id()), None);
+        gv(&mut v, &w, &g);
+        order.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert!(applied(&v, &next) && applied(&v, &rival));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+    }
 }

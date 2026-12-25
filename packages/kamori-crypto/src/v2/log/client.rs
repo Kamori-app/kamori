@@ -3993,6 +3993,17 @@ impl SpaceView {
                     out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
                 }
             }
+            // A candidate waited in its chain for an entry that is cut now: it
+            // is what it would be, had that one been refused at its place.
+            for &i in order.levels.map_or(&[][..], |levels| &levels.candidates) {
+                let is_cut = |&j: &usize| out[j] == EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+                if out[i] == EntryOutcome::Waiting
+                    && let Ok(before) = self.chain_before(ix, &self.items[i].entry)
+                    && before.iter().any(is_cut)
+                {
+                    out[i] = EntryOutcome::Applied;
+                }
+            }
             for &i in &ix.forks {
                 let r = &self.items[i].entry_ref;
                 // A fork is gone when a closure cuts both. In the cloud each of
