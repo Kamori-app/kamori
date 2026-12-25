@@ -913,20 +913,20 @@ fn check_10_evidence_under_an_unknown_manifest_is_an_unknown_reference() {
                 hash_b: pair[1],
             }),
         };
-        let closes = |w: &mut World, closed: &Closed| {
+        let closes = |w: &mut World, closed: Closed| {
             w.manifest(Who::O, |m| {
                 m.members[1].devices.clear();
-                m.closed_chains = vec![closed.clone()];
+                m.closed_chains = vec![closed];
             })
         };
-        let by_proof = closes(&mut w, &closed);
+        let by_proof = closes(&mut w, closed);
         let got = w.send_with(&[&by_proof], &[&rival], &|_| Some(64));
         assert_eq!(got, [want.map(|()| by_proof.entry_ref)], "{case}");
         if want.is_err() {
             closed.position = 1;
             closed.entry_hash = mine.entry_ref.entry_hash;
             closed.fork = None;
-            let at_head = closes(&mut w, &closed);
+            let at_head = closes(&mut w, closed);
             assert_eq!(w.send(&at_head), Ok(at_head.entry_ref), "{case}");
         }
     }
