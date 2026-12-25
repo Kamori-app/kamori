@@ -3981,13 +3981,13 @@ impl SpaceView {
                 }
                 // By the levels in both profiles (rule 3): a manifest that waits
                 // may be a removal, and no closure of its own level or of its
-                // own hides it. In the own store any closure cuts a newer
-                // writer's one (2b «Совместимость вперёд»), and one that a stop
-                // holds back: no key is given there.
-                let hash = &item.entry_ref.entry_hash;
-                let held_back = allowed.is_some_and(|a| a.get(hash).is_none());
-                let by_any =
-                    self.profile == Profile::OwnStore && (held_back || newer_manifest(&item.entry));
+                // own hides it. In the own store that is one that awaits a file,
+                // and a candidate; any closure cuts the others, for nothing else
+                // would end their wait, and a newer writer's one (2b
+                // «Совместимость вперёд»).
+                let by_any = order.levels.is_some_and(|levels| {
+                    !levels.awaits[i] && levels.verdicts[i] != Some(Verdict::Candidate)
+                });
                 let cut = by_any && closures.cuts(&item.entry_ref) || run.cut(&item.entry);
                 if cut {
                     out[i] = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
@@ -5209,10 +5209,17 @@ impl SpaceView {
         pool.sort_unstable();
         let mut levels = Levels {
             verdicts: vec![None; self.items.len()],
+            awaits: self
+                .items
+                .iter()
+                .map(|item| manifest_section(&item.entry).is_some())
+                .collect(),
             candidates: Vec::new(),
         };
         let mut index = Keys::default();
         let mut closures = Closures::default();
+        // The manifests that await no file.
+        let (mut settled, mut settled_index) = (Vec::new(), Keys::default());
         for (_, _, _, i) in pool {
             let run = Run {
                 items: &self.items,
@@ -5234,6 +5241,17 @@ impl SpaceView {
                 close: CloseRule::Unsealed,
             };
             let verdict = self.own_verdict(&run, ix, i, &levels.verdicts, seals);
+            let run = Run {
+                manifests: &settled,
+                manifest_index: &settled_index,
+                ..run
+            };
+            levels.awaits[i] =
+                verdict == Verdict::Waits && self.awaits_a_file(&run, ix, i, &levels);
+            if !levels.awaits[i] {
+                settled.push(i);
+                settled_index.insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
+            }
             if verdict == Verdict::Candidate {
                 index.insert(self.items[i].entry_ref.entry_hash.to_vec(), i);
                 self.add_closures(&mut closures, &[i]);
@@ -5294,6 +5312,33 @@ impl SpaceView {
             Err(ErrorCode::LogFork) => Verdict::Forked,
             Err(_) => Verdict::Discarded,
         }
+    }
+
+    /// Whether the manifest `i`, which waits, needs a file that is not here, or an
+    /// update that reads an entry before it. One that waits only for what is
+    /// refused does not: no file it names would let it act. `run` takes for
+    /// candidates all the manifests that await nothing, the refused ones too: what
+    /// waits even so lacks something of its own, and that may change what the
+    /// others are. One a stop holds back needs no file either.
+    fn awaits_a_file(&self, run: &Run<'_>, ix: &Index, i: usize, levels: &Levels) -> bool {
+        let item = &self.items[i];
+        let hash = &item.entry_ref.entry_hash;
+        let Section::Manifest(next) = &item.entry.section else {
+            return false;
+        };
+        if run.allowed.is_some_and(|a| a.get(hash).is_none()) {
+            return false;
+        }
+        let Ok(before) = self.chain_before(ix, &item.entry) else {
+            return true;
+        };
+        let held = |&j: &usize| {
+            levels.verdicts[j] == Some(Verdict::Waits) && levels.awaits[j]
+                || self.items[j].entry.is_unknown_control()
+        };
+        before.iter().any(held)
+            || self.own_rules(run, ix, &item.entry, next, &before, &self.certificates)
+                == Err(ErrorCode::LogReferenceUnknown)
     }
 
     /// Rule 1 over the entries `before` a manifest in its chain: what holds
@@ -6291,6 +6336,9 @@ impl Verdict {
 struct Levels {
     /// By item; `None` for what is no manifest of this generation.
     verdicts: Vec<Option<Verdict>>,
+    /// By item: a manifest that needs a file, and may act once it comes; one
+    /// whose line is not all here as well, which has no verdict.
+    awaits: Vec<bool>,
     /// By level, and within a level by chain and position.
     candidates: Vec<usize>,
 }

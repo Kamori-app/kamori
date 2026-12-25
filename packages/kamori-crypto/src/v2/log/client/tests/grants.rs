@@ -4,7 +4,7 @@
 //! `rotation::tests::grants` tells.
 
 use super::draft::stops;
-use super::own::{ACC, Ow, ch, cpd, grind, gv, inherited_world, nm, ov, ow, pt, revoking};
+use super::own::{ACC, Ow, ch, cpd, gen0, grind, gv, inherited_world, nm, ov, ow, pt, revoking};
 use super::stop::{at_head, of, remade, second_device, slot_of, unknown_kind};
 use super::withheld::{case, orders};
 use super::*;
@@ -629,6 +629,138 @@ fn a_rival_of_its_level_does_not_hide_a_removal_that_waits() {
         let gone = [Err(ErrorCode::KeyPackageRecipientMismatch); 2];
         assert_eq!(both(&v, &w, &w.c), gone);
     }
+}
+
+/// The same, and the removal stands on a manifest that is not here: a closure of
+/// its level leaves it waiting too.
+#[test]
+fn a_rival_of_its_level_does_not_hide_a_removal_over_a_missing_manifest() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let missing = w.log.append(&w.b, 1, nm(&g, |_| {}));
+    let removal = nm(&missing, |next| without(&w, next, &w.c));
+    let removal = w.log.append(&w.b, 1, removal);
+    let before = w.log.append(&w.a, 1, nm(&g, |_| {}));
+    let rival = nm(&before, |next| closes(next, gen0(&ch(&w.b, 1))));
+    let rival = w.log.append(&w.a, 1, rival);
+    for order in orders(&[&before, &rival, &removal]) {
+        let mut v = ov(Some(w.a.device_id()), None);
+        gv(&mut v, &w, &g);
+        order.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
+        assert_eq!(both(&v, &w, &w.c), STALE);
+    }
+    // A device that starts here with all of them.
+    for order in orders(&[&before, &rival, &removal, &missing]) {
+        let mut v = ov(Some(w.a.device_id()), None);
+        gv(&mut v, &w, &g);
+        order.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Applied));
+        let gone = [Err(ErrorCode::KeyPackageRecipientMismatch); 2];
+        assert_eq!(both(&v, &w, &w.c), gone);
+    }
+}
+
+/// `a` took `b` out; `b` did not know and went on, and `c` stands on what the
+/// removal cut. No file would ever let that manifest act, so any closure of the
+/// segment of `c` ends the wait, of its own level and above it too.
+#[test]
+fn a_closure_ends_the_wait_of_a_manifest_on_a_refused_one() {
+    for level in [3, 4, 5] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let removal = nm(&g, |next| without(&w, next, &w.b));
+        let removal = w.log.append(&w.a, 1, removal);
+        // The removal wins its level.
+        let second = grind(&mut w.log, &w.b, 1, &nm(&g, |_| {}), |s| {
+            s.entry_ref.entry_hash > removal.entry_ref.entry_hash
+        });
+        let cut = w.log.append(&w.b, 1, nm(&second, |_| {}));
+        let end = w.log.head(&ch(&w.c, 1));
+        let stuck = w.log.append(&w.c, 1, nm(&cut, |_| {}));
+        let mut v = ov(Some(w.a.device_id()), None);
+        for s in [&g, &removal, &second, &cut, &stuck] {
+            gv(&mut v, &w, s);
+        }
+        v.reached_server_head();
+        assert_eq!(v.outcome(&stuck.entry_ref), Some(EntryOutcome::Waiting));
+        // The next segment of `c`, from the manifest of `level`.
+        let mut last = removal;
+        for seq in 3..=level {
+            let next = nm(&last, |next| {
+                if seq == level {
+                    closes(next, end);
+                }
+            });
+            last = w.log.append(&w.a, 1, next);
+            gv(&mut v, &w, &last);
+        }
+        v.reached_server_head();
+        let cut = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+        assert_eq!(v.outcome(&stuck.entry_ref), Some(cut), "{level}");
+        assert_eq!(v.outcome(&last.entry_ref), Some(EntryOutcome::Applied));
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(both(&v, &w, &w.c), GIVEN);
+    }
+}
+
+/// `c` took `a` out by a file that is late, and then `b`, over a manifest that a
+/// closure of `a` cut. The file takes that closure away and the removal acts:
+/// until it comes no closure of the levels above ends the wait.
+#[test]
+fn a_removal_past_a_gap_waits_though_the_one_under_it_is_refused() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let late = nm(&g, |next| without(&w, next, &w.a));
+    let late = w.log.append(&w.c, 1, late);
+    // The manifest of `a` wins the level.
+    let first = grind(&mut w.log, &w.a, 1, &nm(&g, |_| {}), |s| {
+        s.entry_ref.entry_hash < late.entry_ref.entry_hash
+    });
+    let cuts = nm(&first, |next| moves(&w, next, &w.b, 1));
+    let cuts = w.log.append(&w.a, 1, cuts);
+    let third = grind(&mut w.log, &w.b, 1, &nm(&first, |_| {}), |s| {
+        s.entry_ref.entry_hash > cuts.entry_ref.entry_hash
+    });
+    let cut = w.log.append(&w.b, 1, nm(&third, |_| {}));
+    let removal = nm(&cut, |next| without(&w, next, &w.b));
+    let removal = w.log.append(&w.c, 1, removal);
+    let mut v = ov(Some(w.a.device_id()), None);
+    for s in [&g, &first, &cuts, &third, &cut, &removal] {
+        gv(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
+    assert_eq!(both(&v, &w, &w.b), STALE);
+    // `a` closes the segment of `c` below what it has not got.
+    let fourth = w.log.append(&w.a, 1, nm(&cuts, |_| {}));
+    let ends = nm(&fourth, |next| {
+        let slots = next.members[0].devices.iter_mut();
+        for slot in slots.filter(|d| d.device_id == w.c.device_id()) {
+            slot.chain_segment = next.manifest_seq;
+        }
+        closes(next, gen0(&ch(&w.c, 1)));
+    });
+    let ends = w.log.append(&w.a, 1, ends);
+    for s in [&fourth, &ends] {
+        gv(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.outcome(&ends.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
+    assert_eq!(both(&v, &w, &w.b), STALE);
+    // Everything but the late file, and then all: the removal acts.
+    let mut v = ov(Some(w.b.device_id()), None);
+    for s in [&g, &first, &cuts, &third, &cut, &removal, &fourth, &ends] {
+        gv(&mut v, &w, s);
+    }
+    assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
+    gv(&mut v, &w, &late);
+    v.reached_server_head();
+    assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(v.health(), SpaceHealth::Ok);
 }
 
 /// `c` was taken out and let in again: a removal of a lower number is of the
