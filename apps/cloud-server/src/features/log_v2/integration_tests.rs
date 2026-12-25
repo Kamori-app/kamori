@@ -8,7 +8,7 @@ use kamori_crypto::v2::{
     log::{
         bounds::CHECKPOINT_STATE_MAX_BYTES,
         entry::{ChainId, Section},
-        manifest::{Closed, ForkProof},
+        manifest::{Closed, ForkProof, Member, Role, Source, SourceKind},
         server::ServerSpace,
         transition::CertificateLookup,
     },
@@ -18,7 +18,10 @@ use uuid::Uuid;
 
 use super::{
     store::{self, Loaded},
-    test_support::{Device, Log, Stored, TestDatabase, close, seed, seed_in, take_out},
+    test_support::{
+        Device, Log, NAMED_CERTIFICATE, NAMED_IDENTITY, Stored, TestDatabase, add, close, seed,
+        seed_in, take_out,
+    },
 };
 
 async fn load(pool: &PgPool, space_id: Uuid) -> anyhow::Result<Option<Loaded>> {
@@ -50,7 +53,7 @@ async fn spoil(pool: &PgPool, space_id: Uuid, statement: &'static str) {
     assert_eq!(done.rows_affected(), 1, "{statement}");
 }
 
-/// Makes every `log_hash` right for the bodies that are there now.
+/// Makes every `entry_hash` and `log_hash` right for the bodies that are there now.
 async fn rehash(pool: &PgPool, space_id: Uuid) {
     let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
         "SELECT space_seq, body FROM log_v2.entries WHERE space_id = $1 ORDER BY space_seq",
@@ -64,11 +67,13 @@ async fn rehash(pool: &PgPool, space_id: Uuid) {
         let entry_hash = kamori_crypto::v2::log::entry::entry_hash(&body);
         log_hash = kdf::sha256(&[log_hash, entry_hash].concat());
         sqlx::query(
-            "UPDATE log_v2.entries SET log_hash = $3 WHERE space_id = $1 AND space_seq = $2",
+            "UPDATE log_v2.entries SET log_hash = $3, entry_hash = $4 \
+             WHERE space_id = $1 AND space_seq = $2",
         )
         .bind(space_id)
         .bind(space_seq)
         .bind(&log_hash[..])
+        .bind(&entry_hash[..])
         .execute(pool)
         .await
         .unwrap();
@@ -294,16 +299,21 @@ async fn a_seed_writes_what_accepting_would() {
     readers.sort();
     // Taken out by the third entry, not by the manifest after it.
     assert_eq!(readers, [(owner.id, None), (editor.id, Some(3))]);
-    let named: Vec<(Vec<u8>, i64)> =
-        sqlx::query_as("SELECT hash, space_seq FROM log_v2.named WHERE space_id = $1 ORDER BY 1")
-            .bind(log.space_id)
-            .fetch_all(pool)
-            .await
-            .unwrap();
-    let mut expected: Vec<(Vec<u8>, i64)> = [&owner, &editor]
+    let named: Vec<(i16, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT kind, hash, space_seq FROM log_v2.named WHERE space_id = $1 ORDER BY 1, 2",
+    )
+    .bind(log.space_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut expected: Vec<(i16, Vec<u8>, i64)> = [&owner, &editor]
         .iter()
-        .flat_map(|device| [device.account, device.certificate_hash])
-        .map(|hash| (hash.to_vec(), 1))
+        .flat_map(|device| {
+            [
+                (NAMED_IDENTITY, device.account.to_vec(), 1),
+                (NAMED_CERTIFICATE, device.certificate_hash.to_vec(), 1),
+            ]
+        })
         .collect();
     expected.sort();
     assert_eq!(named, expected);
@@ -411,6 +421,14 @@ async fn a_spoiled_body_is_an_error() {
     let error = refused(pool, log.space_id, "another nonce").await;
     assert!(error.contains("log_hash"), "{error}");
 
+    // The body is right, the hash the answers are looked up by is not.
+    let log = stored_log(pool, 3).await;
+    let hash = "UPDATE log_v2.entries SET entry_hash = sha256('other') \
+                WHERE space_id = $1 AND space_seq = 2";
+    spoil(pool, log.space_id, hash).await;
+    let error = refused(pool, log.space_id, "another entry_hash").await;
+    assert!(error.contains("entry_hash"), "{error}");
+
     // One the core refuses, under right hashes.
     let log = stored_log(pool, 3).await;
     spoil_last(log.space_id, &log.entries[3].body[1..]).await;
@@ -482,6 +500,67 @@ async fn a_spoiled_certificate_is_an_error() {
             "{text}"
         );
     }
+    database.close().await;
+}
+
+/// The core would answer `log_reference_unknown`, as if the request were wrong.
+#[tokio::test]
+async fn a_lost_certificate_is_an_error() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, second, stranger) = (Device::new(1), Device::new(2), Device::new(7));
+    let mut log = Log::begin(Uuid::new_v4(), &owner, &[]);
+    log.know(&second);
+    // A member without devices, whose identity nobody checks, has the hash of a
+    // certificate that comes later.
+    log.take(log.manifest(&owner, |next| {
+        next.members.push(Member {
+            account_identity_hash: second.certificate_hash,
+            identity_generation: 1,
+            sources: vec![Source {
+                kind: SourceKind::Direct,
+                role: Role::Reader,
+                category_space_id: None,
+            }],
+            devices: vec![],
+        });
+        next.members.sort_by_key(|m| m.account_identity_hash);
+        log.open_epoch(next);
+    }));
+    let identity_only = log.entries.len();
+    log.take(log.manifest(&owner, |next| {
+        add(next, &second, Role::Editor);
+        log.open_epoch(next);
+    }));
+    let read = async |also: &[[u8; 32]]| {
+        store::certificates(&mut pool.begin().await.unwrap(), log.space_id, also).await
+    };
+
+    owner.publish(pool).await;
+    seed(pool, log.space_id, &log.entries[..identity_only]).await;
+    // An identity is not missed, nor what only the request names.
+    let also = [second.certificate_hash, stranger.certificate_hash];
+    assert_eq!(read(&also).await.unwrap().0.len(), 1);
+
+    seed(pool, log.space_id, &log.entries).await;
+    for also in [&[][..], &also[..]] {
+        let Err(error) = read(also).await else {
+            panic!("a lost certificate is not missed");
+        };
+        let text = format!("{error:#}");
+        for part in [
+            log.space_id.to_string(),
+            hex::encode(second.certificate_hash),
+        ] {
+            assert!(text.contains(&part), "{text}");
+        }
+        assert!(
+            !text.contains(&hex::encode(stranger.certificate_hash)),
+            "{text}"
+        );
+    }
+    second.publish(pool).await;
+    assert_eq!(read(&also).await.unwrap().0.len(), 2);
     database.close().await;
 }
 

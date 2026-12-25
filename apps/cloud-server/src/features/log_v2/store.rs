@@ -31,8 +31,8 @@ pub(crate) struct Loaded {
 
 /// The row of a space: its generation, anchor, `head_seq` and `head_log_hash`.
 type SpaceRow = (i32, Vec<u8>, i64, Vec<u8>);
-/// An entry: its `space_seq`, `log_hash` and body.
-type EntryRow = (i64, Vec<u8>, Vec<u8>);
+/// An entry: its `space_seq`, `log_hash`, `entry_hash` and body.
+type EntryRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// `None`: no such space. An error is the server's own, never an answer to a
 /// client: a code of the core is only text in it.
@@ -56,7 +56,7 @@ pub(crate) async fn load(
         return Ok(None);
     };
     let entries: Vec<EntryRow> = sqlx::query_as(
-        "SELECT space_seq, log_hash, body FROM log_v2.entries \
+        "SELECT space_seq, log_hash, entry_hash, body FROM log_v2.entries \
          WHERE space_id = $1 ORDER BY space_seq",
     )
     .bind(space_id)
@@ -81,7 +81,7 @@ fn restored(space_id: Uuid, space: SpaceRow, entries: &[EntryRow]) -> anyhow::Re
     let mut seq_of = HashMap::with_capacity(entries.len());
     let mut bodies = Vec::with_capacity(entries.len());
     let mut last = (0, ZEROS);
-    for (space_seq, log_hash, body) in entries {
+    for (space_seq, log_hash, stored_hash, body) in entries {
         let seq = last.0 + 1;
         ensure!(
             space_seq.cast_unsigned() == seq,
@@ -90,6 +90,10 @@ fn restored(space_id: Uuid, space: SpaceRow, entries: &[EntryRow]) -> anyhow::Re
         let entry_hash = entry::entry_hash(body);
         last = (seq, next_log_hash(&last.1, &entry_hash));
         ensure!(*log_hash == last.1, "entry {seq} has another log_hash");
+        ensure!(
+            *stored_hash == entry_hash,
+            "entry {seq} has another entry_hash"
+        );
         seq_of.insert(entry_hash, seq);
         bodies.push(body.as_slice());
     }
@@ -157,6 +161,10 @@ pub(crate) async fn lock(tx: &mut Transaction<'_, Postgres>, space_id: Uuid) -> 
     Ok(())
 }
 
+/// A certificate: its hash and body, `None` for one the log names that is not
+/// stored.
+type CertificateRow = (Vec<u8>, Option<Vec<u8>>);
+
 /// Device certificates by their hash.
 pub(crate) struct Certificates(pub(super) HashMap<[u8; 32], DeviceCertificate>);
 
@@ -166,8 +174,9 @@ impl CertificateLookup for Certificates {
     }
 }
 
-/// The certificates the log names and those of `also`. One that is not stored
-/// is left out: `named` does not tell a certificate from an identity.
+/// The certificates the log names and those of `also`. The core found each one
+/// the log names when it took the entry, so a missing one is an error; one that
+/// only `also` names is left out, for the core to refuse.
 #[cfg_attr(not(test), expect(dead_code, reason = "no route calls it yet"))]
 pub(crate) async fn certificates(
     tx: &mut Transaction<'_, Postgres>,
@@ -175,10 +184,16 @@ pub(crate) async fn certificates(
     also: &[[u8; 32]],
 ) -> anyhow::Result<Certificates> {
     let also: Vec<&[u8]> = also.iter().map(<[u8; 32]>::as_slice).collect();
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-        "SELECT hash, body FROM log_v2.certificates JOIN ( \
-             SELECT hash FROM log_v2.named WHERE space_id = $1 UNION SELECT unnest($2::bytea[]) \
-         ) AS wanted USING (hash)",
+    // A name of kind 1 is of a certificate.
+    let rows: Vec<CertificateRow> = sqlx::query_as(
+        "SELECT hash, body FROM ( \
+             SELECT hash, bool_or(of_the_log) AS of_the_log FROM ( \
+                 SELECT hash, true AS of_the_log FROM log_v2.named \
+                 WHERE space_id = $1 AND kind = 1 \
+                 UNION ALL SELECT unnest($2::bytea[]), false \
+             ) AS names GROUP BY hash \
+         ) AS wanted LEFT JOIN log_v2.certificates USING (hash) \
+         WHERE of_the_log OR body IS NOT NULL",
     )
     .bind(space_id)
     .bind(also)
@@ -194,7 +209,10 @@ pub(crate) async fn certificates(
         .map(Certificates)
 }
 
-fn verified((hash, body): &(Vec<u8>, Vec<u8>)) -> anyhow::Result<([u8; 32], DeviceCertificate)> {
+fn verified((hash, body): &CertificateRow) -> anyhow::Result<([u8; 32], DeviceCertificate)> {
+    let body = body
+        .as_ref()
+        .with_context(|| format!("certificate {} is lost", hex::encode(hash)))?;
     let certificate = DeviceCertificate::from_verified(body)
         .map_err(|code| anyhow!("certificate {}: {code}", hex::encode(hash)))?;
     let hash = hash32(hash)?;

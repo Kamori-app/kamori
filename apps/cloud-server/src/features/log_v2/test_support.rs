@@ -233,6 +233,10 @@ impl TestServer {
 const SCOPE: &str = "https://api.kamori.app";
 const MODULE: &str = "calendar";
 
+/// The kinds of `log_v2.named`.
+pub(super) const NAMED_CERTIFICATE: i16 = 1;
+pub(super) const NAMED_IDENTITY: i16 = 2;
+
 /// A body and its signature.
 type Signed = (Vec<u8>, Vec<u8>);
 
@@ -564,9 +568,14 @@ impl Log {
                     },
                 );
             }
-            next.key_epoch += 1;
-            next.epoch_key_commitment = commitment(&self.space_id, next.key_epoch);
+            self.open_epoch(next);
         })
+    }
+
+    /// Moves a manifest to the next epoch.
+    pub(crate) fn open_epoch(&self, next: &mut ManifestSection) {
+        next.key_epoch += 1;
+        next.epoch_key_commitment = commitment(&self.space_id, next.key_epoch);
     }
 
     /// The next checkpoint, over all the log has.
@@ -666,7 +675,7 @@ pub(crate) async fn seed_in(tx: &mut Transaction<'_, Postgres>, space_id: Uuid, 
     let entries: Vec<LogEntry> = log.iter().map(Stored::entry).collect();
     let hashes: Vec<[u8; 32]> = log.iter().map(Stored::hash).collect();
     // By the first entry that names it.
-    let mut named: Vec<([u8; 32], usize)> = vec![];
+    let mut named: Vec<((i16, [u8; 32]), usize)> = vec![];
     let mut evidence: Vec<(usize, &Signed)> = vec![];
     let mut readers: HashMap<Uuid, Option<i64>> = HashMap::new();
     let mut op_taken = vec![true; log.len()];
@@ -674,18 +683,18 @@ pub(crate) async fn seed_in(tx: &mut Transaction<'_, Postgres>, space_id: Uuid, 
     let mut closed_before: Vec<Closed> = vec![];
     for (at, entry) in entries.iter().enumerate() {
         chains.entry(entry.chain).or_default().push(at);
-        named.push((entry.device_certificate_hash, at));
+        named.push(((NAMED_CERTIFICATE, entry.device_certificate_hash), at));
         let Section::Manifest(manifest) = &entry.section else {
             continue;
         };
         // The author stands in a manifest, so its identity is named with it.
         for member in &manifest.members {
-            named.push((member.account_identity_hash, at));
+            named.push(((NAMED_IDENTITY, member.account_identity_hash), at));
             named.extend(
                 member
                     .devices
                     .iter()
-                    .map(|slot| (slot.device_certificate_hash, at)),
+                    .map(|slot| ((NAMED_CERTIFICATE, slot.device_certificate_hash), at)),
             );
         }
         for closed in &manifest.closed_chains {
@@ -705,7 +714,7 @@ pub(crate) async fn seed_in(tx: &mut Transaction<'_, Postgres>, space_id: Uuid, 
                     .is_some_and(|fork| [fork.hash_a, fork.hash_b].contains(&hash));
                 if proves && !hashes[..at].contains(&hash) {
                     let proof = LogEntry::parse(&signed.0).expect("the evidence");
-                    named.push((proof.device_certificate_hash, at));
+                    named.push(((NAMED_CERTIFICATE, proof.device_certificate_hash), at));
                     evidence.push((at, signed));
                 }
             }
@@ -769,13 +778,14 @@ pub(crate) async fn seed_in(tx: &mut Transaction<'_, Postgres>, space_id: Uuid, 
         .await
         .expect("insert a reader");
     }
-    let mut first: HashMap<[u8; 32], usize> = HashMap::new();
-    for (hash, at) in named {
-        first.entry(hash).or_insert(at);
+    let mut first: HashMap<(i16, [u8; 32]), usize> = HashMap::new();
+    for (name, at) in named {
+        first.entry(name).or_insert(at);
     }
-    for (hash, at) in first {
-        sqlx::query("INSERT INTO log_v2.named VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+    for ((kind, hash), at) in first {
+        sqlx::query("INSERT INTO log_v2.named VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
             .bind(space_id)
+            .bind(kind)
             .bind(&hash[..])
             .bind(seq(at))
             .execute(&mut **tx)

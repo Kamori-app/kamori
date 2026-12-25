@@ -163,7 +163,7 @@ mod tests {
             ("package_requests", "$1, $2, $3, now(), true"),
             ("certificates", "$3, $2, $2"),
             ("identities", "$3, $2, $2"),
-            ("named", "$1, $3, 1"),
+            ("named", "$1, 1, $3, 1"),
         ] {
             // The casts let a statement leave a parameter out.
             let statement = format!(
@@ -187,6 +187,31 @@ mod tests {
                     "{table} ({values}), {length} bytes: {result:?}"
                 );
             }
+        }
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_name_is_of_a_certificate_or_an_identity() {
+        let database = TestDatabase::create().await;
+        let space = insert_space(&database.pool).await;
+        // The same hash may be named as both.
+        for (kind, right) in [(0, false), (1, true), (2, true), (3, false)] {
+            let result = sqlx::query("INSERT INTO log_v2.named VALUES ($1, $2, $3, 1)")
+                .bind(space)
+                .bind(kind)
+                .bind(vec![1_u8; 32])
+                .execute(&database.pool)
+                .await
+                .map(|_| ());
+            assert!(
+                if right {
+                    result.is_ok()
+                } else {
+                    is_check_violation(&result)
+                },
+                "{kind}: {result:?}"
+            );
         }
         database.close().await;
     }

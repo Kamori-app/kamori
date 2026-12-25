@@ -67,7 +67,10 @@ CREATE TABLE IF NOT EXISTS log_v2.readers (
 );
 CREATE TABLE IF NOT EXISTS log_v2.named (
     space_id UUID NOT NULL REFERENCES log_v2.spaces ON DELETE CASCADE,
-    hash BYTEA NOT NULL CHECK (octet_length(hash) = 32),  -- a certificate or an identity
+    kind SMALLINT NOT NULL CHECK (kind IN (1, 2)),        -- certificate, identity
+    hash BYTEA NOT NULL CHECK (octet_length(hash) = 32),
     space_seq BIGINT NOT NULL,          -- the first entry that names it
-    PRIMARY KEY (space_id, hash)
+    -- With the kind: nobody checks the identity of a member without devices, so
+    -- a manifest may give the hash of a certificate there.
+    PRIMARY KEY (space_id, kind, hash)
 );
