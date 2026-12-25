@@ -14,9 +14,9 @@ use uuid::Uuid;
 
 use crate::{
     features::common::{
-        AdmittedSession, ApiError, ErrorResponse, MsgPack, authorize_admitted, authorize_principal,
-        bad_request, cursor_unknown, database_error, not_found, unauthenticated, unauthorized,
-        with_retry_after,
+        AdmittedSession, ApiError, MsgPack, authorize_admitted, authorize_principal, bad_request,
+        cursor_unknown, database_error, not_found, package_request_too_soon, unauthenticated,
+        unauthorized, with_retry_after,
     },
     platform::state::AppState,
 };
@@ -29,7 +29,9 @@ use super::{
         GrantRequest, HeadResponse, MissingPackagesResponse, OutcomeResponse, OwnPackagesResponse,
         PackageRequest, RecipientKind,
     },
+    packages::{self, RequestRefusal},
     read::{self, ReadRefusal},
+    store,
 };
 
 /// The most entries of one page.
@@ -76,7 +78,9 @@ pub async fn append(
             first = Some(entry);
         }
     }
-    let mut tx = begin(&state).await?;
+    let mut tx = store::begin_read(&state.pool)
+        .await
+        .map_err(storage_error)?;
     let writer = require_append(&mut tx, space_id, device_id, first.as_ref()).await?;
     let (batch, ciphertexts) = split(request);
     let answers = match writer {
@@ -117,19 +121,21 @@ fn split(request: AppendRequest) -> (Batch, Vec<Vec<u8>>) {
         body: proof.body,
         signature: proof.signature,
     });
-    let packages = request.packages.into_iter().map(|package| {
-        let to = match package.to_kind {
-            RecipientKind::Device => PackageFor::Device(package.to),
-            RecipientKind::Recovery => PackageFor::Recovery(package.to),
-        };
-        (to, package.package)
-    });
+    let packages = request.packages.into_iter();
+    let packages = packages.map(|p| (recipient(p.to_kind, p.to), p.package));
     let batch = Batch {
         entries: entries.collect(),
         evidence: evidence.collect(),
         packages: packages.collect(),
     };
     (batch, ciphertexts)
+}
+
+fn recipient(to_kind: RecipientKind, to: [u8; 32]) -> PackageFor {
+    match to_kind {
+        RecipientKind::Device => PackageFor::Device(to),
+        RecipientKind::Recovery => PackageFor::Recovery(to),
+    }
 }
 
 impl From<append::Answer> for EntryAnswer {
@@ -208,7 +214,11 @@ pub async fn packages(
 ) -> Answer<OwnPackagesResponse> {
     let device_id = principal_device(&state, &headers).await?;
     require_current(&state, space_id, device_id).await?;
-    Err(unfinished().into())
+    let packages = packages::own(&state.pool, space_id, device_id)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(no_space)?;
+    Ok(MsgPack(OwnPackagesResponse { packages }))
 }
 
 pub async fn grant(
@@ -222,7 +232,14 @@ pub async fn grant(
         return Err(bad_request("a grant holds at least one package").into());
     }
     require_current(&state, space_id, device_id).await?;
-    Err(unfinished().into())
+    let given = request.packages.into_iter();
+    let given = given.map(|p| (p.epoch_manifest, recipient(p.to_kind, p.to), p.package));
+    let outcome = packages::grant(&state.pool, space_id, device_id, given.collect())
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(no_space)?;
+    let refused = outcome.err().map(|code| code.as_str().to_owned());
+    Ok(MsgPack(OutcomeResponse { refused }))
 }
 
 pub async fn missing_packages(
@@ -232,7 +249,11 @@ pub async fn missing_packages(
 ) -> Answer<MissingPackagesResponse> {
     let device_id = principal_device(&state, &headers).await?;
     require_current(&state, space_id, device_id).await?;
-    Err(unfinished().into())
+    let missing = packages::missing(&state.pool, space_id, device_id)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(no_space)?;
+    Ok(MsgPack(MissingPackagesResponse { missing }))
 }
 
 pub async fn request_packages(
@@ -246,7 +267,20 @@ pub async fn request_packages(
         return Err(bad_request("a request names at least one epoch").into());
     }
     require_current(&state, space_id, device_id).await?;
-    Err(unfinished().into())
+    let epochs = request.epochs.into_iter().map(|epoch| epoch.into_array());
+    let epochs: Vec<[u8; 32]> = epochs.collect();
+    let outcome = packages::request(&state.pool, space_id, device_id, &epochs)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(no_space)?;
+    let refused = match outcome {
+        Ok(()) => None,
+        Err(RequestRefusal::Core(code)) => Some(code.as_str().to_owned()),
+        Err(RequestRefusal::TooSoon) => {
+            return Err(package_request_too_soon("asked for less than a minute ago").into());
+        }
+    };
+    Ok(MsgPack(OutcomeResponse { refused }))
 }
 
 /// The device of a session the request guard admitted, checked again after
@@ -262,14 +296,6 @@ async fn principal_device(state: &AppState, headers: &HeaderMap) -> Result<Uuid,
 
 fn bound_device(device_id: Option<Uuid>) -> Result<Uuid, ApiError> {
     device_id.ok_or_else(|| unauthenticated("the session has no device"))
-}
-
-async fn begin(state: &AppState) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ApiError> {
-    state
-        .pool
-        .begin()
-        .await
-        .map_err(|error| storage_error(error.into()))
 }
 
 /// Who answers the request; refuses it if the space does not exist for the
@@ -294,7 +320,9 @@ async fn require_reader(
     space_id: Uuid,
     device_id: Uuid,
 ) -> Result<Reader, ApiError> {
-    let mut tx = begin(state).await?;
+    let mut tx = store::begin_read(&state.pool)
+        .await
+        .map_err(storage_error)?;
     access::reader(&mut tx, space_id, device_id)
         .await
         .map_err(storage_error)?
@@ -338,17 +366,6 @@ fn storage_error(error: anyhow::Error) -> ApiError {
         tracing::error!(%request_id, %cause, "the v2 log storage failed");
     }
     refusal
-}
-
-/// An admitted request whose work is not written yet: never a success.
-fn unfinished() -> ApiError {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        MsgPack(ErrorResponse::new(
-            "not_implemented",
-            "this route of the v2 log is not ready",
-        )),
-    )
 }
 
 #[cfg(test)]

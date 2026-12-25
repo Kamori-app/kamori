@@ -447,11 +447,18 @@ impl Stored {
     }
 }
 
-/// One request of `entries`, with all that each has beside it.
-pub(crate) fn request_of(entries: &[&Stored]) -> (Batch, Uploaded) {
-    // Of the right form: the server does not open them.
-    let mut package = vec![7; KEY_PACKAGE_BYTES];
+/// A key package of the right form, all that a server sees of one; past its
+/// header it is `mark`.
+pub(crate) fn sealed(mark: u8) -> Vec<u8> {
+    let mut package = vec![mark; KEY_PACKAGE_BYTES];
     package[..3].copy_from_slice(&[0x02, 0x00, 0x01]);
+    package
+}
+
+/// One request of `entries`, with all that each has beside it. Its packages have
+/// the mark 7.
+pub(crate) fn request_of(entries: &[&Stored]) -> (Batch, Uploaded) {
+    let package = sealed(7);
     let signed = |body: &[u8], signature: &[u8]| append::Signed {
         body: body.to_vec(),
         signature: signature.to_vec(),
@@ -695,6 +702,17 @@ impl Log {
                 );
             }
             self.open_epoch(next);
+        })
+    }
+
+    /// The next manifest, with the certificate of `renewed` in the place of the
+    /// one its device had.
+    pub(crate) fn renewal(&self, author: &Device, renewed: &Device) -> Stored {
+        self.manifest(author, |next| {
+            let slots = next.members.iter_mut().flat_map(|m| &mut m.devices);
+            for slot in slots.filter(|slot| slot.device_id == renewed.id) {
+                slot.device_certificate_hash = renewed.certificate_hash;
+            }
         })
     }
 
@@ -1010,19 +1028,29 @@ fn seq(at: usize) -> i64 {
 
 /// Until a statement of this database waits for a lock.
 pub(crate) async fn somebody_waits(pool: &PgPool) {
-    waits_for(pool, "0 seconds").await;
+    all_wait(pool, 1).await;
+}
+
+/// Until `count` statements of this database wait for locks.
+pub(crate) async fn all_wait(pool: &PgPool, count: i64) {
+    wait_for(pool, count, "0 seconds").await;
 }
 
 /// Until a statement of this database has run for `term` and waits for a lock.
 pub(crate) async fn waits_for(pool: &PgPool, term: &str) {
+    wait_for(pool, 1, term).await;
+}
+
+async fn wait_for(pool: &PgPool, count: i64, term: &str) {
     let waiting = async {
         loop {
             let waits: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                "SELECT count(*) >= $2 FROM pg_stat_activity \
                  WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                     AND clock_timestamp() - query_start >= $1::text::interval)",
+                     AND clock_timestamp() - query_start >= $1::text::interval",
             )
             .bind(term)
+            .bind(count)
             .fetch_one(pool)
             .await
             .unwrap();

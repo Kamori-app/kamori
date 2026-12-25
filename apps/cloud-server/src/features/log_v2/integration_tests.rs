@@ -10,7 +10,7 @@ use kamori_crypto::v2::{
     key_package::PackageFor,
     log::{
         bounds::CHECKPOINT_STATE_MAX_BYTES,
-        entry::{self, ChainId, EntryRef, LogEntry, Section},
+        entry::{self, ChainId, LogEntry, Section},
         manifest::Role,
         server::{AcceptedPackages, ServerSpace},
         transition::CertificateLookup,
@@ -22,12 +22,15 @@ use uuid::Uuid;
 
 use super::{
     append::{self, Answer, Uploaded},
-    dto::{EntriesPage, Evidence, LoggedEntry, SignedBody},
+    dto::{
+        EntriesPage, Evidence, LoggedEntry, MissingPackage, OwnPackage, RecipientKind, SignedBody,
+    },
+    packages::{self, RequestRefusal},
     read::{self, ReadRefusal},
     store::{self, Loaded, NAMED_CERTIFICATE, NAMED_IDENTITY},
     test_support::{
-        CapturedLog, Device, Log, START, Signed, Stored, TestDatabase, add, rehash, request_of,
-        seed, seed_in, somebody_waits, spoil, waits_for, without_devices,
+        CapturedLog, Device, Log, START, Signed, Stored, TestDatabase, add, all_wait, rehash,
+        request_of, sealed, seed, seed_in, somebody_waits, spoil, waits_for, without_devices,
     },
 };
 
@@ -587,20 +590,17 @@ async fn a_read_has_its_terms() {
 
     let removed = Device::new(2);
     let (log, stored) = before_a_removal(pool, &removed).await;
-    for reads_page in [true, false] {
+    for read in Read::ALL {
         let mut held = pool.begin().await.unwrap();
         // The term of a read goes with its transaction.
         assert_eq!(show(&mut held, "SHOW statement_timeout").await, "200ms");
-        sqlx::raw_sql("LOCK TABLE log_v2.spaces IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *held)
-            .await
-            .unwrap();
+        read.hold_up(&mut held).await;
         let reading = tokio::spawn(assert_read_before_the_removal(
             pool.clone(),
             (log.space_id, removed.id),
-            log.entries[0].entry_ref(),
+            log.entries[0].clone(),
             stored,
-            reads_page,
+            read,
         ));
         waits_for(pool, "300 milliseconds").await;
         held.rollback().await.unwrap();
@@ -647,6 +647,30 @@ async fn a_failed_query_keeps_its_cause() {
         (
             "head",
             read::head(&database.pool, space_id, space_id, chain)
+                .await
+                .err(),
+        ),
+        (
+            "grant",
+            packages::grant(&database.pool, space_id, space_id, vec![])
+                .await
+                .err(),
+        ),
+        (
+            "own",
+            packages::own(&database.pool, space_id, space_id)
+                .await
+                .err(),
+        ),
+        (
+            "missing",
+            packages::missing(&database.pool, space_id, space_id)
+                .await
+                .err(),
+        ),
+        (
+            "request",
+            packages::request(&database.pool, space_id, space_id, &[[0; 32]])
                 .await
                 .err(),
         ),
@@ -712,7 +736,13 @@ async fn rows(pool: &PgPool, space_id: Uuid, table: &str, written: bool) -> Vec<
 async fn everything(pool: &PgPool, space_id: Uuid) -> Vec<Vec<String>> {
     let mut all = vec![];
     for table in [
-        "spaces", "entries", "readers", "named", "evidence", "packages",
+        "spaces",
+        "entries",
+        "readers",
+        "named",
+        "evidence",
+        "packages",
+        "package_requests",
     ] {
         all.push(rows(pool, space_id, table, true).await);
     }
@@ -2214,45 +2244,79 @@ async fn a_read_asks_in_its_own_snapshot() {
     database.close().await;
 }
 
-/// Reads the page of `removed`, or the head of the owner's chain, and finds the
-/// log as it was before the removal.
+/// What a device reads of a space.
+#[derive(Clone, Copy)]
+enum Read {
+    Page,
+    Head,
+    Own,
+    Missing,
+}
+
+impl Read {
+    const ALL: [Read; 4] = [Read::Page, Read::Head, Read::Own, Read::Missing];
+
+    /// Has the read wait right after the question who reads, until `held` ends.
+    async fn hold_up(self, held: &mut Transaction<'_, Postgres>) {
+        let lock = match self {
+            Read::Own => "LOCK TABLE log_v2.entries IN ACCESS EXCLUSIVE MODE",
+            _ => "LOCK TABLE log_v2.spaces IN ACCESS EXCLUSIVE MODE",
+        };
+        sqlx::raw_sql(lock).execute(&mut **held).await.unwrap();
+    }
+}
+
+/// Reads as `removed` and finds the space as it was before the removal: its page,
+/// the head of the owner's chain, no package of its own, all of them missing.
 async fn assert_read_before_the_removal(
     pool: PgPool,
     (space_id, removed): (Uuid, Uuid),
-    genesis: EntryRef,
+    genesis: Stored,
     stored: usize,
-    reads_page: bool,
+    read: Read,
 ) {
-    if reads_page {
-        let page = read::page(&pool, space_id, removed, 0, [0; 32], 500).await;
-        let page = page.unwrap().expect("a page");
-        assert_eq!((page.head_seq, page.entries.len()), (stored as u64, stored));
-    } else {
-        let head = read::head(&pool, space_id, removed, genesis.chain).await;
-        assert_eq!(head.unwrap(), Some(Some(genesis)));
+    match read {
+        Read::Page => {
+            let page = read::page(&pool, space_id, removed, 0, [0; 32], 500).await;
+            let page = page.unwrap().expect("a page");
+            assert_eq!((page.head_seq, page.entries.len()), (stored as u64, stored));
+        }
+        Read::Head => {
+            let genesis = genesis.entry_ref();
+            let head = read::head(&pool, space_id, removed, genesis.chain).await;
+            assert_eq!(head.unwrap(), Some(Some(genesis)));
+        }
+        Read::Own => {
+            let own = packages::own(&pool, space_id, removed).await;
+            assert_eq!(own.unwrap(), Some(vec![]));
+        }
+        Read::Missing => {
+            let missing = packages::missing(&pool, space_id, removed).await;
+            let (entry, epoch) = (genesis.entry(), genesis.hash());
+            let recipients = entry.opens_epoch().expect("an epoch").recipients();
+            let all = recipients.map(|to| lacks(epoch, to, false)).collect();
+            assert_eq!(missing.unwrap(), Some(all));
+        }
     }
 }
 
 /// The removal is committed after the read asked who reads, and before it asks
-/// for the space.
+/// for the rest.
 #[tokio::test]
 async fn a_removal_in_the_middle_of_a_read_is_not_seen() {
     let database = TestDatabase::create().await;
     let pool = &database.pool;
     let removed = Device::new(2);
-    for reads_page in [true, false] {
+    for read in Read::ALL {
         let (log, stored) = before_a_removal(pool, &removed).await;
         let mut removing = pool.begin().await.unwrap();
-        sqlx::raw_sql("LOCK TABLE log_v2.spaces IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *removing)
-            .await
-            .unwrap();
+        read.hold_up(&mut removing).await;
         let reading = tokio::spawn(assert_read_before_the_removal(
             pool.clone(),
             (log.space_id, removed.id),
-            log.entries[0].entry_ref(),
+            log.entries[0].clone(),
             stored,
-            reads_page,
+            read,
         ));
         somebody_waits(pool).await;
         seed_in(&mut removing, log.space_id, &log.entries).await;
@@ -2269,21 +2333,641 @@ async fn a_read_is_one_transaction() {
     let database = TestDatabase::create_with(1).await;
     let pool = &database.pool;
     let removed = Device::new(2);
-    for reads_page in [true, false] {
+    for read in Read::ALL {
         let (log, stored) = before_a_removal(pool, &removed).await;
         let held = pool.acquire().await.unwrap();
         let reading = assert_read_before_the_removal(
             pool.clone(),
             (log.space_id, removed.id),
-            log.entries[0].entry_ref(),
+            log.entries[0].clone(),
             stored,
-            reads_page,
+            read,
         );
         tokio::join!(
             reading,
             seed(pool, log.space_id, &log.entries),
             async move { drop(held) }
         );
+    }
+    database.close().await;
+}
+
+/// A package to give: its epoch, recipient and mark.
+type Gift = ([u8; 32], PackageFor, u8);
+
+/// What `POST /packages` of `issuer` comes to.
+async fn give(
+    pool: &PgPool,
+    space_id: Uuid,
+    issuer: &Device,
+    gifts: &[Gift],
+) -> Option<Result<(), ErrorCode>> {
+    let sealed = |&(epoch, to, mark): &Gift| (epoch, to, sealed(mark));
+    let packages = gifts.iter().map(sealed).collect();
+    packages::grant(pool, space_id, issuer.id, packages)
+        .await
+        .expect("the grant")
+}
+
+async fn ask(
+    pool: &PgPool,
+    space_id: Uuid,
+    device: &Device,
+    epochs: &[[u8; 32]],
+) -> Option<Result<(), RequestRefusal>> {
+    packages::request(pool, space_id, device.id, epochs)
+        .await
+        .expect("the request")
+}
+
+async fn own(pool: &PgPool, space_id: Uuid, device: &Device) -> Option<Vec<OwnPackage>> {
+    packages::own(pool, space_id, device.id)
+        .await
+        .expect("its packages")
+}
+
+async fn missing(pool: &PgPool, space_id: Uuid, device: &Device) -> Option<Vec<MissingPackage>> {
+    packages::missing(pool, space_id, device.id)
+        .await
+        .expect("the list")
+}
+
+fn to(device: &Device) -> PackageFor {
+    PackageFor::Device(device.certificate_hash)
+}
+
+/// The line of the list for a pair.
+fn lacks(epoch_manifest: [u8; 32], to: PackageFor, asked: bool) -> MissingPackage {
+    let (to_kind, to) = match to {
+        PackageFor::Device(hash) => (RecipientKind::Device, hash),
+        PackageFor::Recovery(hash) => (RecipientKind::Recovery, hash),
+    };
+    MissingPackage {
+        epoch_manifest,
+        to_kind,
+        to,
+        asked,
+    }
+}
+
+/// The packages of a pair by their marks.
+fn has(epoch_manifest: [u8; 32], first: u8, last: Option<u8>) -> OwnPackage {
+    OwnPackage {
+        epoch_manifest,
+        first: sealed(first),
+        last: last.map(sealed),
+    }
+}
+
+/// Adds the entry to `log` and to its space.
+async fn put(pool: &PgPool, log: &mut Log, stored: Stored) {
+    log.take(stored);
+    send_from(pool, log, log.entries.len() - 1).await;
+}
+
+/// Brings another device of an account of the space, which opens no epoch and so
+/// has no packages.
+async fn bring(pool: &PgPool, log: &mut Log, owner: &Device, device: &Device) {
+    device.publish(pool).await;
+    log.know(device);
+    let joining = log.manifest(owner, |next| add(next, device, Role::Editor));
+    put(pool, log, joining).await;
+}
+
+/// Gives `device` its next certificate.
+async fn renew(pool: &PgPool, log: &mut Log, device: &Device) -> Device {
+    let renewed = device.renewed();
+    renewed.publish(pool).await;
+    log.know(&renewed);
+    let renewal = log.renewal(device, &renewed);
+    put(pool, log, renewal).await;
+    renewed
+}
+
+#[tokio::test]
+async fn a_grant_keeps_the_first_and_the_last() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let (second, added) = (owner.sibling(2), owner.sibling(3));
+    let mut log = begun(pool, &owner, &[&second]).await;
+    bring(pool, &mut log, &owner, &added).await;
+    let (space_id, epoch) = (log.space_id, log.entries[0].hash());
+    assert_eq!(own(pool, space_id, &added).await, Some(vec![]));
+
+    for (issuer, mark, last) in [
+        (&owner, 1, None),
+        (&added, 2, Some(2)),
+        (&second, 3, Some(3)),
+    ] {
+        let gift = (epoch, to(&added), mark);
+        assert_eq!(give(pool, space_id, issuer, &[gift]).await, Some(Ok(())));
+        let packages = own(pool, space_id, &added).await;
+        assert_eq!(packages, Some(vec![has(epoch, 1, last)]));
+    }
+    let places: Vec<(i16, i32, Uuid)> = sqlx::query_as(
+        "SELECT slot, get_byte(package, 3), issuer FROM log_v2.packages \
+         WHERE space_id = $1 AND to_hash = $2 ORDER BY slot",
+    )
+    .bind(space_id)
+    .bind(&added.certificate_hash[..])
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(places, [(1, 1, owner.id), (2, 3, second.id)]);
+
+    // The one that came with the epoch is a first one too.
+    let gift = (epoch, to(&second), 4);
+    assert_eq!(give(pool, space_id, &owner, &[gift]).await, Some(Ok(())));
+    let packages = own(pool, space_id, &second).await;
+    assert_eq!(packages, Some(vec![has(epoch, 7, Some(4))]));
+    database.close().await;
+}
+
+/// The core refuses the whole request, and nothing of it is stored.
+#[tokio::test]
+async fn a_grant_to_a_removed_device_is_refused() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, editor, removed) = (Device::new(1), Device::new(2), Device::new(3));
+    let mut log = begun(pool, &owner, &[&editor, &removed]).await;
+    let removal = log.rotation(&owner, &[&removed]);
+    put(pool, &mut log, removal).await;
+    let (space_id, epoch) = (log.space_id, log.entries[0].hash());
+    let before = everything(pool, space_id).await;
+    let good = (epoch, to(&editor), 1);
+    for (what, issuer, gift, code) in [
+        (
+            "to it",
+            &owner,
+            (epoch, to(&removed), 1),
+            ErrorCode::KeyPackageRecipientMismatch,
+        ),
+        (
+            "to another account",
+            &editor,
+            (epoch, to(&owner), 1),
+            ErrorCode::LogAuthorNotPermitted,
+        ),
+        (
+            "of no epoch",
+            &owner,
+            ([9; 32], to(&owner), 1),
+            ErrorCode::LogReferenceUnknown,
+        ),
+    ] {
+        let answer = give(pool, space_id, issuer, &[good, gift]).await;
+        assert_eq!(answer, Some(Err(code)), "{what}");
+        assert_eq!(everything(pool, space_id).await, before, "{what}");
+    }
+    // Nor does it give any more.
+    assert_eq!(give(pool, space_id, &removed, &[good]).await, None);
+    assert_eq!(everything(pool, space_id).await, before);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn the_missing_list_is_epochs_by_recipients() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, member) = (Device::new(1), Device::new(3));
+    let added = owner.sibling(2);
+    let mut log = begun(pool, &owner, &[]).await;
+    for _ in 0..2 {
+        let rotation = log.rotation(&owner, &[]);
+        put(pool, &mut log, rotation).await;
+        let edit = log.operation(&owner);
+        put(pool, &mut log, edit).await;
+    }
+    let (space_id, epochs) = (log.space_id, log.space.epochs());
+    assert_eq!(epochs.len(), 3);
+    assert_eq!(missing(pool, space_id, &owner).await, Some(vec![]));
+
+    bring(pool, &mut log, &owner, &added).await;
+    let lines = |to: PackageFor| {
+        let line = |epoch: &[u8; 32]| lacks(*epoch, to, false);
+        epochs.iter().map(line).collect::<Vec<_>>()
+    };
+    let of_added = lines(to(&added));
+    for device in [&owner, &added] {
+        let list = missing(pool, space_id, device).await;
+        assert_eq!(list, Some(of_added.clone()));
+    }
+    // One epoch, then all at once.
+    let gifts: Vec<Gift> = epochs.iter().map(|epoch| (*epoch, to(&added), 1)).collect();
+    let answer = give(pool, space_id, &owner, &gifts[1..2]).await;
+    assert_eq!(answer, Some(Ok(())));
+    let left = vec![of_added[0].clone(), of_added[2].clone()];
+    assert_eq!(missing(pool, space_id, &owner).await, Some(left));
+    let answer = give(pool, space_id, &owner, &gifts).await;
+    assert_eq!(answer, Some(Ok(())));
+    assert_eq!(missing(pool, space_id, &owner).await, Some(vec![]));
+    let mut expected: Vec<OwnPackage> = epochs
+        .iter()
+        .map(|epoch| has(*epoch, 1, (*epoch == epochs[1]).then_some(1)))
+        .collect();
+    expected.sort_by_key(|package| package.epoch_manifest);
+    assert_eq!(own(pool, space_id, &added).await, Some(expected));
+
+    // A new account has a recovery key too, and comes with an epoch of its own,
+    // whose packages are there.
+    member.publish(pool).await;
+    log.know(&member);
+    let joining = log.manifest(&owner, |next| {
+        add(next, &member, Role::Editor);
+        log.open_epoch(next);
+    });
+    put(pool, &mut log, joining).await;
+    let recovery = PackageFor::Recovery(member.account);
+    let both = lines(recovery).into_iter().zip(lines(to(&member)));
+    let both = both.flat_map(|(recovery, device)| [recovery, device]);
+    assert_eq!(missing(pool, space_id, &owner).await, Some(both.collect()));
+    // Its account stays a member without the device, which is on no list now.
+    let removal = log.rotation(&owner, &[&member]);
+    put(pool, &mut log, removal).await;
+    let list = missing(pool, space_id, &owner).await;
+    assert_eq!(list, Some(lines(recovery)));
+    database.close().await;
+}
+
+/// A request: its epoch, the certificate of the device and whether it is open.
+type RequestRow = (Vec<u8>, Vec<u8>, bool);
+
+#[tokio::test]
+async fn a_request_puts_the_pair_back_until_a_package_comes() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, asking) = (Device::new(1), Device::new(2));
+    let mut log = begun(pool, &owner, &[&asking]).await;
+    for _ in 0..2 {
+        let rotation = log.rotation(&owner, &[]);
+        put(pool, &mut log, rotation).await;
+    }
+    let (space_id, epochs) = (log.space_id, log.space.epochs());
+    assert_eq!(missing(pool, space_id, &owner).await, Some(vec![]));
+    let asked = [epochs[0], epochs[2]];
+    let answer = ask(pool, space_id, &asking, &asked).await;
+    assert_eq!(answer, Some(Ok(())));
+
+    let mut stored: Vec<RequestRow> = sqlx::query_as(
+        "SELECT epoch_manifest, to_hash, open FROM log_v2.package_requests WHERE space_id = $1",
+    )
+    .bind(space_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    stored.sort();
+    let own_hash = asking.certificate_hash;
+    let mut expected = asked.map(|epoch| (epoch.to_vec(), own_hash.to_vec(), true));
+    expected.sort();
+    assert_eq!(stored, expected);
+
+    let mut lines = asked.map(|epoch| lacks(epoch, to(&asking), true)).to_vec();
+    let list = missing(pool, space_id, &owner).await;
+    assert_eq!(list, Some(lines.clone()));
+    // A package of another epoch, or for another recipient, meets no request.
+    let others = [
+        (epochs[1], to(&asking), 1),
+        (epochs[0], to(&owner), 1),
+        (epochs[0], PackageFor::Recovery(asking.account), 1),
+    ];
+    let answer = give(pool, space_id, &owner, &others).await;
+    assert_eq!(answer, Some(Ok(())));
+    let list = missing(pool, space_id, &owner).await;
+    assert_eq!(list, Some(lines.clone()));
+    for epoch in asked {
+        let gift = (epoch, to(&asking), 1);
+        assert_eq!(give(pool, space_id, &owner, &[gift]).await, Some(Ok(())));
+        lines.remove(0);
+        let list = missing(pool, space_id, &owner).await;
+        assert_eq!(list, Some(lines.clone()));
+    }
+
+    // A pair that has no package at all is on the list once.
+    let added = owner.sibling(3);
+    bring(pool, &mut log, &owner, &added).await;
+    let answer = ask(pool, space_id, &added, &epochs[1..2]).await;
+    assert_eq!(answer, Some(Ok(())));
+    let lines = epochs
+        .iter()
+        .map(|epoch| lacks(*epoch, to(&added), *epoch == epochs[1]));
+    let list = missing(pool, space_id, &owner).await;
+    assert_eq!(list, Some(lines.collect()));
+    // An open request leaves the list with its device.
+    let removal = log.rotation(&owner, &[&added]);
+    put(pool, &mut log, removal).await;
+    assert_eq!(missing(pool, space_id, &owner).await, Some(vec![]));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_request_for_an_epoch_nobody_opened() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, asking) = (Device::new(1), Device::new(2));
+    let beside = begun(pool, &owner, &[&asking]).await;
+    let mut log = begun(pool, &owner, &[&asking]).await;
+    let edit = log.operation(&asking);
+    put(pool, &mut log, edit).await;
+    let same_epoch = log.manifest(&owner, |_| {});
+    put(pool, &mut log, same_epoch).await;
+    let epoch = log.entries[0].hash();
+    let before = everything(pool, log.space_id).await;
+    for (what, unknown) in [
+        ("no entry", [9; 32]),
+        ("an edit", log.entries[1].hash()),
+        ("a manifest of the same epoch", log.entries[2].hash()),
+        ("an epoch of another space", beside.entries[0].hash()),
+    ] {
+        let answer = ask(pool, log.space_id, &asking, &[epoch, unknown]).await;
+        let refusal = RequestRefusal::Core(ErrorCode::LogReferenceUnknown);
+        assert_eq!(answer, Some(Err(refusal)), "{what}");
+        assert_eq!(everything(pool, log.space_id).await, before, "{what}");
+    }
+    database.close().await;
+}
+
+/// Puts a package in `slot` past the routes.
+async fn lay(pool: &PgPool, space_id: Uuid, slot: i16, (epoch, to, mark): Gift) {
+    let (kind, hash) = match to {
+        PackageFor::Device(hash) => (1_i16, hash),
+        PackageFor::Recovery(hash) => (2, hash),
+    };
+    sqlx::query("INSERT INTO log_v2.packages VALUES ($1, $2, $3, $4, $5, $6, $1)")
+        .bind(space_id)
+        .bind(&epoch[..])
+        .bind(kind)
+        .bind(&hash[..])
+        .bind(slot)
+        .bind(sealed(mark))
+        .execute(pool)
+        .await
+        .expect("lay a package");
+}
+
+#[tokio::test]
+async fn a_device_gets_only_its_own_packages() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let (second, other) = (owner.sibling(2), Device::new(3));
+    let mut log = begun(pool, &owner, &[&other]).await;
+    let (space_id, epoch) = (log.space_id, log.entries[0].hash());
+    bring(pool, &mut log, &owner, &second).await;
+    let gifts = [
+        (epoch, to(&second), 1),
+        (epoch, to(&other), 2),
+        (epoch, PackageFor::Recovery(owner.account), 3),
+    ];
+    assert_eq!(give(pool, space_id, &owner, &gifts).await, Some(Ok(())));
+    // An identity may have the hash of a certificate.
+    let recovery = PackageFor::Recovery(second.certificate_hash);
+    lay(pool, space_id, 2, (epoch, recovery, 4)).await;
+    lay(pool, space_id, 1, ([9; 32], recovery, 4)).await;
+    for (device, package) in [
+        (&owner, has(epoch, 7, None)),
+        (&second, has(epoch, 1, None)),
+        (&other, has(epoch, 7, Some(2))),
+    ] {
+        assert_eq!(own(pool, space_id, device).await, Some(vec![package]));
+    }
+
+    // Under its next certificate it opens packages with another key.
+    let renewed = renew(pool, &mut log, &second).await;
+    assert_eq!(own(pool, space_id, &renewed).await, Some(vec![]));
+    let line = |asked| Some(vec![lacks(epoch, to(&renewed), asked)]);
+    assert_eq!(missing(pool, space_id, &owner).await, line(false));
+    let answer = ask(pool, space_id, &renewed, &[epoch]).await;
+    assert_eq!(answer, Some(Ok(())));
+    assert_eq!(missing(pool, space_id, &owner).await, line(true));
+    let gift = (epoch, to(&renewed), 5);
+    assert_eq!(give(pool, space_id, &owner, &[gift]).await, Some(Ok(())));
+    let packages = own(pool, space_id, &renewed).await;
+    assert_eq!(packages, Some(vec![has(epoch, 5, None)]));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_removed_device_gets_no_packages() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, removed) = (Device::new(1), Device::new(2));
+    let mut log = begun(pool, &owner, &[&removed]).await;
+    let (space_id, first) = (log.space_id, log.entries[0].hash());
+    let packages = own(pool, space_id, &removed).await;
+    assert_eq!(packages, Some(vec![has(first, 7, None)]));
+    let removal = log.rotation(&owner, &[&removed]);
+    put(pool, &mut log, removal).await;
+    assert_eq!(own(pool, space_id, &removed).await, None);
+    assert_eq!(missing(pool, space_id, &removed).await, None);
+    let before = everything(pool, space_id).await;
+    assert_eq!(ask(pool, space_id, &removed, &[first]).await, None);
+    assert_eq!(everything(pool, space_id).await, before);
+
+    // Back in the space, it has its own again, but none of the epoch between.
+    let back = log.manifest(&owner, |next| add(next, &removed, Role::Editor));
+    put(pool, &mut log, back).await;
+    let packages = own(pool, space_id, &removed).await;
+    assert_eq!(packages, Some(vec![has(first, 7, None)]));
+    let line = lacks(log.space.epochs()[1], to(&removed), false);
+    assert_eq!(missing(pool, space_id, &owner).await, Some(vec![line]));
+    database.close().await;
+}
+
+/// The core checks no identity of a member, which may be the hash of a
+/// certificate: two recipients all the same.
+#[tokio::test]
+async fn a_request_is_of_a_device_alone() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let mut log = begun(pool, &owner, &[]).await;
+    let joining = log.manifest(&owner, |next| {
+        let member = without_devices(owner.certificate_hash, Role::Editor);
+        next.members.push(member);
+        next.members.sort_by_key(|m| m.account_identity_hash);
+        log.open_epoch(next);
+    });
+    put(pool, &mut log, joining).await;
+    let (space_id, epochs) = (log.space_id, log.space.epochs());
+    let recovery = lacks(
+        epochs[0],
+        PackageFor::Recovery(owner.certificate_hash),
+        false,
+    );
+    let list = missing(pool, space_id, &owner).await;
+    assert_eq!(list, Some(vec![recovery.clone()]));
+    let answer = ask(pool, space_id, &owner, &epochs[1..]).await;
+    assert_eq!(answer, Some(Ok(())));
+    let device = lacks(epochs[1], to(&owner), true);
+    let list = missing(pool, space_id, &owner).await;
+    assert_eq!(list, Some(vec![recovery, device]));
+    database.close().await;
+}
+
+/// Between the admission of a request and its work a manifest may take the
+/// device out.
+#[tokio::test]
+async fn packages_are_read_in_their_own_snapshot() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, removed, stranger) = (Device::new(1), Device::new(2), Device::new(3));
+    let mut log = begun(pool, &owner, &[&removed]).await;
+    let removal = log.rotation(&owner, &[&removed]);
+    put(pool, &mut log, removal).await;
+    for (space_id, device, stands) in [
+        (log.space_id, &owner, true),
+        (log.space_id, &removed, false),
+        (log.space_id, &stranger, false),
+        (Uuid::new_v4(), &owner, false),
+    ] {
+        assert_eq!(own(pool, space_id, device).await.is_some(), stands);
+        assert_eq!(missing(pool, space_id, device).await.is_some(), stands);
+    }
+    database.close().await;
+}
+
+/// The hash of a manifest is of one space: only rows laid by hand show a query
+/// that asks for no space.
+#[tokio::test]
+async fn packages_have_nothing_of_another_space() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, device) = (Device::new(1), Device::new(2));
+    let first = begun(pool, &owner, &[&device]).await;
+    // Its manifest with the greatest number has the next certificate of the same
+    // device.
+    let mut second = begun(pool, &owner, &[&device]).await;
+    let renewed = renew(pool, &mut second, &device).await;
+    let spaces = [(&first, &device, &second), (&second, &renewed, &first)];
+    // Each has packages and a request of a pair of the other.
+    for (log, stands, beside) in spaces {
+        let epoch = log.entries[0].hash();
+        lay(pool, beside.space_id, 1, (epoch, to(stands), 8)).await;
+        lay(pool, beside.space_id, 2, (epoch, to(stands), 9)).await;
+        sqlx::query("INSERT INTO log_v2.package_requests VALUES ($1, $2, $3, now(), true)")
+            .bind(beside.space_id)
+            .bind(&epoch[..])
+            .bind(&stands.certificate_hash[..])
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    let (epoch, second_epoch) = (first.entries[0].hash(), second.entries[0].hash());
+    let packages = own(pool, first.space_id, &device).await;
+    assert_eq!(packages, Some(vec![has(epoch, 7, None)]));
+    assert_eq!(missing(pool, first.space_id, &owner).await, Some(vec![]));
+    let packages = own(pool, second.space_id, &renewed).await;
+    assert_eq!(packages, Some(vec![]));
+    let line = lacks(second_epoch, to(&renewed), false);
+    let list = missing(pool, second.space_id, &owner).await;
+    assert_eq!(list, Some(vec![line]));
+
+    for (log, stands, beside) in spaces {
+        let before = everything(pool, beside.space_id).await;
+        let epoch = log.entries[0].hash();
+        let answer = ask(pool, log.space_id, stands, &[epoch]).await;
+        assert_eq!(answer, Some(Ok(())));
+        let list = missing(pool, log.space_id, &owner).await;
+        assert_eq!(list, Some(vec![lacks(epoch, to(stands), true)]));
+        let gift = (epoch, to(stands), 3);
+        let answer = give(pool, log.space_id, &owner, &[gift]).await;
+        assert_eq!(answer, Some(Ok(())));
+        assert_eq!(missing(pool, log.space_id, &owner).await, Some(vec![]));
+        assert_eq!(everything(pool, beside.space_id).await, before);
+    }
+    database.close().await;
+}
+
+/// Never an empty list, which would say that there is no package.
+#[tokio::test]
+async fn packages_under_a_spoiled_manifest_are_an_error() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, removed) = (Device::new(1), Device::new(2));
+    for (asks, statement) in [
+        (
+            &owner,
+            "UPDATE log_v2.entries SET body = set_byte(body, 40, get_byte(body, 40) # 1) \
+             WHERE space_id = $1 AND space_seq = 2",
+        ),
+        // It reads on, and the current manifest does not name it.
+        (
+            &removed,
+            "UPDATE log_v2.readers SET last_seq = NULL WHERE space_id = $1 AND last_seq = 2",
+        ),
+    ] {
+        let mut log = begun(pool, &owner, &[&removed]).await;
+        let removal = log.rotation(&owner, &[&removed]);
+        put(pool, &mut log, removal).await;
+        let (space_id, epoch) = (log.space_id, log.entries[0].hash());
+        spoil(pool, space_id, statement).await;
+        let own = packages::own(pool, space_id, asks.id).await.err();
+        let request = packages::request(pool, space_id, asks.id, &[epoch]).await;
+        for error in [own, request.err()] {
+            let text = format!("{:#}", error.expect(statement));
+            assert!(text.contains(&space_id.to_string()), "{statement}: {text}");
+        }
+        let requests = rows(pool, space_id, "package_requests", false).await;
+        assert!(requests.is_empty(), "{statement}");
+    }
+    database.close().await;
+}
+
+/// A request that wrote before it had the lock would hold the row of its old
+/// epoch and wait for the space, the grant the other way round.
+#[tokio::test]
+async fn a_request_and_a_grant_do_not_deadlock() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, asking) = (Device::new(1), Device::new(2));
+    let mut log = begun(pool, &owner, &[&asking]).await;
+    let rotation = log.rotation(&owner, &[]);
+    put(pool, &mut log, rotation).await;
+    let space_id = log.space_id;
+    let epochs: [[u8; 32]; 2] = log.space.epochs().try_into().unwrap();
+    let rotation = log.rotation(&owner, &[]);
+    for appends in [false, true] {
+        // One of the two was asked for an hour ago.
+        sqlx::query("DELETE FROM log_v2.package_requests")
+            .execute(pool)
+            .await
+            .unwrap();
+        let answer = ask(pool, space_id, &asking, &epochs[..1]).await;
+        assert_eq!(answer, Some(Ok(())));
+        let old = "UPDATE log_v2.package_requests \
+                   SET requested_at = now() - interval '1 hour' WHERE space_id = $1";
+        spoil(pool, space_id, old).await;
+
+        // Stops the writer with the space locked and the requests untouched.
+        let mut held = pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE log_v2.packages IN SHARE MODE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let writing = async {
+            if appends {
+                assert_eq!(sent(pool, &[&rotation]).await, [accepted(&rotation, 3)]);
+            } else {
+                let gifts = epochs.map(|epoch| (epoch, to(&asking), 1));
+                assert_eq!(give(pool, space_id, &owner, &gifts).await, Some(Ok(())));
+            }
+        };
+        let requesting = async {
+            somebody_waits(pool).await;
+            let answer = ask(pool, space_id, &asking, &epochs).await;
+            assert_eq!(answer, Some(Ok(())));
+        };
+        let releasing = async {
+            all_wait(pool, 2).await;
+            held.rollback().await.unwrap();
+        };
+        tokio::join!(writing, requesting, releasing);
+        // The request came last and stands.
+        let list = missing(pool, space_id, &owner).await;
+        let lines = epochs.map(|epoch| lacks(epoch, to(&asking), true));
+        assert_eq!(list, Some(lines.to_vec()));
     }
     database.close().await;
 }

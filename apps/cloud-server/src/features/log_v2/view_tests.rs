@@ -107,12 +107,7 @@ impl Random {
                 let renewed = devices[any].renewed();
                 renewed.publish(pool).await;
                 log.know(&renewed);
-                let next = log.manifest(&devices[any], |next| {
-                    let slots = next.members.iter_mut().flat_map(|m| &mut m.devices);
-                    for slot in slots.filter(|slot| slot.device_id == renewed.id) {
-                        slot.device_certificate_hash = renewed.certificate_hash;
-                    }
-                });
+                let next = log.renewal(&devices[any], &renewed);
                 log.try_take(next).ok()?;
                 devices[any] = renewed;
                 return Some("a renewed certificate");

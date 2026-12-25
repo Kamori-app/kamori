@@ -35,14 +35,15 @@ use uuid::Uuid;
 use super::{
     dto::{
         AppendRequest, AppendResponse, ChainHead, EntriesPage, EntryAnswer, EpochPackage,
-        GrantRequest, GrantedPackage, HeadResponse, LoggedEntry, NewEntry, PackageRequest,
-        RecipientKind, SignedBody,
+        GrantRequest, GrantedPackage, HeadResponse, LoggedEntry, MissingPackage,
+        MissingPackagesResponse, NewEntry, OutcomeResponse, OwnPackage, OwnPackagesResponse,
+        PackageRequest, RecipientKind, SignedBody,
     },
     router::LOG_V2_BODY_LIMIT,
     store,
     test_support::{
-        Answer, Device, Log, START, Session, Stored, TestServer, add, rehash, request_of, seed,
-        somebody_waits, spoil,
+        Answer, Device, Log, START, Session, Stored, TestServer, add, all_wait, rehash, request_of,
+        sealed, seed, seed_in, somebody_waits, spoil, waits_for,
     },
 };
 use crate::features::common::{ErrorResponse, encode_msgpack};
@@ -271,16 +272,9 @@ fn code(answer: &Answer) -> String {
     error.code
 }
 
-/// Past the admission, whatever the route `what` does then. Of the seven those
-/// of the entries and the heads have their work.
+/// Past the admission, whatever the route `what` says of the request then.
 fn assert_let_in(answer: &Answer, what: &str) {
-    let done = what.contains("/entries") || what.contains("/heads/");
-    let expected = if done {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
-    };
-    assert_eq!(answer.status, expected, "{what}: {answer:?}");
+    assert_eq!(answer.status, StatusCode::OK, "{what}: {answer:?}");
 }
 
 /// What `POST /entries` says of each entry.
@@ -746,6 +740,12 @@ async fn a_spoiled_log_answers_500_without_a_code() {
     let next = log.operation(&owner.device);
     let answer = server.send_entries(&owner, space, &[&next]).await;
     assert_fault(&answer, "a torn body");
+    for (method, path, body) in routes(space, owner.device.id) {
+        if path.contains("/packages") {
+            let answer = server.call(&owner, method, &path, body).await;
+            assert_fault(&answer, &format!("a torn body: {method} {path}"));
+        }
+    }
     // The log is not loaded for one taken out.
     let answer = server.send_entries(&removed, space, &[&edit]).await;
     assert_eq!(answers(&answer), repeated, "a torn body");
@@ -1091,10 +1091,24 @@ async fn a_busy_space_is_503() {
     // A wait would tell it that somebody writes to the space.
     let answer = server.send_entries(&removed, log.space_id, &[&taken]).await;
     assert_eq!(answers(&answer), [accepted(&taken, 2)]);
-    let answer = server.send_entries(&member, log.space_id, &[&edit]).await;
-    let status = StatusCode::SERVICE_UNAVAILABLE;
-    assert_refused(&answer, status, "server_busy", "a held space");
-    assert_eq!(answer.headers[header::RETRY_AFTER], "5");
+    let epoch = log.entries[0].hash();
+    let (edits, gifts, epochs) = ([&edit], [(epoch, &member.device, 1)], [epoch]);
+    let asking = async {
+        tokio::join!(
+            server.send_entries(&member, log.space_id, &edits),
+            server.give(&member, log.space_id, &gifts),
+            server.ask(&member, log.space_id, &epochs),
+        )
+    };
+    // A wait without a term would never end here.
+    let answers_of_held = tokio::time::timeout(Duration::from_secs(60), asking)
+        .await
+        .expect("an end of the wait");
+    for answer in <[Answer; 3]>::from(answers_of_held) {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        assert_refused(&answer, status, "server_busy", "a held space");
+        assert_eq!(answer.headers[header::RETRY_AFTER], "5");
+    }
     held.rollback().await.unwrap();
     server.take(&member, &mut log, edit).await;
     server.close().await;
@@ -1107,13 +1121,21 @@ async fn a_read_past_its_term_is_503() {
     let pool = &server.database.pool;
     let member = server.session().await;
     let space = server.space(&[&member], &[]).await;
-    let head = format!("/v2/spaces/{space}/heads/{}/1", member.device.id);
-    for path in [page_path(space, START, 500), head] {
+    let base = format!("/v2/spaces/{space}");
+    let head = format!("{base}/heads/{}/1", member.device.id);
+    for (path, lock) in [
+        (page_path(space, START, 500), "LOCK TABLE log_v2.spaces"),
+        (head, "LOCK TABLE log_v2.spaces"),
+        (format!("{base}/packages"), "LOCK TABLE log_v2.packages"),
+        (
+            format!("{base}/packages/missing"),
+            "LOCK TABLE log_v2.spaces",
+        ),
+        // The admission.
+        (format!("{base}/packages"), "LOCK TABLE log_v2.readers"),
+    ] {
         let mut held = pool.begin().await.unwrap();
-        sqlx::raw_sql("LOCK TABLE log_v2.spaces IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *held)
-            .await
-            .unwrap();
+        sqlx::raw_sql(lock).execute(&mut *held).await.unwrap();
         let cancelling = async {
             somebody_waits(pool).await;
             let cancelled: Vec<bool> = sqlx::query_scalar(
@@ -1149,10 +1171,273 @@ async fn a_request_holds_one_connection() {
     server.take(&owner, &mut log, rotation).await;
     let answer = server.send_entries(&removed, log.space_id, &[&edit]).await;
     assert_eq!(answers(&answer), [accepted(&edit, 2)]);
-    let chain = format!("/v2/spaces/{}/heads/{}/1", log.space_id, owner.device.id);
-    for path in [page_path(log.space_id, START, 500), chain] {
-        let answer = server.call(&owner, "GET", &path, vec![]).await;
-        assert_let_in(&answer, &format!("GET {path}"));
+    let epoch = log.entries[0].hash();
+    let gift = (epoch, &owner.device, 1);
+    let answer = server.give(&owner, log.space_id, &[gift]).await;
+    assert_eq!(outcome(&answer), None);
+    let answer = server.ask(&owner, log.space_id, &[epoch]).await;
+    assert_eq!(outcome(&answer), None);
+    for (method, path, body) in routes(log.space_id, owner.device.id) {
+        let answer = server.call(&owner, method, &path, body).await;
+        assert_let_in(&answer, &format!("{method} {path}"));
+    }
+    server.close().await;
+}
+
+/// A package to give: its epoch, the device and the mark.
+type Gift<'a> = ([u8; 32], &'a Device, u8);
+
+impl TestServer {
+    async fn give(&self, session: &Session, space: Uuid, gifts: &[Gift<'_>]) -> Answer {
+        let packages = gifts
+            .iter()
+            .map(|(epoch_manifest, to, mark)| GrantedPackage {
+                epoch_manifest: *epoch_manifest,
+                to_kind: RecipientKind::Device,
+                to: to.certificate_hash,
+                package: sealed(*mark),
+            });
+        let body = encoded(&GrantRequest {
+            packages: packages.collect(),
+        });
+        let path = format!("/v2/spaces/{space}/packages");
+        self.call(session, "POST", &path, body).await
+    }
+
+    async fn ask(&self, session: &Session, space: Uuid, epochs: &[[u8; 32]]) -> Answer {
+        let epochs = epochs.iter().map(|epoch| ByteArray::new(*epoch));
+        let body = encoded(&PackageRequest {
+            epochs: epochs.collect(),
+        });
+        let path = format!("/v2/spaces/{space}/packages/request");
+        self.call(session, "POST", &path, body).await
+    }
+
+    async fn own(&self, session: &Session, space: Uuid) -> Vec<OwnPackage> {
+        let path = format!("/v2/spaces/{space}/packages");
+        let answer = self.call(session, "GET", &path, vec![]).await;
+        assert_let_in(&answer, &path);
+        let response: OwnPackagesResponse = rmp_serde::from_slice(&answer.body).expect("packages");
+        response.packages
+    }
+
+    async fn missing(&self, session: &Session, space: Uuid) -> Vec<MissingPackage> {
+        let path = format!("/v2/spaces/{space}/packages/missing");
+        let answer = self.call(session, "GET", &path, vec![]).await;
+        assert_let_in(&answer, &path);
+        let response: MissingPackagesResponse =
+            rmp_serde::from_slice(&answer.body).expect("the list");
+        response.missing
+    }
+
+    /// How many rows the space has in the table of `count`.
+    async fn count(&self, space: Uuid, count: &'static str) -> i64 {
+        let rows = sqlx::query_scalar(count).bind(space);
+        rows.fetch_one(&self.database.pool).await.expect(count)
+    }
+}
+
+const PACKAGES: &str = "SELECT count(*) FROM log_v2.packages WHERE space_id = $1";
+const REQUESTS: &str = "SELECT count(*) FROM log_v2.package_requests WHERE space_id = $1";
+
+/// What a grant or a request came to: the code of a refusal.
+fn outcome(answer: &Answer) -> Option<String> {
+    assert_let_in(answer, "the outcome");
+    let response: OutcomeResponse = rmp_serde::from_slice(&answer.body).expect("an outcome");
+    response.refused
+}
+
+#[tokio::test]
+async fn packages_go_over_http() {
+    let server = TestServer::start(|_| {}).await;
+    let owner = server.session().await;
+    let added = server.session_of(owner.device.sibling(2), true).await;
+    let mut log = server.begin(&owner, &[]).await;
+    let (space, epoch) = (log.space_id, log.entries[0].hash());
+    added.device.publish(&server.database.pool).await;
+    log.know(&added.device);
+    let joining = log.manifest(&owner.device, |next| {
+        add(next, &added.device, Role::Editor);
+    });
+    server.take(&owner, &mut log, joining).await;
+    assert_eq!(server.own(&added, space).await, []);
+    let line = |asked| MissingPackage {
+        epoch_manifest: epoch,
+        to_kind: RecipientKind::Device,
+        to: added.device.certificate_hash,
+        asked,
+    };
+    assert_eq!(server.missing(&owner, space).await, [line(false)]);
+
+    let code = |code: ErrorCode| Some(code.as_str().to_owned());
+    let stranger = Device::random();
+    let answer = server.give(&owner, space, &[(epoch, &stranger, 1)]).await;
+    let mismatch = code(ErrorCode::KeyPackageRecipientMismatch);
+    assert_eq!(outcome(&answer), mismatch);
+    let gifts = [(epoch, &added.device, 1)];
+    let answer = server.give(&owner, space, &gifts).await;
+    assert_eq!(outcome(&answer), None);
+    let own = OwnPackage {
+        epoch_manifest: epoch,
+        first: sealed(1),
+        last: None,
+    };
+    assert_eq!(server.own(&added, space).await, [own]);
+    assert_eq!(server.missing(&owner, space).await, []);
+
+    let answer = server.ask(&added, space, &[[9; 32]]).await;
+    assert_eq!(outcome(&answer), code(ErrorCode::LogReferenceUnknown));
+    let answer = server.ask(&added, space, &[epoch]).await;
+    assert_eq!(outcome(&answer), None);
+    assert_eq!(server.missing(&owner, space).await, [line(true)]);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_second_request_within_a_minute_is_too_soon() {
+    let server = TestServer::start(|_| {}).await;
+    let pool = &server.database.pool;
+    let owner = server.session().await;
+    let mut log = server.begin(&owner, &[]).await;
+    let rotation = log.rotation(&owner.device, &[]);
+    server.take(&owner, &mut log, rotation).await;
+    let (space, own) = (log.space_id, &owner.device);
+    let [first, second] = log.space.epochs().try_into().unwrap();
+    let assert_too_soon = async |what: &str| {
+        let answer = server.ask(&owner, space, &[first]).await;
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        assert_refused(&answer, status, "package_request_too_soon", what);
+        assert_eq!(answer.headers[header::RETRY_AFTER], "60", "{what}");
+    };
+    let age = async |seconds: f64| {
+        let done = sqlx::query(
+            "UPDATE log_v2.package_requests \
+             SET requested_at = requested_at - make_interval(secs => $3) \
+             WHERE space_id = $1 AND epoch_manifest = $2",
+        )
+        .bind(space)
+        .bind(&first[..])
+        .bind(seconds)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+    };
+    let asked = async |epochs: &[[u8; 32]]| {
+        let answer = server.ask(&owner, space, epochs).await;
+        assert_eq!(outcome(&answer), None);
+    };
+
+    asked(&[first]).await;
+    assert_too_soon("right after").await;
+    // A package does not begin the minute again.
+    let answer = server.give(&owner, space, &[(first, own, 1)]).await;
+    assert_eq!(outcome(&answer), None);
+    assert_too_soon("after a package").await;
+    assert_eq!(server.missing(&owner, space).await, []);
+    age(30.0).await;
+    assert_too_soon("half a minute later").await;
+    age(31.0).await;
+    asked(&[first]).await;
+    assert_eq!(server.missing(&owner, space).await.len(), 1);
+    assert_too_soon("after the second one").await;
+    // One pair of the two may be asked for: the request is taken for it.
+    let answer = server.give(&owner, space, &[(first, own, 1)]).await;
+    assert_eq!(outcome(&answer), None);
+    asked(&[first, second]).await;
+    let lines = server.missing(&owner, space).await;
+    let epochs: Vec<_> = lines.iter().map(|line| line.epoch_manifest).collect();
+    assert_eq!(epochs, [second]);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn the_same_epoch_twice_in_a_request_is_one() {
+    let server = TestServer::start(|_| {}).await;
+    let owner = server.session().await;
+    let log = server.begin(&owner, &[]).await;
+    let epoch = log.entries[0].hash();
+    let answer = server.ask(&owner, log.space_id, &[epoch; 64]).await;
+    assert_eq!(outcome(&answer), None);
+    assert_eq!(server.count(log.space_id, REQUESTS).await, 1);
+    // A row that is there already is written once too.
+    let old = "UPDATE log_v2.package_requests \
+               SET requested_at = now() - interval '1 hour' WHERE space_id = $1";
+    spoil(&server.database.pool, log.space_id, old).await;
+    let answer = server.ask(&owner, log.space_id, &[epoch; 64]).await;
+    assert_eq!(outcome(&answer), None);
+    assert_eq!(server.count(log.space_id, REQUESTS).await, 1);
+    server.close().await;
+}
+
+/// A manifest takes the device out while its grant and its request, both let
+/// in, wait for the space.
+#[tokio::test]
+async fn a_removal_ahead_of_the_lock_is_404() {
+    let server = TestServer::start(|_| {}).await;
+    let pool = &server.database.pool;
+    let (owner, removed) = (server.session().await, server.session().await);
+    let own = &removed.device;
+    let mut log = server.begin(&owner, &[own]).await;
+    let (space, epoch) = (log.space_id, log.entries[0].hash());
+    let stored = server.count(space, PACKAGES).await;
+
+    let mut held = pool.begin().await.unwrap();
+    store::lock(&mut held, space).await.unwrap();
+    log.take(log.rotation(&owner.device, &[own]));
+    let removing = async {
+        all_wait(pool, 2).await;
+        seed_in(&mut held, space, &log.entries).await;
+        held.commit().await.unwrap();
+    };
+    let (gifts, epochs) = ([(epoch, own, 1)], [epoch]);
+    let (granted, asked, ()) = tokio::join!(
+        server.give(&removed, space, &gifts),
+        server.ask(&removed, space, &epochs),
+        removing,
+    );
+    let nowhere = server.ask(&removed, Uuid::new_v4(), &[epoch]).await;
+    assert_refused(&nowhere, StatusCode::NOT_FOUND, "not_found", "no space");
+    let nowhere = without_request_id(nowhere);
+    assert_eq!(without_request_id(granted), nowhere);
+    assert_eq!(without_request_id(asked), nowhere);
+    assert_eq!(server.count(space, PACKAGES).await, stored);
+    assert_eq!(server.count(space, REQUESTS).await, 0);
+    server.close().await;
+}
+
+/// The admission has the 30 s of a read, whatever the connection has.
+#[tokio::test]
+async fn an_admission_has_the_term_of_a_read() {
+    let server = TestServer::start_with(3, |_| {}).await;
+    let pool = &server.database.pool;
+    let member = server.session().await;
+    let space = server.space(&[&member], &[]).await;
+    let mut connections = vec![];
+    for _ in 0..3 {
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::raw_sql("SET statement_timeout = '500ms'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        connections.push(connection);
+    }
+    drop(connections);
+    for (method, path, body) in routes(space, member.device.id) {
+        if !(path.ends_with("/entries") || path.ends_with("/packages")) {
+            continue;
+        }
+        let mut held = pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE log_v2.readers")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let releasing = async {
+            waits_for(pool, "700 milliseconds").await;
+            held.rollback().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(server.call(&member, method, &path, body), releasing);
+        assert_let_in(&answer, &format!("{method} {path}"));
     }
     server.close().await;
 }

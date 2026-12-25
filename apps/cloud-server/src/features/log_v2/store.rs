@@ -131,7 +131,7 @@ pub(super) fn next_log_hash(previous: &[u8; 32], entry_hash: &[u8; 32]) -> [u8; 
     kdf::sha256(&[*previous, *entry_hash].concat())
 }
 
-fn hash32(bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
+pub(super) fn hash32(bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
     bytes.try_into().context("a hash of another length")
 }
 
@@ -243,10 +243,18 @@ pub(super) fn verified(
 }
 
 /// The kinds of `log_v2.packages` and its places.
-const TO_DEVICE: i16 = 1;
+pub(super) const TO_DEVICE: i16 = 1;
 const TO_RECOVERY: i16 = 2;
-const FIRST: i16 = 1;
-const LAST: i16 = 2;
+pub(super) const FIRST: i16 = 1;
+pub(super) const LAST: i16 = 2;
+
+/// The `to_kind` and `to_hash` of a recipient.
+pub(super) fn recipient(to: &PackageFor) -> (i16, &[u8]) {
+    match to {
+        PackageFor::Device(hash) => (TO_DEVICE, hash),
+        PackageFor::Recovery(hash) => (TO_RECOVERY, hash),
+    }
+}
 
 /// Writes packages the core took, under the lock of the space: the first one of
 /// a pair of an epoch and a recipient stays, a later one replaces the last. The
@@ -260,10 +268,7 @@ pub(super) async fn put_packages(
     let (mut kinds, mut recipients, mut packages) = (vec![], vec![], vec![]);
     let mut devices = vec![];
     for (to, package) in &accepted.packages {
-        let (kind, hash) = match to {
-            PackageFor::Device(hash) => (TO_DEVICE, &hash[..]),
-            PackageFor::Recovery(hash) => (TO_RECOVERY, &hash[..]),
-        };
+        let (kind, hash) = recipient(to);
         kinds.push(kind);
         recipients.push(hash);
         packages.push(&package[..]);
