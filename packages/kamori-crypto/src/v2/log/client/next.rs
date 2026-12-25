@@ -57,8 +57,10 @@ impl NextEntry {
 impl SpaceView {
     /// The place of the next entry of kind `content_kind` in the cloud: an
     /// ordinary one, a manifest or a checkpoint. An honest server that has
-    /// nothing newer takes an entry there, as far as the header goes. Refused
-    /// with the first that holds:
+    /// nothing newer takes an entry there, as far as the header goes, if this
+    /// view was given no manifest and no checkpoint that the server has not:
+    /// the header names the last of each. One the server lost is the caller's
+    /// to keep from the view. Refused with the first that holds:
     ///
     /// - another kind, or the own store: `log_kind_not_accepted`;
     /// - without a trusted genesis: `log_reference_unknown`;

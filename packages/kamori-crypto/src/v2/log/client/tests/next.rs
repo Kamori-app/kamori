@@ -12,12 +12,16 @@ const OP: u8 = entry::KIND_OPERATION;
 const MANIFEST: u8 = entry::KIND_MANIFEST;
 const POINT: u8 = entry::KIND_CHECKPOINT;
 
-/// The entry of `by` at the place `at`, signed.
+/// The entry of `by` at the place `at` of generation 1, signed.
 fn signed_at(by: &Signer, at: &NextEntry, op: u128, what: Draft) -> Signed {
+    signed_in(1, by, at, op, what)
+}
+
+fn signed_in(log_generation: u32, by: &Signer, at: &NextEntry, op: u128, what: Draft) -> Signed {
     let entry = LogEntry {
         content_kind: what.content_kind,
         space_id: SPACE,
-        log_generation: 1,
+        log_generation,
         chain: at.chain,
         position: at.position,
         prev_entry_hash: at.prev_entry_hash,
@@ -360,13 +364,13 @@ fn a_forked_chain_is_named_only_below_the_fork() {
 #[cfg(feature = "log-server")]
 mod served {
     use super::super::batch_random::Random;
-    use super::super::honest::{Honest, asked};
+    use super::super::honest::{Honest, asked, hash};
     use super::*;
     use std::collections::BTreeMap;
 
     /// The device of `who`, with all of the log read.
     fn device(h: &Honest, who: &Signer) -> SpaceView {
-        let mut v = of(&h.w, who, None, &[]);
+        let mut v = h.view_of(me(&h.w, Some(who.device_id())), None);
         let all: Vec<&Signed> = h.all.iter().collect();
         give_batch(&mut v, &h.w.certs, &parts(&all));
         assert!(v.reached_server_head());
@@ -516,17 +520,31 @@ mod served {
         send_all(&mut h.server, &h.w.certs, &sent[8..]);
         assert_eq!((at.key_epoch, at.position), (2, 11));
 
+        // Its next certificate alone: the segment goes on.
+        let renewed = h.w.o.reissued(|_| {});
+        h.w.certs.0.push(renewed.certificate.clone());
+        let what = next_manifest(&h.w, &third, |m| {
+            m.members[0].devices[0].device_certificate_hash = renewed.certificate_hash;
+        });
+        sent = put(&mut at, &h.w.o, what, &mut h.w.log);
+        let fourth = sent[9].clone();
+        h.w.o = renewed;
+        assert_eq!((at.chain.chain_segment, at.position), (1, 12));
+        let what = opd(at.manifest_hash, 0, vec![]);
+        sent = put(&mut at, &h.w.o, what, &mut h.w.log);
+        send_all(&mut h.server, &h.w.certs, &sent[9..]);
+
         // The device closes its segment where the manifest stands.
         let renewed = h.w.o.reissued(|_| {});
         h.w.certs.0.push(renewed.certificate.clone());
         let head = h.w.log.head(&chain_of(&h.w.o));
-        let what = next_manifest(&h.w, &third, |m| {
+        let what = next_manifest(&h.w, &fourth, |m| {
             closes(m, head);
             m.members[0].devices[0].device_certificate_hash = renewed.certificate_hash;
         });
         let moved = signed_at(&h.w.o, &at, 0xB70, what);
         at = at.after(&moved.entry, moved.entry_ref.entry_hash);
-        assert_eq!((at.chain.chain_segment, at.position), (4, 1));
+        assert_eq!((at.chain.chain_segment, at.position), (5, 1));
         let last = edit_at(&renewed, &at, 0xB71);
         send_all(&mut h.server, &h.w.certs, &[moved.clone(), last.clone()]);
 
@@ -542,6 +560,30 @@ mod served {
         let mut after = at.after(&own.entry, own.entry_ref.entry_hash);
         after.seen_heads.clone_from(&next.seen_heads);
         assert_eq!(next, after);
+    }
+
+    /// In the next generation too a device goes on in the segment it opens for
+    /// itself, in the same request.
+    #[test]
+    fn a_batch_goes_on_in_the_next_generation() {
+        let mut h = Honest::new("two generations".into());
+        let end = h.close(&mut Random::new(1)).expect("closed");
+        let mut h = h.next_generation(end);
+        let mut v = device(&h, &h.w.o);
+        let at = v.next_entry(MANIFEST).unwrap();
+        let head = h.w.log.head(&at.chain);
+        let what = next_manifest(&h.w, h.manifest(), |m| closes(m, head));
+        let moved = signed_in(2, &h.w.o, &at, 0xB95, what);
+        let at = at.after(&moved.entry, hash(&moved));
+        assert_eq!((at.chain.chain_segment, at.position), (2, 1));
+        let what = opd(at.manifest_hash, 0, vec![]);
+        let edit = signed_in(2, &h.w.o, &at, 0xB96, what.in_epoch(at.key_epoch));
+        send_all(&mut h.server, &h.w.certs, &[moved.clone(), edit.clone()]);
+        give_batch(&mut v, &h.w.certs, &parts(&[&moved, &edit]));
+        assert!(v.reached_server_head());
+        assert_eq!(v.outcome(&edit.entry_ref), Some(EntryOutcome::Applied));
+        let next = v.next_entry(OP).unwrap();
+        assert_eq!((next.chain, next.position), (at.chain, 2));
     }
 
     /// The server lost an entry and took another one for its place. An owner

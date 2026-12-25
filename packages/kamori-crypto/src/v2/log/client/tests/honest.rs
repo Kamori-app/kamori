@@ -159,13 +159,18 @@ impl Honest {
 
     /// A device with `pins`, or a new one.
     pub fn view(&self, pins: Option<Pins>) -> SpaceView {
+        self.view_of(None, pins)
+    }
+
+    /// The device `own`, in the generation of the log.
+    pub fn view_of(&self, own: Option<OwnIdentity>, pins: Option<Pins>) -> SpaceView {
         let (generation, anchor) = match &self.base {
             Some(base) => (2, base.anchor()),
             None => (1, [0; 32]),
         };
         let pins = Some(pins.unwrap_or_else(|| self.trusting.clone()));
         let base = self.base.clone();
-        SpaceView::new(Profile::Cloud, SPACE, generation, anchor, base, None, pins).unwrap()
+        SpaceView::new(Profile::Cloud, SPACE, generation, anchor, base, own, pins).unwrap()
     }
 
     pub fn signer(&self, who: usize) -> &Signer {
