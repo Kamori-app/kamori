@@ -8,7 +8,7 @@ pub(super) struct Ow {
     pub certs: Certs,
     pub g: Signed,
 }
-const ACC: [u8; 32] = [0xA1; 32];
+pub(super) const ACC: [u8; 32] = [0xA1; 32];
 pub(super) fn ow() -> Ow {
     let a = Signer::new(1, ACC, Uuid::from_u128(0x10), &["pim"]);
     let b = Signer::new(2, ACC, Uuid::from_u128(0x20), &["pim"]);
@@ -3474,7 +3474,7 @@ fn a_closed_loser_does_not_rebase() {
 
 /// `c` writes twice, `a` sees both, `b` revokes `c` after its first entry by
 /// a manifest that loses the race to `a`'s.
-fn inherited_world() -> (Ow, Vec<Signed>, Closed) {
+pub(super) fn inherited_world() -> (Ow, Vec<Signed>, Closed) {
     let mut w = ow();
     let g = w.g.clone();
     let gh = g.entry_ref.entry_hash;
@@ -4121,5 +4121,126 @@ fn a_checkpoint_keeps_the_order_of_manifests_in_its_chain() {
         assert_eq!(v.health(), SpaceHealth::Ok);
         let regressed = EntryOutcome::Rejected(ErrorCode::LogReferenceRegressed);
         assert_eq!(v.outcome(&k.entry_ref), Some(regressed));
+    }
+}
+
+/// A manifest of `b` over an entry that waits: the checkpoint it names has an
+/// entry in its set that is not here yet.
+struct Late {
+    w: Ow,
+    missing: Signed,
+    /// The operation and the checkpoint of the others, and `b`'s entry.
+    below: [Signed; 3],
+    /// The checkpoint's hash.
+    point: [u8; 32],
+}
+
+fn late() -> Late {
+    let mut w = ow();
+    let mh = w.g.entry_ref.entry_hash;
+    let missing = w.log.append(&w.c, 1, opd(mh, 0x7891, vec![]));
+    let op = w.log.append(&w.c, 1, opd(mh, 0x7892, vec![]));
+    let section = pt(&w.log, &all3(&w), 1, None, &[&missing, &op]);
+    let point = w.log.append(&w.a, 1, cpd(mh, section, None));
+    let mut waits = opd(mh, 0x7893, vec![]);
+    waits.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let waits = w.log.append(&w.b, 1, waits);
+    let hash = point.entry_ref.entry_hash;
+    Late {
+        w,
+        missing,
+        below: [op, point, waits],
+        point: hash,
+    }
+}
+
+impl Late {
+    /// `b`'s next entry; it names the checkpoint too.
+    fn next(&mut self, mut draft: Draft) -> Signed {
+        draft.checkpoint_ref = Some(self.point);
+        self.w.log.append(&self.w.b, 1, draft)
+    }
+
+    /// `next` is `before` in every order of `more` over what is below it, before
+    /// the head and at it, and applies with what was missing.
+    fn applies_after(&self, before: EntryOutcome, next: &Signed, more: &[&Signed]) {
+        let Late { w, below, .. } = self;
+        let list: Vec<&Signed> = below.iter().chain(more.iter().copied()).collect();
+        for own in [&w.a, &w.b].map(Signer::device_id) {
+            for order in super::withheld::orders(&list) {
+                let mut v = ov(Some(own), None);
+                gv(&mut v, w, &w.g);
+                order.iter().for_each(|s| gv(&mut v, w, s));
+                assert_eq!(v.outcome(&next.entry_ref), Some(before));
+                v.reached_server_head();
+                assert_eq!(v.outcome(&next.entry_ref), Some(before));
+                gv(&mut v, w, &self.missing);
+                assert_eq!(v.health(), SpaceHealth::Ok);
+                assert!(applied(&v, next));
+            }
+        }
+    }
+}
+
+/// A device takes itself out while an entry below the manifest that does it still
+/// waits. The manifest waits with it: its closure cuts what follows it, not the
+/// manifest.
+#[test]
+fn a_manifest_that_closes_its_own_chain_waits_for_what_is_below_it() {
+    let mut k = late();
+    let last = k.below[2].entry_ref;
+    let leaving = k.next(revoking(&k.w.g.clone(), last.chain, last));
+    let past = k.next(opd(leaving.entry_ref.entry_hash, 0x7894, vec![]));
+    k.applies_after(EntryOutcome::Waiting, &leaving, &[&leaving, &past]);
+}
+
+/// A closure of its own level does not cut a manifest (2a, rule 3), only the
+/// entry it waited for in its chain: that one never comes, and the manifest waits
+/// for it no more.
+#[test]
+fn a_candidate_does_not_wait_for_an_entry_that_is_cut() {
+    let mut k = late();
+    let g = k.w.g.clone();
+    let next = k.next(nm(&g, |_| {}));
+    let revoking = revoking(&g, ch(&k.w.b, 1), gen0(&ch(&k.w.b, 1)));
+    let rival = k.w.log.append(&k.w.a, 1, revoking);
+    k.applies_after(EntryOutcome::Applied, &next, &[&next, &rival]);
+}
+
+/// `a` closed the segments of `b` and `c`, which knew nothing of it: `c` had put a
+/// checkpoint on top of the one of `b`, and a manifest after it. The checkpoint
+/// never applies, for the closures cut both; the manifest is a candidate of its
+/// level, and with every file here nothing waits.
+#[test]
+fn a_candidate_past_a_checkpoint_that_never_applies_does_not_wait() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let rival = w.log.append(
+        &w.a,
+        1,
+        nm(&g, |next| {
+            for s in [&w.b, &w.c] {
+                closes(next, gen0(&ch(s, 1)));
+            }
+        }),
+    );
+    let mut log = LogBuilder::new(SPACE, 1);
+    log.advance(&g.entry_ref);
+    let first = cpd(mh, pt(&log, &all3(&w), 1, None, &[]), None);
+    let first = log.append(&w.b, 1, first);
+    let hash = first.entry_ref.entry_hash;
+    let second = pt(&log, &all3(&w), 2, Some(hash), &[]);
+    let second = log.append(&w.c, 1, cpd(mh, second, Some(hash)));
+    let mut next = nm(&g, |_| {});
+    next.checkpoint_ref = Some(second.entry_ref.entry_hash);
+    let next = log.append(&w.c, 1, next);
+    for order in super::withheld::orders(&[&rival, &first, &second, &next]) {
+        let mut v = ov(Some(w.a.device_id()), None);
+        gv(&mut v, &w, &g);
+        order.iter().for_each(|s| gv(&mut v, &w, s));
+        v.reached_server_head();
+        assert!(applied(&v, &next) && applied(&v, &rival));
+        assert_eq!(v.health(), SpaceHealth::Ok);
     }
 }

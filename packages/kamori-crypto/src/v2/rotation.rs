@@ -1,6 +1,7 @@
 //! A new epoch at its owner's device (2b «Порядок смены»): a fresh key, its
 //! commitment for the manifest, and once that is signed a package for every
-//! recipient it names.
+//! recipient it names. The key of an epoch that is open already goes out
+//! through [`SpaceView::seal_epoch`](super::log::client::SpaceView::seal_epoch).
 
 use rand_core::{OsRng, RngCore};
 use uuid::Uuid;
@@ -11,6 +12,7 @@ use super::error::ErrorCode;
 use super::identity::{AccountIdentity, DeviceCertificate};
 use super::kem_key::KemPublicKey;
 use super::key_package::{self, Context, KEY_PACKAGE_BYTES, Kind, PackageFor, Recipient};
+use super::log::client::VerifiedEpoch;
 use super::log::entry::{self, LogEntry};
 use super::log::manifest::{ManifestSection, Member};
 
@@ -80,7 +82,12 @@ impl NewEpoch {
         epoch::key_commitment(&self.key, &self.space_id, self.key_epoch)
     }
 
-    /// Seals the key to everyone `manifest` names, or to nobody:
+    /// Seals the key to everyone `manifest` names, or to nobody. Who that is
+    /// needs no view: this very manifest decides both who is in the space and
+    /// that the key is its epoch's, and until the server takes it nothing is
+    /// written under the key. Whether to sign it is
+    /// [`SpaceView::check_draft_manifest`](super::log::client::SpaceView::check_draft_manifest)'s
+    /// to say, before this. Refused with
     /// `key_package_recipient_mismatch` when that entry opens no epoch,
     /// `epoch_key_commitment_mismatch` when it opens another one,
     /// `log_reference_unknown` for a recipient that `keys` does not have, and
@@ -90,7 +97,7 @@ impl NewEpoch {
         manifest: &LogEntry,
         keys: &dyn RecipientKeys,
     ) -> Result<SealedEpoch, ErrorCode> {
-        self.seal_by(manifest, keys, key_package::seal)
+        self.seal_by(manifest, keys, &mut key_package::seal)
     }
 
     /// `seal` with the encapsulation randomness of each package drawn from
@@ -102,7 +109,7 @@ impl NewEpoch {
         keys: &dyn RecipientKeys,
         mut randomness: impl FnMut() -> [u8; 64],
     ) -> Result<SealedEpoch, ErrorCode> {
-        self.seal_by(manifest, keys, |context, to, key| {
+        self.seal_by(manifest, keys, &mut |context, to, key| {
             key_package::seal_with_randomness(context, to, key, &randomness())
         })
     }
@@ -111,11 +118,7 @@ impl NewEpoch {
         self,
         manifest: &LogEntry,
         keys: &dyn RecipientKeys,
-        mut seal: impl FnMut(
-            &Context,
-            &KemPublicKey,
-            &[u8; 32],
-        ) -> Result<[u8; KEY_PACKAGE_BYTES], ErrorCode>,
+        seal: &mut Seal,
     ) -> Result<SealedEpoch, ErrorCode> {
         let section = manifest
             .opens_epoch()
@@ -128,16 +131,61 @@ impl NewEpoch {
         let manifest_hash = entry::entry_hash(&manifest.encode()?);
         // Everyone is found before anything is sealed.
         let everyone = recipients(section, keys)?;
-        let mut packages = Vec::with_capacity(everyone.len());
-        for (to, public) in everyone {
-            let context = to.context(self.space_id, self.key_epoch, manifest_hash);
-            packages.push((to.package_for(), seal(&context, public, &self.key)?));
-        }
+        let context = |to: &Recipient| to.context(self.space_id, self.key_epoch, manifest_hash);
+        let packages = seal_each(&everyone, context, &self.key, seal)?;
         Ok(SealedEpoch {
             key: self.key,
             packages,
         })
     }
+}
+
+/// Seals `key` to each of `to`, or to nobody:
+/// `epoch_key_commitment_mismatch` when it is not the one of `epoch`,
+/// `key_package_recipient_mismatch` for a recipient `section` does not name,
+/// and of the keys found what [`NewEpoch::seal`] says. Crate-private: that
+/// `section` is the current manifest of the space of `epoch` is for the view to
+/// see to.
+pub(crate) fn seal_known(
+    epoch: &VerifiedEpoch,
+    key: &[u8; 32],
+    to: &[PackageFor],
+    section: &ManifestSection,
+    keys: &dyn RecipientKeys,
+    seal: &mut Seal,
+) -> Result<Vec<(PackageFor, Package)>, ErrorCode> {
+    if !epoch.matches_key(key) {
+        return Err(ErrorCode::EpochKeyCommitmentMismatch);
+    }
+    // Everyone is found before anything is sealed.
+    let mut everyone = Vec::with_capacity(to.len());
+    for one in to {
+        let mut members = section.members.iter();
+        let member = members.find(|m| m.recipients().any(|r| r == *one));
+        let member = member.ok_or(ErrorCode::KeyPackageRecipientMismatch)?;
+        everyone.push(recipient(member, *one, keys)?);
+    }
+    let opened_by = *epoch.manifest_hash();
+    let context = |to: &Recipient| to.context(epoch.space_id(), epoch.key_epoch(), opened_by);
+    seal_each(&everyone, context, key, seal)
+}
+
+type Package = [u8; KEY_PACKAGE_BYTES];
+
+/// How a package is sealed: [`key_package::seal`], or with given randomness.
+pub(crate) type Seal<'a> =
+    dyn FnMut(&Context, &KemPublicKey, &[u8; 32]) -> Result<Package, ErrorCode> + 'a;
+
+/// A package of `key` for each of `everyone`, under the context it has.
+fn seal_each(
+    everyone: &[(Recipient, &KemPublicKey)],
+    context: impl Fn(&Recipient) -> Context,
+    key: &[u8; 32],
+    seal: &mut Seal,
+) -> Result<Vec<(PackageFor, Package)>, ErrorCode> {
+    let each = everyone.iter();
+    each.map(|(to, public)| Ok((to.package_for(), seal(&context(to), public, key)?)))
+        .collect()
 }
 
 /// The recipients of `section` with the KEM key of each, in the order of

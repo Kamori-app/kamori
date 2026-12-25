@@ -8,7 +8,8 @@
 //! - nothing that the pinned line of manifests forbids is applied, and before
 //!   the pinned manifest is read the device does not write and has no key of
 //!   another line;
-//! - the pins never go back, and move only at a head that finds nothing wrong;
+//! - the pins never go back, move only at a head that finds nothing wrong, and
+//!   hold no head of a chain that their last manifest does not name;
 //! - after a lie the device found, or was not shown to the end, the honest log
 //!   is sound again.
 
@@ -53,6 +54,10 @@ fn log_to(seed: u64, to: Option<usize>) -> (Honest, usize) {
             h.write_newer(r);
         }
         h.step(r);
+        if r.one_in(4) {
+            let who = r.below(2);
+            h.let_go(r, who);
+        }
     }
     (h, steps)
 }
@@ -193,14 +198,25 @@ fn in_calls(
     }
 }
 
-/// No pin of `before` is gone from `now`.
-fn keeps(before: &Pins, now: &Pins) -> bool {
+/// The chains that the last manifest of `pins`, one of `all`, names.
+fn named(pins: &Pins, all: &[Signed]) -> impl Fn(&EntryRef) -> bool + use<> {
+    let (_, last) = pins.manifests.last().unwrap();
+    let last = all.iter().find(|s| hash(s) == *last).unwrap();
+    let chains = manifest_section(&last.entry).unwrap().chains();
+    move |h| chains.get(&chain_key(&h.chain)).is_some()
+}
+
+/// No pin of `before` is gone from `now`, but the heads of the chains that the
+/// last manifest does not name any more: those `now` does not hold.
+fn keeps(before: &Pins, now: &Pins, all: &[Signed]) -> bool {
     let last = |p: &Pins| p.manifests.iter().map(|(seq, _)| *seq).max();
+    let named = named(now, all);
     let head = |h: &EntryRef| {
         let mut heads = now.chain_heads.iter();
-        heads.any(|n| n.chain == h.chain && n.position >= h.position)
+        !named(h) || heads.any(|n| n.chain == h.chain && n.position >= h.position)
     };
-    before.chain_heads.iter().all(head)
+    now.chain_heads.iter().all(&named)
+        && before.chain_heads.iter().all(head)
         && last(before) <= last(now)
         && before.checkpoint.map(|(seq, _)| seq) <= now.checkpoint.map(|(seq, _)| seq)
         && before
@@ -279,7 +295,7 @@ fn honest(r: &mut Random, a: &Honest, what: &str) {
         assert_eq!(v.outcomes, steady.outcomes, "{what}");
         assert_eq!(v.pins(), steady.pins(), "{what}");
         let now = v.pins().unwrap();
-        assert!(keeps(&pins, &now), "{what}");
+        assert!(keeps(&pins, &now, &a.all), "{what}");
         assert!(goes_on(r, a, &now), "{what}");
         (pins, at) = (now, to);
     }
@@ -302,7 +318,7 @@ fn behind(r: &mut Random, a: &Honest, known: usize, pins: &Pins, what: &str) {
     v.reached_server_head();
     let end = at_end(a, a.all.len());
     assert_eq!((v.health(), v.write_gate()), end, "{what}");
-    assert!(keeps(pins, &v.pins().unwrap()), "{what}");
+    assert!(keeps(pins, &v.pins().unwrap(), &a.all), "{what}");
 }
 
 /// What the server shows a device that has read `known` entries.
@@ -394,15 +410,18 @@ fn deceived(r: &mut Random, a: &Honest, b: &Honest, seen: &mut Seen, what: &str)
             return;
         }
         let what = format!("{what}, {to} of {}: {:?}", list.len(), v.health());
-        if !keeps(&kept, &now) {
+        if !keeps(&kept, &now, &every) {
             seen.wrong(|s| &mut s.lost, what.clone());
         }
         if !whole {
             seen.wrong(|s| &mut s.early, what.clone());
         }
         // An entry of a lie that nothing told at a head is pinned, and stays.
-        let foreign = |h: &EntryRef| !a.all.iter().any(|s| s.entry_ref == *h);
-        not_found |= whole && now.chain_heads.iter().any(foreign);
+        // Its manifest too, which may have closed its own chain.
+        let foreign = |h: &[u8; 32]| !a.all.iter().any(|s| hash(s) == *h);
+        let heads = now.chain_heads.iter().map(|h| &h.entry_hash);
+        let mut pinned = heads.chain(now.manifests.iter().map(|(_, h)| h));
+        not_found |= whole && pinned.any(foreign);
         if !not_found && !goes_on(r, a, &now) {
             seen.wrong(|s| &mut s.traces, what);
         }
@@ -526,4 +545,144 @@ fn hiding_what_a_closure_cuts_changes_nothing() {
     }
     // One for a log, more or less.
     assert!(logs < 20 || sound * 2 > logs, "{sound}");
+}
+
+/// `pins` with the heads of the chains let go too, as `v`, which holds them,
+/// has read them: what the pins would keep if they let go of none.
+fn with_all_heads(pins: &Pins, v: &SpaceView) -> Pins {
+    let mut heads = pins.chain_heads.clone();
+    for (item, _) in v.items.iter().zip(&v.admitted).filter(|(_, a)| **a) {
+        let at = item.entry_ref;
+        if pins.chain_heads.iter().any(|h| h.chain == at.chain) {
+            continue;
+        }
+        match heads.iter_mut().find(|h| h.chain == at.chain) {
+            Some(head) if head.position < at.position => *head = at,
+            Some(_) => {}
+            None => heads.push(at),
+        }
+    }
+    heads.sort_by_key(|h| h.chain);
+    Pins {
+        chain_heads: heads,
+        ..pins.clone()
+    }
+}
+
+/// Another entry of the same device at the place of `s`.
+fn beside(a: &Honest, s: &Signed, op: u128) -> Signed {
+    let mut log = a.w.log.clone();
+    log.advance(&EntryRef {
+        position: s.entry.position - 1,
+        entry_hash: s.entry.prev_entry_hash,
+        ..s.entry_ref
+    });
+    let mut draft = Draft::ordinary(s.entry.manifest_hash, STREAM, vec![]);
+    draft.op_id = Some(Uuid::from_u128(op));
+    draft.checkpoint_ref = s.entry.checkpoint_ref;
+    let device = s.entry.chain.device_id;
+    let who = (0..4).find(|w| a.signer(*w).device_id() == device).unwrap();
+    let draft = draft.in_epoch(s.entry.key_epoch);
+    log.append(a.signer(who), s.entry.chain.chain_segment, draft)
+}
+
+/// The heads of the chains let go would tell a device nothing more: whatever
+/// the server hides of such a chain or puts at its places, a device without
+/// those heads stops where one with them does, and goes on where that one
+/// does, to the same pins. With any of it hidden or replaced neither goes on,
+/// and neither applies what was put there.
+#[test]
+fn the_heads_of_chains_let_go_would_tell_nothing_more() {
+    const OTHERS: u128 = 0x3_0000;
+    // Sessions; those with a lie about such a chain; those that end sound; the
+    // ones with a lie that end with another health than with those heads.
+    let mut seen = [0; 4];
+    let logs = seeds(LOGS / 2).count() as u64;
+    for seed in seeds(LOGS / 2) {
+        let r = &mut Random::new(seed ^ 0x1E760);
+        let (a, steps) = log_to(seed, None);
+        for _ in 0..8 {
+            let known = 1 + r.below(a.all.len());
+            let mut v = a.view(None);
+            in_calls(r, &mut v, &a.w.certs, &a.all[..known], 6, |_, _, _| {});
+            v.reached_server_head();
+            let pins = v.pins().unwrap();
+            let more = with_all_heads(&pins, &v);
+            let named = named(&pins, &a.all);
+            let admitted = |s: &&Signed| v.by_body.get(&hash(s)).is_some_and(|i| v.admitted[i]);
+            let read = a.all[..known].iter().filter(admitted);
+            let gone: Vec<Signed> = read.filter(|s| !named(&s.entry_ref)).cloned().collect();
+            if gone.is_empty() {
+                assert_eq!(pins, more);
+                continue;
+            }
+            let b = log_beside(seed, r.below(steps));
+            let mut list = match r.one_in(4) {
+                true => shown(r, &a, &b, known),
+                false => a.all[..known + r.below(a.all.len() + 1 - known)].to_vec(),
+            };
+            for op in 0..r.below(3) as u128 {
+                let s = &gone[r.below(gone.len())];
+                let other = beside(&a, s, OTHERS + op);
+                match list.iter().position(|x| hash(x) == hash(s)) {
+                    Some(at) if r.one_in(2) => list[at] = other,
+                    _ => list.insert(1 + r.below(list.len()), other),
+                }
+            }
+            for _ in 0..r.below(3) {
+                let s = &gone[r.below(gone.len())];
+                list.retain(|x| hash(x) != hash(s));
+            }
+            if r.one_in(3) {
+                for i in (1..list.len()).rev() {
+                    list.swap(i, r.below(i + 1));
+                }
+            }
+            let other = |s: &&Signed| {
+                let op = s.entry.op_id.as_u128();
+                (OTHERS..OTHERS + 2).contains(&op)
+            };
+            let here = |s: &Signed| list.iter().any(|x| hash(x) == hash(s));
+            let lie = list.iter().any(|s| other(&s)) || !gone.iter().all(here);
+            seen[0] += 1;
+            seen[1] += usize::from(lie);
+
+            let certs = certificates(&a, &b);
+            let mut with = a.view(Some(more.clone()));
+            let mut without = a.view(Some(pins.clone()));
+            let mut at = 0;
+            in_calls(r, &mut without, &certs, &list, 4, |r, v, to| {
+                let call: Vec<&Signed> = list[at..to].iter().collect();
+                give_batch(&mut with, &certs, &parts(&call));
+                at = to;
+                let ends = to == list.len();
+                if ends || r.one_in(8) {
+                    v.reached_server_head();
+                    with.reached_server_head();
+                }
+                let what = format!("log {seed}, {to} of {}", list.len());
+                let open = |v: &SpaceView| v.write_gate() == WriteGate::Open;
+                assert_eq!(open(v), open(&with), "{what}");
+                let applied = |s: &Signed| v.outcome(&s.entry_ref) == Some(EntryOutcome::Applied);
+                assert!(!list.iter().filter(other).any(applied), "{what}");
+                if v.pins().as_ref() != Some(&pins) {
+                    assert_eq!(v.pins(), with.pins(), "{what}");
+                    assert_eq!(goes_by(v, &list), goes_by(&with, &list), "{what}");
+                } else {
+                    // A whole read that brought nothing new lets those go.
+                    let kept = with.pins();
+                    assert!([&more, &pins].contains(&&kept.unwrap()), "{what}");
+                }
+                if ends {
+                    assert!(!(lie && open(v)), "{what}");
+                    seen[2] += usize::from(open(v));
+                    seen[3] += usize::from(lie && v.health() != with.health());
+                }
+            });
+        }
+    }
+    if logs != LOGS / 2 {
+        println!("{seen:?}");
+    }
+    assert!(logs < 20 || !seen.contains(&0), "{seen:?}");
 }

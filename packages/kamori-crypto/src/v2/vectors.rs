@@ -43,6 +43,8 @@ mod log_scenarios;
 /// The field spelling of the log vector files, for the vector generator.
 #[cfg(feature = "vectors")]
 pub use log_cases::{log_entry_json, log_state_json, pins_json};
+#[cfg(all(test, feature = "log-server"))]
+pub(crate) use log_scenarios::Stored;
 #[cfg(feature = "vectors")]
 pub use log_scenarios::run_server_steps;
 /// The client and server runs of a log scenario, for the permutation tests.
@@ -1198,14 +1200,8 @@ fn key_package_case(case: &Case<'_>) -> Result<Verdict, ErrorCode> {
             }
             #[cfg(feature = "vectors")]
             {
-                key_package::seal_with_randomness(&ctx, &to, &epoch_key, &randomness).map(
-                    |package| {
-                        vec![
-                            ("package", hex_value(&package)),
-                            ("package_hash", hex_value(&key_package::hash(&package))),
-                        ]
-                    },
-                )
+                key_package::seal_with_randomness(&ctx, &to, &epoch_key, &randomness)
+                    .map(|package| vec![("package", hex_value(&package))])
             }
             #[cfg(not(feature = "vectors"))]
             {

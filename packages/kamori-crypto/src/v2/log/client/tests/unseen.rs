@@ -139,6 +139,86 @@ fn a_closure_does_not_hide_what_tells_of_a_manifest_not_here() {
     }
 }
 
+/// A proof is read for the fork alone, but it tells of a manifest too: the one it
+/// names, or itself. The gate opens again with that manifest in the log.
+#[test]
+fn a_fork_proof_tells_of_a_manifest_that_is_not_here() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let first = w.log.append(&w.m, 1, opd(mh, 0xD31, vec![]));
+    let hidden = w.log.append(&w.o, 1, without(&g, &w.r, start_of(&w.r)));
+    let named = hidden.entry_ref.entry_hash;
+    let edit = w.log.append(&w.m, 1, opd(named, 0xD32, vec![]));
+    for proof in [&edit, &hidden] {
+        let pins = earlier(&w, vec![g.entry_ref]);
+        let mut v = sv(&w, Profile::Cloud, None, Some(pins));
+        for s in [&g, &first] {
+            give(&mut v, &w, s);
+        }
+        let mut bad = proof.signature.clone();
+        bad[9] ^= 1;
+        v.ingest_evidence(&proof.body, &bad, &w.certs).unwrap();
+        assert_eq!(v.write_gate(), WriteGate::Open);
+        v.ingest_evidence(&proof.body, &proof.signature, &w.certs)
+            .unwrap();
+        for head in [false, true] {
+            if head {
+                v.reached_server_head();
+            }
+            assert_eq!(v.write_gate(), WriteGate::ManifestPending);
+            let stop = v.stop().unwrap();
+            assert_eq!(stop.causes[0], StopCause::AccessChangePending);
+            assert_eq!(stop.causes.contains(&StopCause::ChangeMissing), head);
+            assert_eq!(stop.missing, [proof.entry_ref]);
+        }
+        give(&mut v, &w, &hidden);
+        assert_eq!(v.health(), SpaceHealth::Ok);
+        assert_eq!(v.write_gate(), WriteGate::Open);
+    }
+}
+
+/// One under a manifest that is here, a manifest that a closure of a lower level
+/// cuts or that is the side of a fork, another start of the generation and an
+/// entry of another space tell of none.
+#[test]
+fn a_fork_proof_that_tells_of_no_manifest_leaves_the_gate_open() {
+    let mut w = world();
+    let g = w.genesis.clone();
+    let mh = g.entry_ref.entry_hash;
+    let side = w.log.sign(&w.m, 1, own::nm(&g, |_| {}));
+    let edit = w.log.append(&w.m, 1, opd(mh, 0xD33, vec![]));
+    let twin = w.log.sign(&w.m, 1, opd(mh, 0xD35, vec![]));
+    let taken_out = w.log.append(&w.o, 1, without(&g, &w.p, start_of(&w.p)));
+    let late = w
+        .log
+        .append(&w.p, 1, without(&taken_out, &w.r, start_of(&w.r)));
+    let mut start = g.clone();
+    let Section::Manifest(other) = &mut start.entry.section else {
+        unreachable!()
+    };
+    other.members.truncate(1);
+    let start = Draft::control(
+        entry::KIND_MANIFEST,
+        g.entry.manifest_hash,
+        start.entry.section,
+    );
+    let start = LogBuilder::new(SPACE, 1).append(&w.m, 1, start);
+    let mut elsewhere = LogBuilder::new(Uuid::from_u128(2), 1);
+    let elsewhere = elsewhere.append(&w.m, 1, opd([0x77; 32], 0xD34, vec![]));
+    let mut v = view(&w);
+    for s in [&side, &twin, &late, &start, &elsewhere] {
+        v.ingest_evidence(&s.body, &s.signature, &w.certs).unwrap();
+    }
+    for s in [&g, &edit, &taken_out] {
+        give(&mut v, &w, s);
+    }
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.write_gate(), WriteGate::Open);
+    assert!(v.stop().is_none());
+}
+
 /// A newer writer's revocation is judged by itself, not by an entry its chain
 /// holds before it that this version refuses: an edit or a checkpoint of
 /// another epoch.

@@ -200,7 +200,7 @@ impl Honest {
         named.or(self.points.last()).map(|(p, _)| hash(p))
     }
 
-    fn write(&mut self, r: &mut Random, who: usize) {
+    pub fn write(&mut self, r: &mut Random, who: usize) {
         let stream = Uuid::from_u128(0x50 + r.below(2) as u128);
         let of_stream =
             |s: &&Signed| matches!(&s.entry.section, Section::Ordinary(o) if o.stream_id == stream);
@@ -318,6 +318,12 @@ impl Honest {
         self.manifests.push(s);
         self.seen.manifests += 1;
         true
+    }
+
+    /// A checkpoint of `who` over every head, and its manifest that lets go of
+    /// every closure; whether both were taken.
+    pub fn let_go(&mut self, r: &mut Random, who: usize) -> bool {
+        self.point(r, who, true) && self.next(who, |m| m.closed_chains.clear())
     }
 
     /// `whom`, out of the space, comes back in a new segment, by `who`.

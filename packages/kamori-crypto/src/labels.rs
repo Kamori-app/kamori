@@ -69,13 +69,7 @@ pub const AEAD_SECRET_VAULT: &str = "kamori/v2/aead/secret-vault";
 pub const HASH_PUBLIC_KEY: &str = "kamori/v2/hash/public-key";
 pub const HASH_ACCOUNT_IDENTITY: &str = "kamori/v2/hash/account-identity";
 pub const HASH_DEVICE_CERTIFICATE: &str = "kamori/v2/hash/device-certificate";
-pub const HASH_KEY_PACKAGE: &str = "kamori/v2/hash/key-package";
-pub const HASH_PACKAGE_SET: &str = "kamori/v2/hash/package-set";
-pub const HASH_SNAPSHOT: &str = "kamori/v2/hash/snapshot";
-pub const HASH_SNAPSHOT_SET: &str = "kamori/v2/hash/snapshot-set";
-pub const HASH_MANIFEST: &str = "kamori/v2/hash/manifest";
 pub const HASH_LOG_ENTRY: &str = "kamori/v2/hash/log-entry";
-pub const HASH_CHECKPOINT: &str = "kamori/v2/hash/checkpoint";
 pub const HASH_CHAIN_GENESIS: &str = "kamori/v2/hash/chain-genesis";
 pub const HASH_MANIFEST_GENESIS: &str = "kamori/v2/hash/manifest-genesis";
 pub const HASH_CHECKPOINT_GENESIS: &str = "kamori/v2/hash/checkpoint-genesis";
@@ -83,7 +77,6 @@ pub const HASH_DERIVED_RECORD_ID: &str = "kamori/v2/hash/derived-record-id";
 /// The `op_id` of a stream carried into the next generation (2b «Открытие
 /// следующего поколения»).
 pub const HASH_GENERATION_CARRY: &str = "kamori/v2/hash/generation-carry";
-pub const HASH_ROTATION_COMMITMENT: &str = "kamori/v2/hash/rotation-commitment";
 pub const HASH_INVITE_GRANT: &str = "kamori/v2/hash/invite-grant";
 
 // Reserved for the objects of document 2c (2b «Резервы для 2c»). Nothing uses
@@ -146,19 +139,12 @@ pub const ALL: &[&str] = &[
     HASH_PUBLIC_KEY,
     HASH_ACCOUNT_IDENTITY,
     HASH_DEVICE_CERTIFICATE,
-    HASH_KEY_PACKAGE,
-    HASH_PACKAGE_SET,
-    HASH_SNAPSHOT,
-    HASH_SNAPSHOT_SET,
-    HASH_MANIFEST,
     HASH_LOG_ENTRY,
-    HASH_CHECKPOINT,
     HASH_CHAIN_GENESIS,
     HASH_MANIFEST_GENESIS,
     HASH_CHECKPOINT_GENESIS,
     HASH_DERIVED_RECORD_ID,
     HASH_GENERATION_CARRY,
-    HASH_ROTATION_COMMITMENT,
     HASH_INVITE_GRANT,
     OBJECT_PART_KEY,
     OBJECT_PART_NONCE,
@@ -235,10 +221,6 @@ mod tests {
     #[test]
     fn membership_labels_and_the_reserves_for_2c_are_registered() {
         for (label, text) in [
-            (
-                HASH_ROTATION_COMMITMENT,
-                "kamori/v2/hash/rotation-commitment",
-            ),
             (HASH_INVITE_GRANT, "kamori/v2/hash/invite-grant"),
             (OBJECT_PART_KEY, "kamori/v2/object/part-key"),
             (OBJECT_PART_NONCE, "kamori/v2/object/part-nonce"),
@@ -249,6 +231,29 @@ mod tests {
             assert_eq!(label, text);
             assert!(is_well_formed(label), "{label}");
             assert!(is_registered(label), "{label}");
+        }
+    }
+
+    /// The hash of a manifest, a checkpoint and a snapshot is their `entry_hash`
+    /// (2a and 2b «Новые метки»).
+    #[test]
+    fn labels_the_log_does_without_are_gone() {
+        for name in ["snapshot", "snapshot-set", "manifest", "checkpoint"] {
+            let label = format!("{MLDSA_CONTEXT}/hash/{name}");
+            assert!(!is_registered(&label), "{label}");
+        }
+    }
+
+    /// The epoch keys go through the manifest: nothing hashes a package or a set
+    /// of them. The two signature purposes stay reserved.
+    #[test]
+    fn labels_of_the_rotation_commitment_are_gone() {
+        for name in ["key-package", "package-set", "rotation-commitment"] {
+            let label = format!("{MLDSA_CONTEXT}/hash/{name}");
+            assert!(!is_registered(&label), "{label}");
+        }
+        for purpose in [SIG_ROTATION_COMMITMENT, SIG_PACKAGE_GRANT] {
+            assert!(SIG_PURPOSES.contains(&purpose), "{purpose}");
         }
     }
 

@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use super::bounds::{MANIFEST_ACCOUNT_DEVICE_MAX, MANIFEST_CLOSED_CHAIN_MAX};
 use super::entry::{ChainId, ENTRY_REF_KEY_LEN, EntryRef};
+use super::keys::{Keys, chain_key};
 use crate::labels;
 use crate::rotation_bounds::ROTATION_PACKAGE_MAX_COUNT;
 use crate::v2::codec::{Reader, Writer};
@@ -269,6 +270,18 @@ impl ManifestSection {
                 .find(|slot| slot.device_id == *device_id)
                 .map(|slot| (member, slot))
         })
+    }
+
+    /// The chains it names, open and closed: those of the frontier of a
+    /// checkpoint under it, no more than `FRONTIER_MAX`.
+    pub(crate) fn chains(&self) -> Keys {
+        let slots = self.members.iter().flat_map(|m| &m.devices);
+        let closed = self.closed_chains.iter().map(|c| c.chain);
+        let mut chains = Keys::default();
+        for chain in slots.map(DeviceSlot::chain).chain(closed) {
+            chains.insert(chain_key(&chain), 0);
+        }
+        chains
     }
 
     /// The closure of `chain`, if the manifest has one: `check` refuses a list

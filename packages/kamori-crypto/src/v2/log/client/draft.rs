@@ -8,10 +8,13 @@ use super::*;
 impl SpaceView {
     /// [`SpaceView::check_draft_manifest`] in the cloud: the checks of the
     /// server, on top of the last manifest and the last checkpoint the rules
-    /// accept, applied or held back by a stop. Two of them only the server
-    /// makes: that a closure stands at the head of its chain (`cut_stale`),
-    /// and that `ext` is empty (`encoding_non_canonical`; this client writes
-    /// none).
+    /// accept, applied or held back by a stop. Some only the server makes:
+    /// - a closure stands at the head of its chain (`cut_stale`);
+    /// - after the closure of a fork the state of the next checkpoint is within
+    ///   its limit (`space_state_full`);
+    /// - the entries of a fork's proof have no `ext` and a suite the server
+    ///   knows (`fork_proof_invalid`): the same draft is refused each time;
+    /// - `ext` is empty (`encoding_non_canonical`; this client writes none).
     pub(super) fn check_cloud_draft(
         &self,
         ix: &Index,

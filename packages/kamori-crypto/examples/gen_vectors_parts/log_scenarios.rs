@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 use super::case;
 
+#[path = "grants.rs"]
+mod grants;
+
 fn hex_of(bytes: &[u8]) -> Value {
     Value::String(hex::encode(bytes))
 }
@@ -203,9 +206,9 @@ struct Scenario {
     close_final: bool,
     /// The close of the input's pins is lifted and none takes its place.
     close_lifted: bool,
-    /// The packages the server takes, by the manifest that opened the epoch
-    /// and its signer's device; an expectation of the case only when a step
-    /// names packages.
+    /// The packages the server takes, in the order of the requests: the device
+    /// that gave them and the manifest that opened the epoch; an expectation of
+    /// the case only when a step names packages.
     taken: Vec<(Uuid, [u8; 32], Packages)>,
     names_packages: bool,
 }
@@ -563,6 +566,17 @@ impl Scenario {
                         None => heads.push(*pinned),
                     }
                 }
+                // The cloud: of the chains that the last manifest names.
+                let last = list.last().filter(|_| profile == Profile::Cloud);
+                let mut entries = self.entries.iter();
+                let last = last.and_then(|(_, h)| entries.find(|s| s.entry_ref.entry_hash == *h));
+                if let Some(m) = last.map(section_of) {
+                    let is_open = |c: &ChainId| {
+                        let slot = m.device(&c.device_id).map(|(_, slot)| slot.chain());
+                        slot == Some(*c)
+                    };
+                    heads.retain(|h| is_open(&h.chain) || m.closure(&h.chain).is_some());
+                }
                 heads.sort_by_key(|r| (r.chain.device_id, r.chain.chain_segment));
                 let mut acknowledged = start.acknowledged.clone();
                 acknowledged.extend(&self.acknowledged);
@@ -583,12 +597,20 @@ impl Scenario {
         };
         let mut served = json!({ "after_step": self.server_after });
         if self.names_packages {
-            let mut all = Vec::new();
+            // Of an epoch and a recipient the first one and the last.
+            let mut held: Vec<(&[u8; 32], &PackageFor)> = Vec::new();
+            let mut all: Vec<Value> = Vec::new();
             for (issuer, epoch, packages) in &self.taken {
                 for (to, fill) in packages {
+                    if let Some(i) = held.iter().position(|h| *h == (epoch, to)) {
+                        all[i]["fills"] = json!([all[i]["fills"][0], fill]);
+                        all[i]["last_issuer"] = json!(issuer.to_string());
+                        continue;
+                    }
                     let mut one = package_value(to, "fills", json!([fill]));
                     one["epoch"] = hex_of(epoch);
                     one["issuer"] = json!(issuer.to_string());
+                    held.push((epoch, to));
                     all.push(one);
                 }
             }
@@ -6772,6 +6794,7 @@ pub fn keys_scenario_cases() -> Vec<Value> {
     cases.extend(a_removal_leaves_the_key_due_to_change(true));
     cases.extend(p08_rotation_cases());
     cases.extend(a_line_beside_the_pinned_manifest());
+    cases.extend(grants::grant_scenario_cases());
     cases
 }
 
@@ -7434,13 +7457,16 @@ fn a_line_beside_the_pinned_manifest() -> Vec<Value> {
 
     let mut both = scenario(
         "the_pinned_line_after_another_one_gives_no_epoch_of_that",
-        "the same, and then the pinned line comes: two manifests of one level are an integrity error, and still only the genesis applies. Nothing of the rotation given first is in the pins: the next session, on the pinned line alone, is sound",
+        "the same, and then the pinned line comes: two manifests of one level are an integrity error, and the pinned line applies all the same, as it did before the device started again. The rotation given first opens no epoch, and nothing of it is in the pins: the next session, on the pinned line alone, is sound",
     );
     both.order_sensitive = true;
     both.entry(&other, WAITING, ACCEPTED);
     both.entry(&written, WAITING, ACCEPTED);
     both.entry(&first, WAITING, "manifest_stale");
-    both.entry(&last, WAITING, "log_reference_unknown");
+    both.entry(&last, APPLIED, "log_reference_unknown");
+    both.settle(&first, APPLIED);
+    both.settle(&other, "rejected:manifest_stale");
+    both.settle(&written, "rejected:log_after_cut");
     both.reached_server_head();
 
     let mut cases = honest.cases("ok");

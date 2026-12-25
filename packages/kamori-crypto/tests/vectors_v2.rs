@@ -87,11 +87,11 @@ fn derive_matches_hkdf_shape() {
 #[test]
 fn h_prefixes_the_label_length() {
     use sha2::{Digest, Sha256};
-    let mut input = vec![26u8];
-    input.extend_from_slice(b"kamori/v2/hash/key-package");
+    let mut input = vec![25u8];
+    input.extend_from_slice(b"kamori/v2/hash/public-key");
     input.extend_from_slice(b"data");
     let expected: [u8; 32] = Sha256::digest(&input).into();
-    assert_eq!(kdf::h("kamori/v2/hash/key-package", b"data"), expected);
+    assert_eq!(kdf::h("kamori/v2/hash/public-key", b"data"), expected);
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn runner_refuses_a_schema_nested_too_deep_or_too_long() {
 #[test]
 fn runner_refuses_odd_length_hex() {
     let file = br#"{"format":1,"file":"kdf","cases":[{"id":"kdf-odd","class":"deterministic","description":"odd hex",
-        "input":{"fn":"h","label":"kamori/v2/hash/key-package","data":"abc"},
+        "input":{"fn":"h","label":"kamori/v2/hash/public-key","data":"abc"},
         "expect":{"ok":{"hash":"00"}}}]}"#;
     assert_eq!(run(file).err(), Some(ErrorCode::VectorFileMalformed));
 }
@@ -146,7 +146,7 @@ fn runner_refuses_odd_length_hex() {
 #[test]
 fn runner_reports_a_wrong_answer_as_failed_not_as_malformed() {
     let file = br#"{"format":1,"file":"kdf","cases":[{"id":"kdf-wrong","class":"deterministic","description":"wrong",
-        "input":{"fn":"h","label":"kamori/v2/hash/key-package","data":""},
+        "input":{"fn":"h","label":"kamori/v2/hash/public-key","data":""},
         "expect":{"ok":{"hash":"0000000000000000000000000000000000000000000000000000000000000000"}}}]}"#;
     let report = run(file).expect("well-formed file");
     assert_eq!(report.failed, vec!["kdf-wrong".to_string()]);
@@ -164,7 +164,7 @@ fn runner_refuses_a_class_the_file_does_not_have() {
 #[test]
 fn runner_refuses_duplicate_case_ids() {
     let case = r#"{"id":"kdf-dup","class":"deterministic","description":"d",
-        "input":{"fn":"h","label":"kamori/v2/hash/key-package","data":""},
+        "input":{"fn":"h","label":"kamori/v2/hash/public-key","data":""},
         "expect":{"ok":{"hash":"00"}}}"#;
     let file = format!(r#"{{"format":1,"file":"kdf","cases":[{case},{case}]}}"#);
     assert_eq!(

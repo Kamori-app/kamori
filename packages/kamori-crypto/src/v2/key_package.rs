@@ -8,12 +8,24 @@
 //! A key comes only through [`accept`] (2b «Ключ эпохи принимается только
 //! так»): the view has accepted the manifest that opened the epoch, the package
 //! opens under the `info` that names it, and the key matches its commitment.
+//!
+//! ```
+//! use kamori_crypto::v2::key_package::accept;
+//! ```
+//!
+//! It goes out only through [`NewEpoch::seal`](super::rotation::NewEpoch::seal),
+//! to those the manifest that opens the epoch names, and through
+//! [`SpaceView::seal_epoch`](super::log::client::SpaceView::seal_epoch), to
+//! those in the space now; nobody else seals one:
+//!
+//! ```compile_fail,E0603
+//! use kamori_crypto::v2::key_package::seal;
+//! ```
 
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::error::ErrorCode;
-use super::kdf;
 use super::kem::{self, ENC_LEN, KemSecretKey};
 use super::kem_key::{KEM_SUITE_XWING, KemPublicKey};
 use super::log::client::VerifiedEpoch;
@@ -24,8 +36,6 @@ const VERSION: u8 = 0x02;
 const CT_LEN: usize = 48;
 pub const KEY_PACKAGE_BYTES: usize = 1 + 2 + ENC_LEN + CT_LEN;
 pub const INFO_LEN: usize = 149;
-/// The most packages one epoch has.
-pub const PACKAGE_SET_MAX: usize = 2048;
 
 /// The exact wire length of a package of `kem_suite`.
 pub fn wire_len(kem_suite: u16) -> Result<usize, ErrorCode> {
@@ -90,15 +100,26 @@ impl Recipient {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Context {
-    pub kind: Kind,
-    pub space_id: Uuid,
-    pub key_epoch: u32,
-    pub recipient_identity_hash: [u8; 32],
-    pub identity_generation: u32,
-    pub recipient_key_hash: [u8; 32],
-    pub manifest_hash: [u8; 32],
+/// What `info` says of a package. Outside the crate only the vectors build one:
+/// whom a key is for is a manifest's to say.
+#[cfg(feature = "vectors")]
+pub use context::Context;
+#[cfg(not(feature = "vectors"))]
+pub(crate) use context::Context;
+
+mod context {
+    use super::{Kind, Uuid};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Context {
+        pub kind: Kind,
+        pub space_id: Uuid,
+        pub key_epoch: u32,
+        pub recipient_identity_hash: [u8; 32],
+        pub identity_generation: u32,
+        pub recipient_key_hash: [u8; 32],
+        pub manifest_hash: [u8; 32],
+    }
 }
 
 impl Context {
@@ -131,8 +152,9 @@ fn assemble(enc: &[u8], ct: &[u8]) -> [u8; KEY_PACKAGE_BYTES] {
     package
 }
 
-/// Seals `epoch_key` for `to` under `ctx`.
-pub fn seal(
+/// Seals `epoch_key` for `to` under `ctx`. Crate-private: whether `to` is a
+/// recipient is not asked here.
+pub(crate) fn seal(
     ctx: &Context,
     to: &KemPublicKey,
     epoch_key: &[u8; 32],
@@ -203,11 +225,6 @@ pub fn open_unverified(
     package: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, ErrorCode> {
     open(ctx, sk, package)
-}
-
-/// `key_package_hash = H(labels::HASH_KEY_PACKAGE, key_package)`.
-pub fn hash(package: &[u8]) -> [u8; 32] {
-    kdf::h(labels::HASH_KEY_PACKAGE, package)
 }
 
 /// The key of `epoch` out of a package for `to`. A server that knows every

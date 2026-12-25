@@ -1008,17 +1008,56 @@ fn hides_no_manifest(v: &SpaceView, what: &str) {
 
 /// In the cloud an entry that stops the space, or finds it stopped, takes
 /// nothing away that was applied, and nothing is applied then that was not (2a
-/// «Обнаружение сокрытия»). `was`: the outcomes before it.
-fn keeps_what_was_applied(v: &SpaceView, was: &[EntryOutcome], what: &str) {
+/// «Обнаружение сокрытия»), but for what the pins of the earlier session tell:
+/// - what they cover is applied, and with it what waited only for that; it takes
+///   its place from a rival, and may cut what was applied or its parents;
+/// - it is held back again when an entry of a newer version comes: the pins
+///   may hold what that one held back;
+/// - once the last manifest of the pins is accepted, so is what came before the
+///   stop and the rules take beside it.
+///
+/// `was`: the outcomes before it, and whether that manifest was accepted.
+fn keeps_what_was_applied(v: &SpaceView, was: &(Vec<EntryOutcome>, bool), what: &str) {
     if v.profile != Profile::Cloud || !v.stopped() {
         return;
     }
+    let (was, read) = was;
+    let place = |i: usize| &v.items[i].entry_ref;
     let applied = |o: Option<&EntryOutcome>| o == Some(&EntryOutcome::Applied);
-    for (i, now) in v.outcomes.iter().enumerate() {
-        let (place, before) = (&v.items[i].entry_ref, was.get(i));
-        let same = applied(Some(now)) == applied(before);
-        assert!(same, "{what}: {place:?} was {before:?}, is {now:?}");
+    let comes = |i: usize| applied(v.outcomes.get(i));
+    let changed = |i: &usize| comes(*i) != applied(was.get(*i));
+    let changed: Vec<usize> = (0..v.items.len()).filter(changed).collect();
+    let pinned = v.pinned_chains();
+    let is_pinned = |i: usize| pinned.get(&place(i).entry_hash).is_some();
+    let frozen = v.frozen.as_ref().unwrap();
+    let taken = |i: usize| frozen.get(&place(i).entry_hash).is_some();
+    let newer = v.items.iter().any(|i| i.entry.is_unknown_control());
+    let displaced = |i: usize| {
+        let same = |j: &usize| {
+            (place(*j).chain, place(*j).position) == (place(i).chain, place(i).position)
+        };
+        !is_pinned(i) && (0..v.items.len()).filter(same).any(is_pinned)
+    };
+    let by_pins = |i: usize| match comes(i) {
+        true => is_pinned(i),
+        false => displaced(i) || newer && is_pinned(i) && !taken(i),
+    };
+    let some_by_pins = changed.iter().any(|&i| by_pins(i));
+    for &i in &changed {
+        let with_it = match comes(i) {
+            true => taken(i),
+            false => newer || !is_pinned(i) || v.outcomes[i] == EntryOutcome::BlockedCausalHistory,
+        };
+        let fine = by_pins(i) || some_by_pins && with_it || comes(i) && !read;
+        let (place, before, now) = (place(i), was.get(i), &v.outcomes[i]);
+        assert!(fine, "{what}: {place:?} was {before:?}, is {now:?}");
     }
+}
+
+/// The outcomes of `v`, and whether the last manifest of its pins is accepted.
+fn applied_by(v: &SpaceView) -> (Vec<EntryOutcome>, bool) {
+    let read = v.lost_of(v.pins.iter(), &v.admitted).is_none();
+    (v.outcomes.clone(), read)
 }
 
 /// The own store goes on over a newer writer's manifest only for a reason of
@@ -1077,9 +1116,11 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
             };
             at = &v.items[i].entry;
             held = manifest_section(at).is_some() && is_out(&v.outcomes[i]);
-            // It names less than its chain did, or its op id is taken.
-            held |= !is_out(&v.outcomes[i])
-                && (seq(at) > seq(entry) || at.checkpoint_ref != entry.checkpoint_ref);
+            // It names less than its chain did. An entry blocked for its parents
+            // passed the rules, and counts there.
+            let passed =
+                !is_out(&v.outcomes[i]) || v.outcomes[i] == EntryOutcome::BlockedCausalHistory;
+            held |= passed && (seq(at) > seq(entry) || at.checkpoint_ref != entry.checkpoint_ref);
         }
         let same_op = all().any(|(x, _)| {
             x.entry_ref.entry_hash != place.entry_hash
@@ -1131,6 +1172,35 @@ fn an_entry_not_verified_beside_another_is_a_reason_to_go_on() {
         matches!(outcome, Some(EntryOutcome::Rejected(_))),
         "{outcome:?}"
     );
+}
+
+/// A newer writer's manifest names no checkpoint, and the entry below it does.
+/// That one is blocked, for its parent is cut, but it counts in its chain.
+#[test]
+fn an_entry_blocked_for_its_parent_is_a_reason_to_go_on() {
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let end = w.log.head(&own::ch(&w.c, 1));
+    let chains = [&w.a, &w.b, &w.c].map(|s| own::ch(s, 1));
+    let point = own::cpd(mh, own::pt(&w.log, &chains, 1, None, &[]), None);
+    let point = w.log.append(&w.a, 1, point);
+    let removal = w.log.append(&w.a, 1, own::revoking(&g, end.chain, end));
+    let gone = w.log.append(&w.c, 1, opd(mh, 0x7D3, vec![]));
+    let mut blocked = opd(mh, 0x7D4, vec![opref(&w.c, 0x7D3)]);
+    blocked.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let blocked = w.log.append(&w.b, 1, blocked);
+    let mut newer = own::nm(&g, |_| {});
+    newer.ext.set(0x8007, vec![1]);
+    let newer = w.log.append(&w.b, 1, newer);
+    let mut v = own::ov(None, None);
+    for s in [&g, &point, &removal, &gone, &blocked, &newer] {
+        own::gv(&mut v, &w, s);
+        goes_on_for_a_reason(&v, "one by one");
+    }
+    let got = [&blocked, &newer].map(|s| v.outcome(&s.entry_ref).unwrap());
+    let regressed = EntryOutcome::Rejected(ErrorCode::LogReferenceRegressed);
+    assert_eq!(got, [EntryOutcome::BlockedCausalHistory, regressed]);
 }
 
 /// What the runs came through.
@@ -1234,7 +1304,7 @@ fn run(seed: u64, limit: usize, seen: &mut Seen) {
         let evaluations = v.evaluations;
         seen.given_to_a_stopped += usize::from(v.stopped());
         for s in &call {
-            let before = one.outcomes.clone();
+            let before = applied_by(&one);
             one.ingest(&s.body, &s.signature, &w.certs).unwrap();
             keeps_what_was_applied(&one, &before, &format!("log {seed}"));
         }

@@ -303,6 +303,12 @@ fn an_own_store_goes_on_after_a_closure_let_go() {
         .chain([&left_too, &last, &k3, &x])
         .collect();
     all_apply(&w, &all, &[]);
+    // Its pins keep the heads of the chains let go, as the cloud's do not:
+    // here the last manifest does not hold them alone.
+    let mut v = ov(None, None);
+    all.iter().for_each(|s| gv(&mut v, &w, s));
+    let heads = end(&mut v).unwrap().chain_heads;
+    assert!(heads.contains(&left.entry_ref) && heads.contains(&left_too.entry_ref));
 }
 
 /// The checkpoint that covered the closure lost its level to one that does
