@@ -11,7 +11,9 @@
 use uuid::Uuid;
 
 use super::base::GenerationBase;
-use super::bounds::{FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES};
+use super::bounds::{
+    FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES, SPACE_STREAM_MAX,
+};
 use super::checkpoint::{CheckpointSection, CheckpointState};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::grant::{Ground, recipient_key, recipient_keys};
@@ -104,6 +106,8 @@ pub struct ServerSpace {
     /// потока»).
     base_branches: Option<BaseBranches>,
     state_limit: u64,
+    /// `SPACE_STREAM_MAX`, less in the tests.
+    stream_limit: usize,
     entries: Vec<(EntryRef, LogEntry)>,
     by_hash: Keys,
     by_place: Keys,
@@ -240,6 +244,7 @@ impl ServerSpace {
             base,
             base_branches,
             state_limit,
+            stream_limit: SPACE_STREAM_MAX,
             entries: Vec::new(),
             by_hash: Keys::default(),
             by_place: Keys::default(),
@@ -279,7 +284,15 @@ impl ServerSpace {
         state_limit: u64,
         accepted: &[&[u8]],
     ) -> Result<ServerSpace, ErrorCode> {
-        let mut space = ServerSpace::genesis(space_id, log_generation, anchor, base, state_limit)?;
+        let space = ServerSpace::genesis(space_id, log_generation, anchor, base, state_limit)?;
+        space.with_accepted(accepted)
+    }
+
+    /// `restore` over a space that has taken nothing yet. The limits of the
+    /// state and of the streams are not checked: they may be lower now than
+    /// when these entries were accepted.
+    fn with_accepted(self, accepted: &[&[u8]]) -> Result<ServerSpace, ErrorCode> {
+        let mut space = self;
         for body in accepted {
             let entry = LogEntry::parse(body)?;
             space.check_place(&entry)?;
@@ -313,15 +326,23 @@ impl ServerSpace {
             return None;
         }
         let bodies: Vec<&[u8]> = accepted.iter().map(Vec::as_slice).collect();
-        let restored = ServerSpace::restore(
+        let mut new = ServerSpace::genesis(
             self.space_id,
             self.log_generation,
             self.anchor,
             self.base.clone(),
             self.state_limit,
-            &bodies,
-        );
+        )
+        .expect("a new space");
+        new.limit_streams(self.stream_limit);
+        let restored = new.with_accepted(&bodies);
         Some(restored.expect("a space from what it accepted"))
+    }
+
+    /// A lower limit of streams, for the tests.
+    #[cfg(test)]
+    pub(crate) fn limit_streams(&mut self, max: usize) {
+        self.stream_limit = max;
     }
 
     /// The manifest entries and members have to name now, with its hash.
@@ -779,8 +800,13 @@ impl ServerSpace {
         // something, so the last.
         if matches!(entry.section, Section::Ordinary(_)) {
             let owner = rights::owner_signed(self, &entry);
-            self.state
-                .add_within(entry_ref, &entry, owner, self.state_limit)?;
+            self.state.add_within(
+                entry_ref,
+                &entry,
+                owner,
+                self.state_limit,
+                self.stream_limit,
+            )?;
         }
         self.commit(entry_ref, entry, checkpoint_seq, set, rebuilt);
         Ok((entry_ref, opened))

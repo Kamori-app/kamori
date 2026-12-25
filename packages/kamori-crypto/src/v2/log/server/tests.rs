@@ -1017,6 +1017,74 @@ fn state_limit_boundary() {
     assert_eq!(w.space.head(&chain(&w.m)), None);
 }
 
+/// An operation of `m` in the `n`th stream of the test.
+fn in_stream(w: &mut World, n: u128) -> Signed {
+    let mut draft = Draft::ordinary(w.mh, Uuid::from_u128(0x5000 + n), vec![]);
+    let place = w.log.head(&chain(&w.m)).position;
+    draft.op_id = Some(Uuid::from_u128(0x600 + (n << 32) + u128::from(place)));
+    w.sign(Who::M, draft)
+}
+
+#[test]
+fn a_new_stream_past_the_limit_is_refused() {
+    let mut w = world();
+    w.space.limit_streams(2);
+    for n in 1..=2 {
+        let op = in_stream(&mut w, n);
+        assert_eq!(w.send(&op), Ok(op.entry_ref), "stream {n}");
+    }
+    let before = whole(&w.space);
+    let third = in_stream(&mut w, 3);
+    assert_eq!(w.send(&third), Err(SpaceStreamLimit));
+    assert!(
+        whole(&w.space) == before,
+        "the refused entry left something"
+    );
+    // The streams there are go on, and still no new one.
+    let op = in_stream(&mut w, 1);
+    assert_eq!(w.send(&op), Ok(op.entry_ref));
+    let third = in_stream(&mut w, 3);
+    assert_eq!(w.send(&third), Err(SpaceStreamLimit));
+}
+
+#[test]
+fn the_stream_limit_comes_before_the_state_limit() {
+    // Room for one stream with one branch.
+    let mut w = world_with(126);
+    let op = in_stream(&mut w, 1);
+    assert_eq!(w.send(&op), Ok(op.entry_ref));
+    let second = in_stream(&mut w, 2);
+    assert_eq!(w.send(&second), Err(SpaceStateFull));
+    w.space.limit_streams(1);
+    assert_eq!(w.send(&second), Err(SpaceStreamLimit));
+}
+
+/// The limits are for new entries: a log accepted under higher ones comes back.
+#[test]
+fn a_restored_space_over_the_limit_still_restores() {
+    let mut w = world();
+    for n in 1..=3 {
+        let op = in_stream(&mut w, n);
+        assert_eq!(w.send(&op), Ok(op.entry_ref));
+    }
+    w.space.limit_streams(2);
+    w.space.state_limit = 126;
+    let mut again = w.space.restored(&w.accepted).expect("an open generation");
+    assert!(whole(&again) == whole(&w.space));
+    // And takes no new stream.
+    let fourth = in_stream(&mut w, 4);
+    let got = again.append(&[pair_of(&fourth)], &[], &[], &w.certs, &|_| Some(64));
+    assert_eq!(got.answers, [Err(SpaceStreamLimit)]);
+}
+
+#[test]
+fn the_service_limit_is_65_536() {
+    let mut w = world();
+    assert_eq!(w.space.stream_limit, 65_536);
+    let (next, _, _, _) = second_generation(&mut w, 0x7105);
+    assert_eq!(next.stream_limit, 65_536);
+}
+
 // Requests.
 
 #[test]

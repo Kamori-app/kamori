@@ -775,8 +775,9 @@ fn a_restored_server_answers_the_same() {
         let r = &mut Random::new(seed);
         let mut h = Honest::new(format!("restored log {seed}"));
         h.restores = true;
-        // A device reads no fork without its evidence, and the next
-        // generation starts from what one has read: only that one has forks.
+        // Three logs of four have forks and end with this generation: the next
+        // one starts from what a device has read, and none reads a fork without
+        // its evidence. The fourth goes on, and has its forks there.
         let forks = !r.one_in(4);
         for _ in 0..4 + r.below(14) {
             match forks && r.one_in(5) {
