@@ -14,7 +14,7 @@ use kamori_crypto::v2::{
         server::ServerSpace,
     },
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
@@ -302,21 +302,6 @@ fn three_devices() -> [Device; 3] {
     [owner, second, Device::new(3)]
 }
 
-/// The rows that `store::load` reads of the log.
-type EntryRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
-
-/// By the statement of `store::load`.
-async fn read_rows(tx: &mut Transaction<'_, Postgres>, space_id: Uuid) -> Vec<EntryRow> {
-    sqlx::query_as(
-        "SELECT space_seq, log_hash, entry_hash, body FROM log_v2.entries \
-         WHERE space_id = $1 ORDER BY space_seq",
-    )
-    .bind(space_id)
-    .fetch_all(&mut **tx)
-    .await
-    .unwrap()
-}
-
 /// What accepting an entry has to do before the core sees it.
 #[derive(Default)]
 struct Shares {
@@ -328,7 +313,8 @@ struct Shares {
 impl Shares {
     async fn measure(&mut self, pool: &PgPool, space_id: Uuid) {
         let mut tx = pool.begin().await.unwrap();
-        self.rows.of(read_rows(&mut tx, space_id)).await;
+        let rows = self.rows.of(store::entry_rows(&mut tx, space_id)).await;
+        drop(rows.unwrap());
         let loaded = self.load.of(store::load(&mut tx, space_id)).await;
         drop(loaded.unwrap().expect("the space"));
         let certificates = store::certificates(&mut tx, space_id, &[]);
@@ -431,7 +417,7 @@ async fn print_peak(pool: &PgPool, log: &Log, what: &str) {
     seed(pool, log.space_id, &log.entries).await;
     let mut tx = pool.begin().await.unwrap();
     let raising = async {
-        let rows = read_rows(&mut tx, log.space_id).await;
+        let rows = store::entry_rows(&mut tx, log.space_id).await.unwrap();
         let mut seq_of = HashMap::with_capacity(rows.len());
         let mut bodies = Vec::with_capacity(rows.len());
         for (space_seq, _, _, body) in &rows {

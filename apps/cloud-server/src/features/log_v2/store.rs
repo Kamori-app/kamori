@@ -39,7 +39,7 @@ pub(crate) struct Loaded {
 /// The row of a space: its generation, anchor, `head_seq` and `head_log_hash`.
 type SpaceRow = (i32, Vec<u8>, i64, Vec<u8>);
 /// An entry: its `space_seq`, `log_hash`, `entry_hash` and body.
-type EntryRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+pub(super) type EntryRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// `None`: no such space. An error is the server's own, never an answer to a
 /// client: a code of the core is only text in it.
@@ -61,14 +61,7 @@ pub(crate) async fn load(
     let Some(space) = space else {
         return Ok(None);
     };
-    let entries: Vec<EntryRow> = sqlx::query_as(
-        "SELECT space_seq, log_hash, entry_hash, body FROM log_v2.entries \
-         WHERE space_id = $1 ORDER BY space_seq",
-    )
-    .bind(space_id)
-    .fetch_all(&mut **tx)
-    .await
-    .with_context(|| format!("read the log of the space {space_id}"))?;
+    let entries = entry_rows(tx, space_id).await?;
     // Tens of milliseconds of the processor for a long log.
     tokio::task::spawn_blocking(move || restored(space_id, space, &entries))
         .await
@@ -76,6 +69,21 @@ pub(crate) async fn load(
         .flatten()
         .with_context(|| format!("the stored log of the space {space_id}"))
         .map(Some)
+}
+
+/// All the entries of the space, in their order.
+pub(super) async fn entry_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    space_id: Uuid,
+) -> anyhow::Result<Vec<EntryRow>> {
+    sqlx::query_as(
+        "SELECT space_seq, log_hash, entry_hash, body FROM log_v2.entries \
+         WHERE space_id = $1 ORDER BY space_seq",
+    )
+    .bind(space_id)
+    .fetch_all(&mut **tx)
+    .await
+    .with_context(|| format!("read the log of the space {space_id}"))
 }
 
 /// The space from its rows. The core does not see a lost tail, of the log or of

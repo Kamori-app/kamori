@@ -412,7 +412,7 @@ mod tests {
         );
     }
 
-    /// A route of the log would ask for a session first: 401.
+    /// A route of the log would answer 400 or 401.
     #[cfg(not(feature = "log-v2"))]
     #[tokio::test]
     async fn the_shipped_router_has_no_v2_log() {
