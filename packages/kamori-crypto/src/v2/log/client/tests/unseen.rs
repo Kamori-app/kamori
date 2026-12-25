@@ -346,7 +346,8 @@ fn a_newer_writers_manifest_on_nothing_of_its_chain_is_refused() {
 }
 
 /// The own store has no server to hold the other entry back: it refuses a
-/// newer writer's manifest there as any other.
+/// newer writer's manifest there. One that this version reads waits: the file under
+/// it is late, and with that one there is a fork.
 #[test]
 fn another_entry_below_refuses_a_manifest_in_the_own_store() {
     // Right below it, or under one more entry that stands on it.
@@ -363,13 +364,19 @@ fn another_entry_below_refuses_a_manifest_in_the_own_store() {
         }
         let next = w.log.append(&w.b, 1, next);
         let list: Vec<&Signed> = [&attempt, &next].into_iter().chain(&more).collect();
+        let should = match newer {
+            true => (
+                EntryOutcome::Rejected(ErrorCode::LogChainMismatch),
+                SpaceHealth::Ok,
+            ),
+            false => (EntryOutcome::Waiting, SpaceHealth::Syncing),
+        };
         for order in orders(&list) {
             let mut v = own::ov(None, None);
             own::gv(&mut v, &w, &g);
             order.iter().for_each(|s| own::gv(&mut v, &w, s));
-            let refused = Some(EntryOutcome::Rejected(ErrorCode::LogChainMismatch));
-            assert_eq!(v.outcome(&next.entry_ref), refused, "newer {newer}");
-            assert_eq!(v.health(), SpaceHealth::Ok, "newer {newer}");
+            assert_eq!(v.outcome(&next.entry_ref), Some(should.0), "newer {newer}");
+            assert_eq!(v.health(), should.1, "newer {newer}");
         }
     }
 }

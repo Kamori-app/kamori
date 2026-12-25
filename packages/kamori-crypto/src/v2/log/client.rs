@@ -5044,7 +5044,7 @@ impl SpaceView {
                 Ok(before) => before
                     .iter()
                     .any(|&j| levels.verdicts[j].is_some_and(Verdict::refuses_chain)),
-                Err(verdict) => verdict.refuses_chain(),
+                Err(verdict) => code == ErrorCode::LogChainMismatch || verdict.refuses_chain(),
             };
             return !levels.is_some_and(refused);
         }
@@ -5634,11 +5634,13 @@ impl SpaceView {
                     at = &self.items[j].entry;
                 }
                 Some(_) => return Err(Verdict::Refused(ErrorCode::LogChainMismatch)),
-                // Another entry holds the place, or none is here yet.
+                // Another entry holds the place, or none is here yet. In the own
+                // store the file is late in both cases: with it there is a fork.
                 None => {
-                    return Err(match ix.places.get(&place_key(&chain, position)) {
-                        Some(_) => Verdict::Refused(ErrorCode::LogChainMismatch),
-                        None => Verdict::Waits,
+                    let taken = ix.places.get(&place_key(&chain, position)).is_some();
+                    return Err(match self.profile {
+                        Profile::Cloud if taken => Verdict::Refused(ErrorCode::LogChainMismatch),
+                        _ => Verdict::Waits,
                     });
                 }
             }

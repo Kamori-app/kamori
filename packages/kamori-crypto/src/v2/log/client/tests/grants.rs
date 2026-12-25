@@ -744,6 +744,83 @@ fn a_manifest_on_a_refused_one_waits_for_a_certificate() {
     }
 }
 
+/// The device of `b` was restored from a copy and signed twice at one place, and
+/// then took `c` out over the second entry, at once or one more above it. That
+/// entry is late: the removal waits for it, whoever holds the place.
+#[test]
+fn a_removal_waits_for_the_entry_under_it_whoever_holds_the_place() {
+    for between in [false, true] {
+        let mut w = ow();
+        let g = w.g.clone();
+        let mh = g.entry_ref.entry_hash;
+        let first = w.log.sign(&w.b, 1, opd(mh, 0x7A3, vec![]));
+        let second = w.log.append(&w.b, 1, opd(mh, 0x7A4, vec![]));
+        let more = between.then(|| w.log.append(&w.b, 1, opd(mh, 0x7A5, vec![])));
+        let removal = nm(&g, |next| without(&w, next, &w.c));
+        let removal = w.log.append(&w.b, 1, removal);
+        let here: Vec<&Signed> = [&first, &removal].into_iter().chain(&more).collect();
+        for order in orders(&here) {
+            let mut v = ov(Some(w.a.device_id()), None);
+            gv(&mut v, &w, &g);
+            order.iter().for_each(|s| gv(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Waiting));
+            assert_eq!(v.health(), SpaceHealth::Syncing);
+            assert_eq!(both(&v, &w, &w.c), STALE);
+            assert_eq!(both(&v, &w, &w.b), GIVEN);
+            gv(&mut v, &w, &second);
+            v.reached_server_head();
+            let fork = SpaceHealth::IntegrityError(ErrorCode::LogFork);
+            assert_eq!(v.health(), fork);
+            assert_ne!(both(&v, &w, &w.c), GIVEN);
+        }
+    }
+}
+
+/// `a` takes `c` out, and beside that `c` opens its next segment by a manifest that
+/// wins the level. It is out all the same, until the main branch lets it in again.
+#[test]
+fn a_new_segment_beside_its_removal_gets_a_device_no_key() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let removal = nm(&g, |next| without(&w, next, &w.c));
+    let removal = w.log.append(&w.a, 1, removal);
+    let moved = nm(&g, |next| moves(&w, next, &w.c, 1));
+    let moved = grind(&mut w.log, &w.c, 1, &moved, |s| {
+        s.entry_ref.entry_hash < removal.entry_ref.entry_hash
+    });
+    let gone = [Err(ErrorCode::KeyPackageRecipientMismatch); 2];
+    let mut v = ov(Some(w.a.device_id()), None);
+    [&g, &removal, &moved]
+        .iter()
+        .for_each(|s| gv(&mut v, &w, s));
+    v.reached_server_head();
+    assert_eq!(v.health(), SpaceHealth::Ok);
+    assert_eq!(v.outcome(&moved.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(both(&v, &w, &w.c), gone);
+    assert_eq!(both(&v, &w, &w.b), GIVEN);
+    let again = nm(&moved, |next| {
+        let devices = &mut next.members[0].devices;
+        devices.retain(|d| d.device_id != w.c.device_id());
+        closes(next, gen0(&ch(&w.c, 2)));
+    });
+    let again = w.log.append(&w.a, 1, again);
+    gv(&mut v, &w, &again);
+    v.reached_server_head();
+    assert_eq!(both(&v, &w, &w.c), gone);
+    let back = nm(&again, |next| {
+        let mut slot = slot_of(&w.c);
+        slot.chain_segment = next.manifest_seq;
+        next.members[0].devices.push(slot);
+        next.members[0].devices.sort_by_key(|d| d.device_id);
+    });
+    let back = w.log.append(&w.a, 1, back);
+    gv(&mut v, &w, &back);
+    v.reached_server_head();
+    assert_eq!(v.outcome(&back.entry_ref), Some(EntryOutcome::Applied));
+    assert_eq!(both(&v, &w, &w.c), GIVEN);
+}
+
 /// `c` took `a` out by a file that is late, and then `b`, over a manifest that a
 /// closure of `a` cut. The file takes that closure away and the removal acts:
 /// until it comes no closure of the levels above ends the wait.
