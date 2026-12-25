@@ -9,6 +9,7 @@ mod handlers;
 mod http_tests;
 #[cfg(test)]
 mod integration_tests;
+mod read;
 pub(crate) mod router;
 pub(crate) mod schema;
 mod store;

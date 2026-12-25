@@ -6,13 +6,17 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use kamori_crypto::v2::{key_package::PackageFor, log::entry::LogEntry};
+use kamori_crypto::v2::{
+    key_package::PackageFor,
+    log::entry::{ChainId, LogEntry},
+};
 use uuid::Uuid;
 
 use crate::{
     features::common::{
         AdmittedSession, ApiError, ErrorResponse, MsgPack, authorize_admitted, authorize_principal,
-        bad_request, database_error, not_found, unauthenticated, unauthorized, with_retry_after,
+        bad_request, cursor_unknown, database_error, not_found, unauthenticated, unauthorized,
+        with_retry_after,
     },
     platform::state::AppState,
 };
@@ -21,10 +25,11 @@ use super::{
     access::{self, Reader, Writer},
     append::{self, Batch, Signed, Uploaded},
     dto::{
-        AppendRequest, AppendResponse, EntriesPage, EntriesQuery, EntryAnswer, GrantRequest,
-        HeadResponse, MissingPackagesResponse, OutcomeResponse, OwnPackagesResponse,
+        AppendRequest, AppendResponse, ChainHead, EntriesPage, EntriesQuery, EntryAnswer,
+        GrantRequest, HeadResponse, MissingPackagesResponse, OutcomeResponse, OwnPackagesResponse,
         PackageRequest, RecipientKind,
     },
+    read::{self, ReadRefusal},
 };
 
 /// The most entries of one page.
@@ -152,19 +157,48 @@ pub async fn entries(
     if !(1..=PAGE_ENTRIES_MAX).contains(&query.limit) {
         return Err(bad_request("limit is from 1 to 500").into());
     }
-    let _cursor = (query.after, parse_log_hash(&query.log_hash)?);
-    let _reader = require_reader(&state, space_id, device_id).await?;
-    Err(unfinished().into())
+    let log_hash = parse_log_hash(&query.log_hash)?;
+    require_reader(&state, space_id, device_id).await?;
+    read::page(
+        &state.pool,
+        space_id,
+        device_id,
+        query.after,
+        log_hash,
+        query.limit,
+    )
+    .await
+    .map_err(storage_error)?
+    .map(MsgPack)
+    .map_err(|refusal| {
+        let error = match refusal {
+            ReadRefusal::NotFound => no_space(),
+            ReadRefusal::CursorUnknown => cursor_unknown("the log has no such entry"),
+        };
+        error.into()
+    })
 }
 
 pub async fn head(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((space_id, _chain_device, _chain_segment)): Path<(Uuid, Uuid, u64)>,
+    Path((space_id, chain_device, chain_segment)): Path<(Uuid, Uuid, u64)>,
 ) -> Answer<HeadResponse> {
     let device_id = principal_device(&state, &headers).await?;
     require_current(&state, space_id, device_id).await?;
-    Err(unfinished().into())
+    let chain = ChainId {
+        device_id: chain_device,
+        chain_segment,
+    };
+    let head = read::head(&state.pool, space_id, device_id, chain)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(no_space)?;
+    let head = head.map(|head| ChainHead {
+        position: head.position,
+        entry_hash: head.entry_hash,
+    });
+    Ok(MsgPack(HeadResponse { head }))
 }
 
 pub async fn packages(
@@ -319,25 +353,8 @@ fn unfinished() -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{Arc, Mutex},
-    };
-
     use super::*;
-    use crate::features::log_v2::test_support::TestDatabase;
-
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
+    use crate::features::log_v2::test_support::{CapturedLog, TestDatabase};
 
     #[tokio::test]
     async fn a_storage_failure_is_logged_under_its_request_id() {
@@ -355,20 +372,15 @@ mod tests {
                 .expect_err("a raised error");
             let error = anyhow::Error::from(error).context("the space");
 
-            let log = Log::default();
-            let writer = log.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish();
-            let refusal = tracing::subscriber::with_default(subscriber, || storage_error(error));
+            let log = CapturedLog::default();
+            let refusal =
+                tracing::subscriber::with_default(log.subscriber(), || storage_error(error));
             assert_eq!(refusal.0, status, "{sqlstate}");
-            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-            let cause: Vec<&str> = log.lines().filter(|l| l.contains("the row")).collect();
-            assert_eq!(cause.len(), 1, "{log}");
-            assert!(cause[0].contains("the space"), "{log}");
-            assert!(cause[0].contains(&refusal.1.0.request_id), "{log}");
-            assert!(cause[0].contains(level), "{log}");
+            let cause = log.lines_with("the row");
+            assert_eq!(cause.len(), 1, "{cause:?}");
+            assert!(cause[0].contains("the space"), "{cause:?}");
+            assert!(cause[0].contains(&refusal.1.0.request_id), "{cause:?}");
+            assert!(cause[0].contains(level), "{cause:?}");
         }
         database.close().await;
     }

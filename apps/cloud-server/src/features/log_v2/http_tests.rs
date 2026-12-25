@@ -34,13 +34,15 @@ use uuid::Uuid;
 
 use super::{
     dto::{
-        AppendRequest, AppendResponse, EntryAnswer, EpochPackage, GrantRequest, GrantedPackage,
-        NewEntry, PackageRequest, RecipientKind, SignedBody,
+        AppendRequest, AppendResponse, ChainHead, EntriesPage, EntryAnswer, EpochPackage,
+        GrantRequest, GrantedPackage, HeadResponse, LoggedEntry, NewEntry, PackageRequest,
+        RecipientKind, SignedBody,
     },
     router::LOG_V2_BODY_LIMIT,
     store,
     test_support::{
-        Answer, Device, Log, Session, Stored, TestServer, add, rehash, request_of, seed, spoil,
+        Answer, Device, Log, START, Session, Stored, TestServer, add, rehash, request_of, seed,
+        spoil,
     },
 };
 use crate::features::common::{ErrorResponse, encode_msgpack};
@@ -269,10 +271,10 @@ fn code(answer: &Answer) -> String {
     error.code
 }
 
-/// Past the admission, whatever the route `what` does then. Of the seven only
-/// `POST /entries` has its work.
+/// Past the admission, whatever the route `what` does then. Of the seven those
+/// of the entries and the heads have their work.
 fn assert_let_in(answer: &Answer, what: &str) {
-    let done = what.starts_with("POST") && what.ends_with("/entries");
+    let done = what.contains("/entries") || what.contains("/heads/");
     let expected = if done {
         StatusCode::OK
     } else {
@@ -889,6 +891,186 @@ async fn a_returned_device_is_answered_by_the_core() {
     server.close().await;
 }
 
+fn page_path(space: Uuid, (after, log_hash): (u64, [u8; 32]), limit: u16) -> String {
+    let log_hash = hex::encode(log_hash);
+    format!("/v2/spaces/{space}/entries?after={after}&log_hash={log_hash}&limit={limit}")
+}
+
+#[tokio::test]
+async fn a_log_is_read_over_http() {
+    let server = TestServer::start(|_| {}).await;
+    let (owner, removed) = (server.session().await, server.session().await);
+    let mut log = server.begin(&owner, &[&removed.device]).await;
+    let space = log.space_id;
+    let edit = log.operation(&owner.device);
+    server.take(&owner, &mut log, edit.clone()).await;
+    let rotation = log.rotation(&owner.device, &[&removed.device]);
+    server.take(&owner, &mut log, rotation).await;
+    let after_removal = log.operation(&owner.device);
+    server.take(&owner, &mut log, after_removal).await;
+
+    let read = async |session: &Session, cursor, limit| -> EntriesPage {
+        let path = page_path(space, cursor, limit);
+        let answer = server.call(session, "GET", &path, vec![]).await;
+        assert_eq!(answer.status, StatusCode::OK, "{answer:?}");
+        rmp_serde::from_slice(&answer.body).expect("a page")
+    };
+    let page = read(&owner, START, 1).await;
+    assert_eq!((page.head_seq, page.entries.len()), (4, 1));
+    assert_eq!((page.certificates.len(), page.identities.len()), (2, 2));
+    let page = read(&owner, log.cursor(1), 1).await;
+    let logged = LoggedEntry {
+        space_seq: 2,
+        body: edit.body,
+        signature: edit.signature,
+        ciphertext: edit.ciphertext,
+    };
+    assert_eq!((page.head_seq, page.entries), (4, vec![logged]));
+    for (session, length) in [(&owner, 4), (&removed, 3)] {
+        let page = read(session, START, 500).await;
+        assert_eq!(
+            (page.head_seq, page.entries.len()),
+            (length, length as usize)
+        );
+    }
+    for (session, cursor) in [
+        (&owner, (1, [9; 32])),
+        (&owner, (u64::MAX, [0; 32])),
+        (&removed, log.cursor(4)),
+    ] {
+        let path = page_path(space, cursor, 500);
+        let answer = server.call(session, "GET", &path, vec![]).await;
+        assert_refused(&answer, StatusCode::CONFLICT, "cursor_unknown", &path);
+    }
+
+    for (segment, expected) in [
+        (
+            1,
+            Some(ChainHead {
+                position: 4,
+                entry_hash: log.entries[3].hash(),
+            }),
+        ),
+        (2, None),
+    ] {
+        let path = format!("/v2/spaces/{space}/heads/{}/{segment}", owner.device.id);
+        let answer = server.call(&owner, "GET", &path, vec![]).await;
+        assert_eq!(answer.status, StatusCode::OK, "{answer:?}");
+        let response: HeadResponse = rmp_serde::from_slice(&answer.body).expect("a head");
+        assert_eq!(response.head, expected);
+    }
+    server.close().await;
+}
+
+/// The device could not check the closure, and the load does not miss it.
+#[tokio::test]
+async fn a_lost_proof_of_a_fork_is_500() {
+    let server = TestServer::start(|_| {}).await;
+    // The proof is the one or the other hash of the closure.
+    for lost_is_first in [true, false] {
+        assert_lost_proof_is_missed(&server, lost_is_first).await;
+    }
+    server.close().await;
+}
+
+async fn assert_lost_proof_is_missed(server: &TestServer, lost_is_first: bool) {
+    let pool = &server.database.pool;
+    let (owner, forked) = (server.session().await, server.session().await);
+    let mut log = server.begin(&owner, &[&forked.device]).await;
+    // Beside it, a space that is to lend what this one lost.
+    let mut beside = server.begin(&owner, &[]).await;
+    let edit = beside.operation(&owner.device);
+    server.take(&owner, &mut beside, edit).await;
+    let space = log.space_id;
+    let other = log.operation(&forked.device);
+    let mut taken = log.operation(&forked.device);
+    while (other.hash() < taken.hash()) != lost_is_first {
+        taken = log.operation(&forked.device);
+    }
+    server.take(&forked, &mut log, taken.clone()).await;
+    let closure = log.fork_closure(&owner.device, &forked.device, (&taken, &other), false);
+    server.take(&owner, &mut log, closure).await;
+    let carrying = log.manifest(&owner.device, |_| {});
+    server.take(&owner, &mut log, carrying).await;
+    let pages = [
+        ("of the closure", log.cursor(2), 1),
+        ("of the closure carried over", log.cursor(3), 1),
+        ("of all", START, 500),
+    ];
+    let read = async |cursor, limit| {
+        let path = page_path(space, cursor, limit);
+        server.call(&owner, "GET", &path, vec![]).await
+    };
+    for (what, cursor, limit) in pages {
+        assert_eq!(read(cursor, limit).await.status, StatusCode::OK, "{what}");
+    }
+
+    spoil(
+        pool,
+        space,
+        "DELETE FROM log_v2.evidence WHERE space_id = $1",
+    )
+    .await;
+    for lent in [
+        None,
+        Some("INSERT INTO log_v2.evidence VALUES ($1, 2, $2, 'body', 'signature')"),
+        Some("UPDATE log_v2.entries SET entry_hash = $2 WHERE space_id = $1 AND space_seq = 2"),
+    ] {
+        if let Some(statement) = lent {
+            sqlx::query(statement)
+                .bind(beside.space_id)
+                .bind(&other.hash()[..])
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        for (what, cursor, limit) in pages {
+            assert_fault(&read(cursor, limit).await, &format!("{what}, {lent:?}"));
+        }
+        sqlx::query("DELETE FROM log_v2.evidence")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    // What came before is there still.
+    assert_eq!(read(START, 2).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_page_without_a_certificate_is_500() {
+    let server = TestServer::start(|_| {}).await;
+    let pool = &server.database.pool;
+    let owner = server.session().await;
+    let second = owner.device.sibling(2);
+    let mut log = server.begin(&owner, &[]).await;
+    second.publish(pool).await;
+    log.know(&second);
+    let joining = log.manifest(&owner.device, |next| add(next, &second, Role::Owner));
+    server.take(&owner, &mut log, joining).await;
+    let read = async |limit| {
+        let path = page_path(log.space_id, START, limit);
+        server.call(&owner, "GET", &path, vec![]).await
+    };
+    assert_eq!(read(2).await.status, StatusCode::OK);
+    for statement in [
+        "UPDATE log_v2.certificates SET body = substr(body, 2) WHERE hash = $1",
+        "DELETE FROM log_v2.certificates WHERE hash = $1",
+    ] {
+        let done = sqlx::query(statement)
+            .bind(&second.certificate_hash[..])
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        assert_fault(&read(2).await, statement);
+        // The page before names it not.
+        assert_eq!(read(1).await.status, StatusCode::OK, "{statement}");
+    }
+    second.publish(pool).await;
+    assert_eq!(read(2).await.status, StatusCode::OK);
+    server.close().await;
+}
+
 #[tokio::test]
 async fn a_busy_space_is_503() {
     let server = TestServer::start(|_| {}).await;
@@ -927,5 +1109,10 @@ async fn a_request_holds_one_connection() {
     server.take(&owner, &mut log, rotation).await;
     let answer = server.send_entries(&removed, log.space_id, &[&edit]).await;
     assert_eq!(answers(&answer), [accepted(&edit, 2)]);
+    let chain = format!("/v2/spaces/{}/heads/{}/1", log.space_id, owner.device.id);
+    for path in [page_path(log.space_id, START, 500), chain] {
+        let answer = server.call(&owner, "GET", &path, vec![]).await;
+        assert_let_in(&answer, &format!("GET {path}"));
+    }
     server.close().await;
 }

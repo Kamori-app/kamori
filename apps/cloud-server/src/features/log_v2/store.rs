@@ -21,7 +21,7 @@ use uuid::Uuid;
 /// The generation of every space of the stand, its anchor and the `log_hash`
 /// of its empty log.
 const GENERATION: i32 = 1;
-const ZEROS: [u8; 32] = [0; 32];
+pub(super) const ZEROS: [u8; 32] = [0; 32];
 
 /// The kinds of `log_v2.named`.
 pub(super) const NAMED_CERTIFICATE: i16 = 1;
@@ -205,18 +205,24 @@ pub(crate) async fn certificates(
     .await
     .with_context(|| format!("read the certificates of the space {space_id}"))?;
     // Each has a public key to decode, and a space up to 2 048 devices.
-    tokio::task::spawn_blocking(move || rows.iter().map(verified).collect())
-        .await
-        .map_err(anyhow::Error::from)
-        .flatten()
-        .with_context(|| format!("the stored certificates of the space {space_id}"))
-        .map(Certificates)
+    tokio::task::spawn_blocking(move || {
+        let verified = |(hash, body): &CertificateRow| verified(hash, body.as_deref());
+        rows.iter().map(verified).collect()
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .flatten()
+    .with_context(|| format!("the stored certificates of the space {space_id}"))
+    .map(Certificates)
 }
 
-fn verified((hash, body): &CertificateRow) -> anyhow::Result<([u8; 32], DeviceCertificate)> {
-    let body = body
-        .as_ref()
-        .with_context(|| format!("certificate {} is lost", hex::encode(hash)))?;
+/// The certificate that is stored under `hash`, and that hash. No body is an
+/// error: the core found the certificate when it took the entry that names it.
+pub(super) fn verified(
+    hash: &[u8],
+    body: Option<&[u8]>,
+) -> anyhow::Result<([u8; 32], DeviceCertificate)> {
+    let body = body.with_context(|| format!("certificate {} is lost", hex::encode(hash)))?;
     let certificate = DeviceCertificate::from_verified(body)
         .map_err(|code| anyhow!("certificate {}: {code}", hex::encode(hash)))?;
     let hash = hash32(hash)?;

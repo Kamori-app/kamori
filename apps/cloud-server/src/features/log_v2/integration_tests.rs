@@ -1,28 +1,33 @@
 //! The log in PostgreSQL: how a space comes back from it, the lock, and what an
 //! accepted request leaves there.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use kamori_crypto::v2::{
     error::ErrorCode,
+    identity::DeviceCertificate,
     kdf,
     key_package::PackageFor,
     log::{
         bounds::CHECKPOINT_STATE_MAX_BYTES,
-        entry::{ChainId, Section},
+        entry::{self, ChainId, EntryRef, LogEntry, Section},
         manifest::{Member, Role, Source, SourceKind},
         server::{AcceptedPackages, ServerSpace},
         transition::CertificateLookup,
     },
 };
 use sqlx::{PgPool, Row};
+use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
 use super::{
     append::{self, Answer, Uploaded},
+    dto::{EntriesPage, Evidence, LoggedEntry, SignedBody},
+    read::{self, ReadRefusal},
     store::{self, Loaded, NAMED_CERTIFICATE, NAMED_IDENTITY},
     test_support::{
-        Device, Log, Stored, TestDatabase, add, rehash, request_of, seed, seed_in, spoil,
+        CapturedLog, Device, Log, START, Signed, Stored, TestDatabase, add, rehash, request_of,
+        seed, seed_in, spoil,
     },
 };
 
@@ -429,16 +434,7 @@ async fn a_lost_certificate_is_an_error() {
     // A member without devices, whose identity nobody checks, has the hash of a
     // certificate that comes later.
     log.take(log.manifest(&owner, |next| {
-        next.members.push(Member {
-            account_identity_hash: second.certificate_hash,
-            identity_generation: 1,
-            sources: vec![Source {
-                kind: SourceKind::Direct,
-                role: Role::Reader,
-                category_space_id: None,
-            }],
-            devices: vec![],
-        });
+        next.members.push(without_devices(second.certificate_hash));
         next.members.sort_by_key(|m| m.account_identity_hash);
         log.open_epoch(next);
     }));
@@ -590,6 +586,10 @@ async fn a_failed_query_keeps_its_cause() {
         .await
         .unwrap();
     let begin = async || database.pool.begin().await.unwrap();
+    let chain = ChainId {
+        device_id: space_id,
+        chain_segment: 1,
+    };
     for (what, error) in [
         (
             "load",
@@ -602,6 +602,18 @@ async fn a_failed_query_keeps_its_cause() {
         (
             "certificates",
             store::certificates(&mut begin().await, space_id, &[])
+                .await
+                .err(),
+        ),
+        (
+            "page",
+            read::page(&database.pool, space_id, space_id, 0, [0; 32], 1)
+                .await
+                .err(),
+        ),
+        (
+            "head",
+            read::head(&database.pool, space_id, space_id, chain)
                 .await
                 .err(),
         ),
@@ -1363,5 +1375,768 @@ async fn append_asks_again_under_the_lock() {
         ])
     );
     assert_eq!(everything(pool, log.space_id).await, before);
+    database.close().await;
+}
+
+/// The page `device` gets after `cursor`, a number and its `log_hash`.
+async fn page_after(
+    pool: &PgPool,
+    space_id: Uuid,
+    device: &Device,
+    (after, log_hash): (u64, [u8; 32]),
+    limit: u16,
+) -> Result<EntriesPage, ReadRefusal> {
+    read::page(pool, space_id, device.id, after, log_hash, limit)
+        .await
+        .expect("the page")
+}
+
+/// Every page from `cursor` to the `head_seq` of the first one, each asked for
+/// by what the pages before it gave.
+async fn pages_from(
+    pool: &PgPool,
+    space_id: Uuid,
+    device: &Device,
+    mut cursor: (u64, [u8; 32]),
+    limit: u16,
+) -> Vec<EntriesPage> {
+    let mut pages: Vec<EntriesPage> = vec![];
+    loop {
+        let page = page_after(pool, space_id, device, cursor, limit)
+            .await
+            .expect("a page");
+        for logged in &page.entries {
+            assert_eq!(logged.space_seq, cursor.0 + 1);
+            let entry_hash = entry::entry_hash(&logged.body);
+            let log_hash = kdf::sha256(&[cursor.1, entry_hash].concat());
+            cursor = (logged.space_seq, log_hash);
+        }
+        let empty = page.entries.is_empty();
+        pages.push(page);
+        if cursor.0 >= pages[0].head_seq {
+            return pages;
+        }
+        assert!(!empty, "an empty page before the head");
+    }
+}
+
+/// How many entries each page has.
+fn lengths(pages: &[EntriesPage]) -> Vec<usize> {
+    pages.iter().map(|page| page.entries.len()).collect()
+}
+
+fn sorted(bodies: &[SignedBody]) -> Vec<Signed> {
+    let pairs = bodies.iter();
+    let mut pairs: Vec<Signed> = pairs
+        .map(|s| (s.body.clone(), s.signature.clone()))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+/// The body and the signature `table` has under `hash`.
+async fn stored_under(pool: &PgPool, table: &str, hash: &[u8; 32]) -> Option<Signed> {
+    let query = format!("SELECT body, signature FROM log_v2.{table} WHERE hash = $1");
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(&hash[..])
+        .fetch_optional(pool)
+        .await
+        .expect(table)
+}
+
+/// `pages`, read from the start, are `log`, and each has exactly what its own
+/// entries name first: certificates, their identities, the proofs of forks.
+async fn assert_whole(pool: &PgPool, pages: &[EntriesPage], log: &Log) {
+    assert_eq!(pages[0].head_seq, log.entries.len() as u64);
+    assert_eq!(lengths(pages).iter().sum::<usize>(), log.entries.len());
+    let mut before: HashSet<[u8; 32]> = HashSet::new();
+    let mut stored = log.entries.iter().zip(1..);
+    for page in pages {
+        let what = format!(
+            "the page of {:?}",
+            page.entries.first().map(|e| e.space_seq)
+        );
+        let (mut certificates, mut identities) = (vec![], HashSet::new());
+        let mut evidence = vec![];
+        for logged in &page.entries {
+            let (stored, space_seq) = stored.next().unwrap();
+            let expected = LoggedEntry {
+                space_seq,
+                body: stored.body.clone(),
+                signature: stored.signature.clone(),
+                ciphertext: stored.ciphertext.clone(),
+            };
+            assert_eq!(*logged, expected, "{what}");
+            let entry = stored.entry();
+            let mut named = vec![entry.device_certificate_hash];
+            if let Section::Manifest(manifest) = &entry.section {
+                for member in &manifest.members {
+                    let slots = member.devices.iter();
+                    named.extend(slots.map(|slot| slot.device_certificate_hash));
+                    if before.insert(member.account_identity_hash) {
+                        identities.insert(member.account_identity_hash);
+                    }
+                }
+            }
+            for proof in &stored.evidence {
+                named.push(LogEntry::parse(&proof.0).unwrap().device_certificate_hash);
+                evidence.push(Evidence {
+                    manifest_hash: stored.hash(),
+                    body: proof.0.clone(),
+                    signature: proof.1.clone(),
+                });
+            }
+            for hash in named {
+                if before.insert(hash) {
+                    let stored = stored_under(pool, "certificates", &hash).await;
+                    let stored = stored.expect("a stored certificate");
+                    let certificate = DeviceCertificate::from_verified(&stored.0).unwrap();
+                    identities.insert(certificate.account_identity_hash);
+                    certificates.push(stored);
+                }
+            }
+        }
+        let mut stored_identities = vec![];
+        for account in &identities {
+            stored_identities.extend(stored_under(pool, "identities", account).await);
+        }
+        certificates.sort();
+        stored_identities.sort();
+        assert_eq!(
+            sorted(&page.certificates),
+            certificates,
+            "{what}: certificates"
+        );
+        assert_eq!(
+            sorted(&page.identities),
+            stored_identities,
+            "{what}: identities"
+        );
+        assert_eq!(page.evidence, evidence, "{what}");
+    }
+}
+
+/// A log of `owner` and `forked` in which later entries name new devices: the
+/// proof of a fork another certificate of `forked`, two manifests a device of a
+/// new account and one of a known account.
+struct Growing {
+    log: Log,
+    devices: Vec<Device>,
+}
+
+impl Growing {
+    /// `own` is the seed of the device of the new account.
+    async fn stored(pool: &PgPool, own: u8) -> Growing {
+        let (owner, forked, own) = (Device::new(1), Device::new(2), Device::new(own));
+        let (renewed, sibling) = (forked.renewed(), owner.sibling(6));
+        let mut log = Log::begin(Uuid::new_v4(), &owner, &[&forked]);
+        for device in [&renewed, &sibling, &own] {
+            log.know(device);
+        }
+        log.take(log.operation(&owner));
+        let (taken, other) = (log.operation(&forked), log.operation(&renewed));
+        log.take(taken.clone());
+        log.take(log.fork_closure(&owner, &forked, (&taken, &other), true));
+        log.take(log.manifest(&owner, |next| {
+            add(next, &own, Role::Editor);
+            log.open_epoch(next);
+        }));
+        log.take(log.operation(&own));
+        log.take(log.manifest(&owner, |next| add(next, &sibling, Role::Owner)));
+        log.take(log.operation(&sibling));
+        let devices = vec![owner, forked, renewed, own, sibling];
+        for device in &devices {
+            device.publish(pool).await;
+        }
+        seed(pool, log.space_id, &log.entries).await;
+        Growing { log, devices }
+    }
+
+    fn owner(&self) -> &Device {
+        &self.devices[0]
+    }
+
+    fn own(&self) -> &Device {
+        &self.devices[3]
+    }
+}
+
+#[tokio::test]
+async fn pages_give_the_whole_log_once() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, editor) = (Device::new(1), Device::new(2));
+    let mut log = stored_log(pool, 1_199).await;
+    let pages = pages_from(pool, log.space_id, &owner, START, 500).await;
+    assert_eq!(lengths(&pages), [500, 500, 200]);
+    assert_whole(pool, &pages, &log).await;
+
+    // One that comes between the pages is behind the head of the first.
+    let first = page_after(pool, log.space_id, &owner, START, 500).await;
+    assert_eq!(first.unwrap().head_seq, 1_200);
+    log.take(log.operation(&editor));
+    seed(pool, log.space_id, &log.entries).await;
+    let rest = pages_from(pool, log.space_id, &owner, log.cursor(500), 500).await;
+    assert_eq!(lengths(&rest), [500, 201]);
+    assert_eq!(rest[0].head_seq, 1_201);
+    assert_eq!(rest[1].entries.last().unwrap().space_seq, 1_201);
+    let end = page_after(pool, log.space_id, &owner, log.cursor(1_201), 500).await;
+    let nothing_new = EntriesPage {
+        head_seq: 1_201,
+        entries: vec![],
+        certificates: vec![],
+        identities: vec![],
+        evidence: vec![],
+    };
+    assert_eq!(end, Ok(nothing_new));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_page_holds_eight_mebibytes_or_one_entry() {
+    const MIB: usize = 1024 * 1024;
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    owner.publish(pool).await;
+    for (past, expected) in [(0, vec![3, 1, 1]), (1, vec![2, 1, 1, 1])] {
+        let mut log = Log::begin(Uuid::new_v4(), &owner, &[]);
+        let sample = log.operation(&owner);
+        // Without its ciphertext an operation has always as many bytes.
+        let around = sample.body.len() + sample.signature.len();
+        let third = 2 * MIB - 3 * around + past;
+        for length in [3 * MIB, 3 * MIB, third, 8 * MIB, 64] {
+            log.take(log.operation_of(&owner, vec![7; length], |_| {}));
+        }
+        let bytes = |stored: &Stored| {
+            let ciphertext = stored.ciphertext.as_ref().unwrap();
+            stored.body.len() + stored.signature.len() + ciphertext.len()
+        };
+        let first_three: usize = log.entries[1..4].iter().map(bytes).sum();
+        assert_eq!(first_three, 8 * MIB + past);
+        seed(pool, log.space_id, &log.entries).await;
+        let pages = pages_from(pool, log.space_id, &owner, log.cursor(1), 500).await;
+        assert_eq!(lengths(&pages), expected, "{past} bytes past");
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_cursor_of_another_history_is_unknown() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let log = stored_log(pool, 3).await;
+    let right = log.cursor(2);
+    let found = page_after(pool, log.space_id, &owner, right, 1).await;
+    assert_eq!(found.unwrap().entries[0].space_seq, 3);
+    for (what, cursor) in [
+        ("another hash", (2, [9; 32])),
+        ("the hash of another entry", (3, right.1)),
+        ("a number past the log", (5, log.cursor(4).1)),
+        ("the start with a hash", (0, right.1)),
+        ("an entry with the hash of the start", (1, [0; 32])),
+    ] {
+        let answer = page_after(pool, log.space_id, &owner, cursor, 1).await;
+        assert_eq!(answer, Err(ReadRefusal::CursorUnknown), "{what}");
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_number_past_the_database_is_an_unknown_cursor() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let log = stored_log(pool, 1).await;
+    // As a signed number each of these is another: -1, the least, the start.
+    for after in [u64::MAX, 1 << 63, i64::MAX as u64] {
+        for log_hash in [[0; 32], log.cursor(2).1] {
+            let answer = page_after(pool, log.space_id, &owner, (after, log_hash), 1).await;
+            assert_eq!(answer, Err(ReadRefusal::CursorUnknown), "{after}");
+        }
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn a_removed_device_reads_up_to_its_removal() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, removed) = (Device::new(1), Device::new(2));
+    let mut log = stored_log(pool, 3).await;
+    log.take(log.rotation(&owner, &[&removed]));
+    let last = log.entries.len();
+    log.take(log.operation(&owner));
+    log.take(log.rotation(&owner, &[]));
+    seed(pool, log.space_id, &log.entries).await;
+
+    for limit in [1, 2, 500] {
+        let pages = pages_from(pool, log.space_id, &removed, START, limit).await;
+        assert!(pages.iter().all(|page| page.head_seq == last as u64));
+        let bodies = pages.iter().flat_map(|page| &page.entries).map(|e| &e.body);
+        assert!(
+            bodies.eq(log.entries[..last].iter().map(|stored| &stored.body)),
+            "by {limit}"
+        );
+    }
+    let at_the_end = page_after(pool, log.space_id, &removed, log.cursor(last), 500).await;
+    let at_the_end = at_the_end.unwrap();
+    assert_eq!((at_the_end.head_seq, at_the_end.entries.len()), (5, 0));
+    // Nor does it learn that there is more.
+    let beyond = page_after(pool, log.space_id, &removed, log.cursor(last + 1), 500).await;
+    assert_eq!(beyond, Err(ReadRefusal::CursorUnknown));
+
+    log.take(log.manifest(&owner, |next| add(next, &removed, Role::Editor)));
+    seed(pool, log.space_id, &log.entries).await;
+    let pages = pages_from(pool, log.space_id, &removed, START, 500).await;
+    assert_whole(pool, &pages, &log).await;
+    database.close().await;
+}
+
+#[tokio::test]
+async fn certificates_come_with_the_first_entry_that_names_them() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let growing = Growing::stored(pool, 3).await;
+    let space_id = growing.log.space_id;
+    for limit in [1, 2, 3, 500] {
+        let pages = pages_from(pool, space_id, growing.owner(), START, limit).await;
+        assert_whole(pool, &pages, &growing.log).await;
+    }
+    let pages = pages_from(pool, space_id, growing.owner(), START, 1).await;
+    let given = pages
+        .iter()
+        .map(|page| (page.certificates.len(), page.identities.len()));
+    let expected = [
+        (2, 2),
+        (0, 0),
+        (0, 0),
+        (1, 1),
+        (1, 1),
+        (0, 0),
+        (1, 1),
+        (0, 0),
+    ];
+    assert!(given.eq(expected));
+    database.close().await;
+}
+
+/// A member of `account` with no devices.
+fn without_devices(account: [u8; 32]) -> Member {
+    Member {
+        account_identity_hash: account,
+        identity_generation: 1,
+        sources: vec![Source {
+            kind: SourceKind::Direct,
+            role: Role::Reader,
+            category_space_id: None,
+        }],
+        devices: vec![],
+    }
+}
+
+#[tokio::test]
+async fn an_identity_comes_with_every_new_certificate() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, late) = (Device::new(1), Device::new(2));
+    let mut log = Log::begin(Uuid::new_v4(), &owner, &[]);
+    log.know(&late);
+    log.take(log.manifest(&owner, |next| {
+        next.members.push(without_devices(late.account));
+        next.members.sort_by_key(|m| m.account_identity_hash);
+        log.open_epoch(next);
+    }));
+    log.take(log.manifest(&owner, |next| {
+        add(next, &late, Role::Reader);
+        log.open_epoch(next);
+    }));
+    for device in [&owner, &late] {
+        device.publish(pool).await;
+    }
+    seed(pool, log.space_id, &log.entries).await;
+    let pages = pages_from(pool, log.space_id, &owner, START, 1).await;
+    assert_whole(pool, &pages, &log).await;
+    let [_, member, device] = &pages[..] else {
+        panic!("three pages");
+    };
+    assert!(member.certificates.is_empty());
+    assert_eq!(member.identities.len(), 1);
+    assert_eq!(device.certificates.len(), 1);
+    assert_eq!(device.identities, member.identities);
+    // On one page it is there once.
+    let pages = pages_from(pool, log.space_id, &owner, START, 500).await;
+    assert_whole(pool, &pages, &log).await;
+    database.close().await;
+}
+
+#[tokio::test]
+async fn cut_entries_are_still_given() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, forked) = (Device::new(1), Device::new(2));
+    let mut log = Log::begin(Uuid::new_v4(), &owner, &[&forked]);
+    let (taken, other) = (log.operation(&forked), log.operation(&forked));
+    log.take(taken.clone());
+    log.take(log.operation(&forked));
+    log.take(log.fork_closure(&owner, &forked, (&taken, &other), false));
+    for device in [&owner, &forked] {
+        device.publish(pool).await;
+    }
+    seed(pool, log.space_id, &log.entries).await;
+    assert_eq!(
+        op_taken(pool, log.space_id).await,
+        [true, false, false, true]
+    );
+    for reader in [&owner, &forked] {
+        let pages = pages_from(pool, log.space_id, reader, START, 500).await;
+        assert_whole(pool, &pages, &log).await;
+    }
+    database.close().await;
+}
+
+#[tokio::test]
+async fn evidence_comes_with_its_manifest() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let mut growing = Growing::stored(pool, 3).await;
+    let space_id = growing.log.space_id;
+    let pages = pages_from(pool, space_id, growing.owner(), START, 1).await;
+    let given = pages.iter().map(|page| page.evidence.len());
+    // The later manifests carry the closure over and bring no proof again.
+    assert_eq!(given.collect::<Vec<_>>(), [0, 0, 0, 1, 0, 0, 0, 0]);
+    let closure = &growing.log.entries[3];
+    let (body, signature) = closure.evidence[0].clone();
+    let expected = Evidence {
+        manifest_hash: closure.hash(),
+        body,
+        signature,
+    };
+    assert_eq!(pages[3].evidence, [expected]);
+
+    // Of two closures each brings its own.
+    let Growing { log, devices } = &mut growing;
+    let (owner, own) = (&devices[0], &devices[3]);
+    let (taken, other) = (log.operation(own), log.operation(own));
+    log.take(taken.clone());
+    log.take(log.fork_closure(owner, own, (&taken, &other), false));
+    seed(pool, space_id, &log.entries).await;
+    for limit in [1, 500] {
+        let pages = pages_from(pool, space_id, growing.owner(), START, limit).await;
+        assert_whole(pool, &pages, &growing.log).await;
+    }
+    database.close().await;
+}
+
+/// One space stands before the other in every table: a query that asks for no
+/// space finds the wrong rows for one of the two.
+#[tokio::test]
+async fn a_page_has_nothing_of_another_space() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (first, mut second) = (
+        Growing::stored(pool, 3).await,
+        Growing::stored(pool, 4).await,
+    );
+    // Taken out of one of them only.
+    let out = second
+        .log
+        .rotation(&second.devices[0], &[&second.devices[1]]);
+    second.log.take(out);
+    seed(pool, second.log.space_id, &second.log.entries).await;
+    for growing in [&first, &second] {
+        for limit in [2, 500] {
+            let space_id = growing.log.space_id;
+            let pages = pages_from(pool, space_id, growing.owner(), START, limit).await;
+            assert_whole(pool, &pages, &growing.log).await;
+        }
+    }
+    let mut chains: Vec<ChainId> = vec![];
+    for (growing, beside) in [(&first, &second), (&second, &first)] {
+        let space_id = growing.log.space_id;
+        let answer = page_after(pool, space_id, beside.own(), START, 500).await;
+        assert_eq!(answer, Err(ReadRefusal::NotFound));
+        chains.extend(growing.log.entries.iter().map(|e| e.entry().chain));
+        for chain in &chains {
+            let head = read::head(pool, space_id, growing.owner().id, *chain).await;
+            assert_eq!(head.unwrap(), Some(growing.log.space.head(chain)));
+            let head = read::head(pool, space_id, beside.own().id, *chain).await;
+            assert_eq!(head.unwrap(), None);
+        }
+    }
+    let forked = &first.devices[1];
+    let stays = page_after(pool, first.log.space_id, forked, START, 1).await;
+    assert_eq!(stays.unwrap().head_seq, 8);
+    let chain = first.log.entries[0].entry().chain;
+    for (growing, stands) in [(&first, true), (&second, false)] {
+        let head = read::head(pool, growing.log.space_id, forked.id, chain).await;
+        assert_eq!(head.unwrap().is_some(), stands);
+    }
+    database.close().await;
+}
+
+/// The page behind the first `read` entries of `log` is an error with the space.
+async fn assert_spoiled(pool: &PgPool, log: &Log, read: usize, what: &str) {
+    let (after, log_hash) = log.cursor(read);
+    let reader = log.entries[0].entry().chain.device_id;
+    let answer = read::page(pool, log.space_id, reader, after, log_hash, 500).await;
+    let text = format!("{:#}", answer.expect_err(what));
+    assert!(text.contains(&log.space_id.to_string()), "{what}: {text}");
+}
+
+/// A short page would look whole, and the device would wait for the rest of it
+/// for ever.
+#[tokio::test]
+async fn a_page_of_a_spoiled_log_is_an_error() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let hole = "DELETE FROM log_v2.entries WHERE space_id = $1 AND space_seq = 3";
+    let tail = "DELETE FROM log_v2.entries WHERE space_id = $1 AND space_seq = 4";
+    let body = "UPDATE log_v2.entries SET body = $2 WHERE space_id = $1 AND space_seq = 3";
+    let hash = "UPDATE log_v2.entries SET log_hash = sha256('other') \
+                WHERE space_id = $1 AND space_seq = 3";
+    for (statement, read) in [(hole, 0), (hole, 2), (tail, 3), (body, 0), (hash, 2)] {
+        let log = stored_log(pool, 3).await;
+        if statement == body {
+            // As good a body as the first one, of another entry.
+            sqlx::query(statement)
+                .bind(log.space_id)
+                .bind(log.operation(&owner).body)
+                .execute(pool)
+                .await
+                .unwrap();
+        } else {
+            spoil(pool, log.space_id, statement).await;
+        }
+        assert_spoiled(pool, &log, read, statement).await;
+        if statement == hole {
+            // Now only the numbers show it.
+            rehash(pool, log.space_id).await;
+            assert_spoiled(pool, &log, read, "a hole under right hashes").await;
+        }
+    }
+    let growing = Growing::stored(pool, 3).await;
+    let proof = "UPDATE log_v2.evidence SET body = substr(body, 2) WHERE space_id = $1";
+    spoil(pool, growing.log.space_id, proof).await;
+    assert_spoiled(pool, &growing.log, 0, proof).await;
+    database.close().await;
+}
+
+/// Nobody checks the identity of a member without devices: an error would
+/// close the log to everybody for ever.
+#[tokio::test]
+async fn a_page_without_an_identity_is_given() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, unknown, other) = (Device::new(1), Device::new(2), Device::new(3));
+    let mut log = Log::begin(Uuid::new_v4(), &owner, &[]);
+    log.take(log.manifest(&owner, |next| {
+        for device in [&unknown, &other] {
+            next.members.push(without_devices(device.account));
+        }
+        next.members.sort_by_key(|m| m.account_identity_hash);
+        log.open_epoch(next);
+    }));
+    log.take(log.operation(&owner));
+    owner.publish(pool).await;
+    seed(pool, log.space_id, &log.entries).await;
+
+    let read = async || {
+        let captured = CapturedLog::default();
+        let pages = pages_from(pool, log.space_id, &owner, START, 500)
+            .with_subscriber(captured.subscriber())
+            .await;
+        assert_eq!(lengths(&pages), [3]);
+        (pages, captured.lines_with("WARN"))
+    };
+    let (pages, warnings) = read().await;
+    assert_whole(pool, &pages, &log).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let first = unknown.account.min(other.account);
+    for part in [log.space_id.to_string(), hex::encode(first)] {
+        assert!(warnings[0].contains(&part), "{warnings:?}");
+    }
+    assert!(warnings[0].contains("lost=2"), "{warnings:?}");
+
+    unknown.publish(pool).await;
+    let (pages, warnings) = read().await;
+    assert_whole(pool, &pages, &log).await;
+    assert!(warnings[0].contains("lost=1"), "{warnings:?}");
+    assert!(warnings[0].contains(&hex::encode(other.account)));
+    other.publish(pool).await;
+    let (pages, warnings) = read().await;
+    assert_whole(pool, &pages, &log).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    database.close().await;
+}
+
+#[tokio::test]
+async fn the_head_after_a_closure_is_the_closure() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, forked) = (Device::new(1), Device::new(2));
+    let mut log = Log::begin(Uuid::new_v4(), &owner, &[&forked]);
+    log.take(log.operation(&forked));
+    let kept = log.entries[1].entry_ref();
+    let (taken, other) = (log.operation(&forked), log.operation(&forked));
+    log.take(taken.clone());
+    log.take(log.operation(&forked));
+    seed(pool, log.space_id, &log.entries).await;
+    let space_id = log.space_id;
+    let head = async |chain| {
+        let head = read::head(pool, space_id, owner.id, chain).await;
+        head.unwrap().expect("the space")
+    };
+    assert_eq!(head(kept.chain).await.unwrap().position, 3);
+    log.take(log.fork_closure(&owner, &forked, (&taken, &other), true));
+    seed(pool, log.space_id, &log.entries).await;
+    assert_eq!(head(kept.chain).await, Some(kept));
+    let closure = log.entries[4].entry_ref();
+    assert_eq!(head(closure.chain).await, Some(closure));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn the_head_of_an_empty_chain_is_nil() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, editor, stranger) = (Device::new(1), Device::new(2), Device::new(3));
+    let log = stored_log(pool, 1).await;
+    for (device, chain_segment) in [
+        (&editor, 1),
+        (&owner, 2),
+        (&owner, u64::MAX),
+        (&stranger, 1),
+    ] {
+        let chain = ChainId {
+            device_id: device.id,
+            chain_segment,
+        };
+        let head = read::head(pool, log.space_id, owner.id, chain).await;
+        assert_eq!(head.unwrap(), Some(None), "{chain:?}");
+    }
+    database.close().await;
+}
+
+/// A log whose first `stored` entries are in the database; the next one takes
+/// `removed` out, and more come after it.
+async fn before_a_removal(pool: &PgPool, removed: &Device) -> (Log, usize) {
+    let owner = Device::new(1);
+    let mut log = Log::begin(Uuid::new_v4(), &owner, &[removed]);
+    log.take(log.operation(removed));
+    for device in [&owner, removed] {
+        device.publish(pool).await;
+    }
+    seed(pool, log.space_id, &log.entries).await;
+    let stored = log.entries.len();
+    log.take(log.rotation(&owner, &[removed]));
+    log.take(log.operation(&owner));
+    (log, stored)
+}
+
+/// Between the admission of a request and its work a manifest may take the
+/// device out.
+#[tokio::test]
+async fn a_read_asks_in_its_own_snapshot() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let (owner, removed, stranger) = (Device::new(1), Device::new(2), Device::new(3));
+    let (log, stored) = before_a_removal(pool, &removed).await;
+    let space_id = log.space_id;
+    let own_chain = log.entries[0].entry().chain;
+    seed(pool, space_id, &log.entries).await;
+    let pages = pages_from(pool, space_id, &removed, START, 500).await;
+    assert_eq!(pages[0].head_seq, stored as u64 + 1);
+    assert_eq!(lengths(&pages), [stored + 1]);
+    let head = async |space_id, device: &Device| {
+        let head = read::head(pool, space_id, device.id, own_chain).await;
+        head.unwrap()
+    };
+    assert_eq!(head(space_id, &removed).await, None);
+    assert_eq!(
+        head(space_id, &owner).await,
+        Some(log.space.head(&own_chain))
+    );
+    for space_id in [space_id, Uuid::new_v4()] {
+        let answer = page_after(pool, space_id, &stranger, START, 500).await;
+        assert_eq!(answer, Err(ReadRefusal::NotFound));
+        assert_eq!(head(space_id, &stranger).await, None);
+    }
+    database.close().await;
+}
+
+/// Reads the page of `removed`, or the head of the owner's chain, and finds the
+/// log as it was before the removal.
+async fn assert_read_before_the_removal(
+    pool: PgPool,
+    (space_id, removed): (Uuid, Uuid),
+    genesis: EntryRef,
+    stored: usize,
+    reads_page: bool,
+) {
+    if reads_page {
+        let page = read::page(&pool, space_id, removed, 0, [0; 32], 500).await;
+        let page = page.unwrap().expect("a page");
+        assert_eq!((page.head_seq, page.entries.len()), (stored as u64, stored));
+    } else {
+        let head = read::head(&pool, space_id, removed, genesis.chain).await;
+        assert_eq!(head.unwrap(), Some(Some(genesis)));
+    }
+}
+
+/// The removal is committed after the read asked who reads, and before it asks
+/// for the space.
+#[tokio::test]
+async fn a_removal_in_the_middle_of_a_read_is_not_seen() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let removed = Device::new(2);
+    for reads_page in [true, false] {
+        let (log, stored) = before_a_removal(pool, &removed).await;
+        let mut removing = pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE log_v2.spaces IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *removing)
+            .await
+            .unwrap();
+        let reading = tokio::spawn(assert_read_before_the_removal(
+            pool.clone(),
+            (log.space_id, removed.id),
+            log.entries[0].entry_ref(),
+            stored,
+            reads_page,
+        ));
+        somebody_waits(pool).await;
+        seed_in(&mut removing, log.space_id, &log.entries).await;
+        removing.commit().await.unwrap();
+        reading.await.expect("the read");
+    }
+    database.close().await;
+}
+
+/// The one connection goes to who asked first: a read that lets it go between
+/// the question who reads and the rest gets it back after the removal.
+#[tokio::test]
+async fn a_read_is_one_transaction() {
+    let database = TestDatabase::create_with(1).await;
+    let pool = &database.pool;
+    let removed = Device::new(2);
+    for reads_page in [true, false] {
+        let (log, stored) = before_a_removal(pool, &removed).await;
+        let held = pool.acquire().await.unwrap();
+        let reading = assert_read_before_the_removal(
+            pool.clone(),
+            (log.space_id, removed.id),
+            log.entries[0].entry_ref(),
+            stored,
+            reads_page,
+        );
+        tokio::join!(
+            reading,
+            seed(pool, log.space_id, &log.entries),
+            async move { drop(held) }
+        );
+    }
     database.close().await;
 }

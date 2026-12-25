@@ -2,7 +2,12 @@
 //! name, so tests in one database would see each other's rows. A server over
 //! it. And whole logs, signed by devices and put there past the routes.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -75,7 +80,7 @@ impl TestDatabase {
     }
 
     /// The same behind a pool of so many connections.
-    async fn create_with(connections: u32) -> TestDatabase {
+    pub(super) async fn create_with(connections: u32) -> TestDatabase {
         let database = Self::migrated_with(connections).await;
         schema::install(&database.pool).await.expect("install");
         database
@@ -253,11 +258,41 @@ impl TestServer {
     }
 }
 
+/// What the server logs under the subscriber of this log.
+#[derive(Clone, Default)]
+pub(crate) struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    pub(crate) fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+        let writer = self.clone();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish()
+    }
+
+    /// The lines with `part`.
+    pub(crate) fn lines_with(&self, part: &str) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let lines = text.lines().filter(|line| line.contains(part));
+        lines.map(str::to_owned).collect()
+    }
+}
+
+impl io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 const SCOPE: &str = "https://api.kamori.app";
 const MODULE: &str = "calendar";
 
 /// A body and its signature.
-type Signed = (Vec<u8>, Vec<u8>);
+pub(super) type Signed = (Vec<u8>, Vec<u8>);
 
 /// A device with its keys and certificate, and the identity of its account.
 pub(crate) struct Device {
@@ -446,6 +481,9 @@ pub(crate) fn request_of(entries: &[&Stored]) -> (Batch, Uploaded) {
     (batch, Uploaded::of(ciphertexts.collect()))
 }
 
+/// The cursor of a device that has nothing yet.
+pub(crate) const START: (u64, [u8; 32]) = (0, [0; 32]);
+
 /// A log the core took entry by entry, and the space that took it.
 pub(crate) struct Log {
     pub space_id: Uuid,
@@ -487,6 +525,15 @@ impl Log {
         let genesis = log.draft(owner, KIND_MANIFEST, Section::Manifest(section));
         log.take(genesis);
         log
+    }
+
+    /// The cursor behind the first `count` entries: the number and `log_hash`.
+    pub(crate) fn cursor(&self, count: usize) -> (u64, [u8; 32]) {
+        let mut log_hash = START.1;
+        for stored in &self.entries[..count] {
+            log_hash = kdf::sha256(&[log_hash, stored.hash()].concat());
+        }
+        (count as u64, log_hash)
     }
 
     /// Lets the core find the certificate of `device`.
@@ -586,10 +633,19 @@ impl Log {
         author: &Device,
         change: impl FnOnce(&mut LogEntry),
     ) -> Stored {
-        let stream_id = Uuid::new_v4();
-        let ciphertext = stream_id.as_bytes().repeat(4);
+        let ciphertext = Uuid::new_v4().as_bytes().repeat(4);
+        self.operation_of(author, ciphertext, change)
+    }
+
+    /// The same with a ciphertext of the test's own.
+    pub(crate) fn operation_of(
+        &self,
+        author: &Device,
+        ciphertext: Vec<u8>,
+        change: impl FnOnce(&mut LogEntry),
+    ) -> Stored {
         let section = OrdinarySection {
-            stream_id,
+            stream_id: Uuid::new_v4(),
             parents: vec![],
             aead_suite: AEAD_SUITE_XCHACHA20_POLY1305,
             nonce: [4; 24],
