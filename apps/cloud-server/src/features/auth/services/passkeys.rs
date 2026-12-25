@@ -33,7 +33,7 @@ use crate::{
         ApiError, MsgPack, authorize_principal, authorize_session, bad_request, internal_error,
         unauthenticated, unauthorized,
     },
-    platform::security::passkey::encode_passkey,
+    platform::security::passkey::{encode_passkey, parse_credential},
     platform::state::AppState,
 };
 
@@ -97,8 +97,8 @@ pub(crate) async fn passkey_add_finish(
     }
     validate_encrypted_passkey_name(&payload.encrypted_name)?;
 
-    let credential: RegisterPublicKeyCredential = serde_json::from_slice(&payload.credential)
-        .map_err(|_| bad_request("invalid credential"))?;
+    let credential: RegisterPublicKeyCredential =
+        parse_credential(&payload.credential).ok_or_else(|| bad_request("invalid credential"))?;
     let passkey = state
         .passkeys
         .finish_registration(payload.flow_id, user_id, credential)
@@ -230,8 +230,8 @@ pub(crate) async fn passkey_login_finish(
     headers: &HeaderMap,
     payload: PasskeyLoginFinishRequest,
 ) -> Result<Response, ApiError> {
-    let credential: PublicKeyCredential = serde_json::from_slice(&payload.credential)
-        .map_err(|_| bad_request("invalid credential"))?;
+    let credential: PublicKeyCredential =
+        parse_credential(&payload.credential).ok_or_else(|| bad_request("invalid credential"))?;
 
     let refresh_transport = refresh_transport_from_headers(headers)?;
     let credential_id = credential.get_credential_id().to_vec();

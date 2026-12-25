@@ -18,22 +18,27 @@ use uuid::Uuid;
 use super::{
     dto::{
         AdminAuthFinishRequest, AdminAuthFinishResponse, AdminAuthStartRequest,
-        AdminAuthStartResponse, AdminMutationResponse, AdminSecurityKeyRegistrationFinishRequest,
-        AdminSecurityKeyRegistrationResponse, AdminSecurityKeyRegistrationStartRequest,
+        AdminAuthStartResponse, AdminMutationResponse, AdminSecurityKeyAddFinishRequest,
+        AdminSecurityKeyRegistrationFinishRequest, AdminSecurityKeyRegistrationResponse,
+        AdminSecurityKeyRegistrationStartRequest,
     },
     integration_tests::{challenge, post, send, test_pool},
-    repositories::{add_security_key, create_bootstrap},
+    repositories::{add_security_key, create_bootstrap, issue_token},
 };
 use crate::{
     app::router::build_router,
     features::{auth::services::support::generate_totp_manual_entry_key, common::ErrorResponse},
     platform::{
         secret_box::encrypt_admin_totp,
-        security::auth::{TotpConfig, generate_totp_for_test, verify_totp},
+        security::{
+            auth::{TotpConfig, generate_totp_for_test, verify_totp},
+            passkey::CREDENTIAL_MAX_BYTES,
+        },
         state::AppState,
         test_support::{
-            required_test_database_url, software_authenticator::SoftwareAuthenticator, test_config,
-            test_valkey_store,
+            required_test_database_url,
+            software_authenticator::{SoftwareAuthenticator, padded},
+            test_config, test_valkey_store,
         },
     },
 };
@@ -778,4 +783,118 @@ async fn only_a_refused_code_after_the_passkey_is_logged() {
         .await
         .unwrap_err();
     assert_eq!(console.logged_refusals(&other).await.len(), 1);
+}
+
+/// The status of an answer, and the code and text of a refusal.
+async fn outcome(response: axum::response::Response) -> (StatusCode, Option<(String, String)>) {
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let refusal = (!status.is_success()).then(|| {
+        let error: ErrorResponse = rmp_serde::from_slice(&body).unwrap();
+        (error.code, error.message)
+    });
+    (status, refusal)
+}
+
+/// Every operator's route answers a passkey response that is too long as one it
+/// cannot read, and takes one as long as the limit.
+#[tokio::test]
+async fn a_passkey_response_over_the_limit_is_refused_as_an_unreadable_one() {
+    const LENGTHS: [Option<usize>; 3] = [
+        None,
+        Some(CREDENTIAL_MAX_BYTES + 1),
+        Some(CREDENTIAL_MAX_BYTES),
+    ];
+    let sized = |credential: Vec<u8>, length: Option<usize>| {
+        length.map_or(b"{}".to_vec(), |length| padded(credential, length))
+    };
+    let unreadable = Some(("invalid_request".into(), "invalid credential".into()));
+    let expected = [
+        (StatusCode::BAD_REQUEST, unreadable.clone()),
+        (StatusCode::BAD_REQUEST, unreadable),
+        (StatusCode::OK, None),
+    ];
+    let console = Console::new().await;
+
+    let (operator, bootstrap_token) = console.invite().await;
+    let started: AdminSecurityKeyRegistrationResponse = post(
+        &console.app,
+        "/admin-api/bootstrap/start",
+        &[],
+        &AdminSecurityKeyRegistrationStartRequest {
+            username: operator.username.clone(),
+            bootstrap_token: bootstrap_token.clone(),
+            totp_code: operator.code(0),
+        },
+    )
+    .await;
+    let registration = operator
+        .passkey
+        .registration(&challenge(&started.public_key_credential_creation_options));
+    let mut answers = Vec::new();
+    for length in LENGTHS {
+        let request = AdminSecurityKeyRegistrationFinishRequest {
+            username: operator.username.clone(),
+            bootstrap_token: bootstrap_token.clone(),
+            totp_code: operator.code(0),
+            flow_id: started.flow_id,
+            credential: sized(registration.clone(), length),
+        };
+        let path = "/admin-api/bootstrap/finish";
+        answers.push(outcome(send(&console.app, path, &[], &request).await).await);
+    }
+    assert_eq!(answers, expected, "enrollment");
+
+    let started = console.start(&operator.username).await;
+    let mut answers = Vec::new();
+    for length in LENGTHS {
+        let mut request = answer(
+            &started,
+            &operator.username,
+            &operator.passkey,
+            1,
+            operator.code(0),
+        );
+        request.credential = sized(request.credential, length);
+        answers.push(console.finish(LOGIN, &[], &request).await);
+    }
+    let [Err(unreadable), Err(too_long), Ok(session)] = &answers[..] else {
+        panic!("sign-in: {answers:?}");
+    };
+    assert_eq!(too_long, unreadable);
+
+    // Adding a passkey spends a reauthentication, whose code works once: the
+    // proofs are issued directly.
+    let bearer = format!("Bearer {}", session.token);
+    let headers = [("authorization", bearer.as_str())];
+    let mut answers = Vec::new();
+    for length in LENGTHS {
+        let reauth = issue_token(
+            &console.pool,
+            operator.id,
+            "reauth",
+            Duration::minutes(5),
+            None,
+            None,
+        );
+        let reauth_token = reauth.await.unwrap().token;
+        let path = "/admin-api/security-keys/add";
+        let started: AdminSecurityKeyRegistrationResponse =
+            post(&console.app, &format!("{path}/start"), &headers, &json!({})).await;
+        let challenge = challenge(&started.public_key_credential_creation_options);
+        let request = AdminSecurityKeyAddFinishRequest {
+            flow_id: started.flow_id,
+            credential: sized(
+                console.passkey(operator.id).registration(&challenge),
+                length,
+            ),
+            name: "Another passkey".to_owned(),
+            reauth_token,
+            reason: "For a test of the limit".to_owned(),
+            confirmation: "ADD PASSKEY".to_owned(),
+        };
+        let path = format!("{path}/finish");
+        answers.push(outcome(send(&console.app, &path, &headers, &request).await).await);
+    }
+    assert_eq!(answers, expected, "adding a passkey");
 }

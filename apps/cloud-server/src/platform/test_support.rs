@@ -1,5 +1,6 @@
 //! Shared test helpers for platform-dependent feature tests.
 
+pub(crate) mod allocation;
 pub mod software_authenticator;
 
 use std::sync::Arc;

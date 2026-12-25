@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::Sha512;
 use std::sync::Arc;
@@ -18,6 +18,23 @@ use webauthn_rs::prelude::{
     PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn,
     WebauthnBuilder,
 };
+
+/// The longest response of an authenticator, as JSON, that is parsed. Without
+/// attestation, which is all this server asks for, a response usually takes less
+/// than two kilobytes. One that comes with a statement nobody asked for, signed with
+/// ML-DSA-87 through a chain of four such certificates, still fits
+/// (`the_largest_responses_are_parsed`).
+pub(crate) const CREDENTIAL_MAX_BYTES: usize = 64 * 1024;
+
+/// Parses the response of an authenticator; `None` if it is too long or not
+/// one. The error of `serde_json` would quote the text it refuses, so a long one
+/// must not get that far.
+pub(crate) fn parse_credential<T: DeserializeOwned>(json: &[u8]) -> Option<T> {
+    if json.len() > CREDENTIAL_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(json).ok()
+}
 
 /// In-memory passkey service state using Valkey for challenge storage.
 #[derive(Clone)]
@@ -498,6 +515,51 @@ fn map_store_error(err: StateStoreError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WebAuthn allows an id of 1023 bytes and sets no limit to the rest.
+    #[test]
+    fn the_largest_responses_are_parsed() {
+        const ID: usize = 1023;
+        const KEY: usize = 2592; // ML-DSA-87
+        const SIGNATURE: usize = 4627;
+        const CERTIFICATE: usize = KEY + SIGNATURE + 1024;
+        const AUTHENTICATOR_DATA: usize = 37 + 18 + ID + KEY + 512; // with extensions
+        let base64 = |length: usize| URL_SAFE_NO_PAD.encode(vec![0xa5; length]);
+        let extensions = json!({
+            "credProps": { "rk": true },
+            "prf": { "enabled": true, "results": { "first": base64(32), "second": base64(32) } },
+            "largeBlob": { "supported": true },
+        });
+        let registration = json!({
+            "id": base64(ID),
+            "rawId": base64(ID),
+            "type": "public-key",
+            "response": {
+                "attestationObject": base64(AUTHENTICATOR_DATA + SIGNATURE + 4 * CERTIFICATE),
+                "clientDataJSON": base64(1024),
+                "transports": ["ble", "hybrid", "internal", "nfc", "usb"],
+            },
+            "clientExtensionResults": extensions,
+        });
+        let registration = serde_json::to_vec(&registration).unwrap();
+        assert!(registration.len() > 50_000, "{}", registration.len());
+        assert!(parse_credential::<RegisterPublicKeyCredential>(&registration).is_some());
+
+        let assertion = json!({
+            "id": base64(ID),
+            "rawId": base64(ID),
+            "type": "public-key",
+            "response": {
+                "authenticatorData": base64(37 + 512),
+                "clientDataJSON": base64(1024),
+                "signature": base64(SIGNATURE),
+                "userHandle": base64(64),
+            },
+            "clientExtensionResults": {},
+        });
+        let assertion = serde_json::to_vec(&assertion).unwrap();
+        assert!(parse_credential::<PublicKeyCredential>(&assertion).is_some());
+    }
 
     #[test]
     fn passkey_registration_requires_verification_without_choosing_authenticator() {
