@@ -1116,9 +1116,11 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
             };
             at = &v.items[i].entry;
             held = manifest_section(at).is_some() && is_out(&v.outcomes[i]);
-            // It names less than its chain did, or its op id is taken.
-            held |= !is_out(&v.outcomes[i])
-                && (seq(at) > seq(entry) || at.checkpoint_ref != entry.checkpoint_ref);
+            // It names less than its chain did. An entry blocked for its parents
+            // passed the rules, and counts there.
+            let passed =
+                !is_out(&v.outcomes[i]) || v.outcomes[i] == EntryOutcome::BlockedCausalHistory;
+            held |= passed && (seq(at) > seq(entry) || at.checkpoint_ref != entry.checkpoint_ref);
         }
         let same_op = all().any(|(x, _)| {
             x.entry_ref.entry_hash != place.entry_hash
@@ -1170,6 +1172,35 @@ fn an_entry_not_verified_beside_another_is_a_reason_to_go_on() {
         matches!(outcome, Some(EntryOutcome::Rejected(_))),
         "{outcome:?}"
     );
+}
+
+/// A newer writer's manifest names no checkpoint, and the entry below it does.
+/// That one is blocked, for its parent is cut, but it counts in its chain.
+#[test]
+fn an_entry_blocked_for_its_parent_is_a_reason_to_go_on() {
+    let mut w = own::ow();
+    let g = w.g.clone();
+    let mh = g.entry_ref.entry_hash;
+    let end = w.log.head(&own::ch(&w.c, 1));
+    let chains = [&w.a, &w.b, &w.c].map(|s| own::ch(s, 1));
+    let point = own::cpd(mh, own::pt(&w.log, &chains, 1, None, &[]), None);
+    let point = w.log.append(&w.a, 1, point);
+    let removal = w.log.append(&w.a, 1, own::revoking(&g, end.chain, end));
+    let gone = w.log.append(&w.c, 1, opd(mh, 0x7D3, vec![]));
+    let mut blocked = opd(mh, 0x7D4, vec![opref(&w.c, 0x7D3)]);
+    blocked.checkpoint_ref = Some(point.entry_ref.entry_hash);
+    let blocked = w.log.append(&w.b, 1, blocked);
+    let mut newer = own::nm(&g, |_| {});
+    newer.ext.set(0x8007, vec![1]);
+    let newer = w.log.append(&w.b, 1, newer);
+    let mut v = own::ov(None, None);
+    for s in [&g, &point, &removal, &gone, &blocked, &newer] {
+        own::gv(&mut v, &w, s);
+        goes_on_for_a_reason(&v, "one by one");
+    }
+    let got = [&blocked, &newer].map(|s| v.outcome(&s.entry_ref).unwrap());
+    let regressed = EntryOutcome::Rejected(ErrorCode::LogReferenceRegressed);
+    assert_eq!(got, [EntryOutcome::BlockedCausalHistory, regressed]);
 }
 
 /// What the runs came through.
