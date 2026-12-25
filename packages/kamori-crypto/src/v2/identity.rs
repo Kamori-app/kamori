@@ -231,6 +231,13 @@ impl DeviceCertificate {
         device_certificate_hash(&self.encode_body())
     }
 
+    /// A certificate whose signature was checked when it was stored: the form is
+    /// checked again, the signature and the scope are not.
+    #[cfg(any(test, feature = "log-server"))]
+    pub fn from_verified(body: &[u8]) -> Result<DeviceCertificate, ErrorCode> {
+        DeviceCertificate::decode(body)
+    }
+
     pub(crate) fn decode(body: &[u8]) -> Result<DeviceCertificate, ErrorCode> {
         let mut r = Reader::new(body);
         let service_scope = read_scope(&mut r)?;
@@ -513,6 +520,24 @@ pub(crate) mod tests {
         assert_eq!(
             verify_device_certificate(&body, &signature.to_bytes(), &identity, SCOPE),
             Ok(f.certificate.clone())
+        );
+    }
+
+    #[test]
+    fn a_stored_certificate_reads_back() {
+        let f = fixture();
+        let (body, _) = sign_device_certificate(&f.account, &f.certificate).unwrap();
+        assert_eq!(DeviceCertificate::from_verified(&body), Ok(f.certificate));
+    }
+
+    #[test]
+    fn a_stored_certificate_with_a_tail_is_refused() {
+        let f = fixture();
+        let (mut body, _) = sign_device_certificate(&f.account, &f.certificate).unwrap();
+        body.push(0);
+        assert_eq!(
+            DeviceCertificate::from_verified(&body),
+            Err(ErrorCode::EncodingTrailingBytes)
         );
     }
 

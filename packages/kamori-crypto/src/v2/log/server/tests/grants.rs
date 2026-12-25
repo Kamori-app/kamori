@@ -51,7 +51,6 @@ fn a_new_device_gets_every_epoch() {
     let second = w.rotate(Who::O, |_| {}).entry_ref.entry_hash;
     let new = device(&w.new_device());
     let m = w.m.device_id();
-    assert!(!w.space.holds(&first, &new) && !w.space.holds(&second, &new));
     let list = vec![
         (second, new, package(1)),
         (first, new, package(2)),
@@ -68,7 +67,6 @@ fn a_new_device_gets_every_epoch() {
         taken(first, vec![(new, package(2))]),
     ];
     assert_eq!(w.grant(m, &list), Ok(both.to_vec()));
-    assert!(w.space.holds(&first, &new) && w.space.holds(&second, &new));
     // Again: the caller keeps the last one beside the first.
     let again = vec![(first, new, package(4))];
     let last = taken(first, vec![(new, package(4))]);
@@ -194,8 +192,12 @@ fn a_refused_grant_changes_nothing() {
             w.refuses(m, &list, code, what);
         }
     }
-    assert!(!w.space.holds(&first, &new) && !w.space.holds(&second, &new));
-    assert_eq!(w.grant(m, &good).map(|taken| taken.len()), Ok(2));
+    let of = |epoch_manifest| AcceptedPackages {
+        epoch_manifest,
+        issuer: m,
+        packages: vec![(new, package(1))],
+    };
+    assert_eq!(w.grant(m, &good), Ok(vec![of(first), of(second)]));
 }
 
 #[test]

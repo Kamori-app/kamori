@@ -20,7 +20,7 @@ use crate::v2::log::p08::{
     Attempt, LostReply, attempt_to_resend, needs_repack, resolve_lost_batch, resolve_lost_reply,
 };
 #[cfg(feature = "log-server")]
-use crate::v2::log::server::AcceptedPackages;
+use crate::v2::log::server::{AcceptedPackages, ServerSpace};
 use crate::v2::log::transition::{CertificateLookup, Profile};
 
 const MALFORMED: ErrorCode = ErrorCode::VectorFileMalformed;
@@ -699,8 +699,18 @@ impl Held {
 /// `packages`, what its caller holds at the end.
 #[cfg(feature = "log-server")]
 pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> {
+    server_steps(input, &|_, _| {})
+}
+
+/// `run_server_steps`, with `before` called for the space that takes a request
+/// and the bodies it accepted, right before each one.
+#[cfg(feature = "log-server")]
+fn server_steps(
+    input: &Map<String, Value>,
+    before: &dyn Fn(&mut ServerSpace, &[Vec<u8>]),
+) -> Result<Value, ErrorCode> {
     use crate::v2::log::bounds::CHECKPOINT_STATE_MAX_BYTES;
-    use crate::v2::log::server::{Closing, ServerSpace};
+    use crate::v2::log::server::Closing;
 
     let s = scenario(input)?;
     let mut answers = vec![Value::String("not_sent".into()); s.steps.len()];
@@ -726,6 +736,8 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
     };
     // The space of the next generation, once a close is taken.
     let mut next: Option<ServerSpace> = None;
+    // What each of the two accepted.
+    let (mut accepted, mut accepted_next) = (Vec::new(), Vec::new());
     let mut k = 0;
     let mut evidence: Vec<(&[u8], &[u8])> = Vec::new();
     while k < s.steps.len() {
@@ -740,6 +752,7 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                 continue;
             }
             Step::Grant { issuer, packages } => {
+                before(&mut space, &accepted);
                 let got = space.grant_packages(issuer, &borrowed(packages));
                 answers[k] = answer(got.as_ref().map(|_| ()).map_err(|code| *code));
                 got.into_iter().flatten().for_each(|p| stored.store(p));
@@ -777,6 +790,7 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                 if !matches!(s.steps[end - 1], Step::NextGenesis(_)) {
                     return Err(MALFORMED);
                 }
+                before(&mut space, &accepted);
                 let answer = space
                     .close_generation(
                         point,
@@ -789,6 +803,7 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                     .map(|closing| {
                         if let Closing::Opened(space, taken) = closing {
                             next = Some(*space);
+                            accepted_next = vec![genesis.0.to_vec()];
                             stored.store(taken);
                         }
                     });
@@ -799,10 +814,11 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                 // An entry of the next generation goes to its space.
                 let later = LogEntry::parse(request[0].0)
                     .is_ok_and(|e| e.log_generation != s.log_generation);
-                let target = match (&mut next, later) {
-                    (Some(n), true) => n,
-                    _ => &mut space,
+                let (target, accepted) = match (&mut next, later) {
+                    (Some(n), true) => (n, &mut accepted_next),
+                    _ => (&mut space, &mut accepted),
                 };
+                before(target, accepted);
                 let got = target.append(
                     &request,
                     &evidence,
@@ -810,6 +826,12 @@ pub fn run_server_steps(input: &Map<String, Value>) -> Result<Value, ErrorCode> 
                     &s.certificates,
                     &ciphertexts,
                 );
+                for ((body, _), answer) in request.iter().zip(&got.answers) {
+                    // The answer to a replay is no new entry.
+                    if answer.is_ok() && !accepted.iter().any(|a| a == body) {
+                        accepted.push(body.to_vec());
+                    }
+                }
                 got.packages.into_iter().for_each(|p| stored.store(p));
                 got.answers.into_iter().map(|a| a.map(|_| ())).collect()
             }
@@ -1016,4 +1038,45 @@ pub(super) fn log_scenarios_case(case: &Case<'_>) -> Result<Option<bool>, ErrorC
         }
     }
     Err(MALFORMED)
+}
+
+#[cfg(all(test, feature = "log-server"))]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// The cloud's server cases of both files, from a space that comes back from
+    /// its accepted entries before every request.
+    #[test]
+    fn every_server_case_passes_from_restored_spaces() {
+        let files = [
+            &include_bytes!("../../vectors/v2/log-scenarios.json")[..],
+            &include_bytes!("../../vectors/v2/keys-scenarios.json")[..],
+        ];
+        for file in files {
+            let file: Value = serde_json::from_slice(file).expect("a JSON file");
+            let (mut cases, restored) = (0, Cell::new(0));
+            for case in file["cases"].as_array().expect("cases") {
+                let id = case["id"].as_str().expect("id");
+                if !id.ends_with("/server") || case["input"]["profile"] != "cloud" {
+                    continue;
+                }
+                let input = case["input"].as_object().expect("input");
+                let got = server_steps(input, &|space, accepted| {
+                    // A closed generation stays as it is.
+                    if let Some(again) = space.restored(accepted) {
+                        *space = again;
+                        restored.set(restored.get() + 1);
+                    }
+                });
+                let got = got.expect(id);
+                for (name, value) in case["expect"]["ok"].as_object().expect("ok") {
+                    assert_eq!(got.get(name), Some(value), "{id}: {name}");
+                }
+                cases += 1;
+            }
+            assert!(cases > 0 && restored.get() > cases, "{cases}, {restored:?}");
+        }
+    }
 }

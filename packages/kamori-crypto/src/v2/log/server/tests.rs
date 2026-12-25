@@ -72,6 +72,8 @@ struct World {
     genesis: ManifestSection,
     /// The hash of the current manifest.
     mh: [u8; 32],
+    /// The bodies `space` took, in order.
+    accepted: Vec<Vec<u8>>,
 }
 
 fn world_with(state_limit: u64) -> World {
@@ -126,6 +128,7 @@ fn world_with(state_limit: u64) -> World {
         space: ServerSpace::genesis(SPACE, 1, [0; 32], None, state_limit).unwrap(),
         genesis: genesis.clone(),
         mh: [0; 32],
+        accepted: vec![],
     };
     let first = w.sign(
         Who::O,
@@ -250,9 +253,11 @@ impl World {
             .collect();
         let sent = carried(&packages);
         let certs = &self.certs;
+        let before = self.space.entries.len();
         let got = self
             .space
             .append(&pairs, &proofs, &sent, certs, ciphertexts);
+        self.keep(before, batch);
         let answers = got.answers;
         // The builder's chains follow what was accepted.
         for (s, answer) in batch.iter().zip(&answers) {
@@ -261,6 +266,22 @@ impl World {
             }
         }
         answers
+    }
+
+    /// Keeps the bodies of `batch` the server took past its first `before`
+    /// entries, and checks that the space comes back from all it took.
+    fn keep(&mut self, before: usize, batch: &[&Signed]) {
+        for (taken, _) in &self.space.entries[before..] {
+            let sent = batch.iter().find(|s| s.entry_ref == *taken);
+            self.accepted
+                .push(sent.expect("of this request").body.clone());
+        }
+        if let Some(again) = self.space.restored(&self.accepted) {
+            assert!(
+                whole(&again) == whole(&self.space),
+                "restored another space"
+            );
+        }
     }
 
     fn send(&mut self, signed: &Signed) -> Result<EntryRef, ErrorCode> {
@@ -1948,3 +1969,4 @@ fn a_base_of_another_anchor_opens_no_space() {
 
 mod grants;
 mod packages;
+mod restore;

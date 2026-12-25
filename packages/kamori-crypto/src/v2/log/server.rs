@@ -14,7 +14,7 @@ use super::base::GenerationBase;
 use super::bounds::{FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES};
 use super::checkpoint::{CheckpointSection, CheckpointState};
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
-use super::grant::{Ground, held_key, recipient_key, recipient_keys};
+use super::grant::{Ground, recipient_key, recipient_keys};
 use super::keys::{Keys, chain_key, op_key, place_key};
 use super::manifest::{self, Closed, ForkProof, ManifestSection};
 use super::rights::{self, ManifestHistory, PrevCheckpoint};
@@ -62,7 +62,7 @@ struct Mark {
 }
 
 /// Key packages the server took, of one epoch: the caller stores them in the
-/// same transaction. The core keeps only who has one, not the bytes.
+/// same transaction. The core keeps nothing of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedPackages {
     /// The hash of the manifest that opened the epoch.
@@ -127,8 +127,6 @@ pub struct ServerSpace {
     /// frontiers (invariant 5, second condition).
     history_index: Keys,
     history: Vec<(ChainId, u64)>,
-    /// Who has a package of which epoch, by `held_key`.
-    held: Keys,
 }
 
 impl EntryLookup for ServerSpace {
@@ -259,8 +257,82 @@ impl ServerSpace {
             closure_lists: Vec::new(),
             history_index: Keys::default(),
             history: Vec::new(),
-            held: Keys::default(),
         })
+    }
+
+    /// The space that accepted the entries with these bodies, in this order; the
+    /// other arguments are those of [`ServerSpace::genesis`]. Only for entries
+    /// this very server accepted: no signature, right or certificate is checked
+    /// again. It decides as the space that never went down, since both keep
+    /// their account by the same functions. A closed generation does not come
+    /// back (`generation_closed`): its entries do not tell the genesis of the
+    /// next one, which a replay of the close needs.
+    pub fn restore(
+        space_id: Uuid,
+        log_generation: u32,
+        anchor: [u8; 32],
+        base: Option<GenerationBase>,
+        state_limit: u64,
+        accepted: &[&[u8]],
+    ) -> Result<ServerSpace, ErrorCode> {
+        let mut space = ServerSpace::genesis(space_id, log_generation, anchor, base, state_limit)?;
+        for body in accepted {
+            let entry = LogEntry::parse(body)?;
+            if entry.content_kind == entry::KIND_GENERATION_CLOSE {
+                return Err(ErrorCode::GenerationClosed);
+            }
+            let entry_ref = entry.entry_ref(entry::entry_hash(body));
+            let checkpoint_seq = space.named_checkpoint_seq(&entry)?;
+            let mut set = None;
+            let mut rebuilt = None;
+            match &entry.section {
+                Section::Checkpoint(section) => set = Some(space.checkpoint_set(&entry, section)?),
+                Section::Manifest(next) => rebuilt = space.recounted(&space.added_closures(next)),
+                Section::Ordinary(_) => {
+                    let owner = rights::owner_signed(&space, &entry);
+                    space.state.add(entry_ref, &entry, owner);
+                }
+                _ => {}
+            }
+            space.commit(entry_ref, entry, checkpoint_seq, set, rebuilt);
+        }
+        Ok(space)
+    }
+
+    /// This space restored from the bodies `accepted`; `None` for a closed
+    /// generation, which is not restored.
+    #[cfg(test)]
+    pub(crate) fn restored(&self, accepted: &[Vec<u8>]) -> Option<ServerSpace> {
+        if self.closed {
+            return None;
+        }
+        let bodies: Vec<&[u8]> = accepted.iter().map(Vec::as_slice).collect();
+        let restored = ServerSpace::restore(
+            self.space_id,
+            self.log_generation,
+            self.anchor,
+            self.base.clone(),
+            self.state_limit,
+            &bodies,
+        );
+        Some(restored.expect("a space from what it accepted"))
+    }
+
+    /// The manifest entries and members have to name now, with its hash.
+    pub fn current_manifest(&self) -> Option<([u8; 32], &ManifestSection)> {
+        self.current().map(|(hash, m)| (*hash, m))
+    }
+
+    /// The manifests that opened an epoch, in order.
+    pub fn epochs(&self) -> Vec<[u8; 32]> {
+        let manifests = self.manifests.iter().map(|(hash, _)| *hash);
+        manifests.filter(|hash| self.opened(hash)).collect()
+    }
+
+    /// Whether `hash` is of an accepted manifest that opened an epoch.
+    fn opened(&self, hash: &[u8; 32]) -> bool {
+        self.by_hash(hash)
+            .is_some_and(|e| e.opens_epoch().is_some())
     }
 
     /// The head of `chain`, for P08: `None` before its first entry.
@@ -268,12 +340,6 @@ impl ServerSpace {
         self.chain_index
             .get(&chain_key(chain))
             .map(|i| self.chains[i].head)
-    }
-
-    /// Whether the server took a package for `to` of the epoch the manifest
-    /// `epoch_manifest` opened: who has none is to be granted one.
-    pub fn holds(&self, epoch_manifest: &[u8; 32], to: &PackageFor) -> bool {
-        self.held.get(&held_key(epoch_manifest, to)).is_some()
     }
 
     /// Checks and accepts a request's entries in order, as `(body,
@@ -356,7 +422,7 @@ impl ServerSpace {
     /// `AcceptedPackages` for each epoch. For a pair that has a package the
     /// caller keeps the first one and the last.
     pub fn grant_packages(
-        &mut self,
+        &self,
         issuer: &Uuid,
         packages: &[([u8; 32], PackageFor, &[u8])],
     ) -> Result<Vec<AcceptedPackages>, ErrorCode> {
@@ -364,10 +430,7 @@ impl ServerSpace {
             issuer,
             closed: self.closed,
             current: self.current().map(|(_, m)| m),
-            opened: &|hash| {
-                self.by_hash(hash)
-                    .is_some_and(|e| e.opens_epoch().is_some())
-            },
+            opened: &|hash| self.opened(hash),
         };
         ground.check(packages)?;
         let mut taken: Vec<AcceptedPackages> = Vec::new();
@@ -385,7 +448,6 @@ impl ServerSpace {
                 }),
             }
         }
-        self.hold(&taken);
         Ok(taken)
     }
 
@@ -672,16 +734,7 @@ impl ServerSpace {
         }
         // 4 and 6. The checkpoint named, not below the chain's last; the seen
         // heads known at their places.
-        let checkpoint_seq = match &entry.checkpoint_ref {
-            None => 0,
-            Some(named) => {
-                let i = self
-                    .checkpoint_index
-                    .get(named)
-                    .ok_or(ErrorCode::LogReferenceUnknown)?;
-                self.checkpoints[i].section.checkpoint_seq
-            }
-        };
+        let checkpoint_seq = self.named_checkpoint_seq(&entry)?;
         if before.is_some_and(|c| checkpoint_seq < c.checkpoint_seq) {
             return Err(ErrorCode::LogReferenceRegressed);
         }
@@ -692,22 +745,17 @@ impl ServerSpace {
             }
         }
         // 7. One entry per operation in the generation.
-        let op = op_key(&OpRef {
+        let op = OpRef {
             device_id: entry.chain.device_id,
             op_id: entry.op_id,
-        });
-        if self.by_op.get(&op).is_some() {
+        };
+        if self.by_op.get(&op_key(&op)).is_some() {
             return Err(ErrorCode::LogOpIdConflict);
         }
         // An op id of a branch of the base would be resolved twice: as an
         // entry of this generation and as the edge from the carry (2b
         // «Перенос потока», «Что проверяет сервер» 6).
-        if self.base_branches.as_ref().is_some_and(|b| {
-            b.is_op(&OpRef {
-                device_id: entry.chain.device_id,
-                op_id: entry.op_id,
-            })
-        }) {
+        if self.base_branches.as_ref().is_some_and(|b| b.is_op(&op)) {
             return Err(ErrorCode::LogOpIdConflict);
         }
         // 8. A kind this server takes.
@@ -745,20 +793,7 @@ impl ServerSpace {
                 if section.state_len > self.state_limit {
                     return Err(ErrorCode::CheckpointStateTooLarge);
                 }
-                let prev = self.checkpoints.last().map(|c| PrevCheckpoint {
-                    entry_hash: c.entry_hash,
-                    section: &c.section,
-                    set: &c.set,
-                });
-                let owner = |e: &LogEntry| rights::owner_signed(self, e);
-                set = Some(rights::check_checkpoint(
-                    &entry,
-                    section,
-                    prev,
-                    self,
-                    self,
-                    self.base_view(&owner).as_ref(),
-                )?);
+                set = Some(self.checkpoint_set(&entry, section)?);
             }
             Section::GenerationClose => match pair {
                 // Right after its checkpoint, in the same chain. The frontier
@@ -789,20 +824,65 @@ impl ServerSpace {
             self.state
                 .add_within(entry_ref, &entry, owner, self.state_limit)?;
         }
-        self.commit(entry_ref, entry, op, checkpoint_seq, before, set);
-        if let Some(state) = rebuilt {
-            self.state = state;
-        }
-        self.hold(opened.as_slice());
+        self.commit(entry_ref, entry, checkpoint_seq, set, rebuilt);
         Ok((entry_ref, opened))
     }
 
-    fn hold(&mut self, taken: &[AcceptedPackages]) {
-        for of_epoch in taken {
-            for (to, _) in &of_epoch.packages {
-                self.held.insert(held_key(&of_epoch.epoch_manifest, to), 0);
+    /// The `checkpoint_seq` of the checkpoint `entry` names, 0 without one.
+    fn named_checkpoint_seq(&self, entry: &LogEntry) -> Result<u64, ErrorCode> {
+        let Some(named) = &entry.checkpoint_ref else {
+            return Ok(0);
+        };
+        let i = self
+            .checkpoint_index
+            .get(named)
+            .ok_or(ErrorCode::LogReferenceUnknown)?;
+        Ok(self.checkpoints[i].section.checkpoint_seq)
+    }
+
+    /// The set of the next checkpoint `section`, carried by `entry`, checked.
+    fn checkpoint_set(
+        &self,
+        entry: &LogEntry,
+        section: &CheckpointSection,
+    ) -> Result<Vec<EntryRef>, ErrorCode> {
+        let prev = self.checkpoints.last().map(|c| PrevCheckpoint {
+            entry_hash: c.entry_hash,
+            section: &c.section,
+            set: &c.set,
+        });
+        let owner = |e: &LogEntry| rights::owner_signed(self, e);
+        let base = self.base_view(&owner);
+        rights::check_checkpoint(entry, section, prev, self, self, base.as_ref())
+    }
+
+    /// The closures of the next manifest that the current one does not have.
+    fn added_closures<'a>(&self, next: &'a ManifestSection) -> Vec<&'a Closed> {
+        let current = self.current().map(|(_, m)| m);
+        next.closed_chains
+            .iter()
+            .filter(|c| current.is_none_or(|m| m.closure(&c.chain) != Some(*c)))
+            .collect()
+    }
+
+    /// The state size counted again under a manifest that adds the closures
+    /// `added`: one for a fork takes entries out of the next checkpoint's
+    /// state. `None` without such a closure: the size stays.
+    fn recounted(&self, added: &[&Closed]) -> Option<StateSize> {
+        added.iter().find(|c| c.fork.is_some())?;
+        let with = WithClosures { space: self, added };
+        let mut state = match &self.base {
+            Some(b) => StateSize::with_base(b.anchor, &b.state),
+            None => StateSize::default(),
+        };
+        for (entry_ref, e) in &self.entries {
+            if matches!(e.section, Section::Ordinary(_))
+                && rights::check_entry_rights(e, &with, self).is_ok()
+            {
+                state.add(*entry_ref, e, rights::owner_signed(self, e));
             }
         }
+        Some(state)
     }
 
     /// Check 10 for a manifest: `seq 1`, or the transition from the current
@@ -821,11 +901,7 @@ impl ServerSpace {
         certificates: &dyn CertificateLookup,
     ) -> Result<Option<StateSize>, ErrorCode> {
         let current = self.current().map(|(_, m)| m);
-        let added: Vec<&Closed> = next
-            .closed_chains
-            .iter()
-            .filter(|c| current.is_none_or(|m| m.closure(&c.chain) != Some(*c)))
-            .collect();
+        let added = self.added_closures(next);
         // Only the evidence a new fork closure names, each verified once; with
         // no such closure none of it is read.
         let forks: Vec<ForkProof> = added.iter().filter_map(|c| c.fork).collect();
@@ -926,9 +1002,6 @@ impl ServerSpace {
             return Ok(None);
         };
         transition::check_transition(current, entry, next, &ctx)?;
-        if forks.is_empty() {
-            return Ok(None);
-        }
         // A proof goes to every device. Under a manifest that nobody has it would
         // shut the gates of them all, and a member can sign one (2a «Кто может
         // остановить запись»).
@@ -936,25 +1009,14 @@ impl ServerSpace {
         if !proofs.iter().all(|(_, e)| known(e)) {
             return Err(ErrorCode::LogReferenceUnknown);
         }
-        let with = WithClosures {
-            space: self,
-            added: &added,
-        };
-        let mut state = match &self.base {
-            Some(b) => StateSize::with_base(b.anchor, &b.state),
-            None => StateSize::default(),
-        };
-        for (entry_ref, e) in &self.entries {
-            if matches!(e.section, Section::Ordinary(_))
-                && rights::check_entry_rights(e, &with, self).is_ok()
-            {
-                state.add(*entry_ref, e, rights::owner_signed(self, e));
-            }
-        }
-        if state.total() > self.state_limit {
+        let rebuilt = self.recounted(&added);
+        if rebuilt
+            .as_ref()
+            .is_some_and(|state| state.total() > self.state_limit)
+        {
             return Err(ErrorCode::SpaceStateFull);
         }
-        Ok(Some(state))
+        Ok(rebuilt)
     }
 
     /// The highest position of `chain` in the history is at least `position`.
@@ -1027,15 +1089,25 @@ impl ServerSpace {
         Ok(())
     }
 
+    /// Takes a checked entry into the account, for `accept` and `restore`: with
+    /// the `set` of a checkpoint, and the state size where a manifest changed
+    /// it. An ordinary entry is in the state size already.
     fn commit(
         &mut self,
         entry_ref: EntryRef,
         entry: LogEntry,
-        op: Vec<u8>,
         checkpoint_seq: u64,
-        before: Option<ChainState>,
         set: Option<Vec<EntryRef>>,
+        rebuilt: Option<StateSize>,
     ) {
+        if let Some(state) = rebuilt {
+            self.state = state;
+        }
+        let before = self.chain_state(&entry_ref.chain);
+        let op = op_key(&OpRef {
+            device_id: entry.chain.device_id,
+            op_id: entry.op_id,
+        });
         let i = self.entries.len();
         self.by_hash.insert(entry_ref.entry_hash.to_vec(), i);
         self.by_place
