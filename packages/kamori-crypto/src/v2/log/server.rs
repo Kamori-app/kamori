@@ -15,6 +15,7 @@ use super::bounds::{
     FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_BYTES, LOG_BATCH_MAX_ENTRIES, SPACE_STREAM_MAX,
 };
 use super::checkpoint::{CheckpointSection, CheckpointState};
+use super::covered::Covered;
 use super::entry::{self, ChainId, EntryRef, LogEntry, OpRef, Section};
 use super::grant::{Ground, recipient_key, recipient_keys};
 use super::keys::{Keys, chain_key, op_key, place_key};
@@ -292,6 +293,24 @@ impl ServerSpace {
     /// state and of the streams are not checked: they may be lower now than
     /// when these entries were accepted.
     fn with_accepted(self, accepted: &[&[u8]]) -> Result<ServerSpace, ErrorCode> {
+        // One for the whole log: made anew from the set before, each checkpoint
+        // would read all the entries below it again.
+        let mut covered = Covered::default();
+        self.replayed(accepted, |space, entry, section| {
+            space.next_set(&mut covered, entry, section)
+        })
+    }
+
+    /// `with_accepted`, where `set_of` checks a checkpoint and gives its set.
+    fn replayed(
+        self,
+        accepted: &[&[u8]],
+        mut set_of: impl FnMut(
+            &ServerSpace,
+            &LogEntry,
+            &CheckpointSection,
+        ) -> Result<Vec<EntryRef>, ErrorCode>,
+    ) -> Result<ServerSpace, ErrorCode> {
         let mut space = self;
         for body in accepted {
             let entry = LogEntry::parse(body)?;
@@ -302,7 +321,7 @@ impl ServerSpace {
             let mut set = None;
             let mut rebuilt = None;
             match &entry.section {
-                Section::Checkpoint(section) => set = Some(space.checkpoint_set(&entry, section)?),
+                Section::Checkpoint(section) => set = Some(set_of(&space, &entry, section)?),
                 Section::Manifest(next) => rebuilt = space.recounted(&space.added_closures(next)),
                 Section::Ordinary(_) => {
                     let owner = rights::owner_signed(&space, &entry);
@@ -895,6 +914,21 @@ impl ServerSpace {
         let owner = |e: &LogEntry| rights::owner_signed(self, e);
         let base = self.base_view(&owner);
         rights::check_checkpoint(entry, section, prev, self, self, base.as_ref())
+    }
+
+    /// `checkpoint_set` with the set before kept in `covered`, which takes the
+    /// new one.
+    fn next_set(
+        &self,
+        covered: &mut Covered,
+        entry: &LogEntry,
+        section: &CheckpointSection,
+    ) -> Result<Vec<EntryRef>, ErrorCode> {
+        let prev = self.checkpoints.last().map(|c| (c.entry_hash, &c.section));
+        let owner = |e: &LogEntry| rights::owner_signed(self, e);
+        let base = self.base_view(&owner);
+        let added = rights::check_next(entry, section, prev, covered, self, self, base.as_ref())?;
+        Ok(covered.take_set(added))
     }
 
     /// The closures of the next manifest that the current one does not have.
