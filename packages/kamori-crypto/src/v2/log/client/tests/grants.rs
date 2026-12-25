@@ -679,7 +679,10 @@ fn a_closure_ends_the_wait_of_a_manifest_on_a_refused_one() {
         });
         let cut = w.log.append(&w.b, 1, nm(&second, |_| {}));
         let end = w.log.head(&ch(&w.c, 1));
-        let stuck = w.log.append(&w.c, 1, nm(&cut, |_| {}));
+        // It saw what the removal cut: that is here, and ends no wait either.
+        let mut stuck = nm(&cut, |_| {});
+        stuck.seen_heads = vec![cut.entry_ref];
+        let stuck = w.log.append(&w.c, 1, stuck);
         let mut v = ov(Some(w.a.device_id()), None);
         for s in [&g, &removal, &second, &cut, &stuck] {
             gv(&mut v, &w, s);
@@ -796,6 +799,121 @@ fn a_removal_past_a_gap_waits_though_the_one_under_it_is_refused() {
     v.reached_server_head();
     assert_eq!(v.outcome(&removal.entry_ref), Some(EntryOutcome::Applied));
     assert_eq!(v.health(), SpaceHealth::Ok);
+}
+
+/// The same removal by `d`, which has nothing of its own missing: that it read the
+/// late file, only the heads tell that are named by it, by its entry before, or by
+/// the manifest under it.
+#[test]
+fn a_removal_waits_for_a_file_that_its_author_saw() {
+    for told in 0..8 {
+        let mut w = ow();
+        let g = w.g.clone();
+        let d = Signer::new(7, ACC, Uuid::from_u128(0x70), &["pim"]);
+        w.certs.0.push(d.certificate.clone());
+        let late = nm(&g, |next| without(&w, next, &w.a));
+        let late = w.log.append(&w.c, 1, late);
+        let lets_in = nm(&g, |next| {
+            let mut slot = slot_of(&d);
+            slot.chain_segment = next.manifest_seq;
+            next.members[0].devices.push(slot);
+        });
+        // The manifest of `a` wins the level.
+        let first = grind(&mut w.log, &w.a, 1, &lets_in, |s| {
+            s.entry_ref.entry_hash < late.entry_ref.entry_hash
+        });
+        let mh = first.entry_ref.entry_hash;
+        let cuts = nm(&first, |next| moves(&w, next, &w.b, 1));
+        let cuts = w.log.append(&w.a, 1, cuts);
+        // Of the chain of `c` only this is here: the late file is right below.
+        let above = w.log.append(&w.c, 1, opd(mh, 0x7E0, vec![]));
+        let third = grind(&mut w.log, &w.b, 1, &nm(&first, |_| {}), |s| {
+            s.entry_ref.entry_hash > cuts.entry_ref.entry_hash
+        });
+        let head = if told % 2 == 0 { &late } else { &above }.entry_ref;
+        let mut cut = nm(&third, |next| {
+            if told == 5 {
+                closes(next, head);
+            }
+        });
+        if told == 4 {
+            cut.seen_heads = vec![head];
+        }
+        let cut = w.log.append(&w.b, 1, cut);
+        let mut edit = opd(mh, 0x7E1, vec![]);
+        if told == 6 {
+            // Its frontier is the head of `c`.
+            let point = pt(&w.log, &[ch(&w.c, 1)], 1, None, &[]);
+            edit = cpd(mh, point, None);
+        }
+        let mut removal = nm(&cut, |next| {
+            without(&w, next, &w.b);
+            if told == 7 {
+                closes(next, head);
+            }
+            next.closed_chains.sort_by_key(|c| c.chain);
+        });
+        match told {
+            0 | 1 => removal.seen_heads = vec![head],
+            2 | 3 => edit.seen_heads = vec![head],
+            _ => {}
+        }
+        let edit = w.log.append(&d, 2, edit);
+        let removal = w.log.append(&d, 2, removal);
+        let fourth = w.log.append(&w.a, 1, nm(&cuts, |_| {}));
+        let ends = nm(&fourth, |next| closes(next, edit.entry_ref));
+        let ends = w.log.append(&w.a, 1, ends);
+        let mut all = vec![
+            &g, &first, &cuts, &above, &third, &cut, &edit, &removal, &fourth, &ends,
+        ];
+        for want in [EntryOutcome::Waiting, EntryOutcome::Applied] {
+            let mut v = ov(Some(w.a.device_id()), None);
+            all.iter().for_each(|s| gv(&mut v, &w, s));
+            v.reached_server_head();
+            assert_eq!(v.outcome(&removal.entry_ref), Some(want), "{told}");
+            if want == EntryOutcome::Waiting {
+                assert_eq!(v.outcome(&ends.entry_ref), Some(EntryOutcome::Applied));
+                assert_eq!(both(&v, &w, &w.b), STALE, "{told}");
+            } else {
+                assert_eq!(v.health(), SpaceHealth::Ok);
+            }
+            all.push(&late);
+        }
+    }
+}
+
+/// A closure that a manifest only repeats does not tell what its author read: its
+/// anchor may be lost, and the wait on a refused manifest still ends.
+#[test]
+fn a_repeated_closure_holds_no_manifest_on_a_refused_one() {
+    let mut w = ow();
+    let g = w.g.clone();
+    let lost = opd(g.entry_ref.entry_hash, 0x7E0, vec![]);
+    w.log.append(&w.c, 1, lost);
+    let base = nm(&g, |next| moves(&w, next, &w.c, 1));
+    let base = w.log.append(&w.a, 1, base);
+    let removal = nm(&base, |next| {
+        without(&w, next, &w.b);
+        next.closed_chains.sort_by_key(|c| c.chain);
+    });
+    let removal = w.log.append(&w.a, 1, removal);
+    let third = grind(&mut w.log, &w.b, 1, &nm(&base, |_| {}), |s| {
+        s.entry_ref.entry_hash > removal.entry_ref.entry_hash
+    });
+    let refused = w.log.append(&w.b, 1, nm(&third, |_| {}));
+    let stuck = w.log.append(&w.c, 2, nm(&refused, |_| {}));
+    let fourth = w.log.append(&w.a, 1, nm(&removal, |_| {}));
+    let ends = nm(&fourth, |next| closes(next, gen0(&ch(&w.c, 2))));
+    let ends = w.log.append(&w.a, 1, ends);
+    let mut v = ov(Some(w.a.device_id()), None);
+    for s in [
+        &g, &base, &removal, &third, &refused, &stuck, &fourth, &ends,
+    ] {
+        gv(&mut v, &w, s);
+    }
+    assert_eq!(v.outcome(&ends.entry_ref), Some(EntryOutcome::Applied));
+    let cut = EntryOutcome::Rejected(ErrorCode::LogAfterCut);
+    assert_eq!(v.outcome(&stuck.entry_ref), Some(cut));
 }
 
 /// `c` was taken out and let in again: a removal of a lower number is of the

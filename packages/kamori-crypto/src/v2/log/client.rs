@@ -5237,8 +5237,10 @@ impl SpaceView {
                 .iter()
                 .map(|item| manifest_section(&item.entry).is_some())
                 .collect(),
+            saw_more: vec![false; self.items.len()],
             candidates: Vec::new(),
         };
+        let whole = LazyCell::new(|| self.whole_chains(ix));
         let mut index = Keys::default();
         let mut closures = Closures::default();
         // The manifests that await no file.
@@ -5269,6 +5271,12 @@ impl SpaceView {
                 manifest_index: &settled_index,
                 ..run
             };
+            // The level below has its answer already: to go down the whole line for
+            // each manifest would be cubic once a file is late.
+            let under = ix.by_hash.get(&self.items[i].entry.manifest_hash);
+            levels.saw_more[i] = verdict != Verdict::Candidate
+                && (under.is_some_and(|j| levels.saw_more[j])
+                    || self.names_what_is_not_here(ix, i, &whole));
             levels.awaits[i] =
                 verdict == Verdict::Waits && self.awaits_a_file(&run, ix, i, &levels);
             if !levels.awaits[i] {
@@ -5342,12 +5350,16 @@ impl SpaceView {
     /// refused does not: no file it names would let it act. `run` takes for
     /// candidates all the manifests that await nothing, the refused ones too: what
     /// waits even so lacks something of its own, and that may change what the
-    /// others are. One a stop holds back needs no file either.
+    /// others are; so may an entry that its author read (`Levels::saw_more`). One
+    /// a stop holds back needs no file either.
     fn awaits_a_file(&self, run: &Run<'_>, ix: &Index, i: usize, levels: &Levels) -> bool {
         let item = &self.items[i];
         let hash = &item.entry_ref.entry_hash;
         if run.allowed.is_some_and(|a| a.get(hash).is_none()) {
             return false;
+        }
+        if levels.saw_more[i] {
+            return true;
         }
         let Ok(before) = self.chain_before(ix, &item.entry) else {
             return true;
@@ -5363,6 +5375,48 @@ impl SpaceView {
         let passed = under.is_some_and(|j| levels.verdicts[j] == Some(Verdict::Candidate));
         let rules = self.own_rules(run, ix, &item.entry, passed, &before, &self.certificates);
         rules == Err(ErrorCode::LogReferenceUnknown)
+    }
+
+    /// Whether the author of the manifest `i` read an entry that is not here: a
+    /// head that `i` or an entry before it in its chain names (`seen_heads`, the
+    /// frontier of a checkpoint, a closure that `i` adds), or one below that head.
+    fn names_what_is_not_here(&self, ix: &Index, i: usize, whole: &[bool]) -> bool {
+        let entry = &self.items[i].entry;
+        let Ok(before) = self.chain_before(ix, entry) else {
+            return true;
+        };
+        let Ok(points) = self.bound_points(ix, entry, &before) else {
+            return true;
+        };
+        let missing = |r: &EntryRef| {
+            r.position > 0 && !ix.by_hash.get(&r.entry_hash).is_some_and(|j| whole[j])
+        };
+        let mut chain = before.iter().map(|&j| &self.items[j].entry);
+        let mut points = points
+            .iter()
+            .filter_map(|&p| point_section(&self.items[p].entry));
+        let under = ix.by_hash.get(&entry.manifest_hash);
+        let under = under.and_then(|j| manifest_section(&self.items[j].entry));
+        let closed = manifest_section(entry).map_or(&[][..], |m| &m.closed_chains);
+        entry.seen_heads.iter().any(missing)
+            || chain.any(|e| e.seen_heads.iter().any(missing))
+            || points.any(|c| c.frontier.iter().any(missing))
+            || closed.iter().any(|c| {
+                under.is_none_or(|m| m.closure(&c.chain).is_none()) && missing(&c.anchor())
+            })
+    }
+
+    /// By item: whether it and all the entries before it in its chain are here.
+    fn whole_chains(&self, ix: &Index) -> Vec<bool> {
+        let mut whole = vec![false; self.items.len()];
+        let mut list = ix.by_hash.values();
+        list.sort_unstable_by_key(|&i| self.items[i].entry.position);
+        for i in list {
+            let entry = &self.items[i].entry;
+            let before = ix.by_hash.get(&entry.prev_entry_hash);
+            whole[i] = entry.position == 1 || before.is_some_and(|j| whole[j]);
+        }
+        whole
     }
 
     /// Rule 1 over the entries `before` a manifest in its chain: what holds
@@ -6367,6 +6421,10 @@ struct Levels {
     /// By item: a manifest that needs a file, and may act once it comes; one
     /// whose line is not all here as well, which has no verdict.
     awaits: Vec<bool>,
+    /// By item: a manifest that is no candidate, and its author read an entry
+    /// that is not here, or the author of another such one under it did. That
+    /// entry may take away the closure that refused what the manifest stands on.
+    saw_more: Vec<bool>,
     /// By level, and within a level by chain and position.
     candidates: Vec<usize>,
 }
