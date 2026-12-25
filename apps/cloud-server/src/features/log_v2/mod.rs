@@ -15,6 +15,8 @@ pub(crate) mod schema;
 mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod view_tests;
 
 /// Refuses to start unless `KAMORI_LOG_V2_STAND` is exactly `1`, so that a
 /// server built with `log-v2` by mistake serves nobody.

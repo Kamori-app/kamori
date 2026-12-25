@@ -1,7 +1,7 @@
 //! The log in PostgreSQL: how a space comes back from it, the lock, and what an
 //! accepted request leaves there.
 
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 
 use kamori_crypto::v2::{
     error::ErrorCode,
@@ -11,12 +11,12 @@ use kamori_crypto::v2::{
     log::{
         bounds::CHECKPOINT_STATE_MAX_BYTES,
         entry::{self, ChainId, EntryRef, LogEntry, Section},
-        manifest::{Member, Role, Source, SourceKind},
+        manifest::Role,
         server::{AcceptedPackages, ServerSpace},
         transition::CertificateLookup,
     },
 };
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
@@ -27,7 +27,7 @@ use super::{
     store::{self, Loaded, NAMED_CERTIFICATE, NAMED_IDENTITY},
     test_support::{
         CapturedLog, Device, Log, START, Signed, Stored, TestDatabase, add, rehash, request_of,
-        seed, seed_in, spoil,
+        seed, seed_in, somebody_waits, spoil, waits_for, without_devices,
     },
 };
 
@@ -434,7 +434,8 @@ async fn a_lost_certificate_is_an_error() {
     // A member without devices, whose identity nobody checks, has the hash of a
     // certificate that comes later.
     log.take(log.manifest(&owner, |next| {
-        next.members.push(without_devices(second.certificate_hash));
+        next.members
+            .push(without_devices(second.certificate_hash, Role::Reader));
         next.members.sort_by_key(|m| m.account_identity_hash);
         log.open_epoch(next);
     }));
@@ -494,28 +495,6 @@ async fn an_unknown_space_is_none() {
     database.close().await;
 }
 
-/// Until a statement of this database waits for a lock.
-async fn somebody_waits(pool: &PgPool) {
-    let waiting = async {
-        loop {
-            let waits: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
-            )
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if waits {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), waiting)
-        .await
-        .expect("a wait for the lock");
-}
-
 /// Takes the lock beside a writer that holds it, and gives the number of
 /// entries seen after the wait.
 async fn seen_after(pool: &PgPool, log: &Log, stored: usize) -> u64 {
@@ -573,6 +552,60 @@ async fn a_lock_has_its_terms() {
     assert_ne!(terms[0], terms[1]);
     assert_eq!(terms[0], terms[2]);
     drop(connection);
+    database.close().await;
+}
+
+/// A read takes no row lock, but one on a table holds it up all the same, and
+/// its connection with it.
+#[tokio::test]
+async fn a_read_has_its_terms() {
+    let database = TestDatabase::create_with(3).await;
+    let pool = &database.pool;
+    let show = async |tx: &mut Transaction<'_, Postgres>, term: &'static str| -> String {
+        sqlx::query_scalar(term).fetch_one(&mut **tx).await.unwrap()
+    };
+    // Every connection has a shorter term of its own, which a read is to outlive.
+    let mut connections = vec![];
+    for _ in 0..3 {
+        let mut connection = pool.acquire().await.unwrap();
+        sqlx::raw_sql("SET statement_timeout = '200ms'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        connections.push(connection);
+    }
+    drop(connections);
+    let mut tx = store::begin_read(pool).await.unwrap();
+    for (term, expected) in [
+        ("SHOW statement_timeout", "30s"),
+        ("SHOW transaction_isolation", "repeatable read"),
+        ("SHOW transaction_read_only", "on"),
+    ] {
+        assert_eq!(show(&mut tx, term).await, expected);
+    }
+    tx.rollback().await.unwrap();
+
+    let removed = Device::new(2);
+    let (log, stored) = before_a_removal(pool, &removed).await;
+    for reads_page in [true, false] {
+        let mut held = pool.begin().await.unwrap();
+        // The term of a read goes with its transaction.
+        assert_eq!(show(&mut held, "SHOW statement_timeout").await, "200ms");
+        sqlx::raw_sql("LOCK TABLE log_v2.spaces IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let reading = tokio::spawn(assert_read_before_the_removal(
+            pool.clone(),
+            (log.space_id, removed.id),
+            log.entries[0].entry_ref(),
+            stored,
+            reads_page,
+        ));
+        waits_for(pool, "300 milliseconds").await;
+        held.rollback().await.unwrap();
+        reading.await.expect("the read");
+    }
     database.close().await;
 }
 
@@ -1722,20 +1755,6 @@ async fn certificates_come_with_the_first_entry_that_names_them() {
     database.close().await;
 }
 
-/// A member of `account` with no devices.
-fn without_devices(account: [u8; 32]) -> Member {
-    Member {
-        account_identity_hash: account,
-        identity_generation: 1,
-        sources: vec![Source {
-            kind: SourceKind::Direct,
-            role: Role::Reader,
-            category_space_id: None,
-        }],
-        devices: vec![],
-    }
-}
-
 #[tokio::test]
 async fn an_identity_comes_with_every_new_certificate() {
     let database = TestDatabase::create().await;
@@ -1744,7 +1763,8 @@ async fn an_identity_comes_with_every_new_certificate() {
     let mut log = Log::begin(Uuid::new_v4(), &owner, &[]);
     log.know(&late);
     log.take(log.manifest(&owner, |next| {
-        next.members.push(without_devices(late.account));
+        next.members
+            .push(without_devices(late.account, Role::Reader));
         next.members.sort_by_key(|m| m.account_identity_hash);
         log.open_epoch(next);
     }));
@@ -1897,7 +1917,16 @@ async fn a_page_of_a_spoiled_log_is_an_error() {
     let body = "UPDATE log_v2.entries SET body = $2 WHERE space_id = $1 AND space_seq = 3";
     let hash = "UPDATE log_v2.entries SET log_hash = sha256('other') \
                 WHERE space_id = $1 AND space_seq = 3";
-    for (statement, read) in [(hole, 0), (hole, 2), (tail, 3), (body, 0), (hash, 2)] {
+    let ciphertext = "UPDATE log_v2.entries SET ciphertext = substr(ciphertext, 2) \
+                      WHERE space_id = $1 AND space_seq = 3";
+    for (statement, read) in [
+        (hole, 0),
+        (hole, 2),
+        (tail, 3),
+        (body, 0),
+        (hash, 2),
+        (ciphertext, 2),
+    ] {
         let log = stored_log(pool, 3).await;
         if statement == body {
             // As good a body as the first one, of another entry.
@@ -1934,7 +1963,8 @@ async fn a_page_without_an_identity_is_given() {
     let mut log = Log::begin(Uuid::new_v4(), &owner, &[]);
     log.take(log.manifest(&owner, |next| {
         for device in [&unknown, &other] {
-            next.members.push(without_devices(device.account));
+            next.members
+                .push(without_devices(device.account, Role::Reader));
         }
         next.members.sort_by_key(|m| m.account_identity_hash);
         log.open_epoch(next);
@@ -1969,6 +1999,123 @@ async fn a_page_without_an_identity_is_given() {
     let (pages, warnings) = read().await;
     assert_whole(pool, &pages, &log).await;
     assert!(warnings.is_empty(), "{warnings:?}");
+    database.close().await;
+}
+
+/// The device waits for the identity, and finds it by the same cursor.
+#[tokio::test]
+async fn a_certificate_without_its_identity_is_given() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let growing = Growing::stored(pool, 3).await;
+    let (space_id, account) = (growing.log.space_id, growing.own().account);
+    let read = async || {
+        let captured = CapturedLog::default();
+        let page = page_after(pool, space_id, growing.owner(), START, 500)
+            .with_subscriber(captured.subscriber())
+            .await;
+        (page.unwrap(), captured.lines_with("WARN"))
+    };
+    let (mut expected, warnings) = read().await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let identity = stored_under(pool, "identities", &account).await.unwrap();
+    expected.identities.retain(|given| given.body != identity.0);
+    // Another body under the hash is no identity to the device either.
+    for statement in [
+        "UPDATE log_v2.identities SET body = substr(body, 2) WHERE hash = $1",
+        "DELETE FROM log_v2.identities WHERE hash = $1",
+    ] {
+        let done = sqlx::query(statement)
+            .bind(&account[..])
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1);
+        let (page, warnings) = read().await;
+        assert_eq!(page, expected, "{statement}");
+        assert_eq!(warnings.len(), 1, "{statement}: {warnings:?}");
+        let first = format!("first={}", hex::encode(account));
+        for part in ["lost=1", &first, &space_id.to_string()] {
+            assert!(warnings[0].contains(part), "{statement}: {warnings:?}");
+        }
+    }
+    database.close().await;
+}
+
+/// The certificate is stored, but the page that should bring it does not know.
+#[tokio::test]
+async fn a_certificate_without_its_name_is_an_error() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let growing = Growing::stored(pool, 3).await;
+    // The same devices are named there.
+    Growing::stored(pool, 3).await;
+    let space_id = growing.log.space_id;
+    let (renewed, own) = (&growing.devices[2], growing.own());
+    for (what, device, named_by, read) in [
+        ("the author of a proof", renewed, 4_i64, 3),
+        ("a device of a manifest", own, 5, 4),
+        // Named by the manifest before the page, as an honest one often is.
+        ("the author of an entry", own, 5, 5),
+    ] {
+        let hash = &device.certificate_hash;
+        let (after, log_hash) = growing.log.cursor(read);
+        let page =
+            async || read::page(pool, space_id, growing.owner().id, after, log_hash, 1).await;
+        let change = async |statement: &'static str| {
+            let query = sqlx::query(statement).bind(space_id).bind(&hash[..]);
+            let done = query.execute(pool).await.unwrap();
+            assert_eq!(done.rows_affected(), 1, "{statement}");
+        };
+        for statement in [
+            "UPDATE log_v2.named SET space_seq = 8 WHERE space_id = $1 AND hash = $2",
+            "UPDATE log_v2.named SET kind = 2 WHERE space_id = $1 AND hash = $2",
+            "DELETE FROM log_v2.named WHERE space_id = $1 AND hash = $2",
+        ] {
+            page().await.unwrap().expect(what);
+            change(statement).await;
+            let text = format!("{:#}", page().await.expect_err(what));
+            for part in [&space_id.to_string(), &hex::encode(hash)] {
+                assert!(text.contains(part), "{what}, {statement}: {text}");
+            }
+            if !statement.starts_with("DELETE") {
+                change("DELETE FROM log_v2.named WHERE space_id = $1 AND hash = $2").await;
+            }
+            sqlx::query("INSERT INTO log_v2.named VALUES ($1, 1, $2, $3)")
+                .bind(space_id)
+                .bind(&hash[..])
+                .bind(named_by)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+    database.close().await;
+}
+
+/// Neither the end of a page nor the number after the cursor may go past it.
+#[tokio::test]
+async fn a_log_may_end_at_the_last_number_of_the_database() {
+    let database = TestDatabase::create().await;
+    let pool = &database.pool;
+    let owner = Device::new(1);
+    let log = stored_log(pool, 3).await;
+    for statement in [
+        "UPDATE log_v2.entries SET space_seq = 9223372036854775807 \
+         WHERE space_id = $1 AND space_seq = 4",
+        "UPDATE log_v2.entries SET space_seq = 9223372036854775806 \
+         WHERE space_id = $1 AND space_seq = 3",
+        "UPDATE log_v2.spaces SET head_seq = 9223372036854775807 WHERE space_id = $1",
+    ] {
+        spoil(pool, log.space_id, statement).await;
+    }
+    let last = i64::MAX.cast_unsigned();
+    for (after, count, given) in [(last - 1, 3, 1), (last, 4, 0)] {
+        let cursor = (after, log.cursor(count).1);
+        let page = page_after(pool, log.space_id, &owner, cursor, 500).await;
+        let page = page.unwrap();
+        assert_eq!((page.head_seq, page.entries.len()), (last, given));
+    }
     database.close().await;
 }
 

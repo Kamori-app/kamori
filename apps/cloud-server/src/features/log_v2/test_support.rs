@@ -288,7 +288,7 @@ impl io::Write for CapturedLog {
     }
 }
 
-const SCOPE: &str = "https://api.kamori.app";
+pub(super) const SCOPE: &str = "https://api.kamori.app";
 const MODULE: &str = "calendar";
 
 /// A body and its signature.
@@ -545,14 +545,20 @@ impl Log {
 
     /// Adds an entry; the core has to accept it.
     pub(crate) fn take(&mut self, stored: Stored) -> EntryRef {
+        self.try_take(stored).expect("an entry the core accepts")
+    }
+
+    /// The same, unless the core refuses the entry.
+    pub(crate) fn try_take(&mut self, stored: Stored) -> Result<EntryRef, ErrorCode> {
         let entry_ref = stored.entry_ref();
         let answers = stored.offer(&mut self.space, &self.certificates).answers;
-        assert_eq!(answers, [Ok::<_, ErrorCode>(entry_ref)]);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]?, entry_ref);
         if let Section::Checkpoint(section) = stored.entry().section {
             self.checkpoint = Some((entry_ref.entry_hash, section.checkpoint_seq));
         }
         self.entries.push(stored);
-        entry_ref
+        Ok(entry_ref)
     }
 
     /// The next entry of `author`, signed and not added.
@@ -814,16 +820,24 @@ pub(crate) fn add(manifest: &mut ManifestSection, device: &Device, role: Role) {
         Err(at) => members.insert(
             at,
             Member {
-                account_identity_hash: device.account,
-                identity_generation: 1,
-                sources: vec![Source {
-                    kind: SourceKind::Direct,
-                    role,
-                    category_space_id: None,
-                }],
                 devices: vec![slot],
+                ..without_devices(device.account, role)
             },
         ),
+    }
+}
+
+/// A member of `account` with no devices.
+pub(crate) fn without_devices(account: [u8; 32], role: Role) -> Member {
+    Member {
+        account_identity_hash: account,
+        identity_generation: 1,
+        sources: vec![Source {
+            kind: SourceKind::Direct,
+            role,
+            category_space_id: None,
+        }],
+        devices: vec![],
     }
 }
 
@@ -992,6 +1006,35 @@ pub(crate) async fn seed_in(tx: &mut Transaction<'_, Postgres>, space_id: Uuid, 
 /// The `space_seq` of the entry at `at` of a log.
 fn seq(at: usize) -> i64 {
     at as i64 + 1
+}
+
+/// Until a statement of this database waits for a lock.
+pub(crate) async fn somebody_waits(pool: &PgPool) {
+    waits_for(pool, "0 seconds").await;
+}
+
+/// Until a statement of this database has run for `term` and waits for a lock.
+pub(crate) async fn waits_for(pool: &PgPool, term: &str) {
+    let waiting = async {
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                     AND clock_timestamp() - query_start >= $1::text::interval)",
+            )
+            .bind(term)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("a wait for the lock");
 }
 
 /// Runs `statement`, whose `$1` is the space, on one row.

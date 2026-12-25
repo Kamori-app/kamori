@@ -5,9 +5,12 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, anyhow, ensure};
-use kamori_crypto::v2::log::{
-    entry::{self, ChainId, EntryRef, LogEntry, Section},
-    manifest::ForkProof,
+use kamori_crypto::v2::{
+    identity, kdf,
+    log::{
+        entry::{self, ChainId, EntryRef, LogEntry, Section},
+        manifest::ForkProof,
+    },
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -17,7 +20,6 @@ use super::{
     dto::{EntriesPage, Evidence, LoggedEntry, SignedBody},
     store::{self, NAMED_CERTIFICATE, NAMED_IDENTITY, ZEROS},
 };
-use crate::features::operations::repositories::begin_read_snapshot;
 
 /// The most bytes the entries of a page take: bodies, signatures, ciphertexts.
 /// A first entry is given whatever it takes.
@@ -46,7 +48,7 @@ pub(crate) async fn page(
     limit: u16,
 ) -> anyhow::Result<Result<EntriesPage, ReadRefusal>> {
     let context = || format!("read the space {space_id} after {after}");
-    let mut tx = begin_read_snapshot(pool).await.with_context(context)?;
+    let mut tx = store::begin_read(pool).await.with_context(context)?;
     let Some(reader) = access::reader(&mut tx, space_id, device_id)
         .await
         .with_context(context)?
@@ -83,7 +85,7 @@ pub(crate) async fn head(
     chain: ChainId,
 ) -> anyhow::Result<Option<Option<EntryRef>>> {
     let context = || format!("read a head of the space {space_id}");
-    let mut tx = begin_read_snapshot(pool).await.with_context(context)?;
+    let mut tx = store::begin_read(pool).await.with_context(context)?;
     let reader = access::reader(&mut tx, space_id, device_id)
         .await
         .with_context(context)?;
@@ -139,35 +141,35 @@ async fn after_cursor(
     head_seq: i64,
     limit: u16,
 ) -> anyhow::Result<EntriesPage> {
+    let head = head_seq.cast_unsigned();
+    if after == head_seq {
+        return Ok(EntriesPage {
+            head_seq: head,
+            entries: vec![],
+            certificates: vec![],
+            identities: vec![],
+            evidence: vec![],
+        });
+    }
+    // By its number, not by `LIMIT`: without statistics that one has the
+    // database sort all the rest of the log.
+    let end = head_seq.min(after.saturating_add(limit.into()));
     let entries: Vec<EntryRow> = sqlx::query_as(
         "SELECT space_seq, log_hash, body, signature, ciphertext FROM ( \
              SELECT *, sum(octet_length(body) + octet_length(signature) \
                  + coalesce(octet_length(ciphertext), 0)) OVER (ORDER BY space_seq) AS bytes \
              FROM log_v2.entries \
              WHERE space_id = $1 AND space_seq > $2 AND space_seq <= $3 \
-             ORDER BY space_seq LIMIT $4 \
-         ) AS page WHERE bytes <= $5 OR space_seq = $2 + 1 ORDER BY space_seq",
+         ) AS page WHERE bytes <= $4 OR space_seq = $2 + 1 ORDER BY space_seq",
     )
     .bind(space_id)
     .bind(after)
-    .bind(head_seq)
-    .bind(i64::from(limit))
+    .bind(end)
     .bind(PAGE_MAX_BYTES)
     .fetch_all(&mut **tx)
     .await?;
-    let Some(last) = entries.last().map(|row| row.0) else {
-        ensure!(
-            after == head_seq,
-            "no entry follows, the head is {head_seq}"
-        );
-        return Ok(EntriesPage {
-            head_seq: head_seq.cast_unsigned(),
-            entries: vec![],
-            certificates: vec![],
-            identities: vec![],
-            evidence: vec![],
-        });
-    };
+    let last = entries.last().map(|row| row.0);
+    let last = last.with_context(|| format!("no entry follows, the head is {head_seq}"))?;
     let certificates: Vec<NamedRow> = sqlx::query_as(
         "SELECT hash, certificates.body, certificates.signature \
          FROM log_v2.named LEFT JOIN log_v2.certificates USING (hash) \
@@ -197,10 +199,11 @@ async fn after_cursor(
     .await
     .map_err(anyhow::Error::from)
     .flatten()?;
+    require_names(tx, space_id, last, &checked.names).await?;
     require_proofs(tx, space_id, &checked.proofs).await?;
     let identities = identities(tx, space_id, (after, last), &checked.accounts).await?;
     Ok(EntriesPage {
-        head_seq: head_seq.cast_unsigned(),
+        head_seq: head,
         entries: checked.entries,
         certificates: checked.certificates,
         identities,
@@ -215,38 +218,50 @@ struct Checked {
     evidence: Vec<Evidence>,
     /// The identities of the accounts of `certificates`.
     accounts: HashSet<[u8; 32]>,
+    /// The certificates that the entries and the evidence of the page name.
+    names: HashSet<[u8; 32]>,
     /// The entries that prove the forks the manifests of the page close.
     proofs: HashSet<[u8; 32]>,
 }
 
 fn checked(
-    (after, mut log_hash): (i64, [u8; 32]),
+    (after, log_hash): (i64, [u8; 32]),
     rows: Vec<EntryRow>,
     named: Vec<NamedRow>,
     proving: Vec<EvidenceRow>,
 ) -> anyhow::Result<Checked> {
     let mut entries = Vec::with_capacity(rows.len());
     let mut hashes = Vec::with_capacity(rows.len());
-    let mut proofs = HashSet::new();
-    for ((space_seq, stored_hash, body, signature, ciphertext), expected) in
-        rows.into_iter().zip(after + 1..)
-    {
+    let (mut names, mut proofs) = (HashSet::new(), HashSet::new());
+    let mut last = (after, log_hash);
+    for (space_seq, stored_hash, body, signature, ciphertext) in rows {
+        let expected = last.0 + 1;
         ensure!(
             space_seq == expected,
             "entry {space_seq} stands where {expected} should"
         );
         let entry_hash = entry::entry_hash(&body);
-        log_hash = store::next_log_hash(&log_hash, &entry_hash);
+        last = (expected, store::next_log_hash(&last.1, &entry_hash));
         // The device counts it from the bodies: with another one its next
         // cursor would be unknown, each time it reads the log again.
         ensure!(
-            stored_hash == log_hash,
+            stored_hash == last.1,
             "entry {space_seq} has another log_hash"
         );
         let entry = LogEntry::parse(&body).map_err(|code| anyhow!("entry {space_seq}: {code}"))?;
-        if let Section::Manifest(manifest) = &entry.section {
-            let forks = manifest.closed_chains.iter().filter_map(|c| c.fork);
-            proofs.extend(forks.flat_map(|ForkProof { hash_a, hash_b, .. }| [hash_a, hash_b]));
+        names.insert(entry.device_certificate_hash);
+        match &entry.section {
+            Section::Ordinary(section) => ensure!(
+                ciphertext.as_deref().map(kdf::sha256) == Some(section.ciphertext_sha256),
+                "entry {space_seq} has another ciphertext"
+            ),
+            Section::Manifest(manifest) => {
+                let slots = manifest.members.iter().flat_map(|m| &m.devices);
+                names.extend(slots.map(|slot| slot.device_certificate_hash));
+                let forks = manifest.closed_chains.iter().filter_map(|c| c.fork);
+                proofs.extend(forks.flat_map(|ForkProof { hash_a, hash_b, .. }| [hash_a, hash_b]));
+            }
+            _ => {}
         }
         hashes.push(entry_hash);
         entries.push(LoggedEntry {
@@ -263,25 +278,27 @@ fn checked(
         accounts.insert(certificate.account_identity_hash);
         certificates.extend(signed(body, signature));
     }
-    let evidence = proving
-        .into_iter()
-        .map(|(space_seq, hash, body, signature)| {
-            ensure!(
-                hash == entry::entry_hash(&body),
-                "the evidence of entry {space_seq} has another body"
-            );
-            let at = usize::try_from(space_seq - after - 1)?;
-            Ok(Evidence {
-                manifest_hash: hashes[at],
-                body,
-                signature,
-            })
+    let mut evidence = Vec::with_capacity(proving.len());
+    for (space_seq, hash, body, signature) in proving {
+        ensure!(
+            hash == entry::entry_hash(&body),
+            "the evidence of entry {space_seq} has another body"
+        );
+        let entry = LogEntry::parse(&body)
+            .map_err(|code| anyhow!("the evidence of entry {space_seq}: {code}"))?;
+        names.insert(entry.device_certificate_hash);
+        evidence.push(Evidence {
+            manifest_hash: hashes[usize::try_from(space_seq - after - 1)?],
+            body,
+            signature,
         });
+    }
     Ok(Checked {
         entries,
         certificates,
-        evidence: evidence.collect::<anyhow::Result<_>>()?,
+        evidence,
         accounts,
+        names,
         proofs,
     })
 }
@@ -291,6 +308,33 @@ fn signed(body: Option<Vec<u8>>, signature: Option<Vec<u8>>) -> Option<SignedBod
         body: body?,
         signature: signature?,
     })
+}
+
+/// Each certificate that a page up to `last` needs is named by then, most of
+/// them before the page: it came with an earlier one, or comes with this one.
+/// Without the name the page would lack it and look whole.
+async fn require_names(
+    tx: &mut Transaction<'_, Postgres>,
+    space_id: Uuid,
+    last: i64,
+    names: &HashSet<[u8; 32]>,
+) -> anyhow::Result<()> {
+    let lost: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT given.hash FROM unnest($2::bytea[]) AS given (hash) \
+         WHERE NOT EXISTS (SELECT 1 FROM log_v2.named \
+             WHERE space_id = $1 AND kind = $3 AND named.hash = given.hash AND space_seq <= $4) \
+         LIMIT 1",
+    )
+    .bind(space_id)
+    .bind(names.iter().map(|hash| &hash[..]).collect::<Vec<_>>())
+    .bind(NAMED_CERTIFICATE)
+    .bind(last)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(hash) = lost {
+        anyhow::bail!("the name of certificate {} is lost", hex::encode(hash));
+    }
+    Ok(())
 }
 
 /// Each of `proofs` is an entry of the log or of its evidence. The load of the
@@ -348,14 +392,23 @@ async fn identities(
     .bind(accounts.iter().map(|hash| &hash[..]).collect::<Vec<_>>())
     .fetch_all(&mut **tx)
     .await?;
-    let mut lost = rows.iter().filter(|(_, body, _)| body.is_none());
-    if let Some((first, ..)) = lost.next() {
+    // Another body under the hash is as good as none to the device.
+    let (found, lost) = tokio::task::spawn_blocking(move || {
+        let (mut found, mut lost) = (vec![], vec![]);
+        for (hash, body, signature) in rows {
+            let body = body.filter(|body| identity::account_identity_hash(body)[..] == hash);
+            match signed(body, signature) {
+                Some(identity) => found.push(identity),
+                None => lost.push(hash),
+            }
+        }
+        (found, lost)
+    })
+    .await?;
+    if let Some(first) = lost.first() {
         let first = hex::encode(first);
-        tracing::warn!(%space_id, lost = 1 + lost.count(), %first,
+        tracing::warn!(%space_id, lost = lost.len(), %first,
             "identities named by a page of the v2 log are not stored");
     }
-    let found = rows
-        .into_iter()
-        .filter_map(|(_, body, signature)| signed(body, signature));
-    Ok(found.collect())
+    Ok(found)
 }

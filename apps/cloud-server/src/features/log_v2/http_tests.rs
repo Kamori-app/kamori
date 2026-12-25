@@ -42,7 +42,7 @@ use super::{
     store,
     test_support::{
         Answer, Device, Log, START, Session, Stored, TestServer, add, rehash, request_of, seed,
-        spoil,
+        somebody_waits, spoil,
     },
 };
 use crate::features::common::{ErrorResponse, encode_msgpack};
@@ -1068,6 +1068,10 @@ async fn a_page_without_a_certificate_is_500() {
     }
     second.publish(pool).await;
     assert_eq!(read(2).await.status, StatusCode::OK);
+    // Stored, and lost to the page all the same.
+    let name = "DELETE FROM log_v2.named WHERE space_id = $1 AND kind = 1 AND space_seq = 2";
+    spoil(pool, log.space_id, name).await;
+    assert_fault(&read(2).await, name);
     server.close().await;
 }
 
@@ -1093,6 +1097,42 @@ async fn a_busy_space_is_503() {
     assert_eq!(answer.headers[header::RETRY_AFTER], "5");
     held.rollback().await.unwrap();
     server.take(&member, &mut log, edit).await;
+    server.close().await;
+}
+
+/// A statement past its term ends with the code of a cancelled one.
+#[tokio::test]
+async fn a_read_past_its_term_is_503() {
+    let server = TestServer::start(|_| {}).await;
+    let pool = &server.database.pool;
+    let member = server.session().await;
+    let space = server.space(&[&member], &[]).await;
+    let head = format!("/v2/spaces/{space}/heads/{}/1", member.device.id);
+    for path in [page_path(space, START, 500), head] {
+        let mut held = pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE log_v2.spaces IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let cancelling = async {
+            somebody_waits(pool).await;
+            let cancelled: Vec<bool> = sqlx::query_scalar(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(cancelled, [true]);
+        };
+        let (answer, ()) = tokio::join!(server.call(&member, "GET", &path, vec![]), cancelling);
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        assert_refused(&answer, status, "server_busy", &path);
+        assert_eq!(answer.headers[header::RETRY_AFTER], "5", "{path}");
+        held.rollback().await.unwrap();
+        let answer = server.call(&member, "GET", &path, vec![]).await;
+        assert_let_in(&answer, &format!("GET {path}"));
+    }
     server.close().await;
 }
 

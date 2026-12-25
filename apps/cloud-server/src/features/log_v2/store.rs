@@ -15,7 +15,7 @@ use kamori_crypto::v2::{
         transition::CertificateLookup,
     },
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 /// The generation of every space of the stand, its anchor and the `log_hash`
@@ -133,6 +133,14 @@ pub(super) fn next_log_hash(previous: &[u8; 32], entry_hash: &[u8; 32]) -> [u8; 
 
 fn hash32(bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
     bytes.try_into().context("a hash of another length")
+}
+
+/// Opens the transaction of a read: its first query takes the one snapshot that
+/// all of them see, and each has 30 s, as under the lock.
+pub(super) async fn begin_read(pool: &PgPool) -> anyhow::Result<Transaction<'static, Postgres>> {
+    let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; \
+                 SET LOCAL statement_timeout = '30s'";
+    pool.begin_with(begin).await.context("begin a read")
 }
 
 /// Takes the row of the space, put there if there is none, until the end of
