@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use super::{
     dto::{
-        AppendRequest, GrantRequest, GrantedPackage, NewEntry, PackageRequest, RecipientKind,
-        SignedBody,
+        AppendRequest, EpochPackage, GrantRequest, GrantedPackage, NewEntry, PackageRequest,
+        RecipientKind, SignedBody,
     },
     router::LOG_V2_BODY_LIMIT,
     test_support::{Answer, Session, TestServer},
@@ -397,7 +397,6 @@ async fn a_request_out_of_its_bounds_is_400() {
         post("entries", vec![0xC1]),
         post("packages", grant_of(0)),
         post("packages/request", epochs(0)),
-        post("packages/request", epochs(65)),
         page("0", LOG_START, "0"),
         page("0", LOG_START, "501"),
         page("0", LOG_START, "65536"),
@@ -445,6 +444,99 @@ async fn a_storage_failure_is_500_without_its_cause() {
         );
         let text = String::from_utf8_lossy(&answer.body);
         assert!(!text.contains("readers"), "{what}: {text}");
+    }
+    server.close().await;
+}
+
+#[tokio::test]
+async fn a_list_past_its_bound_is_400() {
+    let server = TestServer::start(|_| {}).await;
+    let member = server.session().await;
+    let space = server.space(&[(member.device_id, None)]).await;
+    let own = operation(space, member.device_id);
+    let proof = SignedBody {
+        body: vec![1],
+        signature: vec![2],
+    };
+    let package = EpochPackage {
+        to_kind: RecipientKind::Device,
+        to: [3; 32],
+        package: vec![4],
+    };
+    let append = |entries, evidence, packages| {
+        encoded(&AppendRequest {
+            entries: vec![own.clone(); entries],
+            evidence: vec![proof.clone(); evidence],
+            packages: vec![package.clone(); packages],
+        })
+    };
+    for (what, path, most, past) in [
+        (
+            "entries",
+            "entries",
+            append(1_024, 0, 0),
+            append(1_025, 0, 0),
+        ),
+        (
+            "evidence",
+            "entries",
+            append(1, 1_024, 0),
+            append(1, 1_025, 0),
+        ),
+        (
+            "packages",
+            "entries",
+            append(1, 0, 2_048),
+            append(1, 0, 2_049),
+        ),
+        ("a grant", "packages", grant_of(2_048), grant_of(2_049)),
+        ("epochs", "packages/request", epochs(64), epochs(65)),
+    ] {
+        let path = format!("/v2/spaces/{space}/{path}");
+        let answer = server.call(&member, "POST", &path, most).await;
+        assert_let_in(&answer, what);
+        let answer = server.call(&member, "POST", &path, past).await;
+        assert_refused(&answer, StatusCode::BAD_REQUEST, "invalid_request", what);
+    }
+    server.close().await;
+}
+
+/// The guard admits the session before the body; the handler asks again.
+#[tokio::test]
+async fn a_session_revoked_during_its_body_is_401() {
+    let server = TestServer::start(|_| {}).await;
+    for write in ["entries", "packages"] {
+        let member = server.session().await;
+        let device_id = member.device_id;
+        let space = server.space(&[(device_id, None)]).await;
+        let body = match write {
+            "entries" => append_of(vec![operation(space, device_id)]),
+            _ => grant_of(1),
+        };
+        let length = body.len();
+        let pool = server.database.pool.clone();
+        let (first, rest) = (vec![body[0]], body[1..].to_vec());
+        let revoking =
+            stream::once(async { Ok::<_, Infallible>(first) }).chain(stream::once(async move {
+                let revoked = sqlx::query(
+                    "UPDATE refresh_tokens SET revoked_at = now() WHERE device_id = $1",
+                )
+                .bind(device_id)
+                .execute(&pool)
+                .await
+                .expect("revoke the session");
+                assert_eq!(revoked.rows_affected(), 1);
+                Ok(rest)
+            }));
+        let path = format!("/v2/spaces/{space}/{write}");
+        let body = Body::from_stream(revoking);
+        let answer = server
+            .send(&member, ("POST", &path), Some(length), body)
+            .await;
+        assert_refused(&answer, StatusCode::UNAUTHORIZED, "unauthenticated", write);
+        // Refused by the handler, so the guard had let it in.
+        let error: ErrorResponse = rmp_serde::from_slice(&answer.body).unwrap();
+        assert_eq!(error.message, "account is unavailable", "{write}");
     }
     server.close().await;
 }

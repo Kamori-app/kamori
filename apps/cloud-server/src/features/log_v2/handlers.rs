@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use kamori_crypto::v2::log::{bounds::PACKAGE_GRANT_EPOCH_MAX, entry::LogEntry};
+use kamori_crypto::v2::log::entry::LogEntry;
 use uuid::Uuid;
 
 use crate::{
@@ -55,27 +55,21 @@ pub async fn append(
     if request.entries.is_empty() {
         return Err(bad_request("a request holds at least one entry").into());
     }
-    // An entry that does not parse is for the core to refuse, by its code.
-    let entries: Vec<Option<LogEntry>> = request
-        .entries
-        .iter()
-        .map(|entry| LogEntry::parse(&entry.body).ok())
-        .collect();
-    if entries
-        .iter()
-        .flatten()
-        .any(|entry| entry.chain.device_id != device_id)
-    {
-        return Err(unauthorized("an entry of another device").into());
+    // One at a time: a parsed entry may take many times its bytes. One that
+    // does not parse is for the core to refuse, by its code.
+    let mut first = None;
+    for (index, entry) in request.entries.iter().enumerate() {
+        let Ok(entry) = LogEntry::parse(&entry.body) else {
+            continue;
+        };
+        if entry.chain.device_id != device_id {
+            return Err(unauthorized("an entry of another device").into());
+        }
+        if index == 0 {
+            first = Some(entry);
+        }
     }
-    let mut tx = begin(&state).await?;
-    let first = entries.first().and_then(Option::as_ref);
-    if !access::may_append(&mut tx, space_id, device_id, first)
-        .await
-        .map_err(storage_error)?
-    {
-        return Err(no_space().into());
-    }
+    require_append(&state, space_id, device_id, first.as_ref()).await?;
     Err(unfinished().into())
 }
 
@@ -90,14 +84,7 @@ pub async fn entries(
         return Err(bad_request("limit is from 1 to 500").into());
     }
     let _cursor = (query.after, parse_log_hash(&query.log_hash)?);
-    let mut tx = begin(&state).await?;
-    if access::reader(&mut tx, space_id, device_id)
-        .await
-        .map_err(storage_error)?
-        .is_none()
-    {
-        return Err(no_space().into());
-    }
+    let _reader = require_reader(&state, space_id, device_id).await?;
     Err(unfinished().into())
 }
 
@@ -152,8 +139,8 @@ pub async fn request_packages(
     MsgPack(request): MsgPack<PackageRequest>,
 ) -> Answer<OutcomeResponse> {
     let device_id = principal_device(&state, &headers).await?;
-    if !(1..=PACKAGE_GRANT_EPOCH_MAX).contains(&request.epochs.len()) {
-        return Err(bad_request("a request names 1 to 64 epochs").into());
+    if request.epochs.is_empty() {
+        return Err(bad_request("a request names at least one epoch").into());
     }
     require_current(&state, space_id, device_id).await?;
     Err(unfinished().into())
@@ -182,19 +169,45 @@ async fn begin(state: &AppState) -> Result<sqlx::Transaction<'static, sqlx::Post
         .map_err(|error| storage_error(error.into()))
 }
 
+/// Refuses a request that the space takes from no such device. The admission
+/// is a transaction of its own, closed on return: work that needs a second
+/// connection must not hold a first one.
+async fn require_append(
+    state: &AppState,
+    space_id: Uuid,
+    device_id: Uuid,
+    first: Option<&LogEntry>,
+) -> Result<(), ApiError> {
+    let mut tx = begin(state).await?;
+    let taken = access::may_append(&mut tx, space_id, device_id, first)
+        .await
+        .map_err(storage_error)?;
+    if taken { Ok(()) } else { Err(no_space()) }
+}
+
+/// Refuses a device that never stood in a manifest of the space; a transaction
+/// of its own, as in `require_append`.
+async fn require_reader(
+    state: &AppState,
+    space_id: Uuid,
+    device_id: Uuid,
+) -> Result<Reader, ApiError> {
+    let mut tx = begin(state).await?;
+    access::reader(&mut tx, space_id, device_id)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(no_space)
+}
+
 /// Refuses a device that is not in the current manifest of the space.
 async fn require_current(
     state: &AppState,
     space_id: Uuid,
     device_id: Uuid,
 ) -> Result<(), ApiError> {
-    let mut tx = begin(state).await?;
-    match access::reader(&mut tx, space_id, device_id)
-        .await
-        .map_err(storage_error)?
-    {
-        Some(Reader::Current) => Ok(()),
-        Some(Reader::Until(_)) | None => Err(no_space()),
+    match require_reader(state, space_id, device_id).await? {
+        Reader::Current => Ok(()),
+        Reader::Until(_) => Err(no_space()),
     }
 }
 
@@ -211,10 +224,18 @@ fn no_space() -> ApiError {
     not_found("no such space")
 }
 
-/// The whole cause goes to the server's log, none of it to the client.
+/// The whole cause goes to the server's log under the request id of the
+/// answer, none of it to the client.
 fn storage_error(error: anyhow::Error) -> ApiError {
-    tracing::error!(cause = format!("{error:#}"), "the v2 log storage failed");
-    database_error(error)
+    let cause = format!("{error:#}");
+    let refusal = database_error(error);
+    let request_id = &refusal.1.0.request_id;
+    if refusal.0 == StatusCode::SERVICE_UNAVAILABLE {
+        tracing::warn!(%request_id, %cause, "the v2 log storage is busy");
+    } else {
+        tracing::error!(%request_id, %cause, "the v2 log storage failed");
+    }
+    refusal
 }
 
 /// An admitted request whose work is not written yet: never a success.
@@ -226,4 +247,61 @@ fn unfinished() -> ApiError {
             "this route of the v2 log is not ready",
         )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+    use crate::features::log_v2::test_support::TestDatabase;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_storage_failure_is_logged_under_its_request_id() {
+        let database = TestDatabase::create().await;
+        for (sqlstate, status, level) in [
+            ("55P03", StatusCode::SERVICE_UNAVAILABLE, "WARN"),
+            ("23505", StatusCode::INTERNAL_SERVER_ERROR, "ERROR"),
+        ] {
+            let raise = format!(
+                "DO $$ BEGIN RAISE EXCEPTION 'the row' USING ERRCODE = '{sqlstate}'; END $$"
+            );
+            let error = sqlx::query(sqlx::AssertSqlSafe(raise))
+                .execute(&database.pool)
+                .await
+                .expect_err("a raised error");
+            let error = anyhow::Error::from(error).context("the space");
+
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let refusal = tracing::subscriber::with_default(subscriber, || storage_error(error));
+            assert_eq!(refusal.0, status, "{sqlstate}");
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let cause: Vec<&str> = log.lines().filter(|l| l.contains("the row")).collect();
+            assert_eq!(cause.len(), 1, "{log}");
+            assert!(cause[0].contains("the space"), "{log}");
+            assert!(cause[0].contains(&refusal.1.0.request_id), "{log}");
+            assert!(cause[0].contains(level), "{log}");
+        }
+        database.close().await;
+    }
 }

@@ -1,16 +1,64 @@
 //! The bodies of the v2 log routes. Bytes travel as MessagePack binaries: a
-//! byte field without `serde_bytes` would go out as an array of numbers.
+//! byte field without `serde_bytes` would go out as an array of numbers. The
+//! lists of a request are bounded as they are read: an item may take 3 bytes
+//! of the body and far more of the memory.
 
-use serde::{Deserialize, Serialize};
+use std::{fmt, marker::PhantomData};
+
+use kamori_crypto::{
+    rotation_bounds::ROTATION_PACKAGE_MAX_COUNT,
+    v2::log::bounds::{FORK_PROOF_MAX_ENTRIES, LOG_BATCH_MAX_ENTRIES, PACKAGE_GRANT_EPOCH_MAX},
+};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{Error, IgnoredAny, SeqAccess, Visitor},
+};
 use serde_bytes::ByteArray;
+
+/// Reads a list of at most `MAX` items. Neither a longer list nor one that
+/// only declares a greater length takes memory for more than `MAX`.
+fn at_most<'de, T, D, const MAX: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct Bounded<T, const MAX: usize>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for Bounded<T, MAX> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a list of at most {MAX} items")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX));
+            while items.len() < MAX {
+                let Some(item) = seq.next_element()? else {
+                    return Ok(items);
+                };
+                items.push(item);
+            }
+            match seq.next_element::<IgnoredAny>()? {
+                None => Ok(items),
+                Some(_) => Err(A::Error::custom(format_args!("more than {MAX} items"))),
+            }
+        }
+    }
+
+    deserializer.deserialize_seq(Bounded::<T, MAX>(PhantomData))
+}
 
 /// `POST /entries`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct AppendRequest {
+    #[serde(deserialize_with = "at_most::<_, _, LOG_BATCH_MAX_ENTRIES>")]
     pub entries: Vec<NewEntry>,
     /// Entries that prove the forks a manifest of this request closes.
+    #[serde(deserialize_with = "at_most::<_, _, FORK_PROOF_MAX_ENTRIES>")]
     pub evidence: Vec<SignedBody>,
     /// The packages of the epoch that the one entry of this request opens.
+    #[serde(deserialize_with = "at_most::<_, _, ROTATION_PACKAGE_MAX_COUNT>")]
     pub packages: Vec<EpochPackage>,
 }
 
@@ -144,6 +192,7 @@ pub struct OwnPackage {
 /// `POST /packages`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct GrantRequest {
+    #[serde(deserialize_with = "at_most::<_, _, ROTATION_PACKAGE_MAX_COUNT>")]
     pub packages: Vec<GrantedPackage>,
 }
 
@@ -186,15 +235,16 @@ pub struct MissingPackage {
 /// `POST /packages/request`: the epochs whose packages the device wants again.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PackageRequest {
+    #[serde(deserialize_with = "at_most::<_, _, PACKAGE_GRANT_EPOCH_MAX>")]
     pub epochs: Vec<ByteArray<32>>,
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fmt};
+    use std::collections::BTreeMap;
 
     use axum::{body::Body, extract::FromRequest, http::Request};
-    use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
+    use serde::de::{self, DeserializeOwned, MapAccess};
 
     use super::*;
     use crate::features::common::{MsgPack, encode_msgpack};
@@ -556,5 +606,45 @@ mod tests {
                 "{length} bytes"
             );
         }
+    }
+
+    /// `{name: [item; count], …}` with the other lists empty.
+    fn with_list<T: Serialize>(names: &[&str], name: &str, item: &T, count: usize) -> Vec<u8> {
+        let item = encode_msgpack(item).expect("encode");
+        let mut body = vec![0x80 | u8::try_from(names.len()).unwrap()];
+        for field in names {
+            body.extend(encode_msgpack(field).unwrap());
+            let count = if *field == name { count } else { 0 };
+            body.push(0xDD);
+            body.extend(u32::try_from(count).unwrap().to_be_bytes());
+            body.extend(item.repeat(count));
+        }
+        body
+    }
+
+    fn holds<T: DeserializeOwned>(names: &[&str], name: &str, item: &impl Serialize, most: usize) {
+        let parses = |count| rmp_serde::from_slice::<T>(&with_list(names, name, item, count));
+        assert!(parses(most).is_ok(), "{name}: {most}");
+        assert!(parses(most + 1).is_err(), "{name}: {}", most + 1);
+    }
+
+    #[test]
+    fn a_list_past_its_bound_does_not_parse() {
+        let signed = SignedBody {
+            body: vec![],
+            signature: vec![],
+        };
+        let package = GrantedPackage {
+            epoch_manifest: [1; 32],
+            to_kind: RecipientKind::Device,
+            to: [2; 32],
+            package: vec![],
+        };
+        let append = ["entries", "evidence", "packages"];
+        holds::<AppendRequest>(&append, "entries", &signed, 1_024);
+        holds::<AppendRequest>(&append, "evidence", &signed, 1_024);
+        holds::<AppendRequest>(&append, "packages", &package, 2_048);
+        holds::<GrantRequest>(&["packages"], "packages", &package, 2_048);
+        holds::<PackageRequest>(&["epochs"], "epochs", &ByteArray::new([1; 32]), 64);
     }
 }
