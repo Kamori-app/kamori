@@ -261,12 +261,16 @@ impl ServerSpace {
     }
 
     /// The space that accepted the entries with these bodies, in this order; the
-    /// other arguments are those of [`ServerSpace::genesis`]. Only for entries
-    /// this very server accepted: no signature, right or certificate is checked
-    /// again. It decides as the space that never went down, since both keep
-    /// their account by the same functions. A closed generation does not come
-    /// back (`generation_closed`): its entries do not tell the genesis of the
-    /// next one, which a replay of the close needs.
+    /// other arguments are those of [`ServerSpace::genesis`]. It decides as the
+    /// space that never went down, since both keep their account by the same
+    /// functions. Only for entries this very server accepted: signatures are not
+    /// checked again, and the author's role and certificate only of a checkpoint.
+    ///
+    /// An entry missing or out of order is an error where the next ones show it
+    /// (the codes of `append`). A lost tail shows nowhere, of the log or of one
+    /// chain: that the bodies are all of them is up to the caller. A closed
+    /// generation does not come back (`generation_closed`): its entries do not
+    /// tell the genesis of the next one, which a replay of the close needs.
     pub fn restore(
         space_id: Uuid,
         log_generation: u32,
@@ -278,9 +282,8 @@ impl ServerSpace {
         let mut space = ServerSpace::genesis(space_id, log_generation, anchor, base, state_limit)?;
         for body in accepted {
             let entry = LogEntry::parse(body)?;
-            if entry.content_kind == entry::KIND_GENERATION_CLOSE {
-                return Err(ErrorCode::GenerationClosed);
-            }
+            space.check_place(&entry)?;
+            entry::server_accepts_kind(entry.content_kind)?;
             let entry_ref = entry.entry_ref(entry::entry_hash(body));
             let checkpoint_seq = space.named_checkpoint_seq(&entry)?;
             let mut set = None;
@@ -292,7 +295,10 @@ impl ServerSpace {
                     let owner = rights::owner_signed(&space, &entry);
                     space.state.add(entry_ref, &entry, owner);
                 }
-                _ => {}
+                Section::GenerationClose => return Err(ErrorCode::GenerationClosed),
+                // Refused by their kinds already.
+                Section::ChainSeal(_) => return Err(ErrorCode::LogKindNotAccepted),
+                Section::UnknownControl(_) => return Err(ErrorCode::LogControlKindUnknown),
             }
             space.commit(entry_ref, entry, checkpoint_seq, set, rebuilt);
         }
@@ -657,58 +663,10 @@ impl ServerSpace {
             return Ok((*accepted, None));
         }
         let entry_ref = entry.entry_ref(hash);
-        // 2. This space, an open generation, the current key epoch.
-        // An entry of another space or generation is on no chain here (M-6):
-        // unlike a lagging position, reading the head again does not help it.
-        if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
-            return Err(ErrorCode::LogChainMismatch);
-        }
-        if self.closed {
-            return Err(ErrorCode::GenerationClosed);
-        }
+        // 2, 3 and 5.
+        self.check_place(&entry)?;
         let current = self.current();
-        if current.is_some_and(|(_, m)| entry.key_epoch != m.key_epoch) {
-            return Err(ErrorCode::ManifestStale);
-        }
-        // 3. The current manifest; a manifest follows it.
-        match current {
-            None => {
-                let genesis =
-                    manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
-                if entry.content_kind != entry::KIND_MANIFEST || entry.manifest_hash != genesis {
-                    return Err(ErrorCode::LogReferenceUnknown);
-                }
-            }
-            Some((current_hash, _)) => {
-                if entry.manifest_hash != *current_hash {
-                    return Err(if self.manifest_index.get(&entry.manifest_hash).is_some() {
-                        ErrorCode::ManifestStale
-                    } else {
-                        ErrorCode::LogReferenceUnknown
-                    });
-                }
-                if let Section::Manifest(next) = &entry.section
-                    && next.prev_manifest_hash != *current_hash
-                {
-                    return Err(ErrorCode::ManifestStale);
-                }
-            }
-        }
-        // 5. The chain's CAS.
         let before = self.chain_state(&entry.chain);
-        let head = before.map_or_else(
-            || EntryRef {
-                chain: entry.chain,
-                position: 0,
-                entry_hash: entry::chain_genesis(&self.space_id, self.log_generation, &entry.chain),
-            },
-            |c| c.head,
-        );
-        if head.position.checked_add(1) != Some(entry.position)
-            || entry.prev_entry_hash != head.entry_hash
-        {
-            return Err(ErrorCode::LogChainMismatch);
-        }
         // 4. Rules 2 and 3 by the current manifest, the certificate's member
         // and module.
         if let Some((_, manifest)) = current {
@@ -826,6 +784,63 @@ impl ServerSpace {
         }
         self.commit(entry_ref, entry, checkpoint_seq, set, rebuilt);
         Ok((entry_ref, opened))
+    }
+
+    /// Whether `entry` is the next one here, for `accept` and `restore`: checks
+    /// 2, 3 and 5, which need nothing but the entry and the log before it.
+    fn check_place(&self, entry: &LogEntry) -> Result<(), ErrorCode> {
+        // 2. This space, an open generation, the current key epoch.
+        // An entry of another space or generation is on no chain here (M-6):
+        // unlike a lagging position, reading the head again does not help it.
+        if entry.space_id != self.space_id || entry.log_generation != self.log_generation {
+            return Err(ErrorCode::LogChainMismatch);
+        }
+        if self.closed {
+            return Err(ErrorCode::GenerationClosed);
+        }
+        let current = self.current();
+        if current.is_some_and(|(_, m)| entry.key_epoch != m.key_epoch) {
+            return Err(ErrorCode::ManifestStale);
+        }
+        // 3. The current manifest; a manifest follows it.
+        match current {
+            None => {
+                let genesis =
+                    manifest::manifest_genesis(&self.space_id, self.log_generation, &self.anchor);
+                if entry.content_kind != entry::KIND_MANIFEST || entry.manifest_hash != genesis {
+                    return Err(ErrorCode::LogReferenceUnknown);
+                }
+            }
+            Some((current_hash, _)) => {
+                if entry.manifest_hash != *current_hash {
+                    return Err(if self.manifest_index.get(&entry.manifest_hash).is_some() {
+                        ErrorCode::ManifestStale
+                    } else {
+                        ErrorCode::LogReferenceUnknown
+                    });
+                }
+                if let Section::Manifest(next) = &entry.section
+                    && next.prev_manifest_hash != *current_hash
+                {
+                    return Err(ErrorCode::ManifestStale);
+                }
+            }
+        }
+        // 5. The chain's CAS.
+        let head = self.chain_state(&entry.chain).map_or_else(
+            || EntryRef {
+                chain: entry.chain,
+                position: 0,
+                entry_hash: entry::chain_genesis(&self.space_id, self.log_generation, &entry.chain),
+            },
+            |c| c.head,
+        );
+        if head.position.checked_add(1) != Some(entry.position)
+            || entry.prev_entry_hash != head.entry_hash
+        {
+            return Err(ErrorCode::LogChainMismatch);
+        }
+        Ok(())
     }
 
     /// The `checkpoint_seq` of the checkpoint `entry` names, 0 without one.

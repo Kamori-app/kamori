@@ -94,3 +94,76 @@ fn an_owners_carry_counts_the_same_over_a_base() {
     let again = next.restored(&[genesis.body, carry.body]).unwrap();
     assert!(whole(&again) == whole(&next), "restored another space");
 }
+
+/// Two manifests after the genesis, the second of the next epoch and of another
+/// chain: only the manifests tell their order.
+fn two_manifests() -> World {
+    let mut w = world();
+    let plain = w.manifest(Who::O, |_| {});
+    assert_eq!(w.send(&plain), Ok(plain.entry_ref));
+    w.mh = plain.entry_ref.entry_hash;
+    w.rotate(Who::O2, |_| {});
+    w
+}
+
+#[test]
+fn a_log_without_one_of_its_manifests_is_an_error() {
+    let w = two_manifests();
+    let mut bodies = w.accepted.clone();
+    bodies.remove(1);
+    assert_eq!(from(&w, &bodies).err(), Some(LogReferenceUnknown));
+}
+
+/// With the earlier manifest as the current one the server would take entries of
+/// an epoch that is over.
+#[test]
+fn a_log_with_two_manifests_swapped_is_an_error() {
+    let w = two_manifests();
+    let mut bodies = w.accepted.clone();
+    bodies.swap(1, 2);
+    assert_eq!(from(&w, &bodies).err(), Some(LogReferenceUnknown));
+}
+
+#[test]
+fn a_chain_without_one_of_its_entries_is_an_error() {
+    let mut w = world();
+    for _ in 0..3 {
+        w.write(Who::M);
+    }
+    let mut bodies = w.accepted.clone();
+    bodies.remove(2);
+    assert_eq!(from(&w, &bodies).err(), Some(LogChainMismatch));
+}
+
+#[test]
+fn a_log_of_another_space_or_generation_is_an_error() {
+    let w = world();
+    let bodies: Vec<&[u8]> = w.accepted.iter().map(Vec::as_slice).collect();
+    let limit = w.space.state_limit;
+    let other = Uuid::from_u128(9);
+    let got = ServerSpace::restore(other, 1, [0; 32], None, limit, &bodies);
+    assert_eq!(got.err(), Some(LogChainMismatch));
+    let mut w = world();
+    let (next, _, genesis, _) = second_generation(&mut w, 0x7104);
+    let log = [genesis.body];
+    assert!(next.restored(&log).is_some());
+    assert_eq!(from(&w, &log).err(), Some(LogChainMismatch));
+}
+
+/// No server of this version accepted such an entry: it is not passed over.
+#[test]
+fn a_kind_the_server_does_not_take_is_an_error() {
+    let mut w = world();
+    let mut ordinary = Draft::ordinary(w.mh, STREAM, vec![]);
+    ordinary.content_kind = 0x02;
+    let unknown = Draft::control(0x83, w.mh, Section::UnknownControl(vec![]));
+    for (draft, code) in [
+        (ordinary, LogKindNotAccepted),
+        (unknown, LogControlKindUnknown),
+    ] {
+        let entry = w.sign(Who::O, draft);
+        let mut bodies = w.accepted.clone();
+        bodies.push(entry.body);
+        assert_eq!(from(&w, &bodies).err(), Some(code));
+    }
+}

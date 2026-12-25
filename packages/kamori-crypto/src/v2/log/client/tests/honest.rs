@@ -776,7 +776,7 @@ fn a_restored_server_answers_the_same() {
         let mut h = Honest::new(format!("restored log {seed}"));
         h.restores = true;
         // A device reads no fork without its evidence, and the next
-        // generation starts from what one has read.
+        // generation starts from what one has read: only that one has forks.
         let forks = !r.one_in(4);
         for _ in 0..4 + r.below(14) {
             match forks && r.one_in(5) {
@@ -791,8 +791,14 @@ fn a_restored_server_answers_the_same() {
         seen.add(&h.seen);
         if let Some(end) = end.filter(|_| !forks) {
             let mut h = h.next_generation(end);
-            for _ in 0..4 + r.below(4) {
-                h.step(r);
+            for _ in 0..6 + r.below(6) {
+                match r.one_in(3) {
+                    true => {
+                        let who = r.below(2);
+                        h.fork(r, who);
+                    }
+                    false => h.step(r),
+                }
             }
             later.add(&h.seen);
         }
@@ -806,5 +812,5 @@ fn a_restored_server_answers_the_same() {
     assert!(seen.forks > 0 && seen.dropped > 0, "{seen:?}");
     assert!(seen.points > 0 && seen.refused > 0, "{seen:?}");
     assert!(seen.closed > 0 && seen.stale > 0, "{seen:?}");
-    assert!(later.points > 0 && later.manifests > 0, "{later:?}");
+    assert!(later.points > 0 && later.forks > 0, "{later:?}");
 }
