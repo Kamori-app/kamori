@@ -2,7 +2,8 @@
 //! the error, a control character as six: a string of 32 MiB where a list
 //! belongs would take 200 MiB, for a text that nobody reads. The type of the
 //! error is the decoder's, and every value inside meets its visitor through
-//! it, so each of serde's traits is wrapped here; all of them only forward.
+//! it, so each of serde's traits is wrapped here; all of them only forward,
+//! except that a name which is not UTF-8 is replaced, see `Name`.
 
 use std::fmt;
 
@@ -54,7 +55,7 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Textless<D> {
         deserialize_f32() deserialize_f64()
         deserialize_str() deserialize_string() deserialize_bytes() deserialize_byte_buf()
         deserialize_option() deserialize_unit() deserialize_seq() deserialize_map()
-        deserialize_identifier() deserialize_ignored_any()
+        deserialize_ignored_any()
         deserialize_unit_struct(name: &'static str)
         deserialize_newtype_struct(name: &'static str)
         deserialize_tuple(len: usize)
@@ -63,8 +64,49 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Textless<D> {
         deserialize_enum(name: &'static str, variants: &'static [&'static str])
     }
 
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        self.0
+            .deserialize_identifier(Name(Textless(visitor)))
+            .map_err(|_| Refused)
+    }
+
     fn is_human_readable(&self) -> bool {
         self.0.is_human_readable()
+    }
+}
+
+/// Takes the name of a field or a variant. For the error, serde's visitors
+/// first copy an unknown name out of its bytes, each that is not UTF-8 as
+/// three. No name matches such bytes, so a single one stands for them all.
+/// Only what the visitors of names take is forwarded; `#[serde(flatten)]`
+/// takes more and keeps the bytes, so no request may use it.
+struct Name<V>(V);
+
+fn name_or_none(bytes: &[u8]) -> &[u8] {
+    if std::str::from_utf8(bytes).is_ok() {
+        bytes
+    } else {
+        &[0xff]
+    }
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for Name<V> {
+    type Value = V::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.expecting(f)
+    }
+
+    fn visit_u64<E: de::Error>(self, index: u64) -> Result<V::Value, E> {
+        self.0.visit_u64(index)
+    }
+
+    fn visit_str<E: de::Error>(self, name: &str) -> Result<V::Value, E> {
+        self.0.visit_str(name)
+    }
+
+    fn visit_bytes<E: de::Error>(self, name: &[u8]) -> Result<V::Value, E> {
+        self.0.visit_bytes(name_or_none(name))
     }
 }
 

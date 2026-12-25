@@ -253,12 +253,20 @@ mod tests {
     const REFUSAL_MAX_BYTES: usize = 64 * 1024;
     const LONG: usize = 1024 * 1024;
 
+    const STRING: u8 = 0xdb;
+    const BINARY: u8 = 0xc6;
+
+    /// `length` equal bytes after the marker of a string or a binary.
+    fn repeated(marker: u8, length: usize, byte: u8) -> Vec<u8> {
+        let mut encoded = vec![marker];
+        encoded.extend(u32::try_from(length).unwrap().to_be_bytes());
+        encoded.resize(encoded.len() + length, byte);
+        encoded
+    }
+
     /// A string of `length` characters that `{:?}` writes with six each.
     fn string(length: usize) -> Vec<u8> {
-        let mut encoded = vec![0xdb];
-        encoded.extend(u32::try_from(length).unwrap().to_be_bytes());
-        encoded.resize(encoded.len() + length, 0x7f);
-        encoded
+        repeated(STRING, length, 0x7f)
     }
 
     #[tokio::test]
@@ -275,25 +283,47 @@ mod tests {
             .issue_access_token(Uuid::new_v4(), "alice", Uuid::new_v4())
             .expect("access token");
         let app = build_router(state).expect("router");
-        // The largest body the server takes, from any session, to any space.
-        let body = string(ROTATION_BODY_LIMIT - 5);
-        let request = Request::builder()
-            .method("POST")
-            .uri(format!("/spaces/{}/rotate-key", Uuid::new_v4()))
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/msgpack")
-            .header(header::CONTENT_LENGTH, body.len())
-            .body(Body::from(body))
-            .expect("request");
-        let (response, peak) = peak_of(app.oneshot(request)).await;
-        let response = response.expect("response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .expect("body");
-        let error: ErrorResponse = rmp_serde::from_slice(&body).expect("an error body");
-        assert_eq!(error.message, "failed to decode msgpack body");
-        assert!(peak < REFUSAL_MAX_BYTES, "{peak} bytes beside the body");
+        let name = |name: &str| encode_msgpack(&name).unwrap();
+        let in_kind = |marker| {
+            let start = [
+                &[0x81][..],
+                &name("snapshots"),
+                &[0x91, 0x81],
+                &name("envelope_kind"),
+            ]
+            .concat();
+            let kind = repeated(marker, ROTATION_BODY_LIMIT - start.len() - 5, 0xff);
+            [start, kind].concat()
+        };
+        // The largest bodies the server takes, from any session, to any space.
+        let mut costly = Vec::new();
+        for (what, body) in [
+            ("a string for the whole", string(ROTATION_BODY_LIMIT - 5)),
+            ("a kind that is not UTF-8", in_kind(STRING)),
+            ("a kind in bytes", in_kind(BINARY)),
+        ] {
+            assert_eq!(body.len(), ROTATION_BODY_LIMIT);
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/spaces/{}/rotate-key", Uuid::new_v4()))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/msgpack")
+                .header(header::CONTENT_LENGTH, body.len())
+                .body(Body::from(body))
+                .expect("request");
+            let (response, peak) = peak_of(app.clone().oneshot(request)).await;
+            let response = response.expect("response");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("body");
+            let error: ErrorResponse = rmp_serde::from_slice(&body).expect("an error body");
+            assert_eq!(error.message, "failed to decode msgpack body", "{what}");
+            if peak > REFUSAL_MAX_BYTES {
+                costly.push((what, peak));
+            }
+        }
+        assert!(costly.is_empty(), "bytes beside the body: {costly:?}");
     }
 
     #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -319,7 +349,12 @@ mod tests {
         choice: Choice,
     }
 
-    /// Every shape a request may have.
+    /// An extension type, which reaches only a struct of this name.
+    #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+    #[serde(rename = "_ExtStruct")]
+    struct Extension((i8, serde_bytes::ByteBuf));
+
+    /// Every shape a request may have, and an extension.
     #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
     struct Shapes {
         text: String,
@@ -341,6 +376,7 @@ mod tests {
         json: serde_json::Value,
         #[serde(default, deserialize_with = "quoting")]
         quoted: u32,
+        extension: Extension,
     }
 
     /// Refuses in its own words, with the text it refuses.
@@ -390,6 +426,7 @@ mod tests {
             by_name: [("a".to_owned(), 1), ("b".to_owned(), 70_000)].into(),
             json: serde_json::json!({"list": [1, null, "x", {"deep": [true]}]}),
             quoted: 5,
+            extension: Extension((-3, vec![1, 2, 3, 4, 5].into())),
         }
     }
 
@@ -415,6 +452,7 @@ mod tests {
         let field = |field: &str, value: &[u8]| map(&[(&name(field), value)]);
         let mut invalid_utf8 = long.clone();
         *invalid_utf8.last_mut().unwrap() = 0xff;
+        let [no_text, bytes] = [STRING, BINARY].map(|marker| repeated(marker, LONG, 0xff));
         let mut costly = Vec::new();
         for (what, body) in [
             ("a string for the whole", long.clone()),
@@ -456,6 +494,30 @@ mod tests {
             ("a value that is passed over", field("other", &long)),
             ("refused in its own words", field("quoted", &long)),
             ("not UTF-8", field("choices", &invalid_utf8)),
+            (
+                "for a variant, not UTF-8",
+                field("choices", &[&[0x91][..], &no_text].concat()),
+            ),
+            (
+                "for a variant, in bytes",
+                field("choices", &[&[0x91][..], &bytes].concat()),
+            ),
+            (
+                "for a variant with content, in bytes",
+                field("choices", &[&[0x91, 0x81][..], &bytes, &[0xc0]].concat()),
+            ),
+            (
+                "a name that is refused, not UTF-8",
+                field("maybe", &map(&[(&no_text, &[0xc0])])),
+            ),
+            (
+                "a name that is refused, in bytes",
+                field("maybe", &map(&[(&bytes, &[0xc0])])),
+            ),
+            (
+                "a name that is passed over, in bytes",
+                map(&[(&bytes, &[0xc0])]),
+            ),
             ("a declared length", vec![0xdb, 0xff, 0xff, 0xff, 0xff]),
         ] {
             let (answer, peak) = peak_of(extract::<Shapes>(body)).await;
@@ -486,22 +548,38 @@ mod tests {
         Ok(value)
     }
 
+    /// Reads the body both ways; whether it was taken.
+    async fn compare(body: Vec<u8>) -> bool {
+        let plain = read_plainly::<Shapes>(&body);
+        let read = extract::<Shapes>(body.clone()).await;
+        // As text: a float may be NaN.
+        let read = read.map_err(|error| error.1.0.message);
+        assert_eq!(format!("{read:?}"), format!("{plain:?}"), "{body:02x?}");
+        plain.is_ok()
+    }
+
+    /// The body with the first `old` in it replaced.
+    fn replace(body: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+        let at = body.windows(old.len()).position(|part| part == old);
+        let at = at.expect("a part of the body");
+        [&body[..at], new, &body[at + old.len()..]].concat()
+    }
+
     #[tokio::test]
     async fn every_body_reads_as_with_the_plain_decoder() {
-        async fn compare(body: Vec<u8>) -> bool {
-            let plain = read_plainly::<Shapes>(&body);
-            let read = extract::<Shapes>(body.clone()).await;
-            // As text: a float may be NaN.
-            let read = read.map_err(|error| error.1.0.message);
-            assert_eq!(format!("{read:?}"), format!("{plain:?}"), "{body:02x?}");
-            plain.is_ok()
-        }
-
         let named = encode_msgpack(&shapes()).unwrap();
         let mut unnamed = Vec::new();
         shapes()
             .serialize(&mut rmp_serde::Serializer::new(&mut unnamed).with_human_readable())
             .unwrap();
+        // The first field and a variant by their numbers, then by others.
+        for name in ["text", "plain"] {
+            let name = encode_msgpack(&name).unwrap();
+            assert!(compare(replace(&named, &name, &[0])).await);
+            for number in 1..=u8::MAX {
+                compare(replace(&named, &name, &[0xcc, number])).await;
+            }
+        }
         let mut taken = 0;
         for body in [named, unnamed] {
             assert!(compare(body.clone()).await);
@@ -525,5 +603,41 @@ mod tests {
             }
         }
         assert!(taken > 100, "only {taken} changed bodies were taken");
+    }
+
+    /// The decoder stops at 1024 levels, wherever they are.
+    #[test]
+    fn a_deep_body_reads_as_with_the_plain_decoder() {
+        async fn compare_around_the_limit() {
+            let body = encode_msgpack(&shapes()).unwrap();
+            let name = |name: &str| encode_msgpack(&name).unwrap();
+            let read = [name("json"), encode_msgpack(&shapes().json).unwrap()].concat();
+            let optional = [name("maybe_bytes"), vec![0xc4, 0]].concat();
+            for (old, field) in [(read, "json"), (optional, "passed_over")] {
+                for level in [&[0x91][..], &[0x81, 0xa1, b'a']] {
+                    let mut taken = Vec::new();
+                    for depth in 1000..1040 {
+                        let deep = [name(field), level.repeat(depth), vec![0xc0]].concat();
+                        if compare(replace(&body, &old, &deep)).await {
+                            taken.push(depth);
+                        }
+                    }
+                    assert!(taken.contains(&1000), "{field}: {taken:?}");
+                    assert!(!taken.contains(&1039), "{field}: {taken:?}");
+                }
+            }
+        }
+        // A debug build needs more stack for this than a test thread has.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("runtime")
+                    .block_on(compare_around_the_limit());
+            })
+            .expect("thread")
+            .join()
+            .expect("the same reading");
     }
 }
