@@ -100,8 +100,8 @@ impl Covered {
         &self.hashes
     }
 
-    /// The set, by chain and position.
-    #[cfg(test)]
+    /// The set, by chain and position: of two entries at one place the later.
+    #[cfg(any(test, feature = "log-server"))]
     pub(crate) fn set(&self) -> Vec<EntryRef> {
         self.places.values().iter().map(|&i| self.set[i]).collect()
     }
@@ -240,6 +240,14 @@ impl Covered {
         self.unread = false;
         self.doubled = added.doubled;
         self.signed = added.signed;
+    }
+
+    /// `take`, and the set `with` gives for `added`, without sorting it anew.
+    #[cfg(any(test, feature = "log-server"))]
+    pub(crate) fn take_set(&mut self, added: Addition) -> Vec<EntryRef> {
+        let doubled = added.doubled.then(|| self.with(&added));
+        self.take(added);
+        doubled.unwrap_or_else(|| self.set())
     }
 
     /// The entry at position `j` of the new set.

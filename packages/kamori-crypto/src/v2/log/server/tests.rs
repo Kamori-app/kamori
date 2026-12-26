@@ -151,6 +151,11 @@ impl World {
     /// Signs `draft` at the next position of `who`'s chain as the builder
     /// knows it; the builder follows what the server accepts in `send`.
     fn sign(&mut self, who: Who, draft: Draft) -> Signed {
+        self.sign_in(1, who, draft)
+    }
+
+    /// `sign` in the segment `segment` of `who`'s device.
+    fn sign_in(&mut self, segment: u64, who: Who, draft: Draft) -> Signed {
         let signer = match who {
             Who::O => &self.o,
             Who::O2 => &self.o2,
@@ -158,7 +163,7 @@ impl World {
             Who::R => &self.r,
             Who::N => &self.n,
         };
-        self.log.sign(signer, 1, draft)
+        self.log.sign(signer, segment, draft)
     }
 
     fn signer(&self, who: Who) -> &Signer {
