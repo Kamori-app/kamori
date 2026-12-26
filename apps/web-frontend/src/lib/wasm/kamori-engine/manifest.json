@@ -52,7 +52,7 @@
     }
   },
   "inputs": {
-    "Cargo.lock": "1a16f0659ef0155f026693ac3fedd26d384856c3cc81c7ad9bb978e232be8554",
+    "Cargo.lock": "492000502180cc39ec7243892a07325c77cbe7a55905bddc22e564a7ec2a35d1",
     "Cargo.toml": "a0e301163bd11da02bb7e4b1bbf0ca673e3fe8bfbbe5bb832b8c4fa19cc93384",
     "apps/cloud-server/Cargo.toml": "18b64857ce68f8310352261139c1675842c4b5ec248435c96369f020217c09ac",
     "apps/kamori-desktop/src-tauri/Cargo.toml": "dc5714feba6ac4a53595570df6401f8d62de5dd80795e76f3476e8799c9618f8",
