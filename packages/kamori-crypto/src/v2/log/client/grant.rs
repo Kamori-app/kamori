@@ -65,7 +65,8 @@ impl SpaceView {
     ///
     /// In the own store a file may take weeks, and a manifest that waits for one
     /// holds back only the keys of those it takes out: `manifest_stale` too,
-    /// after the codes of the server.
+    /// after the codes of the server. A control entry this version cannot read
+    /// holds back everybody's.
     ///
     /// Then `epoch_key_commitment_mismatch` for another key, and of the keys
     /// found `log_reference_unknown` and `identity_mismatch`, as in
@@ -162,6 +163,10 @@ impl SpaceView {
     /// more and never named in that segment. A manifest closes only a segment of
     /// its own line, so nothing would ever end such a wait. A device the main
     /// branch has not named at all may have been let in by what is not here.
+    ///
+    /// Whom a control entry takes out that this version cannot read, it cannot tell:
+    /// while one waits, everybody counts. With its file the space stops until an
+    /// update anyway, and any closure under it ends the wait.
     fn leaving(&self, current: &ManifestSection) -> Vec<PackageFor> {
         let line = self.sections(&self.main_branch(&self.level_candidates));
         let mut chains = Keys::default();
@@ -180,18 +185,14 @@ impl SpaceView {
                     || chains.get(&chain_key(author)).is_some()
                     || !chains.has_prefix(author.device_id.as_bytes()))
         };
-        // The number of the manifest that let a device in: down the main branch
-        // for as long as it is named.
-        let since = |id: &Uuid| {
-            let named = line.iter().rev().map_while(|m| m.device(id));
-            named.last().map_or(1, |(_, slot)| slot.chain_segment)
-        };
         let items = self.items.iter().zip(&self.outcomes);
         let waiting = items.filter(|(item, outcome)| {
             **outcome == EntryOutcome::Waiting && matches!(item.status, Status::Verified)
         });
-        let waiting = waiting.filter(|(item, _)| of_space(&item.entry));
-        let waiting = waiting.filter_map(|(item, _)| manifest_section(&item.entry));
+        let waiting = waiting.map(|(item, _)| &item.entry);
+        let waiting: Vec<&LogEntry> = waiting.filter(|entry| of_space(entry)).collect();
+        let unread = waiting.iter().any(|entry| entry.is_unknown_control());
+        let waiting = waiting.into_iter().filter_map(manifest_section);
         let waiting: Vec<&ManifestSection> = waiting.collect();
         let mut leaving = Vec::new();
         for member in &current.members {
@@ -200,13 +201,13 @@ impl SpaceView {
                 let mut members = m.members.iter();
                 members.any(|m| m.account_identity_hash == account)
             };
-            if !waiting.iter().all(|next| named(next)) {
+            if unread || !waiting.iter().all(|next| named(next)) {
                 leaving.push(PackageFor::Recovery(account));
             }
             for slot in &member.devices {
-                let since = since(&slot.device_id);
+                let since = let_in(&line, &slot.device_id);
                 let mut later = waiting.iter().filter(|next| since <= next.manifest_seq);
-                if later.any(|next| next.device(&slot.device_id).is_none()) {
+                if unread || later.any(|next| next.device(&slot.device_id).is_none()) {
                     leaving.push(PackageFor::Device(slot.device_certificate_hash));
                 }
             }
@@ -217,16 +218,36 @@ impl SpaceView {
     /// The current manifest without the devices taken out beside it. In the own
     /// store a closure of any candidate acts, and the main branch may still
     /// name the device it took out (2b «Перенос изменения проигравшего состава
-    /// (F6)»). In the cloud there is no manifest beside the line.
+    /// (F6)»), in a segment that the device has opened for itself since, too. In
+    /// the cloud there is no manifest beside the line.
     fn members_now(&self) -> Option<ManifestSection> {
         let mut current = self.current_manifest()?.1.clone();
-        let candidates = self.level_candidates.iter();
-        let sections = candidates.filter_map(|&i| manifest_section(&self.items[i].entry));
-        let closed: Vec<&Closed> = sections.flat_map(|m| &m.closed_chains).collect();
+        if self.profile == Profile::Cloud {
+            return Some(current);
+        }
+        let line = self.sections(&self.main_branch(&self.level_candidates));
+        let candidates = self.sections(&self.level_candidates);
+        let taken_out = |d: &DeviceSlot| {
+            let since = let_in(&line, &d.device_id);
+            candidates.iter().any(|m| {
+                let named = m.device(&d.device_id).is_some();
+                let mut closed = m.closed_chains.iter().map(|c| c.chain);
+                closed.any(|c| {
+                    let own = c.device_id == d.device_id && c.chain_segment >= since;
+                    c == d.chain() || own && !named
+                })
+            })
+        };
         for member in &mut current.members {
-            let stays = |d: &DeviceSlot| closed.iter().all(|c| c.chain != d.chain());
-            member.devices.retain(stays);
+            member.devices.retain(|d| !taken_out(d));
         }
         Some(current)
     }
+}
+
+/// The number of the manifest that let the device `id` in: down the main branch
+/// `line` for as long as it is named.
+fn let_in(line: &[&ManifestSection], id: &Uuid) -> u64 {
+    let named = line.iter().rev().map_while(|m| m.device(id));
+    named.last().map_or(1, |(_, slot)| slot.chain_segment)
 }

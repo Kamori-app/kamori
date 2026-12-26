@@ -1062,8 +1062,8 @@ fn applied_by(v: &SpaceView) -> (Vec<EntryOutcome>, bool) {
 
 /// The own store goes on over a newer writer's manifest only for a reason of
 /// that manifest: a closure or a seal of its chain, a close of the generation, a
-/// broken rule of its own, a broken chain or a refused manifest below it. A
-/// refused entry of another kind below it is none.
+/// broken rule of its own or a refused manifest below it. A refused entry of
+/// another kind below it is none.
 fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
     let goes_on = matches!(v.health(), SpaceHealth::Ok | SpaceHealth::Syncing);
     if v.profile != Profile::OwnStore || !goes_on || v.alarm().is_some() {
@@ -1097,9 +1097,8 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
             let mut devices = m.members.iter().flat_map(|m| &m.devices);
             devices.any(|d| d.chain() == place.chain)
         });
-        // Down its chain by the links. One not here or not verified breaks the
-        // chain only where another entry holds its place; else what stands on
-        // it waits.
+        // Down its chain by the links. What stands on one not here or not verified
+        // waits, whoever holds its place.
         let (mut at, mut held) = (entry, false);
         while at.position > 1 && !held {
             let below = v.by_body.get(&at.prev_entry_hash).filter(|i| {
@@ -1107,11 +1106,6 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
                 x.entry_ref.chain == place.chain && matches!(x.status, Status::Verified)
             });
             let Some(i) = below else {
-                held = v.items.iter().any(|x| {
-                    let r = &x.entry_ref;
-                    (r.chain, r.position) == (place.chain, at.position - 1)
-                        && matches!(x.status, Status::Verified)
-                });
                 break;
             };
             at = &v.items[i].entry;
@@ -1141,11 +1135,10 @@ fn goes_on_for_a_reason(v: &SpaceView, what: &str) {
     }
 }
 
-/// A newer writer's manifest over an entry whose certificate is not here,
-/// while another entry holds that place: its chain is broken there, and the
-/// own store goes on over it.
+/// A newer writer's manifest over an entry whose certificate is not here waits for
+/// it, though another entry holds that place.
 #[test]
-fn an_entry_not_verified_beside_another_is_a_reason_to_go_on() {
+fn an_entry_not_verified_beside_another_is_waited_for() {
     let mut w = own::ow();
     let g = w.g.clone();
     let mh = g.entry_ref.entry_hash;
@@ -1166,12 +1159,9 @@ fn an_entry_not_verified_beside_another_is_a_reason_to_go_on() {
         own::gv(&mut v, &w, s);
         goes_on_for_a_reason(&v, "one by one");
     }
-    assert_eq!(v.outcome(&beside.entry_ref), Some(EntryOutcome::Waiting));
-    let outcome = v.outcome(&newer.entry_ref);
-    assert!(
-        matches!(outcome, Some(EntryOutcome::Rejected(_))),
-        "{outcome:?}"
-    );
+    for s in [&beside, &newer] {
+        assert_eq!(v.outcome(&s.entry_ref), Some(EntryOutcome::Waiting));
+    }
 }
 
 /// A newer writer's manifest names no checkpoint, and the entry below it does.

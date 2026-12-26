@@ -20491,7 +20491,7 @@
     },
     {
       "class": "deterministic",
-      "description": "monotonicity counts the main branch: after the main manifest of seq 2, naming the other one of seq 2 is no step back, naming seq 1 is",
+      "description": "after the main manifest of seq 2 a device names the other one of seq 2, then seq 1: neither is a step back, for late removals make the main branch shorter and longer again",
       "expect": {
         "ok": {
           "after_step": [
@@ -20500,7 +20500,7 @@
             "applied",
             "applied",
             "applied",
-            "rejected:log_reference_regressed",
+            "applied",
             null
           ],
           "final": {
@@ -20522,12 +20522,12 @@
             "outcomes": {
               "3fb8dcc61cfd42a59b658342234595b7c253a3f15a4d64195ee1f815bad71c0e": "applied",
               "73257785780a1e4a757c06600c7f0b2873956f6f6f4e7f4ab9c86f103da112a3": "applied",
-              "8c59148f8ccc3a6e84b5f8e471d8e002e8a69644dbc1dc3dadc936133bd065d0": "rejected:log_reference_regressed",
+              "8c59148f8ccc3a6e84b5f8e471d8e002e8a69644dbc1dc3dadc936133bd065d0": "applied",
               "a8046fc78fa04a59d1bf2d63ea53772b34dadc395da1576dabc22838f05cbcee": "applied",
               "d6ac0fa384006870c78de937677e49cebad60edb0b183fffd9a8c13f01d5c860": "applied",
               "e9f66e7abbe9332911654f0009cc7e867fdbb840538f59cea7d2e84e5133cf43": "applied"
             },
-            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001a8046fc78fa04a59d1bf2d63ea53772b34dadc395da1576dabc22838f05cbcee000000030000000000000001a8046fc78fa04a59d1bf2d63ea53772b34dadc395da1576dabc22838f05cbcee0000000000000002d6ac0fa384006870c78de937677e49cebad60edb0b183fffd9a8c13f01d5c8600000000000000002e9f66e7abbe9332911654f0009cc7e867fdbb840538f59cea7d2e84e5133cf4300000000000000036b616d6f72690000000000000000001000000000000000010000000000000002d6ac0fa384006870c78de937677e49cebad60edb0b183fffd9a8c13f01d5c8606b616d6f72690000000000000000001200000000000000010000000000000001e9f66e7abbe9332911654f0009cc7e867fdbb840538f59cea7d2e84e5133cf436b616d6f7269000000000000000000130000000000000001000000000000000273257785780a1e4a757c06600c7f0b2873956f6f6f4e7f4ab9c86f103da112a3000000000000",
+            "pins": "016b616d6f72690000000000000000000200000001000000000000000000000000000000000000000000000000000000000000000001a8046fc78fa04a59d1bf2d63ea53772b34dadc395da1576dabc22838f05cbcee000000030000000000000001a8046fc78fa04a59d1bf2d63ea53772b34dadc395da1576dabc22838f05cbcee0000000000000002d6ac0fa384006870c78de937677e49cebad60edb0b183fffd9a8c13f01d5c8600000000000000002e9f66e7abbe9332911654f0009cc7e867fdbb840538f59cea7d2e84e5133cf4300000000000000036b616d6f72690000000000000000001000000000000000010000000000000002d6ac0fa384006870c78de937677e49cebad60edb0b183fffd9a8c13f01d5c8606b616d6f72690000000000000000001200000000000000010000000000000001e9f66e7abbe9332911654f0009cc7e867fdbb840538f59cea7d2e84e5133cf436b616d6f726900000000000000000013000000000000000100000000000000038c59148f8ccc3a6e84b5f8e471d8e002e8a69644dbc1dc3dadc936133bd065d0000000000000",
             "rebase": null,
             "restore": [],
             "rotation_due": false,
@@ -20624,7 +20624,7 @@
     },
     {
       "class": "deterministic",
-      "description": "monotonicity counts the main branch: after the main manifest of seq 2, naming the other one of seq 2 is no step back, naming seq 1 is",
+      "description": "after the main manifest of seq 2 a device names the other one of seq 2, then seq 1: neither is a step back, for late removals make the main branch shorter and longer again",
       "expect": {
         "ok": {
           "after_step": [

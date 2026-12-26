@@ -3696,14 +3696,11 @@ impl SpaceView {
                         // control entry this version cannot read is judged by
                         // itself: what is refused under it may be good by the
                         // newer rules.
-                        (None, Some(code))
-                            if !self.judged_alone(&run, ix, i, code, order.levels) =>
-                        {
-                            Decision::Reject(code)
-                        }
-                        (None, _) => {
-                            self.decide(&run, &grown, i, (last_seq[c], last_point[c]), &ops)
-                        }
+                        (None, code) => self
+                            .by_chain(&run, ix, i, code, order.levels)
+                            .unwrap_or_else(|| {
+                                self.decide(&run, &grown, i, (last_seq[c], last_point[c]), &ops)
+                            }),
                     };
                     let decision = self.served_manifest(&run, i, decision);
                     // Under a newer writer's manifest, directly or through
@@ -3795,10 +3792,7 @@ impl SpaceView {
                         Decision::Apply { seq, kind } => {
                             out[i] = EntryOutcome::Applied;
                             let entry = &self.items[i].entry;
-                            // A manifest of another branch is not counted.
-                            if !off_main(&main, &manifest_index, &entry.manifest_hash) {
-                                last_seq[c] = seq;
-                            }
+                            last_seq[c] = seq;
                             if let Some(named) = &entry.checkpoint_ref
                                 && let Some(section) = self.point_named(&points, named)
                             {
@@ -4639,7 +4633,7 @@ impl SpaceView {
     ) -> Decision {
         let (last_seq, last_point) = last;
         let entry = &self.items[i].entry;
-        // The manifest it names, known and not below the chain's last.
+        // The manifest it names, known and in the cloud not below the chain's last.
         let named = run.named(&entry.manifest_hash);
         let is_genesis = run.manifests.is_empty() && self.is_seq_one(entry);
         let seq = match named {
@@ -4649,17 +4643,15 @@ impl SpaceView {
             // stops (`newer_under`).
             None => return Decision::Wait,
         };
-        // A checkpoint and a close in the cloud have stricter rules of their
-        // own, below: breaking one is an integrity error.
-        let ends_a_set = self.profile == Profile::Cloud
-            && matches!(
-                entry.section,
-                Section::Checkpoint(_) | Section::GenerationClose
-            );
-        if seq < last_seq
-            && !ends_a_set
-            && !off_main(run.main, run.manifest_index, &entry.manifest_hash)
-        {
+        // Not in the own store: there late removals make the main branch shorter and
+        // then longer again, and an honest reference goes back with it (2a «Общее
+        // хранилище»). A checkpoint and a close in the cloud have stricter rules
+        // of their own, below: breaking one is an integrity error.
+        let ends_a_set = matches!(
+            entry.section,
+            Section::Checkpoint(_) | Section::GenerationClose
+        );
+        if self.profile == Profile::Cloud && seq < last_seq && !ends_a_set {
             return Decision::Reject(ErrorCode::LogReferenceRegressed);
         }
         // The checkpoint it names, accepted and not below the chain's last.
@@ -5026,32 +5018,37 @@ impl SpaceView {
         None
     }
 
-    /// Whether the entry `i` is judged though its chain was refused with `code`
-    /// below it. In the own store a manifest refused below it, or a broken link,
-    /// refuses it as it does any other (rule 1 of the `levels`); what only
-    /// waits below it refuses nothing.
-    fn judged_alone(
+    /// What its chain makes of the entry `i`, refused below it with `code` or not;
+    /// `None` when the entry is judged by itself. In the own store a control entry
+    /// this version cannot read waits for a file missing down its chain, whoever holds
+    /// the place there; a manifest refused below it, or a broken link, refuses it as it
+    /// does any other (rule 1 of the `levels`), and what only waits there does not.
+    fn by_chain(
         &self,
         run: &Run<'_>,
         ix: &Index,
         i: usize,
-        code: ErrorCode,
+        code: Option<ErrorCode>,
         levels: Option<&Levels>,
-    ) -> bool {
+    ) -> Option<Decision> {
         let entry = &self.items[i].entry;
-        if entry.is_unknown_control() {
-            let refused = |levels: &Levels| match self.chain_before(ix, entry) {
-                Ok(before) => before
+        let alone = match levels {
+            _ if !entry.is_unknown_control() => {
+                self.profile == Profile::Cloud
+                    && code == Some(ErrorCode::LogAfterCut)
+                    && run.level(entry).is_some()
+                    && !run.cut(entry)
+            }
+            None => true,
+            Some(levels) => match self.chain_before(ix, entry) {
+                Ok(before) => !before
                     .iter()
                     .any(|&j| levels.verdicts[j].is_some_and(Verdict::refuses_chain)),
-                Err(verdict) => verdict.refuses_chain(),
-            };
-            return !levels.is_some_and(refused);
-        }
-        self.profile == Profile::Cloud
-            && code == ErrorCode::LogAfterCut
-            && run.level(entry).is_some()
-            && !run.cut(entry)
+                Err(Verdict::Waits) => return Some(Decision::Wait),
+                Err(_) => false,
+            },
+        };
+        code.filter(|_| !alone).map(Decision::Reject)
     }
 
     /// The server gave another entry for the place before `entry`, a control
@@ -5634,11 +5631,13 @@ impl SpaceView {
                     at = &self.items[j].entry;
                 }
                 Some(_) => return Err(Verdict::Refused(ErrorCode::LogChainMismatch)),
-                // Another entry holds the place, or none is here yet.
+                // Another entry holds the place, or none is here yet. In the own
+                // store the file is late in both cases: with it there is a fork.
                 None => {
-                    return Err(match ix.places.get(&place_key(&chain, position)) {
-                        Some(_) => Verdict::Refused(ErrorCode::LogChainMismatch),
-                        None => Verdict::Waits,
+                    let taken = ix.places.get(&place_key(&chain, position)).is_some();
+                    return Err(match self.profile {
+                        Profile::Cloud if taken => Verdict::Refused(ErrorCode::LogChainMismatch),
+                        _ => Verdict::Waits,
                     });
                 }
             }
@@ -6689,12 +6688,6 @@ fn within_limits(next: Pins, earlier: &Pins) -> Pins {
     } else {
         earlier.clone()
     }
-}
-
-/// Whether `manifest_hash` names an accepted manifest off the own store's
-/// main branch: such a reference does not count for monotonicity.
-fn off_main(main: &[usize], index: &Keys, manifest_hash: &[u8; 32]) -> bool {
-    !main.is_empty() && index.get(manifest_hash).is_some_and(|m| !main.contains(&m))
 }
 
 fn point_section(entry: &LogEntry) -> Option<&CheckpointSection> {
