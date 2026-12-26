@@ -4,7 +4,7 @@
 
 use super::bounds::CHECKPOINT_STATE_MAX_BYTES;
 use super::checkpoint::{self, CheckpointSection, REPLACES_PREFIX_NONE};
-use super::covered::Covered;
+use super::covered::{Addition, Covered};
 use super::entry::{self, ChainId, EntryRef, LogEntry, Section};
 use super::keys::{Keys, chain_key, place_key};
 use super::manifest::{Closed, ManifestSection, Role};
@@ -294,14 +294,31 @@ pub fn check_checkpoint(
 ) -> Result<Vec<EntryRef>, ErrorCode> {
     let covered = Covered::of(prev.map_or(&[][..], |p| p.set));
     let prev = prev.map(|p| (p.entry_hash, p.section));
+    let added = check_next(entry, section, prev, &covered, manifests, entries, base)?;
+    Ok(covered.with(&added))
+}
+
+/// [`check_checkpoint`] over `covered`, the set of `prev`: made of it, or kept
+/// from one checkpoint of an accepted log to the next. Gives what the
+/// checkpoint adds.
+pub(crate) fn check_next(
+    entry: &LogEntry,
+    section: &CheckpointSection,
+    prev: Option<([u8; 32], &CheckpointSection)>,
+    covered: &Covered,
+    manifests: &dyn ManifestHistory,
+    entries: &dyn EntryLookup,
+    base: Option<&BaseView<'_>>,
+) -> Result<Addition, ErrorCode> {
     check_header(entry, section, prev, manifests, entries)?;
     // A manifest of the cloud lets go only of a closure at the head the
-    // checkpoint before has of its chain (invariants 3 and 5).
+    // checkpoint before has of its chain (invariants 3 and 5). A chain let go
+    // is not closed again, so these are also all the chains with entries in the
+    // set that a closure since then may be of.
     let closed = prev.map_or(&[][..], |(_, before)| &before.frontier);
-    let added = BaseView::resolved(base, |base| {
+    BaseView::resolved(base, |base| {
         covered.next(section, manifests, entries, base, closed, None)
-    })?;
-    Ok(covered.with(&added))
+    })
 }
 
 /// What [`check_checkpoint`] checks before the set: the section, the signer's

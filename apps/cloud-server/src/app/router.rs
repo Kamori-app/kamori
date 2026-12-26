@@ -224,6 +224,8 @@ pub fn build_router(state: AppState) -> anyhow::Result<Router> {
         .merge(crate::features::operations::router::router())
         .merge(crate::features::ownership::router::router())
         .merge(crate::features::invites::router::router());
+    #[cfg(feature = "log-v2")]
+    let consumer_router = consumer_router.merge(crate::features::log_v2::router::router());
     let admin_router = crate::features::admin::router::router();
 
     Ok(Router::new()
@@ -408,5 +410,22 @@ mod tests {
                 .get("access-control-allow-origin")
                 .is_none()
         );
+    }
+
+    /// A route of the log would answer 400 or 401.
+    #[cfg(not(feature = "log-v2"))]
+    #[tokio::test]
+    async fn the_shipped_router_has_no_v2_log() {
+        let app = build_router(crate::platform::test_support::test_state()).expect("router");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v2/spaces/{}/entries", uuid::Uuid::new_v4()))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
     }
 }

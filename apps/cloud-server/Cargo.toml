@@ -54,10 +54,13 @@ ipnet = "2.11"
 [features]
 default = ["webauthn"]
 webauthn = ["webauthn-rs"]
+# The v2 log on a stand: its routes, its tables and the server checks of the
+# core. A shipped server is built without it.
+log-v2 = ["kamori-crypto/log-server"]
 
 [dev-dependencies]
 # The tests run the v2 log scenarios through the server checks of the core
-# (document 2a); the server build itself does not use them until it is wired.
+# (document 2a); the server build itself has them only with `log-v2`.
 kamori-crypto = { path = "../../packages/kamori-crypto", features = ["log-server"] }
 libc = "0.2"
 openssl = "0.10"

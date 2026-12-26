@@ -241,6 +241,24 @@ pub(crate) fn with_retry_after(error: ApiError) -> Response {
     response
 }
 
+/// Builds a 409 response for a cursor of another history of the v2 log: the
+/// client reads the log from its beginning.
+#[cfg(feature = "log-v2")]
+pub fn cursor_unknown(message: &str) -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        MsgPack(ErrorResponse::new("cursor_unknown", message)),
+    )
+}
+
+/// Builds a 429 response for key packages asked for again within a minute.
+#[cfg(feature = "log-v2")]
+pub fn package_request_too_soon(message: &str) -> ApiError {
+    let mut response = ErrorResponse::new("package_request_too_soon", message);
+    response.retry_after_seconds = Some(60);
+    (StatusCode::TOO_MANY_REQUESTS, MsgPack(response))
+}
+
 /// Builds a 500 response from an error.
 pub fn internal_error<E: std::fmt::Display>(err: E) -> ApiError {
     let response = ErrorResponse::new("internal_error", "Unexpected server error");
@@ -271,5 +289,25 @@ mod tests {
         let error: ErrorResponse = rmp_serde::from_slice(&body).expect("decode MessagePack");
         assert_eq!(error.code, "invalid_request");
         assert_eq!(error.message, "invalid input");
+    }
+
+    #[cfg(feature = "log-v2")]
+    #[test]
+    fn the_v2_log_refusals_have_their_codes() {
+        let unknown = with_retry_after(cursor_unknown("read from the beginning"));
+        assert_eq!(unknown.status(), StatusCode::CONFLICT);
+        assert_eq!(unknown.headers().get(RETRY_AFTER), None);
+        assert_eq!(cursor_unknown("").1.0.code, "cursor_unknown");
+
+        let too_soon = with_retry_after(package_request_too_soon("asked already"));
+        assert_eq!(too_soon.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            too_soon.headers().get(RETRY_AFTER),
+            Some(&HeaderValue::from_static("60"))
+        );
+        assert_eq!(
+            package_request_too_soon("").1.0.code,
+            "package_request_too_soon"
+        );
     }
 }

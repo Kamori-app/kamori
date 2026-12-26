@@ -480,7 +480,7 @@ fn line_of_checkpoints(seed: u64, seen: &mut Seen) {
             let lost = added.admitted.iter().filter(|(_, counts)| !counts);
             seen.lost += lost.filter(|(j, _)| before(*j)).count();
         }
-        both.covered.take(added);
+        assert_eq!(both.covered.take_set(added), both.set);
     }
     seen.held += both.held;
 }
@@ -537,7 +537,7 @@ fn both_sides_of_a_fork_stay_for_one_checkpoint() {
     w.shown = 2;
     let added = both.check(&w, vec![last], None, false).unwrap();
     assert!(added.doubled);
-    both.covered.take(added);
+    assert_eq!(both.covered.take_set(added), both.set);
     assert_eq!(both.set, [genesis, last, other, closing]);
     assert!(both.covered.hashes().get(&other.entry_hash).is_some());
     let added = both.check(&w, vec![last], None, false).unwrap();

@@ -144,7 +144,11 @@ pub async fn run() -> anyhow::Result<()> {
 
     let config = Config::load()?;
     let addr: std::net::SocketAddr = config.bind_addr.parse()?;
+    #[cfg(feature = "log-v2")]
+    crate::features::log_v2::ensure_stand(std::env::var("KAMORI_LOG_V2_STAND").ok().as_deref())?;
     let state = prepare(config).await?;
+    #[cfg(feature = "log-v2")]
+    crate::features::log_v2::schema::install(&state.pool).await?;
     // The loop ends by itself when `serve` starts the drain.
     tokio::spawn(crate::platform::maintenance::run(state.clone()));
     tracing::info!(%addr, "starting cloud-server");

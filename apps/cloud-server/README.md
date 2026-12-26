@@ -680,6 +680,35 @@ Transport note:
   `bin` values. Rust clients must use matching human-readable `rmp-serde`
   serializer and deserializer configuration.
 
+## The v2 Log Stand
+
+The Cargo feature `log-v2` adds the routes of the next sync protocol, under
+`/v2/spaces/{space_id}`. It is a test stand, not a service: **never build a
+release with it and never put real data in it**. The formats may still change,
+and what a stand holds is not carried over. The feature is off by default; CI
+checks that the shipped server has neither the feature nor the routes.
+
+- A server built with it starts only with `KAMORI_LOG_V2_STAND=1`.
+- At its start it creates what is missing of the PostgreSQL schema `log_v2`, in
+  the database it is given; use a disposable one. The tables are not release
+  migrations, and **a changed schema does not reach tables that are there**: drop
+  it with `DROP SCHEMA log_v2 CASCADE` and start again. This deletes the
+  stand's data.
+
+```bash
+cargo clippy -p cloud-server --all-targets --features log-v2 -- -D warnings
+cargo test -p cloud-server --features log-v2
+```
+
+The tests need the same PostgreSQL and Valkey as the others, and a user that may
+create databases: each test makes one of its own. Three measurements of a long
+log, of a large space and of the memory are ignored by default:
+
+```bash
+cargo test --release -p cloud-server --features log-v2 -- --ignored --nocapture --test-threads=1 \
+  features::log_v2::race_tests
+```
+
 ## Build
 
 Binary:
